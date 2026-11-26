@@ -853,6 +853,36 @@ impl StateStore {
         Ok(out)
     }
 
+    pub fn count_tracked_items_by_state(&self, state: SyncState) -> Result<i64, DbError> {
+        let conn = self.lock_conn();
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM tracked_items WHERE sync_state = ?1;",
+            [state.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn list_all_tracked_items_by_state(
+        &self,
+        state: SyncState,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_state = ?1
+             ORDER BY sync_root_id ASC, rel_path ASC;",
+        )?;
+        let mut rows = stmt.query([state.as_str()])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_tracked_item(row)?);
+        }
+        Ok(out)
+    }
+
     // --- transfer_sessions ---
 
     pub fn upsert_transfer_session(&self, session: &TransferSession) -> Result<(), DbError> {
@@ -1607,5 +1637,79 @@ mod tests {
             after_bytes < before_bytes / 4,
             "subtree deselect did not shrink enough: before={before_bytes}, after={after_bytes}"
         );
+    }
+
+    #[test]
+    fn test_count_and_list_all_tracked_items_by_state_across_roots() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+
+        let r1 = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "100".to_string(),
+                name: "Root1".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("R1").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-r1".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: Some(1),
+                enabled: true,
+            })
+            .unwrap();
+        let r2 = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "200".to_string(),
+                name: "Root2".to_string(),
+                sync_mode: SyncMode::LowFreqClone,
+                local_path: tmp.path().join("R2").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-r2".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: Some(1),
+                enabled: true,
+            })
+            .unwrap();
+
+        let now = format_utc(Utc::now());
+        let mk = |box_id: &str, root_id: i64, rel: &str, state: SyncState| TrackedItem {
+            box_id: box_id.to_string(),
+            sync_root_id: root_id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::File,
+            rel_path: rel.to_string(),
+            name: rel.to_string(),
+            size: 1024,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: state,
+            last_synced_at: None,
+            updated_at: now.clone(),
+        };
+
+        store
+            .bulk_upsert_tracked_items(&[
+                mk("b1", r1.id, "a.bin", SyncState::ConflictPendingUser),
+                mk("b2", r1.id, "ok.txt", SyncState::Synced),
+                mk("b3", r2.id, "b.bin", SyncState::ConflictPendingUser),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            store
+                .count_tracked_items_by_state(SyncState::ConflictPendingUser)
+                .unwrap(),
+            2
+        );
+        let conflicts = store
+            .list_all_tracked_items_by_state(SyncState::ConflictPendingUser)
+            .unwrap();
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(conflicts[0].box_id, "b1");
+        assert_eq!(conflicts[1].box_id, "b3");
     }
 }

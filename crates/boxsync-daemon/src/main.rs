@@ -3,15 +3,23 @@ use boxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use boxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use boxsync_core::auth::probe::probe_box_api;
 use boxsync_core::auth::AuthProvider;
+use boxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use boxsync_core::db::StateStore;
+use boxsync_core::ipc::{DaemonStatus, IpcClient, IpcPayload, IpcRequest, IpcResponse};
 use boxsync_core::logging::init_daemon_logging;
 use boxsync_core::paths::AppPaths;
 use boxsync_core::startup::{StartupEnvironment, StartupMode, StartupValidator};
+use boxsync_daemon::daemon::{start_daemon, DaemonConfig};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser, Debug)]
-#[command(name = "boxsync", version, about = "Headless Box Linux Sync Engine & CLI")]
+#[command(
+    name = "boxsync",
+    version,
+    about = "Headless Box Linux Sync Engine, KDE Wayland Tray & CLI"
+)]
 struct Cli {
     /// Override the isolated state home directory (defaults to BOXSYNC_HOME, .AppImage.home, or ~/.local/share/boxsync)
     #[arg(long, global = true, env = "BOXSYNC_HOME")]
@@ -20,6 +28,38 @@ struct Cli {
     /// Launch the on-demand GUI helper (implemented in Phase 5)
     #[arg(long, global = true)]
     ui: bool,
+
+    #[arg(long, global = true)]
+    setup: bool,
+
+    #[arg(long, global = true)]
+    folders: bool,
+
+    #[arg(long, global = true)]
+    conflicts: bool,
+
+    #[arg(long, global = true)]
+    recovery: bool,
+
+    /// Disable KDE StatusNotifierItem tray registration (headless mode)
+    #[arg(long, global = true)]
+    no_tray: bool,
+
+    /// Disable FreeDesktop desktop notifications
+    #[arg(long, global = true)]
+    no_notifications: bool,
+
+    /// Local inotify write-settle debounce window in milliseconds
+    #[arg(long, global = true, default_value_t = 1500)]
+    debounce_ms: u64,
+
+    /// Box REST API base URL override (primarily for local integration testing)
+    #[arg(long, global = true, default_value = DEFAULT_BOX_API_BASE_URL)]
+    api_base_url: String,
+
+    /// Box Upload API base URL override (primarily for local integration testing)
+    #[arg(long, global = true, default_value = DEFAULT_BOX_UPLOAD_BASE_URL)]
+    upload_base_url: String,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -31,16 +71,36 @@ enum Commands {
     AuthTest(AuthTestArgs),
     /// Validate SQLite state, machine ID, sync root markers, autostart, and perform self-cleaning sweeps
     HealthCheck,
-    /// Show daemon sync status (Phase 4)
-    Status,
-    /// Trigger an immediate sync pass (Phase 4)
-    Sync,
-    /// Scan local folders and reconcile changes (Phase 4)
-    Scan,
-    /// Pause background syncing (Phase 4)
-    Pause,
-    /// Resume background syncing (Phase 4)
-    Resume,
+    /// Show running daemon sync status over Unix socket IPC
+    Status(OutputArgs),
+    /// Trigger an immediate sync pass over Unix socket IPC
+    Sync(TargetRootArgs),
+    /// Scan local folders (including LowFreqClone roots) and reconcile changes
+    Scan(TargetRootArgs),
+    /// Pause background syncing over Unix socket IPC
+    Pause(OutputArgs),
+    /// Resume background syncing over Unix socket IPC
+    Resume(OutputArgs),
+    /// Stop the running daemon cleanly over Unix socket IPC
+    Quit(OutputArgs),
+}
+
+#[derive(Args, Debug)]
+struct OutputArgs {
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct TargetRootArgs {
+    /// Optional sync_root ID to target (defaults to all enabled roots)
+    #[arg(long)]
+    root_id: Option<i64>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(ValueEnum, Clone, Debug)]
@@ -79,18 +139,27 @@ struct AuthTestArgs {
     box_bin: PathBuf,
 
     /// Box API base URL override (for testing)
-    #[arg(long, default_value = "https://api.box.com")]
+    #[arg(long, default_value = DEFAULT_BOX_API_BASE_URL)]
     api_base_url: String,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let paths = AppPaths::resolve(cli.home)?;
+    let paths = AppPaths::resolve(cli.home.clone())?;
 
     if cli.ui {
+        let mode = if cli.recovery {
+            "--recovery"
+        } else if cli.conflicts {
+            "--conflicts"
+        } else if cli.folders {
+            "--folders"
+        } else {
+            "--setup"
+        };
         println!(
-            "BoxSync UI helper will be spawned here in Phase 5 (state root: {}).",
+            "BoxSync UI helper ({mode}) will launch here in Phase 5 (state root: {}).",
             paths.root().display()
         );
         return Ok(());
@@ -106,30 +175,165 @@ async fn main() -> Result<()> {
             init_daemon_logging(&paths, true)?;
             run_health_check(&paths).await
         }
-        Some(Commands::Status)
-        | Some(Commands::Sync)
-        | Some(Commands::Scan)
-        | Some(Commands::Pause)
-        | Some(Commands::Resume) => {
-            init_stderr_tracing();
-            println!(
-                "Daemon IPC commands are scheduled for Phase 4 (state root: {}).",
-                paths.root().display()
-            );
+        Some(Commands::Status(args)) => {
+            run_ipc_command(&paths, IpcRequest::Status, args.json).await
+        }
+        Some(Commands::Sync(args)) => {
+            run_ipc_command(&paths, IpcRequest::SyncNow { root_id: args.root_id }, args.json).await
+        }
+        Some(Commands::Scan(args)) => {
+            run_ipc_command(&paths, IpcRequest::Scan { root_id: args.root_id }, args.json).await
+        }
+        Some(Commands::Pause(args)) => {
+            run_ipc_command(&paths, IpcRequest::Pause, args.json).await
+        }
+        Some(Commands::Resume(args)) => {
+            run_ipc_command(&paths, IpcRequest::Resume, args.json).await
+        }
+        Some(Commands::Quit(args)) => {
+            run_ipc_command(&paths, IpcRequest::Quit, args.json).await
+        }
+        None => run_daemon_entrypoint(paths, &cli).await,
+    }
+}
+
+async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
+    paths.ensure_dirs()?;
+    init_daemon_logging(&paths, true)?;
+    let env = StartupEnvironment::from_host(paths.clone())?;
+
+    let mut cfg = DaemonConfig::new(paths, env);
+    cfg.enable_tray = !cli.no_tray;
+    cfg.enable_notifications = !cli.no_notifications;
+    cfg.settle_debounce = Duration::from_millis(cli.debounce_ms.max(50));
+    cfg.api_base_url = cli.api_base_url.clone();
+    cfg.upload_base_url = cli.upload_base_url.clone();
+
+    let handle = start_daemon(cfg).await?;
+    let shutdown_tx = handle.shutdown_sender();
+    let ctrl_socket = handle.socket_path.clone();
+    tokio::spawn(async move {
+        wait_for_termination_signal().await;
+        tracing::info!(
+            socket = %ctrl_socket.display(),
+            "received termination signal; shutting down daemon"
+        );
+        let _ = shutdown_tx.send(true);
+    });
+    handle.wait().await;
+
+    Ok(())
+}
+
+async fn wait_for_termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn run_ipc_command(paths: &AppPaths, req: IpcRequest, as_json: bool) -> Result<()> {
+    let sock = paths.socket_path();
+    let resp = IpcClient::send(&sock, &req)
+        .await
+        .with_context(|| format!("failed to contact BoxSync daemon at {}", sock.display()))?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if matches!(resp, IpcResponse::Error { .. }) {
+            bail!("daemon returned an error");
+        }
+        return Ok(());
+    }
+
+    match resp {
+        IpcResponse::Ok(IpcPayload::Status(status)) => {
+            print_status(&status);
             Ok(())
         }
-        None => {
-            paths.ensure_dirs()?;
-            init_daemon_logging(&paths, true)?;
-            let store = StateStore::open_in_app_paths(&paths)?;
-            let env = StartupEnvironment::from_host(paths.clone())?;
-            let report = StartupValidator::validate(&store, &env, None, None).await?;
-            println!(
-                "BoxSync daemon entrypoint initialized (state root: {}, startup mode: {:?}).",
-                paths.root().display(),
-                report.mode
-            );
+        IpcResponse::Ok(IpcPayload::Ack { message, status }) => {
+            println!("{message}");
+            print_status(&status);
             Ok(())
+        }
+        IpcResponse::Ok(IpcPayload::Pong { pid }) => {
+            println!("BoxSync daemon alive (PID {pid})");
+            Ok(())
+        }
+        IpcResponse::Ok(other) => {
+            println!("{}", serde_json::to_string_pretty(&other)?);
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => {
+            bail!("daemon error [{code}]: {message}");
+        }
+    }
+}
+
+fn print_status(status: &DaemonStatus) {
+    println!("BoxSync Daemon Status");
+    println!("  PID:              {}", status.pid);
+    println!("  Uptime:           {}s", status.uptime_secs);
+    println!("  State Root:       {}", status.state_root);
+    println!(
+        "  Phase:            {} (paused={})",
+        status.phase.label(),
+        status.paused
+    );
+    println!("  Auth Configured:  {}", status.auth_configured);
+    println!("  Auth Health:      {:?}", status.auth_health);
+    println!("  Autostart:        {}", status.autostart_enabled);
+    println!("  inotify Watches:  {}", status.watched_roots_count);
+    println!(
+        "  Queue:            fast(in_flight={}, done={}, fail={}), heavy(in_flight={}, done={}, fail={})",
+        status.queue.fast_in_flight,
+        status.queue.fast_completed,
+        status.queue.fast_failed,
+        status.queue.heavy_in_flight,
+        status.queue.heavy_completed,
+        status.queue.heavy_failed
+    );
+    println!("  Pending Conflicts:{}", status.pending_conflicts);
+    if let Some(ref last) = status.last_sync_at {
+        println!("  Last Sync:        {last}");
+    }
+    if let Some(ref err) = status.last_error {
+        println!("  Last Error:       {err}");
+    }
+    if !status.recovery_issues.is_empty() {
+        println!("  Recovery Issues:");
+        for issue in &status.recovery_issues {
+            println!("    - {issue:?}");
+        }
+    }
+    if !status.roots.is_empty() {
+        println!("  Sync Roots:");
+        for r in &status.roots {
+            println!(
+                "    - [{}] {} (id={}, mode={:?}, inotify={}, tracked={}, path={})",
+                if r.enabled { "enabled" } else { "disabled" },
+                r.name,
+                r.id,
+                r.sync_mode,
+                r.watched_by_inotify,
+                r.tracked_items,
+                r.effective_path
+            );
         }
     }
 }
@@ -234,7 +438,14 @@ async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
 
     println!("Provider:       {}", provider.provider_name());
     println!("State Root:     {}", paths.root().display());
-    println!("Token Refresh:  {}", if args.refresh { "ok (rotated)" } else { "cached/valid" });
+    println!(
+        "Token Refresh:  {}",
+        if args.refresh {
+            "ok (rotated)"
+        } else {
+            "cached/valid"
+        }
+    );
     println!(
         "User:           {} <{}> (id: {})",
         report.user.name, report.user.login, report.user.id

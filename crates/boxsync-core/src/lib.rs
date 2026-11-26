@@ -2,6 +2,7 @@ pub mod auth;
 pub mod box_api;
 pub mod db;
 pub mod ignore;
+pub mod ipc;
 pub mod logging;
 pub mod paths;
 pub mod queue;

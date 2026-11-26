@@ -1093,6 +1093,42 @@ impl SyncEngine {
         Ok(report)
     }
 
+    /// Consumes Box User Event Stream updates once for all enabled `roots`, advancing the persisted
+    /// cursor only after every root succeeds.
+    pub async fn apply_remote_events_for_roots(
+        &self,
+        roots: &[SyncRoot],
+    ) -> Result<Vec<(i64, SyncRunReport)>, ReconcileError> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let Some(pos) = self.store.event_stream_position()? else {
+            let now_pos = self.client.get_current_stream_position().await?;
+            self.store.set_event_stream_position(&now_pos)?;
+            let mut reports = Vec::with_capacity(roots.len());
+            for root in roots {
+                let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
+                let report = self.reconcile_and_sync_root(root, scan_local).await?;
+                reports.push((root.id, report));
+            }
+            return Ok(reports);
+        };
+
+        let events = self.client.get_events(&pos, 500).await?;
+        let mut reports = Vec::with_capacity(roots.len());
+        if !events.entries.is_empty() {
+            for root in roots {
+                let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
+                let report = self.reconcile_and_sync_root(root, scan_local).await?;
+                reports.push((root.id, report));
+            }
+        }
+        self.store
+            .set_event_stream_position(&events.next_stream_position)?;
+        Ok(reports)
+    }
+
     async fn execute_plan(
         &self,
         root: &SyncRoot,
