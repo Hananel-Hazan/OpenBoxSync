@@ -488,6 +488,14 @@ impl StateStore {
         self.set_meta("autostart_enabled", if enabled { "true" } else { "false" })
     }
 
+    pub fn event_stream_position(&self) -> Result<Option<String>, DbError> {
+        self.get_meta("event_stream_position")
+    }
+
+    pub fn set_event_stream_position(&self, pos: &str) -> Result<(), DbError> {
+        self.set_meta("event_stream_position", pos)
+    }
+
     // --- sync_roots ---
 
     pub fn insert_sync_root(&self, root: &NewSyncRoot) -> Result<SyncRoot, DbError> {
@@ -572,6 +580,24 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn update_sync_root_last_full_scan(
+        &self,
+        sync_root_id: i64,
+        scanned_at: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let scanned_str = format_utc(scanned_at);
+        let changed = conn.execute(
+            "UPDATE sync_roots SET last_full_scan_at = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![scanned_str, now, sync_root_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {sync_root_id}")));
+        }
+        Ok(())
+    }
+
     // --- exclusion_rules ---
 
     pub fn add_exclusion_rule(
@@ -639,6 +665,12 @@ impl StateStore {
         Ok(out)
     }
 
+    pub fn remove_exclusion_rule(&self, id: i64) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute("DELETE FROM exclusion_rules WHERE id = ?1;", [id])?;
+        Ok(changed > 0)
+    }
+
     // --- tracked_items ---
 
     pub fn upsert_tracked_item(&self, item: &TrackedItem) -> Result<(), DbError> {
@@ -669,6 +701,156 @@ impl StateStore {
             [sync_root_id],
             |r| r.get(0),
         )?)
+    }
+
+    pub fn list_tracked_items_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = ?1
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_tracked_item(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_tracked_items_under_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        let trimmed = rel_path_prefix.trim_matches('/');
+        if trimmed.is_empty() {
+            return self.list_tracked_items_for_root(sync_root_id);
+        }
+        let like_pattern = format!("{}/%", escape_like(trimmed));
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_tracked_item(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_tracked_item_by_box_id(&self, box_id: &str) -> Result<Option<TrackedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE box_id = ?1;",
+        )?;
+        let mut rows = stmt.query([box_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_tracked_item(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_tracked_item_by_rel_path(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<Option<TrackedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND rel_path = ?2;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, rel_path])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_tracked_item(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn find_tracked_item_by_dev_ino(
+        &self,
+        sync_root_id: i64,
+        dev: i64,
+        ino: i64,
+    ) -> Result<Option<TrackedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND local_dev = ?2 AND local_ino = ?3
+             LIMIT 1;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, dev, ino])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_tracked_item(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn delete_tracked_item(&self, box_id: &str) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute("DELETE FROM tracked_items WHERE box_id = ?1;", [box_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_tracked_item_state(&self, box_id: &str, state: SyncState) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE tracked_items SET sync_state = ?1, updated_at = ?2 WHERE box_id = ?3;",
+            params![state.as_str(), now, box_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("tracked_item {box_id}")));
+        }
+        Ok(())
+    }
+
+    pub fn list_tracked_items_by_state(
+        &self,
+        sync_root_id: i64,
+        state: SyncState,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND sync_state = ?2
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, state.as_str()])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_tracked_item(row)?);
+        }
+        Ok(out)
     }
 
     // --- transfer_sessions ---
@@ -770,6 +952,55 @@ impl StateStore {
             [session_id],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn get_transfer_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<TransferSession>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
+                    local_temp_path, total_size, part_size, completed_parts_json,
+                    etag, expires_at, created_at, updated_at
+             FROM transfer_sessions
+             WHERE session_id = ?1;",
+        )?;
+        let mut rows = stmt.query([session_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_transfer_session(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn find_active_transfer_session(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+        direction: TransferDirection,
+        now: DateTime<Utc>,
+    ) -> Result<Option<TransferSession>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
+                    local_temp_path, total_size, part_size, completed_parts_json,
+                    etag, expires_at, created_at, updated_at
+             FROM transfer_sessions
+             WHERE sync_root_id = ?1 AND rel_path = ?2 AND direction = ?3
+             ORDER BY updated_at DESC;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, rel_path, direction.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let session = row_to_transfer_session(row)?;
+            let is_active = DateTime::parse_from_rfc3339(&session.expires_at)
+                .map(|dt| dt.with_timezone(&Utc) > now)
+                .unwrap_or(false);
+            if is_active {
+                return Ok(Some(session));
+            }
+        }
+        Ok(None)
     }
 
     // --- activity_log ---
@@ -1050,6 +1281,29 @@ fn row_to_sync_root(row: &rusqlite::Row<'_>) -> Result<SyncRoot, DbError> {
         last_full_scan_at: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+    })
+}
+
+fn row_to_tracked_item(row: &rusqlite::Row<'_>) -> Result<TrackedItem, DbError> {
+    let item_type_str: String = row.get(3)?;
+    let sync_state_str: String = row.get(13)?;
+    Ok(TrackedItem {
+        box_id: row.get(0)?,
+        sync_root_id: row.get(1)?,
+        parent_box_id: row.get(2)?,
+        item_type: ItemType::parse(&item_type_str)?,
+        rel_path: row.get(4)?,
+        name: row.get(5)?,
+        size: row.get(6)?,
+        sha1: row.get(7)?,
+        etag: row.get(8)?,
+        remote_modified_at: row.get(9)?,
+        local_mtime_ns: row.get(10)?,
+        local_dev: row.get(11)?,
+        local_ino: row.get(12)?,
+        sync_state: SyncState::parse(&sync_state_str)?,
+        last_synced_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 

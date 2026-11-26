@@ -1,0 +1,1251 @@
+use crate::auth::{AuthError, AuthProvider};
+use crate::startup::UploadSessionAborter;
+use async_trait::async_trait;
+use bytes::Bytes;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE, RETRY_AFTER};
+use reqwest::multipart::{Form, Part};
+use reqwest::{Method, Response, StatusCode};
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use url::Url;
+
+pub const DEFAULT_BOX_API_BASE_URL: &str = "https://api.box.com";
+pub const DEFAULT_BOX_UPLOAD_BASE_URL: &str = "https://upload.box.com";
+pub const DEFAULT_FOLDER_ITEM_FIELDS: &str =
+    "id,type,name,size,sha1,etag,modified_at,content_modified_at,parent,item_status";
+
+#[derive(Debug, Clone)]
+pub struct BoxApiConfig {
+    pub api_base_url: String,
+    pub upload_base_url: String,
+    pub max_retries: usize,
+    pub base_retry_delay: Duration,
+    pub request_timeout: Duration,
+}
+
+impl Default for BoxApiConfig {
+    fn default() -> Self {
+        Self {
+            api_base_url: DEFAULT_BOX_API_BASE_URL.to_string(),
+            upload_base_url: DEFAULT_BOX_UPLOAD_BASE_URL.to_string(),
+            max_retries: 4,
+            base_retry_delay: Duration::from_millis(250),
+            request_timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum BoxApiError {
+    #[error("authentication error: {0}")]
+    Auth(#[from] AuthError),
+
+    #[error("HTTP transport error: {0}")]
+    Http(String),
+
+    #[error("precondition failed (412 If-Match): {message}")]
+    PreconditionFailed { message: String },
+
+    #[error("resource not found (404): {0}")]
+    NotFound(String),
+
+    #[error("conflict (409): {0}")]
+    Conflict(String),
+
+    #[error("rate limited (429, retry after {retry_after_secs}s): {message}")]
+    RateLimited {
+        retry_after_secs: u64,
+        message: String,
+    },
+
+    #[error("Box API error (HTTP {status}): {message}")]
+    Api {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+
+    #[error("JSON serialization/deserialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxMiniRef {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxEntry {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub name: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub sha1: Option<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub modified_at: Option<String>,
+    #[serde(default)]
+    pub content_modified_at: Option<String>,
+    #[serde(default)]
+    pub parent: Option<BoxMiniRef>,
+    #[serde(default)]
+    pub item_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderItemsPage {
+    pub entries: Vec<BoxEntry>,
+    #[serde(default)]
+    pub next_marker: Option<String>,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsResponse {
+    #[serde(default)]
+    pub chunk_size: Option<u64>,
+    #[serde(deserialize_with = "deserialize_string_or_u64")]
+    pub next_stream_position: String,
+    #[serde(default)]
+    pub entries: Vec<BoxEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxEvent {
+    pub event_id: String,
+    pub event_type: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub source: Option<BoxEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongPollServer {
+    pub url: String,
+    #[serde(default)]
+    pub max_retries: Option<String>,
+    #[serde(default)]
+    pub retry_timeout: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongPollResult {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSession {
+    pub id: String,
+    #[serde(rename = "type", default)]
+    pub session_type: Option<String>,
+    #[serde(default)]
+    pub num_parts_processed: Option<u64>,
+    pub part_size: u64,
+    #[serde(default)]
+    pub total_parts: Option<u64>,
+    pub session_expires_at: String,
+    pub session_endpoints: UploadSessionEndpoints,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSessionEndpoints {
+    pub upload_part: String,
+    pub commit: String,
+    pub abort: String,
+    #[serde(default)]
+    pub list_parts: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub log_event: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanPartInput {
+    pub offset: u64,
+    pub size: u64,
+    pub sha512: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanPartHit {
+    pub part_id: String,
+    pub offset: u64,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanPartMiss {
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPlanResponse {
+    #[serde(default)]
+    pub hits: Vec<PlanPartHit>,
+    #[serde(default)]
+    pub misses: Vec<PlanPartMiss>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedPart {
+    pub part_id: String,
+    pub offset: u64,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UploadPartWrapper {
+    part: UploadedPart,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ListPartsResponse {
+    #[serde(default)]
+    entries: Vec<UploadedPart>,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    total_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OptionsEventsResponse {
+    #[serde(default)]
+    entries: Vec<LongPollServer>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum EntryOrEntries {
+    Entries { entries: Vec<BoxEntry> },
+    Single(Box<BoxEntry>),
+}
+
+impl EntryOrEntries {
+    fn into_single(self) -> Result<BoxEntry, BoxApiError> {
+        match self {
+            Self::Single(e) => Ok(*e),
+            Self::Entries { mut entries } => entries.drain(..).next().ok_or_else(|| {
+                BoxApiError::Http("Box API returned empty `entries` array".to_string())
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BoxErrorBody {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Box REST v2.0 HTTP/2 client backed by `reqwest` + `rustls` and `AuthProvider`.
+#[derive(Clone)]
+pub struct BoxApiClient {
+    http: reqwest::Client,
+    auth: Arc<dyn AuthProvider>,
+    config: BoxApiConfig,
+}
+
+impl BoxApiClient {
+    pub fn new(auth: Arc<dyn AuthProvider>, config: BoxApiConfig) -> Result<Self, BoxApiError> {
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .timeout(config.request_timeout)
+            .build()
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        Ok(Self { http, auth, config })
+    }
+
+    pub fn config(&self) -> &BoxApiConfig {
+        &self.config
+    }
+
+    fn api_url(&self, path: &str) -> String {
+        let base = self.config.api_base_url.trim_end_matches('/');
+        let rel = path.trim_start_matches('/');
+        format!("{base}/{rel}")
+    }
+
+    fn upload_url(&self, path: &str) -> String {
+        let base = self.config.upload_base_url.trim_end_matches('/');
+        let rel = path.trim_start_matches('/');
+        format!("{base}/{rel}")
+    }
+
+    /// Lists a single page of folder items using marker or offset pagination.
+    pub async fn list_folder_items_page(
+        &self,
+        folder_id: &str,
+        marker: Option<&str>,
+        offset: Option<u64>,
+        limit: u64,
+    ) -> Result<FolderItemsPage, BoxApiError> {
+        let mut url = Url::parse(&self.api_url(&format!("2.0/folders/{folder_id}/items")))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("fields", DEFAULT_FOLDER_ITEM_FIELDS);
+            qp.append_pair("limit", &limit.to_string());
+            if let Some(m) = marker {
+                qp.append_pair("usemarker", "true");
+                qp.append_pair("marker", m);
+            } else if let Some(off) = offset {
+                qp.append_pair("offset", &off.to_string());
+            } else {
+                qp.append_pair("usemarker", "true");
+            }
+        }
+        self.request_json(Method::GET, url.as_str(), None, None)
+            .await
+    }
+
+    /// Paginates through all items inside a Box folder (`marker` preferred, `offset` fallback).
+    pub async fn list_all_folder_items(&self, folder_id: &str) -> Result<Vec<BoxEntry>, BoxApiError> {
+        const PAGE_LIMIT: u64 = 1000;
+        let mut all = Vec::new();
+        let mut marker: Option<String> = None;
+        let mut offset: Option<u64> = None;
+
+        loop {
+            let page = self
+                .list_folder_items_page(folder_id, marker.as_deref(), offset, PAGE_LIMIT)
+                .await?;
+            let fetched = page.entries.len() as u64;
+            all.extend(page.entries);
+
+            if let Some(next) = page.next_marker.filter(|m| !m.is_empty()) {
+                marker = Some(next);
+                offset = None;
+                continue;
+            }
+
+            if let Some(total) = page.total_count {
+                let current_offset = page.offset.unwrap_or(0) + fetched;
+                if current_offset < total && fetched > 0 {
+                    offset = Some(current_offset);
+                    marker = None;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        Ok(all)
+    }
+
+    pub async fn get_file_info(&self, file_id: &str) -> Result<BoxEntry, BoxApiError> {
+        let mut url = Url::parse(&self.api_url(&format!("2.0/files/{file_id}")))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("fields", DEFAULT_FOLDER_ITEM_FIELDS);
+        self.request_json(Method::GET, url.as_str(), None, None)
+            .await
+    }
+
+    pub async fn get_folder_info(&self, folder_id: &str) -> Result<BoxEntry, BoxApiError> {
+        let mut url = Url::parse(&self.api_url(&format!("2.0/folders/{folder_id}")))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("fields", DEFAULT_FOLDER_ITEM_FIELDS);
+        self.request_json(Method::GET, url.as_str(), None, None)
+            .await
+    }
+
+    pub async fn create_folder(
+        &self,
+        parent_folder_id: &str,
+        name: &str,
+    ) -> Result<BoxEntry, BoxApiError> {
+        let url = self.api_url("2.0/folders");
+        let body = serde_json::json!({
+            "name": name,
+            "parent": { "id": parent_folder_id }
+        });
+        self.request_json(Method::POST, &url, None, Some(body))
+            .await
+    }
+
+    pub async fn move_or_rename_file(
+        &self,
+        file_id: &str,
+        new_parent_id: Option<&str>,
+        new_name: Option<&str>,
+        if_match_etag: Option<&str>,
+    ) -> Result<BoxEntry, BoxApiError> {
+        let url = self.api_url(&format!("2.0/files/{file_id}"));
+        let mut payload = serde_json::Map::new();
+        if let Some(name) = new_name {
+            payload.insert("name".to_string(), serde_json::json!(name));
+        }
+        if let Some(parent_id) = new_parent_id {
+            payload.insert("parent".to_string(), serde_json::json!({ "id": parent_id }));
+        }
+        let headers = if_match_headers(if_match_etag)?;
+        self.request_json(
+            Method::PUT,
+            &url,
+            headers,
+            Some(serde_json::Value::Object(payload)),
+        )
+        .await
+    }
+
+    pub async fn move_or_rename_folder(
+        &self,
+        folder_id: &str,
+        new_parent_id: Option<&str>,
+        new_name: Option<&str>,
+        if_match_etag: Option<&str>,
+    ) -> Result<BoxEntry, BoxApiError> {
+        let url = self.api_url(&format!("2.0/folders/{folder_id}"));
+        let mut payload = serde_json::Map::new();
+        if let Some(name) = new_name {
+            payload.insert("name".to_string(), serde_json::json!(name));
+        }
+        if let Some(parent_id) = new_parent_id {
+            payload.insert("parent".to_string(), serde_json::json!({ "id": parent_id }));
+        }
+        let headers = if_match_headers(if_match_etag)?;
+        self.request_json(
+            Method::PUT,
+            &url,
+            headers,
+            Some(serde_json::Value::Object(payload)),
+        )
+        .await
+    }
+
+    /// Moves a file to Box Cloud Trash (`DELETE /2.0/files/{id}`).
+    pub async fn delete_file(
+        &self,
+        file_id: &str,
+        if_match_etag: Option<&str>,
+    ) -> Result<(), BoxApiError> {
+        let url = self.api_url(&format!("2.0/files/{file_id}"));
+        let headers = if_match_headers(if_match_etag)?;
+        self.request_empty(Method::DELETE, &url, headers, None)
+            .await
+    }
+
+    /// Moves a folder to Box Cloud Trash (`DELETE /2.0/folders/{id}`).
+    pub async fn delete_folder(
+        &self,
+        folder_id: &str,
+        recursive: bool,
+        if_match_etag: Option<&str>,
+    ) -> Result<(), BoxApiError> {
+        let mut url = Url::parse(&self.api_url(&format!("2.0/folders/{folder_id}")))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("recursive", if recursive { "true" } else { "false" });
+        let headers = if_match_headers(if_match_etag)?;
+        self.request_empty(Method::DELETE, url.as_str(), headers, None)
+            .await
+    }
+
+    pub async fn get_current_stream_position(&self) -> Result<String, BoxApiError> {
+        let url = self.api_url("2.0/events?stream_position=now");
+        let resp: EventsResponse = self.request_json(Method::GET, &url, None, None).await?;
+        Ok(resp.next_stream_position)
+    }
+
+    pub async fn get_events(
+        &self,
+        stream_position: &str,
+        limit: u64,
+    ) -> Result<EventsResponse, BoxApiError> {
+        let mut url = Url::parse(&self.api_url("2.0/events"))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("stream_type", "changes");
+            qp.append_pair("stream_position", stream_position);
+            qp.append_pair("limit", &limit.to_string());
+        }
+        self.request_json(Method::GET, url.as_str(), None, None)
+            .await
+    }
+
+    pub async fn get_long_poll_server(&self) -> Result<LongPollServer, BoxApiError> {
+        let url = self.api_url("2.0/events");
+        let resp: OptionsEventsResponse = self
+            .request_json(Method::OPTIONS, &url, None, None)
+            .await?;
+        resp.entries
+            .into_iter()
+            .next()
+            .ok_or_else(|| BoxApiError::Http("no long-poll server returned".to_string()))
+    }
+
+    pub async fn poll_realtime_server(&self, server_url: &str) -> Result<LongPollResult, BoxApiError> {
+        self.request_json(Method::GET, server_url, None, None).await
+    }
+
+    /// Uploads a new file (`< 20 MB` recommended) via multipart `POST /api/2.0/files/content`.
+    pub async fn upload_new_file(
+        &self,
+        parent_folder_id: &str,
+        file_name: &str,
+        bytes: Bytes,
+        content_modified_at: Option<&str>,
+    ) -> Result<BoxEntry, BoxApiError> {
+        let url = self.upload_url("api/2.0/files/content");
+        let mut attrs = serde_json::json!({
+            "name": file_name,
+            "parent": { "id": parent_folder_id }
+        });
+        if let Some(ts) = content_modified_at {
+            attrs["content_modified_at"] = serde_json::json!(ts);
+        }
+        let attrs_json = serde_json::to_string(&attrs)?;
+        let file_name_owned = file_name.to_string();
+
+        let parsed: EntryOrEntries = self
+            .execute_json_with_retry(|| {
+                let form = Form::new()
+                    .text("attributes", attrs_json.clone())
+                    .part(
+                        "file",
+                        Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
+                    );
+                Ok(self.http.post(&url).multipart(form))
+            })
+            .await?;
+        parsed.into_single()
+    }
+
+    /// Uploads a new version of an existing file (`< 20 MB` recommended) with `If-Match` safety.
+    pub async fn upload_file_version(
+        &self,
+        file_id: &str,
+        file_name: &str,
+        bytes: Bytes,
+        if_match_etag: Option<&str>,
+        content_modified_at: Option<&str>,
+    ) -> Result<BoxEntry, BoxApiError> {
+        let url = self.upload_url(&format!("api/2.0/files/{file_id}/content"));
+        let mut attrs = serde_json::json!({
+            "name": file_name,
+        });
+        if let Some(ts) = content_modified_at {
+            attrs["content_modified_at"] = serde_json::json!(ts);
+        }
+        let attrs_json = serde_json::to_string(&attrs)?;
+        let file_name_owned = file_name.to_string();
+        let headers = if_match_headers(if_match_etag)?;
+
+        let parsed: EntryOrEntries = self
+            .execute_json_with_retry(|| {
+                let form = Form::new()
+                    .text("attributes", attrs_json.clone())
+                    .part(
+                        "file",
+                        Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
+                    );
+                let mut req = self.http.post(&url).multipart(form);
+                if let Some(ref hdrs) = headers {
+                    req = req.headers(hdrs.clone());
+                }
+                Ok(req)
+            })
+            .await?;
+        parsed.into_single()
+    }
+
+    pub async fn create_upload_session(
+        &self,
+        folder_id: &str,
+        file_name: &str,
+        file_size: u64,
+    ) -> Result<UploadSession, BoxApiError> {
+        let url = self.upload_url("api/2.0/files/upload_sessions");
+        let body = serde_json::json!({
+            "folder_id": folder_id,
+            "file_size": file_size,
+            "file_name": file_name,
+        });
+        self.request_json(Method::POST, &url, None, Some(body))
+            .await
+    }
+
+    pub async fn create_file_version_upload_session(
+        &self,
+        file_id: &str,
+        file_name: Option<&str>,
+        file_size: u64,
+    ) -> Result<UploadSession, BoxApiError> {
+        let url = self.upload_url(&format!("api/2.0/files/{file_id}/upload_sessions"));
+        let mut body = serde_json::json!({
+            "file_size": file_size,
+        });
+        if let Some(name) = file_name {
+            body["file_name"] = serde_json::json!(name);
+        }
+        self.request_json(Method::POST, &url, None, Some(body))
+            .await
+    }
+
+    pub async fn plan_upload_session(
+        &self,
+        plan_url: &str,
+        parts: &[PlanPartInput],
+    ) -> Result<UploadPlanResponse, BoxApiError> {
+        let body = serde_json::json!({ "parts": parts });
+        self.request_json(Method::POST, plan_url, None, Some(body))
+            .await
+    }
+
+    pub async fn upload_session_part(
+        &self,
+        upload_part_url: &str,
+        offset: u64,
+        total_size: u64,
+        part_sha1_base64: &str,
+        chunk: Bytes,
+    ) -> Result<UploadedPart, BoxApiError> {
+        if chunk.is_empty() {
+            return Err(BoxApiError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot upload empty chunk part",
+            )));
+        }
+        let end = offset + (chunk.len() as u64) - 1;
+        let content_range = format!("bytes {offset}-{end}/{total_size}");
+        let digest = format!("sha={part_sha1_base64}");
+
+        let wrapper: UploadPartWrapper = self
+            .execute_json_with_retry(|| {
+                Ok(self
+                    .http
+                    .put(upload_part_url)
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .header(CONTENT_RANGE, &content_range)
+                    .header("Digest", &digest)
+                    .body(chunk.clone()))
+            })
+            .await?;
+        Ok(wrapper.part)
+    }
+
+    pub async fn list_upload_session_parts(
+        &self,
+        list_parts_url: &str,
+    ) -> Result<Vec<UploadedPart>, BoxApiError> {
+        let mut parts = Vec::new();
+        let mut offset = 0u64;
+        const LIMIT: u64 = 1000;
+
+        loop {
+            let mut url =
+                Url::parse(list_parts_url).map_err(|e| BoxApiError::Http(e.to_string()))?;
+            url.query_pairs_mut()
+                .append_pair("offset", &offset.to_string())
+                .append_pair("limit", &LIMIT.to_string());
+
+            let page: ListPartsResponse = self
+                .request_json(Method::GET, url.as_str(), None, None)
+                .await?;
+            let count = page.entries.len() as u64;
+            parts.extend(page.entries);
+
+            let total = page.total_count.unwrap_or(parts.len() as u64);
+            let next_offset = page.offset.unwrap_or(offset) + count;
+            if count == 0 || next_offset >= total {
+                break;
+            }
+            offset = next_offset;
+        }
+
+        Ok(parts)
+    }
+
+    /// Commits a chunked upload session, handling HTTP 202 `Retry-After` assembly polling.
+    pub async fn commit_upload_session(
+        &self,
+        commit_url: &str,
+        parts: &[UploadedPart],
+        whole_file_sha1_base64: &str,
+        if_match_etag: Option<&str>,
+        content_modified_at: Option<&str>,
+    ) -> Result<BoxEntry, BoxApiError> {
+        let mut payload = serde_json::json!({ "parts": parts });
+        if let Some(ts) = content_modified_at {
+            payload["attributes"] = serde_json::json!({ "content_modified_at": ts });
+        }
+        let digest = format!("sha={whole_file_sha1_base64}");
+        let mut headers = if_match_headers(if_match_etag)?.unwrap_or_default();
+        headers.insert(
+            "Digest",
+            HeaderValue::from_str(&digest).map_err(|e| BoxApiError::Http(e.to_string()))?,
+        );
+
+        let max_accepted_polls = 10usize;
+        for poll in 0..=max_accepted_polls {
+            let resp = self
+                .send_with_retry(|| {
+                    Ok(self
+                        .http
+                        .post(commit_url)
+                        .headers(headers.clone())
+                        .json(&payload))
+                })
+                .await?;
+
+            let status = resp.status();
+            if status == StatusCode::ACCEPTED {
+                let retry_secs = parse_retry_after(resp.headers()).unwrap_or(1);
+                if poll == max_accepted_polls {
+                    return Err(BoxApiError::Api {
+                        status: 202,
+                        code: Some("commit_processing_timeout".to_string()),
+                        message: "upload commit stayed in 202 Accepted state".to_string(),
+                    });
+                }
+                let delay = if retry_secs == 0 {
+                    self.config.base_retry_delay
+                } else {
+                    Duration::from_secs(retry_secs).min(Duration::from_secs(15))
+                };
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+
+            let parsed: EntryOrEntries = parse_json_response(resp).await?;
+            return parsed.into_single();
+        }
+
+        unreachable!("loop returns on commit or timeout")
+    }
+
+    pub async fn abort_upload_session_by_url(&self, abort_url: &str) -> Result<(), BoxApiError> {
+        self.request_empty(Method::DELETE, abort_url, None, None)
+            .await
+    }
+
+    pub async fn abort_upload_session_by_id(&self, session_id: &str) -> Result<(), BoxApiError> {
+        let url = self.upload_url(&format!("api/2.0/files/upload_sessions/{session_id}"));
+        self.abort_upload_session_by_url(&url).await
+    }
+
+    /// Opens a streaming download for `GET /2.0/files/{id}/content`, optionally with `Range` and `If-Range`.
+    /// Returns `Ok(Response)` for `200 OK`, `206 Partial Content`, or `416 Range Not Satisfiable`.
+    pub async fn download_file_range(
+        &self,
+        file_id: &str,
+        start_offset: Option<u64>,
+        if_range_etag: Option<&str>,
+    ) -> Result<Response, BoxApiError> {
+        let url = self.api_url(&format!("2.0/files/{file_id}/content"));
+        let mut headers = HeaderMap::new();
+        if let Some(start) = start_offset {
+            let range_val = format!("bytes={start}-");
+            headers.insert(
+                RANGE,
+                HeaderValue::from_str(&range_val).map_err(|e| BoxApiError::Http(e.to_string()))?,
+            );
+            if let Some(etag) = if_range_etag {
+                headers.insert(
+                    IF_RANGE,
+                    HeaderValue::from_str(etag).map_err(|e| BoxApiError::Http(e.to_string()))?,
+                );
+            }
+        }
+
+        self.send_with_retry_allowing_416(|| {
+            let mut req = self.http.get(&url);
+            if !headers.is_empty() {
+                req = req.headers(headers.clone());
+            }
+            Ok(req)
+        })
+        .await
+    }
+
+    async fn request_json<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        headers: Option<HeaderMap>,
+        json_body: Option<serde_json::Value>,
+    ) -> Result<T, BoxApiError> {
+        self.execute_json_with_retry(|| {
+            let mut req = self.http.request(method.clone(), url);
+            if let Some(ref hdrs) = headers {
+                req = req.headers(hdrs.clone());
+            }
+            if let Some(ref body) = json_body {
+                req = req.json(body);
+            }
+            Ok(req)
+        })
+        .await
+    }
+
+    async fn request_empty(
+        &self,
+        method: Method,
+        url: &str,
+        headers: Option<HeaderMap>,
+        json_body: Option<serde_json::Value>,
+    ) -> Result<(), BoxApiError> {
+        let resp = self
+            .send_with_retry(|| {
+                let mut req = self.http.request(method.clone(), url);
+                if let Some(ref hdrs) = headers {
+                    req = req.headers(hdrs.clone());
+                }
+                if let Some(ref body) = json_body {
+                    req = req.json(body);
+                }
+                Ok(req)
+            })
+            .await?;
+        let _ = resp.bytes().await;
+        Ok(())
+    }
+
+    async fn execute_json_with_retry<T, F>(&self, build_req: F) -> Result<T, BoxApiError>
+    where
+        T: serde::de::DeserializeOwned,
+        F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
+    {
+        let resp = self.send_with_retry(build_req).await?;
+        parse_json_response(resp).await
+    }
+
+    async fn send_with_retry<F>(&self, build_req: F) -> Result<Response, BoxApiError>
+    where
+        F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
+    {
+        self.send_with_retry_inner(build_req, false).await
+    }
+
+    async fn send_with_retry_allowing_416<F>(&self, build_req: F) -> Result<Response, BoxApiError>
+    where
+        F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
+    {
+        self.send_with_retry_inner(build_req, true).await
+    }
+
+    async fn send_with_retry_inner<F>(
+        &self,
+        build_req: F,
+        allow_416: bool,
+    ) -> Result<Response, BoxApiError>
+    where
+        F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
+    {
+        let mut refreshed_after_401 = false;
+        let mut token = self.auth.access_token().await?;
+
+        for attempt in 0..=self.config.max_retries {
+            let req = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = redact_token(&err.to_string(), &token);
+                    if attempt < self.config.max_retries && (err.is_timeout() || err.is_connect()) {
+                        tokio::time::sleep(backoff_delay(self.config.base_retry_delay, attempt))
+                            .await;
+                        continue;
+                    }
+                    return Err(BoxApiError::Http(msg));
+                }
+            };
+
+            let status = resp.status();
+            if status.is_success() || (allow_416 && status == StatusCode::RANGE_NOT_SATISFIABLE) {
+                return Ok(resp);
+            }
+
+            if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
+                refreshed_after_401 = true;
+                token = self.auth.force_refresh().await?;
+                continue;
+            }
+
+            let retry_after = parse_retry_after(resp.headers());
+            let body_text = resp.text().await.unwrap_or_default();
+            let clean_body = redact_token(&body_text, &token);
+
+            let is_transient = status == StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error();
+            if is_transient && attempt < self.config.max_retries {
+                let delay = retry_after
+                    .map(Duration::from_secs)
+                    .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt));
+                tokio::time::sleep(delay.min(Duration::from_secs(30))).await;
+                continue;
+            }
+
+            return Err(map_error_status(status, &clean_body, retry_after));
+        }
+
+        Err(BoxApiError::Http(
+            "exhausted Box API retries without response".to_string(),
+        ))
+    }
+}
+
+#[async_trait]
+impl UploadSessionAborter for BoxApiClient {
+    async fn abort_upload_session(&self, session_id: &str) -> Result<(), String> {
+        match self.abort_upload_session_by_id(session_id).await {
+            Ok(()) | Err(BoxApiError::NotFound(_)) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+}
+
+fn if_match_headers(if_match_etag: Option<&str>) -> Result<Option<HeaderMap>, BoxApiError> {
+    let Some(etag) = if_match_etag else {
+        return Ok(None);
+    };
+    let mut headers = HeaderMap::new();
+    let val = HeaderValue::from_str(etag).map_err(|e| BoxApiError::Http(e.to_string()))?;
+    headers.insert(IF_MATCH, val);
+    Ok(Some(headers))
+}
+
+async fn parse_json_response<T: serde::de::DeserializeOwned>(
+    resp: Response,
+) -> Result<T, BoxApiError> {
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| BoxApiError::Http(e.to_string()))?;
+    Ok(serde_json::from_str(&body)?)
+}
+
+fn map_error_status(status: StatusCode, body: &str, retry_after: Option<u64>) -> BoxApiError {
+    let parsed: Option<BoxErrorBody> = serde_json::from_str(body).ok();
+    let code = parsed.as_ref().and_then(|p| p.code.clone());
+    let message = parsed
+        .and_then(|p| p.message)
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| {
+            if body.len() > 240 {
+                format!("{}...", &body[..240])
+            } else if body.is_empty() {
+                status.canonical_reason().unwrap_or("error").to_string()
+            } else {
+                body.to_string()
+            }
+        });
+
+    match status {
+        StatusCode::PRECONDITION_FAILED => BoxApiError::PreconditionFailed { message },
+        StatusCode::NOT_FOUND => BoxApiError::NotFound(message),
+        StatusCode::CONFLICT => BoxApiError::Conflict(message),
+        StatusCode::TOO_MANY_REQUESTS => BoxApiError::RateLimited {
+            retry_after_secs: retry_after.unwrap_or(1),
+            message,
+        },
+        _ => BoxApiError::Api {
+            status: status.as_u16(),
+            code,
+            message,
+        },
+    }
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn backoff_delay(base: Duration, attempt: usize) -> Duration {
+    let mult = 1u32.checked_shl(attempt as u32).unwrap_or(16).min(16);
+    base.saturating_mul(mult)
+}
+
+fn redact_token(input: &str, token: &str) -> String {
+    if token.is_empty() {
+        return input.to_string();
+    }
+    input.replace(token, "[REDACTED]")
+}
+
+fn deserialize_string_or_u64<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StringOrU64;
+
+    impl<'de> de::Visitor<'de> for StringOrU64 {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string or unsigned integer")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+    }
+
+    deserializer.deserialize_any(StringOrU64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct StaticTestAuth {
+        token: std::sync::Mutex<String>,
+        refreshed_to: String,
+        refresh_calls: AtomicUsize,
+    }
+
+    impl StaticTestAuth {
+        fn new(initial: &str, refreshed_to: &str) -> Self {
+            Self {
+                token: std::sync::Mutex::new(initial.to_string()),
+                refreshed_to: refreshed_to.to_string(),
+                refresh_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AuthProvider for StaticTestAuth {
+        fn provider_name(&self) -> &'static str {
+            "TestAuth"
+        }
+
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok(self.token.lock().unwrap().clone())
+        }
+
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.token.lock().unwrap();
+            *guard = self.refreshed_to.clone();
+            Ok(guard.clone())
+        }
+
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    fn test_client(server: &MockServer, auth: Arc<StaticTestAuth>) -> BoxApiClient {
+        BoxApiClient::new(
+            auth,
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 2,
+                base_retry_delay: Duration::from_millis(10),
+                request_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_list_all_folder_items_marker_pagination_and_401_refresh() {
+        let server = MockServer::start().await;
+        let auth = Arc::new(StaticTestAuth::new("stale-token", "fresh-token"));
+        let client = test_client(&server, auth.clone());
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0/items"))
+            .and(header("authorization", "Bearer stale-token"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("expired"))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0/items"))
+            .and(header("authorization", "Bearer fresh-token"))
+            .and(query_param("usemarker", "true"))
+            .and(query_param("marker", "m-page-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [
+                    { "id": "202", "type": "file", "name": "two.txt", "size": 20, "etag": "e2" }
+                ],
+                "next_marker": null
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0/items"))
+            .and(header("authorization", "Bearer fresh-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [
+                    { "id": "101", "type": "folder", "name": "Docs", "etag": "e1" }
+                ],
+                "next_marker": "m-page-2"
+            })))
+            .mount(&server)
+            .await;
+
+        let items = client.list_all_folder_items("0").await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "Docs");
+        assert_eq!(items[1].name, "two.txt");
+        assert_eq!(auth.refresh_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_events_accepts_numeric_or_string_stream_position_and_long_poll() {
+        let server = MockServer::start().await;
+        let auth = Arc::new(StaticTestAuth::new("tok", "tok"));
+        let client = test_client(&server, auth);
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/events"))
+            .and(query_param("stream_position", "now"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_stream_position": 77123456789_u64,
+                "entries": []
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/events"))
+            .and(query_param("stream_position", "77123456789"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "chunk_size": 1,
+                "next_stream_position": "77123456999",
+                "entries": [
+                    {
+                        "event_id": "evt-1",
+                        "event_type": "ITEM_UPLOAD",
+                        "source": { "id": "55", "type": "file", "name": "paper.pdf" }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("OPTIONS"))
+            .and(path("/2.0/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{
+                    "type": "realtime_server",
+                    "url": format!("{}/realtime?channel=abc", server.uri()),
+                    "max_retries": "10",
+                    "retry_timeout": 610
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/realtime"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "message": "new_change"
+            })))
+            .mount(&server)
+            .await;
+
+        let pos = client.get_current_stream_position().await.unwrap();
+        assert_eq!(pos, "77123456789");
+
+        let events = client.get_events(&pos, 100).await.unwrap();
+        assert_eq!(events.next_stream_position, "77123456999");
+        assert_eq!(events.entries.len(), 1);
+        assert_eq!(events.entries[0].event_type, "ITEM_UPLOAD");
+
+        let lp = client.get_long_poll_server().await.unwrap();
+        let res = client.poll_realtime_server(&lp.url).await.unwrap();
+        assert_eq!(res.message, "new_change");
+    }
+
+    #[tokio::test]
+    async fn test_if_match_412_and_rate_limit_retry() {
+        let server = MockServer::start().await;
+        let auth = Arc::new(StaticTestAuth::new("secret-tok", "secret-tok"));
+        let client = test_client(&server, auth);
+
+        Mock::given(method("PUT"))
+            .and(path("/2.0/files/99"))
+            .and(header("if-match", "old-etag"))
+            .respond_with(ResponseTemplate::new(412).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 412,
+                "code": "precondition_failed",
+                "message": "The resource has been modified"
+            })))
+            .mount(&server)
+            .await;
+
+        let err = client
+            .move_or_rename_file("99", None, Some("renamed.txt"), Some("old-etag"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BoxApiError::PreconditionFailed { .. }));
+        assert!(!err.to_string().contains("secret-tok"));
+
+        // 429 retry exhaustion redacts token and returns RateLimited
+        Mock::given(method("DELETE"))
+            .and(path("/2.0/files/77"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("rate limited for secret-tok"),
+            )
+            .mount(&server)
+            .await;
+
+        let rate_err = client.delete_file("77", None).await.unwrap_err();
+        assert!(matches!(rate_err, BoxApiError::RateLimited { .. }));
+        assert!(!rate_err.to_string().contains("secret-tok"));
+    }
+}

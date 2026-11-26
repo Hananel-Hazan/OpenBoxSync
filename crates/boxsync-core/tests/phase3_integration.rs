@@ -1,0 +1,1102 @@
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use boxsync_core::auth::{AuthError, AuthProvider};
+use boxsync_core::box_api::{BoxApiClient, BoxApiConfig};
+use boxsync_core::db::{
+    format_utc, ItemType, StateStore, SyncMode, SyncRoot, SyncState, TrackedItem,
+    TransferDirection, TransferSession,
+};
+use boxsync_core::queue::{QueueConfig, TwoLaneExecutor};
+use boxsync_core::reconciler::{
+    fetch_remote_tree, scan_local_tree, ConflictResolutionChoice, DeselectDirtyPolicy,
+    ReconcileError, ReconcilePolicy, SyncEngine, SyncRunReport,
+};
+use boxsync_core::startup::{initialize_sync_root, MountTable, ROOT_MARKER_FILENAME};
+use boxsync_core::transfers::{
+    boxpart_path_for, download_file_resumable, upload_file_smart, DownloadRequest, TransferConfig,
+    TransferError, UploadRequest,
+};
+use boxsync_core::ignore::IgnoreFilter;
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
+use sha1::{Digest as _, Sha1};
+use sha2::Sha512;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+struct DummyAuth;
+
+#[async_trait]
+impl AuthProvider for DummyAuth {
+    fn provider_name(&self) -> &'static str {
+        "TestBearer"
+    }
+
+    async fn access_token(&self) -> Result<String, AuthError> {
+        Ok("test-bearer-token".to_string())
+    }
+
+    async fn force_refresh(&self) -> Result<String, AuthError> {
+        Ok("test-bearer-token-refreshed".to_string())
+    }
+
+    async fn is_authenticated(&self) -> bool {
+        true
+    }
+}
+
+fn make_client(server: &MockServer) -> BoxApiClient {
+    BoxApiClient::new(
+        Arc::new(DummyAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 2,
+            base_retry_delay: Duration::from_millis(5),
+            request_timeout: Duration::from_secs(10),
+        },
+    )
+    .unwrap()
+}
+
+fn setup_root(tmp: &TempDir, mode: SyncMode) -> (Arc<StateStore>, SyncRoot, std::path::PathBuf) {
+    let home = tmp.path().join(".AppImage.home");
+    let store = Arc::new(StateStore::open(&home.join("state.sqlite")).unwrap());
+    let sync_dir = tmp.path().join("BoxRoot");
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(&store, &mounts, "0", "Box", mode, &sync_dir, None).unwrap();
+    (store, root, sync_dir)
+}
+
+fn test_policy() -> ReconcilePolicy {
+    ReconcilePolicy {
+        large_conflict_threshold_bytes: 500 * 1024 * 1024,
+        max_local_deletes_per_batch: 50,
+        low_freq_scan_interval: Duration::from_secs(24 * 60 * 60),
+        hostname: "testbox".to_string(),
+        today: NaiveDate::from_ymd_opt(2026, 11, 26),
+    }
+}
+
+fn make_engine(server: &MockServer, store: Arc<StateStore>, policy: ReconcilePolicy) -> SyncEngine {
+    SyncEngine::new(
+        make_client(server),
+        store,
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        policy,
+    )
+}
+
+fn tracked_from_local_file(
+    root: &SyncRoot,
+    box_id: &str,
+    rel_path: &str,
+    full_path: &Path,
+    bytes: &[u8],
+    etag: &str,
+) -> TrackedItem {
+    let meta = fs::metadata(full_path).unwrap();
+    let sha1 = hex::encode(Sha1::digest(bytes));
+    #[cfg(unix)]
+    let (dev, ino) = (Some(meta.dev() as i64), Some(meta.ino() as i64));
+    #[cfg(not(unix))]
+    let (dev, ino) = (None, None);
+    let mtime_ns = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    TrackedItem {
+        box_id: box_id.to_string(),
+        sync_root_id: root.id,
+        parent_box_id: Some("0".to_string()),
+        item_type: ItemType::File,
+        rel_path: rel_path.to_string(),
+        name: Path::new(rel_path)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string(),
+        size: bytes.len() as i64,
+        sha1: Some(sha1),
+        etag: Some(etag.to_string()),
+        remote_modified_at: None,
+        local_mtime_ns: Some(mtime_ns),
+        local_dev: dev,
+        local_ino: ino,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(format_utc(Utc::now())),
+        updated_at: format_utc(Utc::now()),
+    }
+}
+
+#[tokio::test]
+async fn test_delta_plan_uploads_only_single_modified_part_and_commits() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let part_size: usize = 512 * 1024;
+    let total_size = part_size * 5;
+    let payload: Vec<u8> = (0..total_size).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    let file_path = sync_dir.join("dataset.bin");
+    fs::write(&file_path, &payload).unwrap();
+
+    let whole_sha1_b64 = BASE64.encode(Sha1::digest(&payload));
+    let part2_offset = part_size * 2;
+    let part2_slice = &payload[part2_offset..part2_offset + part_size];
+    let part2_sha1_b64 = BASE64.encode(Sha1::digest(part2_slice));
+    let part2_sha1_hex = hex::encode(Sha1::digest(part2_slice));
+
+    let session_url = format!("{}/api/2.0/files/upload_sessions/sess-delta-1", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/file-delta-1/upload_sessions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "sess-delta-1",
+            "type": "upload_session",
+            "part_size": part_size,
+            "total_parts": 5,
+            "session_expires_at": format_utc(Utc::now() + ChronoDuration::hours(24)),
+            "session_endpoints": {
+                "upload_part": session_url,
+                "commit": format!("{session_url}/commit"),
+                "abort": session_url,
+                "list_parts": format!("{session_url}/parts"),
+                "plan": format!("{session_url}/plan")
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // /plan returns 4 server hits (parts 0, 1, 3, 4) and 1 miss (part 2)
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/upload_sessions/sess-delta-1/plan"))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let req_parts = body["parts"].as_array().unwrap();
+            assert_eq!(req_parts.len(), 5);
+            let mut hits = Vec::new();
+            let mut misses = Vec::new();
+            for (idx, p) in req_parts.iter().enumerate() {
+                let offset = p["offset"].as_u64().unwrap();
+                let size = p["size"].as_u64().unwrap();
+                let sha512 = p["sha512"].as_str().unwrap().to_string();
+                let expected_sha512 = hex::encode(Sha512::digest(
+                    &payload[offset as usize..(offset + size) as usize],
+                ));
+                assert_eq!(sha512, expected_sha512);
+                if idx == 2 {
+                    misses.push(serde_json::json!({ "offset": offset, "size": size }));
+                } else {
+                    hits.push(serde_json::json!({
+                        "part_id": format!("HIT-{idx}"),
+                        "offset": offset,
+                        "size": size,
+                        "sha512": sha512
+                    }));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "hits": hits,
+                "misses": misses
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Only the single missed part (part 2) must be PUT!
+    Mock::given(method("PUT"))
+        .and(path("/api/2.0/files/upload_sessions/sess-delta-1"))
+        .and(header(
+            "content-range",
+            format!(
+                "bytes {}-{}/{}",
+                part2_offset,
+                part2_offset + part_size - 1,
+                total_size
+            )
+            .as_str(),
+        ))
+        .and(header("digest", format!("sha={part2_sha1_b64}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "part": {
+                "part_id": "MISS-2",
+                "offset": part2_offset,
+                "size": part_size,
+                "sha1": part2_sha1_hex
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Commit receives 202 Accepted first, then 201 Created with all 5 parts
+    struct CommitResponder {
+        calls: AtomicUsize,
+        whole_sha1_b64: String,
+    }
+    impl Respond for CommitResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                req.headers.get("if-match").unwrap().to_str().unwrap(),
+                "etag-v1"
+            );
+            assert_eq!(
+                req.headers.get("digest").unwrap().to_str().unwrap(),
+                format!("sha={}", self.whole_sha1_b64)
+            );
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let parts = body["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), 5);
+            assert_eq!(parts[0]["part_id"], "HIT-0");
+            assert_eq!(parts[2]["part_id"], "MISS-2");
+            assert_eq!(parts[4]["part_id"], "HIT-4");
+
+            if n == 0 {
+                ResponseTemplate::new(202).insert_header("Retry-After", "0")
+            } else {
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "entries": [{
+                        "id": "file-delta-1",
+                        "type": "file",
+                        "name": "dataset.bin",
+                        "size": 5 * 512 * 1024,
+                        "etag": "etag-v2"
+                    }]
+                }))
+            }
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/upload_sessions/sess-delta-1/commit"))
+        .respond_with(CommitResponder {
+            calls: AtomicUsize::new(0),
+            whole_sha1_b64: whole_sha1_b64.clone(),
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server);
+    let outcome = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            rel_path: "dataset.bin",
+            parent_folder_id: "0",
+            existing_file_id: Some("file-delta-1"),
+            if_match_etag: Some("etag-v1"),
+            local_path: &file_path,
+            content_modified_at: None,
+        },
+        &TransferConfig {
+            chunked_threshold_bytes: 1024 * 1024,
+            hash_buffer_bytes: 64 * 1024,
+            part_upload_concurrency: 2,
+            enable_delta_plan: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.used_chunked);
+    assert!(!outcome.resumed_session);
+    assert_eq!(outcome.total_parts, 5);
+    assert_eq!(outcome.parts_reused, 4);
+    assert_eq!(outcome.parts_uploaded, 1);
+    assert_eq!(outcome.entry.etag.as_deref(), Some("etag-v2"));
+    assert!(store
+        .get_transfer_session("sess-delta-1")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_interrupted_upload_session_resumes_from_sqlite_with_plan_404_fallback() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let part_size: usize = 512 * 1024;
+    let total_size = part_size * 3;
+    let payload: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
+    let file_path = sync_dir.join("resume.bin");
+    fs::write(&file_path, &payload).unwrap();
+
+    // Seed an active interrupted upload session where part 0 and part 1 were already uploaded.
+    let session_id = "sess-resume-99";
+    let session_url = format!("{}/api/2.0/files/upload_sessions/{session_id}", server.uri());
+    let persisted = serde_json::json!({
+        "endpoints": {
+            "upload_part": session_url,
+            "commit": format!("{session_url}/commit"),
+            "abort": session_url,
+            "plan": format!("{session_url}/plan")
+        },
+        "parts": [
+            {
+                "part_id": "DONE-0",
+                "offset": 0,
+                "size": part_size,
+                "sha1": hex::encode(Sha1::digest(&payload[..part_size]))
+            },
+            {
+                "part_id": "DONE-1",
+                "offset": part_size,
+                "size": part_size,
+                "sha1": hex::encode(Sha1::digest(&payload[part_size..part_size * 2]))
+            }
+        ]
+    });
+    let now = Utc::now();
+    store
+        .upsert_transfer_session(&TransferSession {
+            session_id: session_id.to_string(),
+            sync_root_id: root.id,
+            box_item_id: Some("f-res".to_string()),
+            rel_path: "resume.bin".to_string(),
+            direction: TransferDirection::Upload,
+            local_temp_path: None,
+            total_size: total_size as i64,
+            part_size: part_size as i64,
+            completed_parts_json: persisted.to_string(),
+            etag: Some("etag-r1".to_string()),
+            expires_at: format_utc(now + ChronoDuration::hours(12)),
+            created_at: format_utc(now),
+            updated_at: format_utc(now),
+        })
+        .unwrap();
+
+    // /plan returns 404 -> falls back cleanly, uploading ONLY part 2 (skipping parts 0 and 1)!
+    Mock::given(method("POST"))
+        .and(path(format!("/api/2.0/files/upload_sessions/{session_id}/plan")))
+        .respond_with(ResponseTemplate::new(404).set_body_string("not supported"))
+        .mount(&server)
+        .await;
+
+    let part2_offset = part_size * 2;
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/2.0/files/upload_sessions/{session_id}")))
+        .and(header(
+            "content-range",
+            format!("bytes {part2_offset}-{}/{total_size}", total_size - 1).as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "part": {
+                "part_id": "DONE-2",
+                "offset": part2_offset,
+                "size": part_size,
+                "sha1": hex::encode(Sha1::digest(&payload[part2_offset..]))
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/api/2.0/files/upload_sessions/{session_id}/commit")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-res",
+                "type": "file",
+                "name": "resume.bin",
+                "size": total_size,
+                "etag": "etag-r2"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server);
+    let out = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            rel_path: "resume.bin",
+            parent_folder_id: "0",
+            existing_file_id: Some("f-res"),
+            if_match_etag: Some("etag-r1"),
+            local_path: &file_path,
+            content_modified_at: None,
+        },
+        &TransferConfig {
+            chunked_threshold_bytes: 1024 * 1024,
+            hash_buffer_bytes: 64 * 1024,
+            part_upload_concurrency: 2,
+            enable_delta_plan: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(out.resumed_session);
+    assert_eq!(out.parts_reused, 2);
+    assert_eq!(out.parts_uploaded, 1);
+    assert!(store.get_transfer_session(session_id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_resumable_boxpart_download_range_if_range_and_sha1_mismatch() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let full_bytes: Vec<u8> = (0..256).map(|i| (i * 7) as u8).collect();
+    let expected_sha1 = hex::encode(Sha1::digest(&full_bytes));
+    let target = sync_dir.join("model.weights");
+    let boxpart = boxpart_path_for(&target);
+    fs::write(&boxpart, &full_bytes[..100]).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/dl-1/content"))
+        .and(header("range", "bytes=100-"))
+        .and(header("if-range", "etag-dl-1"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("Content-Range", "bytes 100-255/256")
+                .set_body_bytes(&full_bytes[100..]),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server);
+    let dl = download_file_resumable(
+        &client,
+        &store,
+        &DownloadRequest {
+            sync_root_id: root.id,
+            box_file_id: "dl-1",
+            rel_path: "model.weights",
+            target_path: &target,
+            expected_etag: Some("etag-dl-1"),
+            expected_sha1: Some(&expected_sha1),
+            expected_size: Some(256),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dl.resumed_from_bytes, 100);
+    assert_eq!(dl.size, 256);
+    assert_eq!(fs::read(&target).unwrap(), full_bytes);
+    assert!(!boxpart.exists());
+
+    // Now test checksum mismatch rejects corrupted download safely
+    let bad_target = sync_dir.join("corrupt.bin");
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/dl-bad/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"wrong-bytes"))
+        .mount(&server)
+        .await;
+
+    let err = download_file_resumable(
+        &client,
+        &store,
+        &DownloadRequest {
+            sync_root_id: root.id,
+            box_file_id: "dl-bad",
+            rel_path: "corrupt.bin",
+            target_path: &bad_target,
+            expected_etag: None,
+            expected_sha1: Some("0000000000000000000000000000000000000000"),
+            expected_size: Some(11),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, TransferError::ChecksumMismatch { .. }));
+    assert!(!bad_target.exists());
+    assert!(!boxpart_path_for(&bad_target).exists());
+}
+
+#[tokio::test]
+async fn test_local_inode_move_and_remote_move_without_reupload() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let sub_dir = sync_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let src_file = sync_dir.join("alpha.txt");
+    let content = b"hello move detector!";
+    fs::write(&src_file, content).unwrap();
+
+    // Seed baseline with folder `sub` and file `alpha.txt`
+    let sub_meta = fs::metadata(&sub_dir).unwrap();
+    store
+        .upsert_tracked_item(&TrackedItem {
+            box_id: "fld-sub".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "sub".to_string(),
+            name: "sub".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("ef1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: Some(sub_meta.dev() as i64),
+            local_ino: Some(sub_meta.ino() as i64),
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: format_utc(Utc::now()),
+        })
+        .unwrap();
+    let base_file = tracked_from_local_file(&root, "file-mv-1", "alpha.txt", &src_file, content, "e1");
+    store.upsert_tracked_item(&base_file).unwrap();
+
+    // Move locally via rename (preserves dev+ino)
+    let dst_file = sub_dir.join("beta.txt");
+    fs::rename(&src_file, &dst_file).unwrap();
+
+    // Remote still has alpha.txt at root
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "id": "fld-sub", "type": "folder", "name": "sub", "etag": "ef1" },
+                { "id": "file-mv-1", "type": "file", "name": "alpha.txt", "size": content.len(), "sha1": base_file.sha1, "etag": "e1" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sub/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/file-mv-1"))
+        .respond_with(|req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["name"], "beta.txt");
+            assert_eq!(body["parent"]["id"], "fld-sub");
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "file-mv-1",
+                "type": "file",
+                "name": "beta.txt",
+                "size": 20,
+                "sha1": hex::encode(Sha1::digest(b"hello move detector!")),
+                "etag": "e2",
+                "parent": { "id": "fld-sub", "type": "folder" }
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Must NOT upload content or delete
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/files/file-mv-1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let report = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    assert!(matches!(
+        report,
+        SyncRunReport::Completed {
+            remote_moves: 1,
+            uploads: 0,
+            remote_deletes: 0,
+            ..
+        }
+    ));
+    let updated = store.get_tracked_item_by_box_id("file-mv-1").unwrap().unwrap();
+    assert_eq!(updated.rel_path, "sub/beta.txt");
+
+    // Part 2: Remote move (sub/beta.txt -> sub/gamma.txt) triggers local rename without download
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{ "id": "fld-sub", "type": "folder", "name": "sub", "etag": "ef1" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sub/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-mv-1",
+                "type": "file",
+                "name": "gamma.txt",
+                "size": content.len(),
+                "sha1": base_file.sha1,
+                "etag": "e2",
+                "parent": { "id": "fld-sub", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file-mv-1/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let report2 = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    assert!(matches!(
+        report2,
+        SyncRunReport::Completed {
+            local_moves: 1,
+            downloads: 0,
+            ..
+        }
+    ));
+    assert!(!dst_file.exists());
+    assert_eq!(fs::read(sub_dir.join("gamma.txt")).unwrap(), content);
+}
+
+#[tokio::test]
+async fn test_small_vs_large_conflict_and_resolution_end_to_end() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    // Small file conflict (< threshold): both sides edited
+    let small_path = sync_dir.join("notes.txt");
+    fs::write(&small_path, b"v1").unwrap();
+    let small_base = tracked_from_local_file(&root, "f-sm", "notes.txt", &small_path, b"v1", "e1");
+    store.upsert_tracked_item(&small_base).unwrap();
+    fs::write(&small_path, b"local-edited-version").unwrap();
+
+    // Large file conflict (>= threshold = 512 bytes for this test): both sides edited
+    let large_path = sync_dir.join("archive.bin");
+    let large_v1 = vec![1u8; 600];
+    fs::write(&large_path, &large_v1).unwrap();
+    let large_base = tracked_from_local_file(&root, "f-lg", "archive.bin", &large_path, &large_v1, "el1");
+    store.upsert_tracked_item(&large_base).unwrap();
+    let large_local = vec![2u8; 700];
+    fs::write(&large_path, &large_local).unwrap();
+
+    let remote_small_bytes = b"remote-edited-notes";
+    let remote_small_sha1 = hex::encode(Sha1::digest(remote_small_bytes));
+    let remote_large_bytes = vec![3u8; 800];
+    let remote_large_sha1 = hex::encode(Sha1::digest(&remote_large_bytes));
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                {
+                    "id": "f-sm",
+                    "type": "file",
+                    "name": "notes.txt",
+                    "size": remote_small_bytes.len(),
+                    "sha1": remote_small_sha1,
+                    "etag": "e2"
+                },
+                {
+                    "id": "f-lg",
+                    "type": "file",
+                    "name": "archive.bin",
+                    "size": remote_large_bytes.len(),
+                    "sha1": remote_large_sha1,
+                    "etag": "el2"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-sm/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_small_bytes.as_slice()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Large file content must NOT be downloaded automatically!
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-lg/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-sm-conflict",
+                "type": "file",
+                "name": "notes (conflicted copy 2026-11-26 testbox).txt",
+                "size": 20,
+                "sha1": hex::encode(Sha1::digest(b"local-edited-version")),
+                "etag": "ec1"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut policy = test_policy();
+    policy.large_conflict_threshold_bytes = 512;
+    let engine = make_engine(&server, store.clone(), policy);
+
+    let report = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    assert!(matches!(
+        report,
+        SyncRunReport::Completed {
+            small_conflicts_resolved: 1,
+            large_conflicts_flagged: 1,
+            ..
+        }
+    ));
+
+    // Small conflict produced conflicted copy + downloaded Box version
+    let conflict_copy = sync_dir.join("notes (conflicted copy 2026-11-26 testbox).txt");
+    assert_eq!(fs::read(&conflict_copy).unwrap(), b"local-edited-version");
+    assert_eq!(fs::read(&small_path).unwrap(), remote_small_bytes);
+
+    // Large conflict paused as ConflictPendingUser and left local archive.bin untouched
+    let pending = store
+        .list_tracked_items_by_state(root.id, SyncState::ConflictPendingUser)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].box_id, "f-lg");
+    assert_eq!(fs::read(&large_path).unwrap(), large_local);
+
+    // Now resolve the large conflict with KeepBox
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-lg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "f-lg",
+            "type": "file",
+            "name": "archive.bin",
+            "size": remote_large_bytes.len(),
+            "sha1": remote_large_sha1,
+            "etag": "el2",
+            "parent": { "id": "0", "type": "folder" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-lg/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_large_bytes.clone()))
+        .mount(&server)
+        .await;
+
+    let resolved = engine
+        .resolve_large_conflict(&root, "f-lg", ConflictResolutionChoice::KeepBox)
+        .await
+        .unwrap();
+    assert_eq!(resolved.sync_state, SyncState::Synced);
+    assert_eq!(fs::read(&large_path).unwrap(), remote_large_bytes);
+}
+
+#[tokio::test]
+async fn test_circuit_breaker_missing_marker_and_direct_unlink_on_remote_delete() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    // Seed 51 tracked files that are all absent from local disk -> trips >50 circuit breaker
+    let mut remote_entries = Vec::new();
+    for i in 0..51 {
+        let name = format!("f_{i:02}.txt");
+        let p = sync_dir.join(&name);
+        fs::write(&p, b"data").unwrap();
+        let item = tracked_from_local_file(&root, &format!("box-{i}"), &name, &p, b"data", "e1");
+        store.upsert_tracked_item(&item).unwrap();
+        fs::remove_file(&p).unwrap();
+        remote_entries.push(serde_json::json!({
+            "id": format!("box-{i}"),
+            "type": "file",
+            "name": name,
+            "size": 4,
+            "sha1": item.sha1,
+            "etag": "e1"
+        }));
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": remote_entries
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let report = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    assert!(matches!(
+        report,
+        SyncRunReport::CircuitBreakerTripped {
+            detected_file_deletes: 51,
+            limit: 50,
+            ..
+        }
+    ));
+
+    // Missing .boxsync-root marker also blocks sync
+    fs::remove_file(sync_dir.join(ROOT_MARKER_FILENAME)).unwrap();
+    let err = engine.reconcile_and_sync_root(&root, true).await.unwrap_err();
+    assert!(matches!(err, ReconcileError::RootSafetyFailed { .. }));
+
+    // Re-test remote delete -> direct Linux unlink (never Trash)
+    let tmp2 = TempDir::new().unwrap();
+    let (store2, root2, sync_dir2) = setup_root(&tmp2, SyncMode::ActiveTwoWay);
+    let victim = sync_dir2.join("gone_on_box.txt");
+    fs::write(&victim, b"bye").unwrap();
+    store2
+        .upsert_tracked_item(&tracked_from_local_file(
+            &root2,
+            "box-victim",
+            "gone_on_box.txt",
+            &victim,
+            b"bye",
+            "e1",
+        ))
+        .unwrap();
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .mount(&server)
+        .await;
+
+    let engine2 = make_engine(&server, store2.clone(), test_policy());
+    let rep2 = engine2.reconcile_and_sync_root(&root2, true).await.unwrap();
+    assert!(matches!(
+        rep2,
+        SyncRunReport::Completed {
+            local_deletes: 1,
+            ..
+        }
+    ));
+    assert!(!victim.exists());
+    assert!(!tmp2.path().join(".AppImage.home/.local/share/Trash").exists());
+}
+
+#[tokio::test]
+async fn test_low_freq_clone_live_events_and_strict_deselect_with_vacuum() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, mut root, sync_dir) = setup_root(&tmp, SyncMode::LowFreqClone);
+
+    // Mark LowFreqClone local scan as recent, and put an untracked local file on disk
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
+        .unwrap();
+    root = store.get_sync_root(root.id).unwrap().unwrap();
+    fs::write(sync_dir.join("unscanned_local.txt"), b"local draft").unwrap();
+    store.set_event_stream_position("100").unwrap();
+
+    let remote_bytes = b"live-from-events";
+    let remote_sha1 = hex::encode(Sha1::digest(remote_bytes));
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "101",
+            "entries": [{
+                "event_id": "ev-1",
+                "event_type": "ITEM_CREATE",
+                "source": { "id": "f-ev-1", "type": "file", "name": "remote_new.txt" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                {
+                    "id": "f-ev-1",
+                    "type": "file",
+                    "name": "remote_new.txt",
+                    "size": remote_bytes.len(),
+                    "sha1": remote_sha1,
+                    "etag": "ev1"
+                },
+                { "id": "wl-1", "type": "web_link", "name": "CourseLink" },
+                { "id": "bn-1", "type": "file", "name": "Meeting.boxnote" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-ev-1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_bytes.as_slice()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // LowFreqClone live event apply must NOT upload unscanned_local.txt
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let ev_report = engine.apply_remote_events(&root).await.unwrap();
+    assert!(matches!(
+        ev_report,
+        SyncRunReport::Completed {
+            downloads: 1,
+            uploads: 0,
+            ..
+        }
+    ));
+    assert_eq!(fs::read(sync_dir.join("remote_new.txt")).unwrap(), remote_bytes);
+    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("101"));
+    // Virtual items must never enter SQLite
+    assert!(store.get_tracked_item_by_box_id("wl-1").unwrap().is_none());
+    assert!(store.get_tracked_item_by_box_id("bn-1").unwrap().is_none());
+
+    // Strict Dropbox-style deselect test on a subtree with dirty edit + clean file
+    let proj_dir = sync_dir.join("Projects");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let file_a = proj_dir.join("a.txt");
+    fs::write(&file_a, b"v1").unwrap();
+    store
+        .upsert_tracked_item(&TrackedItem {
+            box_id: "fld-proj".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "Projects".to_string(),
+            name: "Projects".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("ep1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: format_utc(Utc::now()),
+        })
+        .unwrap();
+    store
+        .upsert_tracked_item(&tracked_from_local_file(
+            &root,
+            "f-proj-a",
+            "Projects/a.txt",
+            &file_a,
+            b"v1",
+            "ea1",
+        ))
+        .unwrap();
+
+    // Modify a.txt locally -> AbortIfDirty refuses deselect
+    fs::write(&file_a, b"unsynced local edit").unwrap();
+    let abort_err = engine
+        .deselect_subtree_strict(&root, "Projects", DeselectDirtyPolicy::AbortIfDirty)
+        .await
+        .unwrap_err();
+    assert!(matches!(abort_err, ReconcileError::DirtyLocalEdits { .. }));
+    assert!(file_a.exists());
+
+    // UploadDirtyThenRemove uploads dirty edit first, never calls Box DELETE, deletes local disk, vacuums DB
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-proj-a/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-proj-a",
+                "type": "file",
+                "name": "a.txt",
+                "size": 19,
+                "etag": "ea2"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let deselect_rep = engine
+        .deselect_subtree_strict(&root, "Projects", DeselectDirtyPolicy::UploadDirtyThenRemove)
+        .await
+        .unwrap();
+    assert_eq!(deselect_rep.deleted_items, 2);
+    assert!(!proj_dir.exists());
+    assert!(store
+        .list_tracked_items_under_prefix(root.id, "Projects")
+        .unwrap()
+        .is_empty());
+
+    // Ensure `.git` is synced by default unless listed in `.boxignore`
+    let git_dir = sync_dir.join(".git");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    let default_scan = scan_local_tree(&sync_dir, &IgnoreFilter::empty()).unwrap();
+    assert!(default_scan.iter().any(|e| e.rel_path == ".git/HEAD"));
+
+    // And remote fetch skips excluded `Projects` completely
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "id": "fld-proj", "type": "folder", "name": "Projects", "etag": "ep1" },
+                { "id": "f-ev-1", "type": "file", "name": "remote_new.txt", "size": 16, "etag": "ev1" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-proj/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let exclusions = store.list_exclusion_rules(root.id).unwrap();
+    let ignore = IgnoreFilter::load_from_root(&sync_dir, &exclusions);
+    let remote_after = fetch_remote_tree(&make_client(&server), "0", &ignore)
+        .await
+        .unwrap();
+    assert_eq!(remote_after.len(), 1);
+    assert_eq!(remote_after[0].rel_path, "remote_new.txt");
+}

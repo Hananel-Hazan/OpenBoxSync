@@ -1,0 +1,902 @@
+use crate::box_api::{
+    BoxApiClient, BoxApiError, BoxEntry, PlanPartInput, UploadPlanResponse, UploadSession,
+    UploadSessionEndpoints, UploadedPart,
+};
+use crate::db::{format_utc, DbError, StateStore, TransferDirection, TransferSession};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use bytes::Bytes;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest as Sha1Digest, Sha1};
+use sha2::Sha512;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{self, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
+pub const DEFAULT_CHUNKED_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
+pub const DEFAULT_HASH_BUFFER_BYTES: usize = 256 * 1024;
+pub const DEFAULT_PART_UPLOAD_CONCURRENCY: usize = 3;
+
+#[derive(Debug, Error)]
+pub enum TransferError {
+    #[error("Box API error: {0}")]
+    Api(#[from] BoxApiError),
+
+    #[error("database error: {0}")]
+    Db(#[from] DbError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("checksum mismatch for {rel_path}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        rel_path: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("size mismatch for {rel_path}: expected {expected} bytes, got {actual} bytes")]
+    SizeMismatch {
+        rel_path: String,
+        expected: u64,
+        actual: u64,
+    },
+
+    #[error("invalid upload session assembly for {rel_path}: {detail}")]
+    InvalidAssembly { rel_path: String, detail: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferConfig {
+    pub chunked_threshold_bytes: u64,
+    pub hash_buffer_bytes: usize,
+    pub part_upload_concurrency: usize,
+    pub enable_delta_plan: bool,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            chunked_threshold_bytes: DEFAULT_CHUNKED_THRESHOLD_BYTES,
+            hash_buffer_bytes: DEFAULT_HASH_BUFFER_BYTES,
+            part_upload_concurrency: DEFAULT_PART_UPLOAD_CONCURRENCY,
+            enable_delta_plan: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartHash {
+    pub offset: u64,
+    pub size: u64,
+    pub sha1_base64: String,
+    pub sha1_hex: String,
+    pub sha512_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileHashManifest {
+    pub total_size: u64,
+    pub part_size: u64,
+    pub file_sha1_base64: String,
+    pub file_sha1_hex: String,
+    pub parts: Vec<PartHash>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadRequest<'a> {
+    pub sync_root_id: i64,
+    pub rel_path: &'a str,
+    pub parent_folder_id: &'a str,
+    pub existing_file_id: Option<&'a str>,
+    pub if_match_etag: Option<&'a str>,
+    pub local_path: &'a Path,
+    pub content_modified_at: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadOutcome {
+    pub entry: BoxEntry,
+    pub used_chunked: bool,
+    pub resumed_session: bool,
+    pub total_parts: usize,
+    pub parts_reused: usize,
+    pub parts_uploaded: usize,
+    pub file_sha1_hex: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadRequest<'a> {
+    pub sync_root_id: i64,
+    pub box_file_id: &'a str,
+    pub rel_path: &'a str,
+    pub target_path: &'a Path,
+    pub expected_etag: Option<&'a str>,
+    pub expected_sha1: Option<&'a str>,
+    pub expected_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadOutcome {
+    pub size: u64,
+    pub sha1_hex: String,
+    pub resumed_from_bytes: u64,
+    pub local_mtime_ns: Option<i64>,
+    pub local_dev: Option<i64>,
+    pub local_ino: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedUploadState {
+    endpoints: UploadSessionEndpoints,
+    parts: Vec<UploadedPart>,
+}
+
+/// Computes whole-file SHA-1 (`hex`, `base64`) and size using bounded streaming reads.
+pub async fn compute_file_sha1(
+    path: &Path,
+    buf_size: usize,
+) -> Result<(String, String, u64), TransferError> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; buf_size.max(4096)];
+    let mut hasher = Sha1::new();
+    let mut total = 0u64;
+
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+
+    let digest = hasher.finalize();
+    Ok((hex::encode(digest), BASE64.encode(digest), total))
+}
+
+/// Hashes a file into fixed `part_size` blocks in a single streaming pass with O(1) RAM.
+pub async fn hash_file_parts_streaming(
+    path: &Path,
+    part_size: u64,
+    buf_size: usize,
+) -> Result<FileHashManifest, TransferError> {
+    if part_size == 0 {
+        return Err(TransferError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "part_size must be > 0",
+        )));
+    }
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let meta = file.metadata().await?;
+    let total_size = meta.len();
+    let chunk_buf_len = buf_size.max(4096);
+    let mut buf = vec![0u8; chunk_buf_len];
+
+    let mut file_sha1 = Sha1::new();
+    let mut parts = Vec::new();
+    let mut offset = 0u64;
+
+    while offset < total_size {
+        let this_part_len = (total_size - offset).min(part_size);
+        let mut part_sha1 = Sha1::new();
+        let mut part_sha512 = Sha512::new();
+        let mut remaining = this_part_len;
+
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..to_read]).await?;
+            if n == 0 {
+                return Err(TransferError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("unexpected EOF hashing {}", path.display()),
+                )));
+            }
+            file_sha1.update(&buf[..n]);
+            part_sha1.update(&buf[..n]);
+            part_sha512.update(&buf[..n]);
+            remaining -= n as u64;
+        }
+
+        let p_sha1 = part_sha1.finalize();
+        let p_sha512 = part_sha512.finalize();
+        parts.push(PartHash {
+            offset,
+            size: this_part_len,
+            sha1_base64: BASE64.encode(p_sha1),
+            sha1_hex: hex::encode(p_sha1),
+            sha512_hex: hex::encode(p_sha512),
+        });
+        offset += this_part_len;
+    }
+
+    let f_sha1 = file_sha1.finalize();
+    Ok(FileHashManifest {
+        total_size,
+        part_size,
+        file_sha1_base64: BASE64.encode(f_sha1),
+        file_sha1_hex: hex::encode(f_sha1),
+        parts,
+    })
+}
+
+/// Uploads a local file using direct upload (`< threshold`) or chunked `/plan` delta upload (`>= threshold`).
+pub async fn upload_file_smart(
+    client: &BoxApiClient,
+    store: &StateStore,
+    req: &UploadRequest<'_>,
+    config: &TransferConfig,
+) -> Result<UploadOutcome, TransferError> {
+    let file_name = Path::new(req.rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            TransferError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid relative path: {}", req.rel_path),
+            ))
+        })?;
+
+    let meta = tokio::fs::metadata(req.local_path).await?;
+    let total_size = meta.len();
+
+    if total_size < config.chunked_threshold_bytes {
+        let (file_sha1_hex, _, _) =
+            compute_file_sha1(req.local_path, config.hash_buffer_bytes).await?;
+        let raw = tokio::fs::read(req.local_path).await?;
+        let bytes = Bytes::from(raw);
+        let entry = match req.existing_file_id {
+            Some(file_id) => {
+                client
+                    .upload_file_version(
+                        file_id,
+                        file_name,
+                        bytes,
+                        req.if_match_etag,
+                        req.content_modified_at,
+                    )
+                    .await?
+            }
+            None => {
+                client
+                    .upload_new_file(
+                        req.parent_folder_id,
+                        file_name,
+                        bytes,
+                        req.content_modified_at,
+                    )
+                    .await?
+            }
+        };
+        return Ok(UploadOutcome {
+            entry,
+            used_chunked: false,
+            resumed_session: false,
+            total_parts: 1,
+            parts_reused: 0,
+            parts_uploaded: 1,
+            file_sha1_hex,
+        });
+    }
+
+    upload_file_chunked_delta(client, store, req, file_name, total_size, config).await
+}
+
+async fn upload_file_chunked_delta(
+    client: &BoxApiClient,
+    store: &StateStore,
+    req: &UploadRequest<'_>,
+    file_name: &str,
+    total_size: u64,
+    config: &TransferConfig,
+) -> Result<UploadOutcome, TransferError> {
+    let now = Utc::now();
+    let (session_id, part_size, endpoints, expires_at, mut resumed_parts, resumed_session) =
+        resolve_or_create_upload_session(client, store, req, file_name, total_size, now).await?;
+
+    let manifest =
+        hash_file_parts_streaming(req.local_path, part_size, config.hash_buffer_bytes).await?;
+    let total_parts = manifest.parts.len();
+
+    let mut part_map: BTreeMap<u64, UploadedPart> = BTreeMap::new();
+    let mut parts_reused = 0usize;
+
+    // Seed any parts already uploaded in an interrupted session if their size still matches.
+    let part_index: HashMap<u64, &PartHash> =
+        manifest.parts.iter().map(|p| (p.offset, p)).collect();
+    for part in resumed_parts.drain(..) {
+        if let Some(expected) = part_index.get(&part.offset) {
+            if expected.size == part.size {
+                let hash_matches = part
+                    .sha1
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case(&expected.sha1_hex))
+                    .unwrap_or(true);
+                if hash_matches {
+                    part_map.insert(part.offset, part);
+                    parts_reused += 1;
+                }
+            }
+        }
+    }
+
+    // Call /plan to reuse unchanged blocks already stored on Box.
+    let plan_url = endpoints.plan.clone().or_else(|| {
+        req.existing_file_id.map(|_| {
+            format!(
+                "{}/api/2.0/files/upload_sessions/{session_id}/plan",
+                client.config().upload_base_url.trim_end_matches('/')
+            )
+        })
+    });
+
+    let mut misses_to_upload: Vec<PartHash> = Vec::new();
+    if config.enable_delta_plan {
+        if let Some(url) = plan_url {
+            let plan_inputs: Vec<PlanPartInput> = manifest
+                .parts
+                .iter()
+                .map(|p| PlanPartInput {
+                    offset: p.offset,
+                    size: p.size,
+                    sha512: p.sha512_hex.clone(),
+                })
+                .collect();
+
+            match client.plan_upload_session(&url, &plan_inputs).await {
+                Ok(plan_resp) => {
+                    collect_plan_hits_and_misses(
+                        plan_resp,
+                        &part_index,
+                        &mut part_map,
+                        &mut parts_reused,
+                        &mut misses_to_upload,
+                    );
+                }
+                Err(BoxApiError::NotFound(_))
+                | Err(BoxApiError::Api {
+                    status: 405 | 501, ..
+                }) => {
+                    // Fallback to uploading all parts not already resumed.
+                    for p in &manifest.parts {
+                        if !part_map.contains_key(&p.offset) {
+                            misses_to_upload.push(p.clone());
+                        }
+                    }
+                }
+                Err(err) => return Err(TransferError::Api(err)),
+            }
+        } else {
+            for p in &manifest.parts {
+                if !part_map.contains_key(&p.offset) {
+                    misses_to_upload.push(p.clone());
+                }
+            }
+        }
+    } else {
+        for p in &manifest.parts {
+            if !part_map.contains_key(&p.offset) {
+                misses_to_upload.push(p.clone());
+            }
+        }
+    }
+
+    // Upload only missed parts concurrently using seek+read per chunk.
+    let parts_uploaded = misses_to_upload.len();
+    if !misses_to_upload.is_empty() {
+        let sem = Arc::new(Semaphore::new(config.part_upload_concurrency.max(1)));
+        let mut futs = FuturesUnordered::new();
+
+        for part in misses_to_upload {
+            let permit_sem = Arc::clone(&sem);
+            let upload_url = endpoints.upload_part.clone();
+            let local_path = req.local_path.to_path_buf();
+
+            futs.push(async move {
+                let _permit = permit_sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| TransferError::Io(io::Error::other("semaphore closed")))?;
+                let chunk = read_file_range(&local_path, part.offset, part.size as usize).await?;
+                let uploaded = client
+                    .upload_session_part(
+                        &upload_url,
+                        part.offset,
+                        total_size,
+                        &part.sha1_base64,
+                        chunk,
+                    )
+                    .await?;
+                Ok::<UploadedPart, TransferError>(uploaded)
+            });
+        }
+
+        while let Some(res) = futs.next().await {
+            let uploaded = res?;
+            part_map.insert(uploaded.offset, uploaded);
+            persist_upload_session(
+                store,
+                req,
+                &session_id,
+                total_size,
+                part_size,
+                &endpoints,
+                &part_map,
+                &expires_at,
+                now,
+            )?;
+        }
+    }
+
+    // Assemble ordered parts and validate byte coverage [0..total_size).
+    let ordered_parts: Vec<UploadedPart> = part_map.into_values().collect();
+    validate_part_coverage(req.rel_path, total_size, &ordered_parts)?;
+
+    let entry = client
+        .commit_upload_session(
+            &endpoints.commit,
+            &ordered_parts,
+            &manifest.file_sha1_base64,
+            req.if_match_etag,
+            req.content_modified_at,
+        )
+        .await?;
+
+    let _ = store.delete_transfer_session(&session_id);
+
+    Ok(UploadOutcome {
+        entry,
+        used_chunked: true,
+        resumed_session,
+        total_parts,
+        parts_reused,
+        parts_uploaded,
+        file_sha1_hex: manifest.file_sha1_hex,
+    })
+}
+
+async fn resolve_or_create_upload_session(
+    client: &BoxApiClient,
+    store: &StateStore,
+    req: &UploadRequest<'_>,
+    file_name: &str,
+    total_size: u64,
+    now: DateTime<Utc>,
+) -> Result<
+    (
+        String,
+        u64,
+        UploadSessionEndpoints,
+        String,
+        Vec<UploadedPart>,
+        bool,
+    ),
+    TransferError,
+> {
+    if let Some(existing) = store.find_active_transfer_session(
+        req.sync_root_id,
+        req.rel_path,
+        TransferDirection::Upload,
+        now,
+    )? {
+        let same_target = existing.total_size == total_size as i64
+            && existing.box_item_id.as_deref() == req.existing_file_id
+            && existing.etag.as_deref() == req.if_match_etag
+            && existing.part_size > 0;
+
+        if same_target {
+            let (endpoints, parts) = decode_persisted_upload_state(
+                &existing.completed_parts_json,
+                &existing.session_id,
+                client.config().upload_base_url.as_str(),
+            );
+            return Ok((
+                existing.session_id,
+                existing.part_size as u64,
+                endpoints,
+                existing.expires_at,
+                parts,
+                true,
+            ));
+        }
+
+        // File changed locally or remotely since interrupted session; clean it up.
+        let _ = client.abort_upload_session_by_id(&existing.session_id).await;
+        let _ = store.delete_transfer_session(&existing.session_id);
+    }
+
+    let session: UploadSession = match req.existing_file_id {
+        Some(file_id) => {
+            client
+                .create_file_version_upload_session(file_id, Some(file_name), total_size)
+                .await?
+        }
+        None => {
+            client
+                .create_upload_session(req.parent_folder_id, file_name, total_size)
+                .await?
+        }
+    };
+
+    let empty_map = BTreeMap::new();
+    persist_upload_session(
+        store,
+        req,
+        &session.id,
+        total_size,
+        session.part_size,
+        &session.session_endpoints,
+        &empty_map,
+        &session.session_expires_at,
+        now,
+    )?;
+
+    Ok((
+        session.id,
+        session.part_size,
+        session.session_endpoints,
+        session.session_expires_at,
+        Vec::new(),
+        false,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_upload_session(
+    store: &StateStore,
+    req: &UploadRequest<'_>,
+    session_id: &str,
+    total_size: u64,
+    part_size: u64,
+    endpoints: &UploadSessionEndpoints,
+    part_map: &BTreeMap<u64, UploadedPart>,
+    expires_at: &str,
+    now: DateTime<Utc>,
+) -> Result<(), TransferError> {
+    let persisted = PersistedUploadState {
+        endpoints: endpoints.clone(),
+        parts: part_map.values().cloned().collect(),
+    };
+    let json = serde_json::to_string(&persisted)
+        .map_err(|e| TransferError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+    let now_str = format_utc(now);
+    store.upsert_transfer_session(&TransferSession {
+        session_id: session_id.to_string(),
+        sync_root_id: req.sync_root_id,
+        box_item_id: req.existing_file_id.map(str::to_string),
+        rel_path: req.rel_path.to_string(),
+        direction: TransferDirection::Upload,
+        local_temp_path: None,
+        total_size: total_size as i64,
+        part_size: part_size as i64,
+        completed_parts_json: json,
+        etag: req.if_match_etag.map(str::to_string),
+        expires_at: expires_at.to_string(),
+        created_at: now_str.clone(),
+        updated_at: now_str,
+    })?;
+    Ok(())
+}
+
+fn decode_persisted_upload_state(
+    raw: &str,
+    session_id: &str,
+    upload_base_url: &str,
+) -> (UploadSessionEndpoints, Vec<UploadedPart>) {
+    if let Ok(state) = serde_json::from_str::<PersistedUploadState>(raw) {
+        return (state.endpoints, state.parts);
+    }
+    let parts: Vec<UploadedPart> = serde_json::from_str(raw).unwrap_or_default();
+    let base = upload_base_url.trim_end_matches('/');
+    let session_url = format!("{base}/api/2.0/files/upload_sessions/{session_id}");
+    let endpoints = UploadSessionEndpoints {
+        upload_part: session_url.clone(),
+        commit: format!("{session_url}/commit"),
+        abort: session_url.clone(),
+        list_parts: Some(format!("{session_url}/parts")),
+        status: Some(session_url.clone()),
+        log_event: None,
+        plan: Some(format!("{session_url}/plan")),
+    };
+    (endpoints, parts)
+}
+
+fn collect_plan_hits_and_misses(
+    plan_resp: UploadPlanResponse,
+    part_index: &HashMap<u64, &PartHash>,
+    part_map: &mut BTreeMap<u64, UploadedPart>,
+    parts_reused: &mut usize,
+    misses_to_upload: &mut Vec<PartHash>,
+) {
+    for hit in plan_resp.hits {
+        if let Some(expected) = part_index.get(&hit.offset) {
+            if expected.size == hit.size && !part_map.contains_key(&hit.offset) {
+                part_map.insert(
+                    hit.offset,
+                    UploadedPart {
+                        part_id: hit.part_id,
+                        offset: hit.offset,
+                        size: hit.size,
+                        sha1: hit.sha1.or_else(|| Some(expected.sha1_hex.clone())),
+                        sha512: hit.sha512,
+                    },
+                );
+                *parts_reused += 1;
+            }
+        }
+    }
+
+    for miss in plan_resp.misses {
+        if !part_map.contains_key(&miss.offset) {
+            if let Some(part) = part_index.get(&miss.offset) {
+                misses_to_upload.push((*part).clone());
+            }
+        }
+    }
+
+    // Defensive check: ensure any part missing from both hits and misses is still uploaded.
+    for (offset, part) in part_index {
+        let already_covered = part_map.contains_key(offset)
+            || misses_to_upload.iter().any(|m| m.offset == *offset);
+        if !already_covered {
+            misses_to_upload.push((*part).clone());
+        }
+    }
+    misses_to_upload.sort_by_key(|p| p.offset);
+}
+
+fn validate_part_coverage(
+    rel_path: &str,
+    total_size: u64,
+    parts: &[UploadedPart],
+) -> Result<(), TransferError> {
+    let mut cursor = 0u64;
+    for part in parts {
+        if part.offset != cursor {
+            return Err(TransferError::InvalidAssembly {
+                rel_path: rel_path.to_string(),
+                detail: format!("expected part at offset {cursor}, found {}", part.offset),
+            });
+        }
+        cursor = cursor.saturating_add(part.size);
+    }
+    if cursor != total_size {
+        return Err(TransferError::InvalidAssembly {
+            rel_path: rel_path.to_string(),
+            detail: format!("assembled size {cursor} != expected {total_size}"),
+        });
+    }
+    Ok(())
+}
+
+async fn read_file_range(path: &Path, offset: u64, len: usize) -> io::Result<Bytes> {
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(SeekFrom::Start(offset)).await?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).await?;
+    Ok(Bytes::from(buf))
+}
+
+/// Computes the sibling `.boxpart` temporary path in the target file's parent directory
+/// so atomic `rename()` stays on the same filesystem and large downloads stay out of `.AppImage.home`.
+pub fn boxpart_path_for(target_path: &Path) -> PathBuf {
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    let part_name = format!(".{file_name}.boxpart");
+    match target_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
+        _ => PathBuf::from(part_name),
+    }
+}
+
+/// Streams a Box file download into `<target>.boxpart` with HTTP `Range` + `If-Range` resume,
+/// verifies SHA-1 and size, and atomically `rename()`s into `target_path`.
+pub async fn download_file_resumable(
+    client: &BoxApiClient,
+    store: &StateStore,
+    req: &DownloadRequest<'_>,
+) -> Result<DownloadOutcome, TransferError> {
+    if let Some(parent) = req.target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+
+    let boxpart_path = boxpart_path_for(req.target_path);
+    let existing_len = match tokio::fs::symlink_metadata(&boxpart_path).await {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(_) => {
+            let _ = tokio::fs::remove_file(&boxpart_path).await;
+            0
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(TransferError::Io(e)),
+    };
+
+    let now = Utc::now();
+    let session_id = format!("dl:{}:{}", req.sync_root_id, req.box_file_id);
+    let now_str = format_utc(now);
+    store.upsert_transfer_session(&TransferSession {
+        session_id: session_id.clone(),
+        sync_root_id: req.sync_root_id,
+        box_item_id: Some(req.box_file_id.to_string()),
+        rel_path: req.rel_path.to_string(),
+        direction: TransferDirection::Download,
+        local_temp_path: Some(boxpart_path.to_string_lossy().into_owned()),
+        total_size: req.expected_size.unwrap_or(0) as i64,
+        part_size: 0,
+        completed_parts_json: "[]".to_string(),
+        etag: req.expected_etag.map(str::to_string),
+        expires_at: format_utc(now + ChronoDuration::hours(24)),
+        created_at: now_str.clone(),
+        updated_at: now_str,
+    })?;
+
+    let mut resumed_from_bytes = 0u64;
+    let resp = client
+        .download_file_range(
+            req.box_file_id,
+            if existing_len > 0 {
+                Some(existing_len)
+            } else {
+                None
+            },
+            req.expected_etag,
+        )
+        .await?;
+
+    let status = resp.status();
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        if req.expected_size == Some(existing_len) && existing_len > 0 {
+            resumed_from_bytes = existing_len;
+        } else {
+            let _ = tokio::fs::remove_file(&boxpart_path).await;
+            let fresh_resp = client
+                .download_file_range(req.box_file_id, None, None)
+                .await?;
+            stream_response_to_file(fresh_resp, &boxpart_path, false).await?;
+        }
+    } else if status == StatusCode::PARTIAL_CONTENT && existing_len > 0 {
+        resumed_from_bytes = existing_len;
+        stream_response_to_file(resp, &boxpart_path, true).await?;
+    } else {
+        stream_response_to_file(resp, &boxpart_path, false).await?;
+    }
+
+    let (actual_sha1_hex, _, actual_size) =
+        compute_file_sha1(&boxpart_path, DEFAULT_HASH_BUFFER_BYTES).await?;
+
+    if let Some(expected_size) = req.expected_size {
+        if actual_size != expected_size {
+            let _ = tokio::fs::remove_file(&boxpart_path).await;
+            let _ = store.delete_transfer_session(&session_id);
+            return Err(TransferError::SizeMismatch {
+                rel_path: req.rel_path.to_string(),
+                expected: expected_size,
+                actual: actual_size,
+            });
+        }
+    }
+
+    if let Some(expected_sha1) = req.expected_sha1 {
+        if !actual_sha1_hex.eq_ignore_ascii_case(expected_sha1) {
+            let _ = tokio::fs::remove_file(&boxpart_path).await;
+            let _ = store.delete_transfer_session(&session_id);
+            return Err(TransferError::ChecksumMismatch {
+                rel_path: req.rel_path.to_string(),
+                expected: expected_sha1.to_string(),
+                actual: actual_sha1_hex,
+            });
+        }
+    }
+
+    tokio::fs::rename(&boxpart_path, req.target_path).await?;
+    let _ = store.delete_transfer_session(&session_id);
+
+    let meta = fs::symlink_metadata(req.target_path)?;
+    let local_mtime_ns = metadata_mtime_ns(&meta);
+    #[cfg(unix)]
+    let (local_dev, local_ino) = (Some(meta.dev() as i64), Some(meta.ino() as i64));
+    #[cfg(not(unix))]
+    let (local_dev, local_ino) = (None, None);
+
+    Ok(DownloadOutcome {
+        size: actual_size,
+        sha1_hex: actual_sha1_hex,
+        resumed_from_bytes,
+        local_mtime_ns,
+        local_dev,
+        local_ino,
+    })
+}
+
+async fn stream_response_to_file(
+    resp: reqwest::Response,
+    path: &Path,
+    append: bool,
+) -> Result<(), TransferError> {
+    let mut file = if append {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?
+    } else {
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .await?
+    };
+
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| BoxApiError::Http(e.to_string()))?;
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    Ok(())
+}
+
+pub(crate) fn metadata_mtime_ns(meta: &fs::Metadata) -> Option<i64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn test_hash_file_parts_streaming_matches_full_sha1_and_part_hashes() {
+        let tmp = TempDir::new().unwrap();
+        let file_path = tmp.path().join("sample.bin");
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 12345))
+            .map(|i| ((i * 31) % 251) as u8)
+            .collect();
+        {
+            let mut f = fs::File::create(&file_path).unwrap();
+            f.write_all(&payload).unwrap();
+        }
+
+        let part_size = 512 * 1024;
+        let manifest = hash_file_parts_streaming(&file_path, part_size, 64 * 1024)
+            .await
+            .unwrap();
+
+        assert_eq!(manifest.total_size, payload.len() as u64);
+        assert_eq!(manifest.parts.len(), 5);
+        assert_eq!(manifest.parts[0].offset, 0);
+        assert_eq!(manifest.parts[0].size, part_size);
+        assert_eq!(manifest.parts[4].offset, 4 * part_size);
+        assert_eq!(manifest.parts[4].size, 12345);
+
+        let expected_full = hex::encode(Sha1::digest(&payload));
+        assert_eq!(manifest.file_sha1_hex, expected_full);
+
+        let expected_p4_sha512 = hex::encode(Sha512::digest(&payload[(4 * part_size as usize)..]));
+        assert_eq!(manifest.parts[4].sha512_hex, expected_p4_sha512);
+    }
+}
