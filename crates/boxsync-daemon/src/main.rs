@@ -3,7 +3,10 @@ use boxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use boxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use boxsync_core::auth::probe::probe_box_api;
 use boxsync_core::auth::AuthProvider;
+use boxsync_core::db::StateStore;
+use boxsync_core::logging::init_daemon_logging;
 use boxsync_core::paths::AppPaths;
+use boxsync_core::startup::{StartupEnvironment, StartupMode, StartupValidator};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -26,6 +29,8 @@ struct Cli {
 enum Commands {
     /// Verify Box authentication, token refresh, and API access inside the isolated state directory
     AuthTest(AuthTestArgs),
+    /// Validate SQLite state, machine ID, sync root markers, autostart, and perform self-cleaning sweeps
+    HealthCheck,
     /// Show daemon sync status (Phase 4)
     Status,
     /// Trigger an immediate sync pass (Phase 4)
@@ -80,14 +85,6 @@ struct AuthTestArgs {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let cli = Cli::parse();
     let paths = AppPaths::resolve(cli.home)?;
 
@@ -100,12 +97,21 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Some(Commands::AuthTest(args)) => run_auth_test(&paths, args).await,
+        Some(Commands::AuthTest(args)) => {
+            init_stderr_tracing();
+            run_auth_test(&paths, args).await
+        }
+        Some(Commands::HealthCheck) => {
+            paths.ensure_dirs()?;
+            init_daemon_logging(&paths, true)?;
+            run_health_check(&paths).await
+        }
         Some(Commands::Status)
         | Some(Commands::Sync)
         | Some(Commands::Scan)
         | Some(Commands::Pause)
         | Some(Commands::Resume) => {
+            init_stderr_tracing();
             println!(
                 "Daemon IPC commands are scheduled for Phase 4 (state root: {}).",
                 paths.root().display()
@@ -113,13 +119,65 @@ async fn main() -> Result<()> {
             Ok(())
         }
         None => {
+            paths.ensure_dirs()?;
+            init_daemon_logging(&paths, true)?;
+            let store = StateStore::open_in_app_paths(&paths)?;
+            let env = StartupEnvironment::from_host(paths.clone())?;
+            let report = StartupValidator::validate(&store, &env, None, None).await?;
             println!(
-                "BoxSync daemon entrypoint initialized (state root: {}). Run `boxsync auth-test --help` for Phase 1 verification.",
-                paths.root().display()
+                "BoxSync daemon entrypoint initialized (state root: {}, startup mode: {:?}).",
+                paths.root().display(),
+                report.mode
             );
             Ok(())
         }
     }
+}
+
+fn init_stderr_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
+async fn run_health_check(paths: &AppPaths) -> Result<()> {
+    let store = StateStore::open_in_app_paths(paths)?;
+    let pragmas = store.pragma_status()?;
+    let env = StartupEnvironment::from_host(paths.clone())?;
+    let report = StartupValidator::validate(&store, &env, None, None).await?;
+
+    println!("State Root:     {}", paths.root().display());
+    println!("DB Path:        {}", paths.db_path().display());
+    println!(
+        "SQLite Pragmas: journal_mode={}, auto_vacuum={}, foreign_keys={}",
+        pragmas.journal_mode, pragmas.auto_vacuum, pragmas.foreign_keys
+    );
+    println!(
+        "DB Integrity:   {}",
+        if report.db_integrity_ok { "ok" } else { "FAILED" }
+    );
+    println!("Startup Mode:   {:?}", report.mode);
+    println!("Autostart:      {:?}", report.autostart);
+    println!("Healthy Roots:  {}", report.healthy_roots.len());
+    println!(
+        "Sweep:          removed {} stale .boxpart(s), pruned {} log row(s), reclaimed {} DB page(s)",
+        report.sweep.boxparts_removed.len(),
+        report.sweep.pruned_activity_rows,
+        report.sweep.reclaimed_db_pages
+    );
+
+    if let StartupMode::PausedNeedsRecovery(issues) = &report.mode {
+        println!("Recovery Issues:");
+        for issue in issues {
+            println!("  - {issue:?}");
+        }
+    }
+
+    Ok(())
 }
 
 async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
