@@ -1,0 +1,674 @@
+use crate::auth::{AuthError, AuthProvider};
+use crate::paths::write_file_atomic_0600;
+use async_trait::async_trait;
+use chrono::Utc;
+use rand::distributions::Alphanumeric;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use url::Url;
+
+pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:53682/callback";
+pub const DEFAULT_AUTHORIZE_URL: &str = "https://account.box.com/api/oauth2/authorize";
+pub const DEFAULT_TOKEN_URL: &str = "https://api.box.com/oauth2/token";
+
+const REFRESH_MARGIN_SECS: i64 = 120;
+const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+
+fn default_redirect_uri() -> String {
+    DEFAULT_REDIRECT_URI.to_string()
+}
+
+fn default_authorize_url() -> String {
+    DEFAULT_AUTHORIZE_URL.to_string()
+}
+
+fn default_token_url() -> String {
+    DEFAULT_TOKEN_URL.to_string()
+}
+
+fn default_token_type() -> String {
+    "bearer".to_string()
+}
+
+/// Client credentials and endpoints for Box's standard OAuth 2.0 Authorization Code flow.
+/// Note: Box does not support PKCE on standard OAuth 2.0 apps, so `client_secret` is required.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuth2ClientConfig {
+    pub client_id: String,
+    pub client_secret: String,
+    #[serde(default = "default_redirect_uri")]
+    pub redirect_uri: String,
+    #[serde(default = "default_authorize_url")]
+    pub authorize_url: String,
+    #[serde(default = "default_token_url")]
+    pub token_url: String,
+}
+
+impl fmt::Debug for OAuth2ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2ClientConfig")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("redirect_uri", &self.redirect_uri)
+            .field("authorize_url", &self.authorize_url)
+            .field("token_url", &self.token_url)
+            .finish()
+    }
+}
+
+impl OAuth2ClientConfig {
+    pub fn new(
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+        redirect_uri: Option<String>,
+    ) -> Self {
+        Self {
+            client_id: client_id.into(),
+            client_secret: client_secret.into(),
+            redirect_uri: redirect_uri.unwrap_or_else(default_redirect_uri),
+            authorize_url: default_authorize_url(),
+            token_url: default_token_url(),
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, AuthError> {
+        match fs::read_to_string(path) {
+            Ok(raw) => Ok(serde_json::from_str(&raw)?),
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(AuthError::ConfigMissing(path.to_path_buf())),
+            Err(e) => Err(AuthError::Io(e)),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), AuthError> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_file_atomic_0600(path, &bytes)?;
+        Ok(())
+    }
+}
+
+/// Persisted Box OAuth 2.0 access and rotating single-use refresh tokens.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredOAuth2Tokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in: i64,
+    pub obtained_at: i64,
+    #[serde(default = "default_token_type")]
+    pub token_type: String,
+}
+
+impl fmt::Debug for StoredOAuth2Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredOAuth2Tokens")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .field("obtained_at", &self.obtained_at)
+            .field("token_type", &self.token_type)
+            .finish()
+    }
+}
+
+impl StoredOAuth2Tokens {
+    /// Returns true if the token is already expired or expires within `margin_secs`.
+    pub fn is_expiring_within(&self, margin_secs: i64) -> bool {
+        let expires_at = self.obtained_at.saturating_add(self.expires_in);
+        Utc::now().timestamp() >= expires_at.saturating_sub(margin_secs)
+    }
+
+    pub fn load(path: &Path) -> Result<Option<Self>, AuthError> {
+        match fs::read_to_string(path) {
+            Ok(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(AuthError::Io(e)),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), AuthError> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_file_atomic_0600(path, &bytes)?;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct BoxTokenResponse {
+    access_token: String,
+    refresh_token: String,
+    expires_in: i64,
+    #[serde(default = "default_token_type")]
+    token_type: String,
+}
+
+/// Native Rust Box OAuth 2.0 Authorization Code provider with single-flight rotating refresh.
+pub struct NativeOAuth2Provider {
+    config: OAuth2ClientConfig,
+    tokens_path: PathBuf,
+    http: reqwest::Client,
+    tokens: Arc<Mutex<Option<StoredOAuth2Tokens>>>,
+}
+
+impl NativeOAuth2Provider {
+    pub fn new(config: OAuth2ClientConfig, tokens_path: PathBuf) -> Result<Self, AuthError> {
+        let initial = StoredOAuth2Tokens::load(&tokens_path)?;
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .build()
+            .map_err(|e| AuthError::Http(e.to_string()))?;
+
+        Ok(Self {
+            config,
+            tokens_path,
+            http,
+            tokens: Arc::new(Mutex::new(initial)),
+        })
+    }
+
+    /// Generates a cryptographically random URL-safe CSRF `state` token.
+    pub fn generate_state() -> String {
+        rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(32)
+            .map(char::from)
+            .collect()
+    }
+
+    /// Builds the Box OAuth 2.0 authorization URL (`response_type=code` + `state`).
+    pub fn build_authorize_url(&self, state: &str) -> Result<Url, AuthError> {
+        let mut url = Url::parse(&self.config.authorize_url)?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &self.config.client_id)
+            .append_pair("redirect_uri", &self.config.redirect_uri)
+            .append_pair("state", state);
+        Ok(url)
+    }
+
+    /// Runs an interactive loopback OAuth 2.0 browser login and persists the tokens atomically.
+    pub async fn interactive_login(
+        &self,
+        open_browser: bool,
+    ) -> Result<StoredOAuth2Tokens, AuthError> {
+        let redirect = Url::parse(&self.config.redirect_uri)?;
+        let host = redirect.host_str().unwrap_or("127.0.0.1");
+        let port = redirect.port_or_known_default().unwrap_or(53682);
+        let expected_path = redirect.path().to_string();
+
+        let listener = TcpListener::bind((host, port)).await?;
+        let state = Self::generate_state();
+        let auth_url = self.build_authorize_url(&state)?;
+
+        eprintln!("\nOpen this URL in your browser to authorize Box:\n{}\n", auth_url);
+        if open_browser {
+            let _ = tokio::process::Command::new("xdg-open")
+                .arg(auth_url.as_str())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+
+        self.login_with_listener(listener, &state, &expected_path)
+            .await
+    }
+
+    /// Accepts the loopback HTTP redirect on `listener`, validates `expected_state`,
+    /// exchanges the authorization code for tokens, and saves them with `0600` permissions.
+    pub async fn login_with_listener(
+        &self,
+        listener: TcpListener,
+        expected_state: &str,
+        expected_path: &str,
+    ) -> Result<StoredOAuth2Tokens, AuthError> {
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES];
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                continue;
+            }
+
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_str.lines().next().unwrap_or_default();
+            let raw_target = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let parsed = Url::parse(&format!("http://localhost{raw_target}"))?;
+
+            if parsed.path() != expected_path {
+                send_http_html(&mut stream, "404 Not Found", "Not Found", "Unexpected path.").await;
+                continue;
+            }
+
+            let mut code: Option<String> = None;
+            let mut state: Option<String> = None;
+            let mut error: Option<String> = None;
+            let mut error_description: Option<String> = None;
+
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "code" => code = Some(v.into_owned()),
+                    "state" => state = Some(v.into_owned()),
+                    "error" => error = Some(v.into_owned()),
+                    "error_description" => error_description = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+
+            if let Some(err) = error {
+                send_http_html(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Box OAuth2 Authorization Error",
+                    "Authorization failed. You may close this tab and check the CLI output.",
+                )
+                .await;
+                return Err(AuthError::CallbackError {
+                    error: err,
+                    description: error_description,
+                });
+            }
+
+            let (Some(auth_code), Some(got_state)) = (code, state) else {
+                send_http_html(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Invalid OAuth Callback",
+                    "Missing code or state parameter.",
+                )
+                .await;
+                return Err(AuthError::InvalidState);
+            };
+
+            if got_state != expected_state {
+                send_http_html(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Invalid OAuth State",
+                    "CSRF state mismatch.",
+                )
+                .await;
+                return Err(AuthError::InvalidState);
+            }
+
+            let tokens = self
+                .post_token_form(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", auth_code.as_str()),
+                    ("client_id", self.config.client_id.as_str()),
+                    ("client_secret", self.config.client_secret.as_str()),
+                    ("redirect_uri", self.config.redirect_uri.as_str()),
+                ])
+                .await?;
+
+            tokens.save(&self.tokens_path)?;
+            {
+                let mut guard = self.tokens.lock().await;
+                *guard = Some(tokens.clone());
+            }
+
+            send_http_html(
+                &mut stream,
+                "200 OK",
+                "BoxSync OAuth2 Login Succeeded",
+                "Authentication complete. You may close this browser tab.",
+            )
+            .await;
+
+            return Ok(tokens);
+        }
+    }
+
+    async fn post_token_form(&self, params: &[(&str, &str)]) -> Result<StoredOAuth2Tokens, AuthError> {
+        let resp = self
+            .http
+            .post(&self.config.token_url)
+            .form(params)
+            .send()
+            .await
+            .map_err(|e| AuthError::Http(e.to_string()))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| AuthError::Http(e.to_string()))?;
+
+        if !status.is_success() {
+            return Err(AuthError::TokenRefreshFailed {
+                status: status.as_u16(),
+                message: truncate_msg(&body, 300),
+            });
+        }
+
+        let parsed: BoxTokenResponse = serde_json::from_str(&body)?;
+        Ok(StoredOAuth2Tokens {
+            access_token: parsed.access_token,
+            refresh_token: parsed.refresh_token,
+            expires_in: parsed.expires_in,
+            obtained_at: Utc::now().timestamp(),
+            token_type: parsed.token_type,
+        })
+    }
+
+    /// Performs token refresh while holding the single-flight `tokens` mutex so
+    /// Box's single-use rotating refresh token is never spent concurrently twice.
+    async fn refresh_locked(
+        &self,
+        guard: &mut Option<StoredOAuth2Tokens>,
+    ) -> Result<String, AuthError> {
+        let current = guard.as_ref().ok_or_else(|| {
+            AuthError::NotAuthenticated(format!(
+                "no OAuth2 tokens stored at {}; run `boxsync auth-test --login`",
+                self.tokens_path.display()
+            ))
+        })?;
+
+        let updated = self
+            .post_token_form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", current.refresh_token.as_str()),
+                ("client_id", self.config.client_id.as_str()),
+                ("client_secret", self.config.client_secret.as_str()),
+            ])
+            .await?;
+
+        updated.save(&self.tokens_path)?;
+        let access = updated.access_token.clone();
+        *guard = Some(updated);
+        Ok(access)
+    }
+}
+
+#[async_trait]
+impl AuthProvider for NativeOAuth2Provider {
+    fn provider_name(&self) -> &'static str {
+        "native-oauth2"
+    }
+
+    async fn access_token(&self) -> Result<String, AuthError> {
+        let mut guard = self.tokens.lock().await;
+        if guard.is_none() {
+            *guard = StoredOAuth2Tokens::load(&self.tokens_path)?;
+        }
+
+        if let Some(ref current) = *guard {
+            if !current.is_expiring_within(REFRESH_MARGIN_SECS) {
+                return Ok(current.access_token.clone());
+            }
+        }
+
+        self.refresh_locked(&mut guard).await
+    }
+
+    async fn force_refresh(&self) -> Result<String, AuthError> {
+        let mut guard = self.tokens.lock().await;
+        if guard.is_none() {
+            *guard = StoredOAuth2Tokens::load(&self.tokens_path)?;
+        }
+        self.refresh_locked(&mut guard).await
+    }
+
+    async fn is_authenticated(&self) -> bool {
+        let guard = self.tokens.lock().await;
+        if guard.is_some() {
+            return true;
+        }
+        self.tokens_path.exists()
+    }
+}
+
+async fn send_http_html(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    title: &str,
+    body: &str,
+) {
+    let html = format!(
+        "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head>\
+         <body style='font-family:sans-serif;max-width:640px;margin:48px auto;padding:16px'>\
+         <h2>{title}</h2><p>{body}</p></body></html>"
+    );
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+fn truncate_msg(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        s.to_string()
+    } else {
+        format!("{}...", &s[..max_len])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    fn test_config(server: &MockServer) -> OAuth2ClientConfig {
+        OAuth2ClientConfig {
+            client_id: "test-client-id".to_string(),
+            client_secret: "super-secret-value".to_string(),
+            redirect_uri: "http://127.0.0.1:0/callback".to_string(),
+            authorize_url: format!("{}/authorize", server.uri()),
+            token_url: format!("{}/oauth2/token", server.uri()),
+        }
+    }
+
+    #[test]
+    fn test_oauth2_debug_redacts_secrets() {
+        let cfg = OAuth2ClientConfig::new("cid-123", "my-client-secret", None);
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(cfg_dbg.contains("cid-123"));
+        assert!(!cfg_dbg.contains("my-client-secret"));
+
+        let toks = StoredOAuth2Tokens {
+            access_token: "secret-access-tok".to_string(),
+            refresh_token: "secret-refresh-tok".to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp(),
+            token_type: "bearer".to_string(),
+        };
+        let toks_dbg = format!("{toks:?}");
+        assert!(!toks_dbg.contains("secret-access-tok"));
+        assert!(!toks_dbg.contains("secret-refresh-tok"));
+    }
+
+    #[tokio::test]
+    async fn test_oauth2_auto_refresh_and_rotation() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .and(body_string_contains("refresh_token=old-refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "new-access-1",
+                "refresh_token": "new-refresh-1",
+                "expires_in": 3600,
+                "token_type": "bearer"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
+        let expired = StoredOAuth2Tokens {
+            access_token: "stale-access".to_string(),
+            refresh_token: "old-refresh".to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp() - 4000,
+            token_type: "bearer".to_string(),
+        };
+        expired.save(&tokens_path).unwrap();
+
+        let provider = NativeOAuth2Provider::new(test_config(&server), tokens_path.clone()).unwrap();
+        let tok1 = provider.access_token().await.unwrap();
+        assert_eq!(tok1, "new-access-1");
+
+        // Second call should reuse cached token without hitting the mock server again.
+        let tok2 = provider.access_token().await.unwrap();
+        assert_eq!(tok2, "new-access-1");
+
+        let persisted = StoredOAuth2Tokens::load(&tokens_path).unwrap().unwrap();
+        assert_eq!(persisted.refresh_token, "new-refresh-1");
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&tokens_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    struct CountingResponder(Arc<AtomicUsize>);
+
+    impl Respond for CountingResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": format!("rotated-access-{n}"),
+                "refresh_token": format!("rotated-refresh-{n}"),
+                "expires_in": 3600,
+                "token_type": "bearer"
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_oauth2_concurrent_refresh_single_flight() {
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(CountingResponder(hits.clone()))
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
+        StoredOAuth2Tokens {
+            access_token: "expired".to_string(),
+            refresh_token: "single-use-refresh".to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp() - 5000,
+            token_type: "bearer".to_string(),
+        }
+        .save(&tokens_path)
+        .unwrap();
+
+        let provider = Arc::new(
+            NativeOAuth2Provider::new(test_config(&server), tokens_path).unwrap(),
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let p = provider.clone();
+            handles.push(tokio::spawn(async move { p.access_token().await.unwrap() }));
+        }
+
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap());
+        }
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(results.iter().all(|t| t == "rotated-access-1"));
+    }
+
+    #[tokio::test]
+    async fn test_oauth2_loopback_callback_flow_and_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(body_string_contains("grant_type=authorization_code"))
+            .and(body_string_contains("code=auth-code-42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "initial-access",
+                "refresh_token": "initial-refresh",
+                "expires_in": 3600,
+                "token_type": "bearer"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
+        let provider = Arc::new(
+            NativeOAuth2Provider::new(test_config(&server), tokens_path.clone()).unwrap(),
+        );
+
+        // 1. Happy path
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_clone = provider.clone();
+        let srv_task = tokio::spawn(async move {
+            p_clone
+                .login_with_listener(listener, "expected-state", "/callback")
+                .await
+        });
+
+        let client = reqwest::Client::new();
+        let cb_url = format!("http://{addr}/callback?code=auth-code-42&state=expected-state");
+        let resp = client.get(&cb_url).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let tokens = srv_task.await.unwrap().unwrap();
+        assert_eq!(tokens.access_token, "initial-access");
+        assert!(tokens_path.exists());
+
+        // 2. State mismatch
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let p_clone2 = provider.clone();
+        let srv_task2 = tokio::spawn(async move {
+            p_clone2
+                .login_with_listener(listener2, "expected-state", "/callback")
+                .await
+        });
+        let resp2 = client
+            .get(format!("http://{addr2}/callback?code=x&state=wrong"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), 400);
+        assert!(matches!(srv_task2.await.unwrap(), Err(AuthError::InvalidState)));
+
+        // 3. OAuth error callback
+        let listener3 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let p_clone3 = provider.clone();
+        let srv_task3 = tokio::spawn(async move {
+            p_clone3
+                .login_with_listener(listener3, "expected-state", "/callback")
+                .await
+        });
+        let resp3 = client
+            .get(format!(
+                "http://{addr3}/callback?error=access_denied&error_description=user%20cancelled"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), 400);
+        assert!(matches!(
+            srv_task3.await.unwrap(),
+            Err(AuthError::CallbackError { ref error, .. }) if error == "access_denied"
+        ));
+    }
+}

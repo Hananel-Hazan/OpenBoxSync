@@ -1,0 +1,17 @@
+[package]
+name = "boxsync-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "boxsync"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+boxsync-core = { path = "../boxsync-core" }
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

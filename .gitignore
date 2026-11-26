@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.env
+.env*
+*.home/
+oauth_client.json
+oauth2_tokens.json
+*.boxpart
+*.db
+*.db-wal
+*.db-shm

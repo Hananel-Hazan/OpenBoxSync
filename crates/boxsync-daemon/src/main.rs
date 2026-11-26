@@ -1,0 +1,198 @@
+use anyhow::{bail, Context, Result};
+use boxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
+use boxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
+use boxsync_core::auth::probe::probe_box_api;
+use boxsync_core::auth::AuthProvider;
+use boxsync_core::paths::AppPaths;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(name = "boxsync", version, about = "Headless Box Linux Sync Engine & CLI")]
+struct Cli {
+    /// Override the isolated state home directory (defaults to BOXSYNC_HOME, .AppImage.home, or ~/.local/share/boxsync)
+    #[arg(long, global = true, env = "BOXSYNC_HOME")]
+    home: Option<PathBuf>,
+
+    /// Launch the on-demand GUI helper (implemented in Phase 5)
+    #[arg(long, global = true)]
+    ui: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Verify Box authentication, token refresh, and API access inside the isolated state directory
+    AuthTest(AuthTestArgs),
+    /// Show daemon sync status (Phase 4)
+    Status,
+    /// Trigger an immediate sync pass (Phase 4)
+    Sync,
+    /// Scan local folders and reconcile changes (Phase 4)
+    Scan,
+    /// Pause background syncing (Phase 4)
+    Pause,
+    /// Resume background syncing (Phase 4)
+    Resume,
+}
+
+#[derive(ValueEnum, Clone, Debug)]
+enum ProviderKind {
+    Native,
+    Cli,
+}
+
+#[derive(Args, Debug)]
+struct AuthTestArgs {
+    #[arg(long, value_enum, default_value_t = ProviderKind::Native)]
+    provider: ProviderKind,
+
+    /// Run interactive browser login flow before probing the Box API
+    #[arg(long)]
+    login: bool,
+
+    /// Force an immediate token refresh before probing the Box API
+    #[arg(long)]
+    refresh: bool,
+
+    /// Box OAuth2 Client ID (saves oauth_client.json inside <home>/auth/ when paired with --client-secret)
+    #[arg(long)]
+    client_id: Option<String>,
+
+    /// Box OAuth2 Client Secret
+    #[arg(long)]
+    client_secret: Option<String>,
+
+    /// OAuth2 Redirect URI override
+    #[arg(long)]
+    redirect_uri: Option<String>,
+
+    /// Path to `@box/cli` binary when using --provider cli
+    #[arg(long, default_value = "box")]
+    box_bin: PathBuf,
+
+    /// Box API base URL override (for testing)
+    #[arg(long, default_value = "https://api.box.com")]
+    api_base_url: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let paths = AppPaths::resolve(cli.home)?;
+
+    if cli.ui {
+        println!(
+            "BoxSync UI helper will be spawned here in Phase 5 (state root: {}).",
+            paths.root().display()
+        );
+        return Ok(());
+    }
+
+    match cli.command {
+        Some(Commands::AuthTest(args)) => run_auth_test(&paths, args).await,
+        Some(Commands::Status)
+        | Some(Commands::Sync)
+        | Some(Commands::Scan)
+        | Some(Commands::Pause)
+        | Some(Commands::Resume) => {
+            println!(
+                "Daemon IPC commands are scheduled for Phase 4 (state root: {}).",
+                paths.root().display()
+            );
+            Ok(())
+        }
+        None => {
+            println!(
+                "BoxSync daemon entrypoint initialized (state root: {}). Run `boxsync auth-test --help` for Phase 1 verification.",
+                paths.root().display()
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
+    paths.ensure_dirs()?;
+
+    let provider: Box<dyn AuthProvider> = match args.provider {
+        ProviderKind::Native => {
+            let client_path = paths.oauth_client_path();
+            let config = match (args.client_id, args.client_secret) {
+                (Some(id), Some(secret)) => {
+                    let cfg = OAuth2ClientConfig::new(id, secret, args.redirect_uri);
+                    cfg.save(&client_path)?;
+                    cfg
+                }
+                (None, None) => OAuth2ClientConfig::load(&client_path).with_context(|| {
+                    format!(
+                        "missing OAuth2 client config at {}; pass --client-id and --client-secret",
+                        client_path.display()
+                    )
+                })?,
+                _ => bail!("both --client-id and --client-secret must be provided together"),
+            };
+
+            let native = NativeOAuth2Provider::new(config, paths.oauth_tokens_path())?;
+            if args.login {
+                native.interactive_login(true).await?;
+            }
+            Box::new(native)
+        }
+        ProviderKind::Cli => {
+            let mut cfg = BoxCliConfig::new(paths.root());
+            cfg.bin_path = args.box_bin;
+            let cli_provider = BoxCliBridgeProvider::new(cfg);
+            if args.login {
+                cli_provider.interactive_login().await?;
+            }
+            Box::new(cli_provider)
+        }
+    };
+
+    let token = if args.refresh {
+        provider.force_refresh().await?
+    } else {
+        provider.access_token().await?
+    };
+
+    let report = probe_box_api(&args.api_base_url, &token).await?;
+    let enterprise = report
+        .user
+        .enterprise
+        .as_ref()
+        .map(|e| e.name.as_str())
+        .unwrap_or("Personal / None");
+
+    println!("Provider:       {}", provider.provider_name());
+    println!("State Root:     {}", paths.root().display());
+    println!("Token Refresh:  {}", if args.refresh { "ok (rotated)" } else { "cached/valid" });
+    println!(
+        "User:           {} <{}> (id: {})",
+        report.user.name, report.user.login, report.user.id
+    );
+    println!("Enterprise:     {enterprise}");
+    println!(
+        "Root Folder:    {} (id: {}, total_count: {})",
+        report.root_folder.name, report.root_folder.id, report.root_folder.total_count
+    );
+
+    if !report.root_folder.entries.is_empty() {
+        println!("Sample Entries:");
+        for item in report.root_folder.entries.iter().take(5) {
+            println!("  - [{}] {} (id: {})", item.item_type, item.name, item.id);
+        }
+    }
+
+    Ok(())
+}
