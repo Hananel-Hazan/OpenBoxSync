@@ -173,6 +173,7 @@ impl IgnoreFilter {
 pub fn is_builtin_local_ignored_name(name: &str) -> bool {
     name == ".DS_Store"
         || name == ".boxsync-root"
+        || name.starts_with("..boxsync-root.tmp.")
         || name.ends_with(".swp")
         || name.ends_with('~')
         || name.starts_with(".~lock.")

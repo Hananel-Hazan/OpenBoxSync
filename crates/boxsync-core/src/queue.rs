@@ -102,8 +102,14 @@ impl TwoLaneExecutor {
     }
 
     pub async fn wait_if_paused(&self) {
-        while self.paused.load(Ordering::SeqCst) {
-            self.resume_notify.notified().await;
+        loop {
+            let notified = self.resume_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.paused.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -136,8 +142,9 @@ impl TwoLaneExecutor {
             TransferLane::Heavy => &self.heavy_in_flight,
         };
         in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight_guard = InFlightGuard(in_flight);
         let result = fut.await;
-        in_flight.fetch_sub(1, Ordering::SeqCst);
+        drop(_in_flight_guard);
 
         match (&result, lane) {
             (Ok(_), TransferLane::Fast) => {
@@ -191,6 +198,14 @@ impl TwoLaneExecutor {
     }
 }
 
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +256,65 @@ mod tests {
         let metrics = exec.metrics();
         assert_eq!(metrics.fast_completed, 4);
         assert_eq!(metrics.heavy_completed, 1);
+    }
+
+    #[tokio::test]
+    async fn test_pause_resume_race_lane_routing_and_error_metrics() {
+        let exec = TwoLaneExecutor::new(QueueConfig::default());
+        assert_eq!(exec.lane_for_size(0), TransferLane::Fast);
+        assert_eq!(
+            exec.lane_for_size(DEFAULT_HEAVY_THRESHOLD_BYTES - 1),
+            TransferLane::Fast
+        );
+        assert_eq!(
+            exec.lane_for_size(DEFAULT_HEAVY_THRESHOLD_BYTES),
+            TransferLane::Heavy
+        );
+
+        exec.pause();
+        assert!(exec.is_paused());
+        assert!(exec.metrics().paused);
+
+        let exec_wait = exec.clone();
+        let waiter = tokio::spawn(async move {
+            exec_wait
+                .run_in_lane(TransferLane::Fast, async { Err::<(), &str>("boom") })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!waiter.is_finished(), "paused executor must block new tasks");
+
+        exec.resume();
+        let res = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter should wake immediately on resume")
+            .unwrap();
+        assert_eq!(res, Err("boom"));
+
+        let heavy_err = exec
+            .run_in_lane(TransferLane::Heavy, async { Err::<(), &str>("heavy-boom") })
+            .await;
+        assert_eq!(heavy_err, Err("heavy-boom"));
+        let metrics = exec.metrics();
+        assert_eq!(metrics.fast_failed, 1);
+        assert_eq!(metrics.heavy_failed, 1);
+        assert_eq!(metrics.fast_in_flight, 0);
+        assert_eq!(metrics.heavy_in_flight, 0);
+
+        // Concurrent pause/resume wakeup stress: no missed notifications
+        for _ in 0..25 {
+            exec.pause();
+            let e1 = exec.clone();
+            let e2 = exec.clone();
+            let h = tokio::spawn(async move {
+                e1.wait_if_paused().await;
+            });
+            tokio::task::yield_now().await;
+            e2.resume();
+            tokio::time::timeout(Duration::from_secs(1), h)
+                .await
+                .expect("wait_if_paused must never miss resume notification")
+                .unwrap();
+        }
     }
 }

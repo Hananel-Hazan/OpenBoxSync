@@ -605,3 +605,291 @@ async fn test_circuit_breaker_clear_and_ui_smoke_dispatch() {
         assert!(stdout.contains("Recovery"));
     }
 }
+
+#[tokio::test]
+async fn test_paused_daemon_blocks_inotify_and_keeps_ipc_responsive() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/900/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "entries": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "entries": [{
+                "id": "f-resumed-1",
+                "type": "file",
+                "name": "queued.txt",
+                "size": 11,
+                "etag": "e1"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("BoxSync.AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-pause").unwrap();
+    let mounts = MountTable::from_mount_points(["/"]);
+    let sync_dir = real_home.default_sync_root();
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "900",
+        "PauseRoot",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-pause");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.settle_debounce = Duration::from_millis(80);
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    let pause_resp = IpcClient::send(&sock, &IpcRequest::Pause).await.unwrap();
+    assert!(matches!(pause_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let baseline_reqs = server.received_requests().await.unwrap().len();
+
+    // Write while paused -> watcher fires, but daemon must NOT upload or block sync_lock
+    fs::write(sync_dir.join("queued.txt"), b"whilepaused").unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let requests_while_paused = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests_while_paused.len(),
+        baseline_reqs,
+        "paused daemon must not hit Box API on inotify trigger"
+    );
+
+    // IPC Status & Resume must respond promptly (no sync_lock deadlock!)
+    let st_resp = tokio::time::timeout(
+        Duration::from_secs(1),
+        IpcClient::send(&sock, &IpcRequest::Status),
+    )
+    .await
+    .expect("Status must not deadlock while paused")
+    .unwrap();
+    assert!(matches!(
+        st_resp,
+        IpcResponse::Ok(IpcPayload::Status(ref s)) if s.paused
+    ));
+
+    let res_resp = tokio::time::timeout(
+        Duration::from_secs(1),
+        IpcClient::send(&sock, &IpcRequest::Resume),
+    )
+    .await
+    .expect("Resume must not deadlock")
+    .unwrap();
+    assert!(matches!(res_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+
+    let sync_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::SyncNow {
+            root_id: Some(root.id),
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::Ack { status, .. }) = sync_resp else {
+        panic!("expected Ack, got {sync_resp:?}");
+    };
+    assert_eq!(status.roots[0].tracked_items, 1);
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[tokio::test]
+async fn test_reload_auth_deselect_subtree_and_malformed_ipc_requests() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "u1",
+            "name": "Hananel Hazan",
+            "login": "alex@example.edu",
+            "enterprise": { "id": "ent1", "name": "Example University" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "0",
+            "name": "All Files",
+            "item_collection": { "total_count": 0, "entries": [] }
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("BoxSync.AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-reload").unwrap();
+    let mounts = MountTable::from_mount_points(["/"]);
+    let sync_dir = real_home.default_sync_root();
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+
+    let sub_dir = sync_dir.join("Archive");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let sub_file = sub_dir.join("report.txt");
+    fs::write(&sub_file, b"dirty-report").unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-reload");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.reconcile_policy = make_test_policy();
+
+    // Start without auth configured -> ReloadAuth returns auth_missing
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    let missing_auth = IpcClient::send(&sock, &IpcRequest::ReloadAuth).await.unwrap();
+    assert!(matches!(
+        missing_auth,
+        IpcResponse::Error { ref code, .. } if code == "auth_missing"
+    ));
+
+    // Persist OAuth2 client + valid tokens -> ReloadAuth succeeds and configures engine
+    boxsync_core::auth::oauth2::OAuth2ClientConfig::new("cid", "csec", None)
+        .save(&paths.oauth_client_path())
+        .unwrap();
+    boxsync_core::auth::oauth2::StoredOAuth2Tokens {
+        access_token: "live-tok".to_string(),
+        refresh_token: "live-ref".to_string(),
+        expires_in: 3600,
+        obtained_at: Utc::now().timestamp(),
+        token_type: "bearer".to_string(),
+    }
+    .save(&paths.oauth_tokens_path())
+    .unwrap();
+
+    let reloaded = IpcClient::send(&sock, &IpcRequest::ReloadAuth).await.unwrap();
+    let IpcResponse::Ok(IpcPayload::AuthReloaded {
+        user_name,
+        enterprise,
+        status,
+        ..
+    }) = reloaded
+    else {
+        panic!("expected AuthReloaded, got {reloaded:?}");
+    };
+    assert_eq!(user_name.as_deref(), Some("Hananel Hazan"));
+    assert_eq!(enterprise.as_deref(), Some("Example University"));
+    assert!(status.auth_configured);
+
+    // DeselectSubtree blocks on untracked/dirty Archive/report.txt, then uploads & removes on UploadDirtyThenRemove
+    let blocked = IpcClient::send(
+        &sock,
+        &IpcRequest::DeselectSubtree {
+            root_id: root.id,
+            rel_path_prefix: "Archive".to_string(),
+            dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        blocked,
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { ref dirty_paths, .. })
+        if dirty_paths == &vec!["Archive/report.txt".to_string()]
+    ));
+
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "fld-arch",
+            "type": "folder",
+            "name": "Archive",
+            "etag": "e1"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "entries": [{
+                "id": "fil-rep",
+                "type": "file",
+                "name": "report.txt",
+                "size": 12,
+                "etag": "e1"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let uploaded_deselect = IpcClient::send(
+        &sock,
+        &IpcRequest::DeselectSubtree {
+            root_id: root.id,
+            rel_path_prefix: "Archive".to_string(),
+            dirty_policy: DeselectDirtyPolicyDto::UploadDirtyThenRemove,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        uploaded_deselect,
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    assert!(!sub_dir.exists());
+
+    // Malformed JSON sent directly to run.sock returns structured invalid_json error
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    writer.write_all(b"{not-valid-json\n").await.unwrap();
+    writer.flush().await.unwrap();
+    let mut line = String::new();
+    BufReader::new(reader).read_line(&mut line).await.unwrap();
+    let err_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert!(matches!(
+        err_resp,
+        IpcResponse::Error { ref code, .. } if code == "invalid_json"
+    ));
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

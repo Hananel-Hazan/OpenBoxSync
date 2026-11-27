@@ -4,12 +4,7 @@ use boxsync_core::db::SyncMode;
 use boxsync_core::startup::AuthHealth;
 use std::path::PathBuf;
 
-pub fn render(
-    ui: &mut egui::Ui,
-    state: &mut UiAppState,
-    bridge: &IpcBridge,
-    close_requested: &mut bool,
-) {
+pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     ui.heading("BoxSync Setup Wizard");
     ui.add_space(4.0);
 
@@ -33,7 +28,7 @@ pub fn render(
     match state.setup.step {
         0 => render_step_system(ui, state, bridge),
         1 => render_step_auth(ui, state, bridge),
-        _ => render_step_folders_finish(ui, state, bridge, close_requested),
+        _ => render_step_folders_finish(ui, state, bridge),
     }
 }
 
@@ -250,12 +245,7 @@ fn render_step_auth(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridg
     });
 }
 
-fn render_step_folders_finish(
-    ui: &mut egui::Ui,
-    state: &mut UiAppState,
-    bridge: &IpcBridge,
-    close_requested: &mut bool,
-) {
+fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     ui.label("Choose where your synced Box folders will live on Linux:");
     ui.horizontal(|ui| {
         ui.label("Default Sync Root:");
@@ -316,17 +306,20 @@ fn render_step_folders_finish(
         if ui.button("<- Back").clicked() {
             state.setup.step = 1;
         }
-        let can_finish = path_validation.is_ok();
+        let can_finish = path_validation.is_ok() && !state.setup.finishing;
         if ui
             .add_enabled(can_finish, egui::Button::new("Finish Setup & Start Syncing"))
             .clicked()
         {
-            bridge.complete_setup(
+            state.setup.finishing = true;
+            bridge.complete_setup_and_sync(
                 state.setup.default_root_path.clone(),
                 state.setup.enable_autostart,
             );
-            bridge.sync_now(None);
-            *close_requested = true;
+        }
+        if state.setup.finishing {
+            ui.spinner();
+            ui.label("Saving setup and starting sync...");
         }
     });
 }

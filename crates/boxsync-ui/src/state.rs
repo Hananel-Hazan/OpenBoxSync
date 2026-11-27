@@ -157,6 +157,7 @@ pub struct SetupWizardState {
     pub default_root_path: String,
     pub default_root_initialized_from_sys: bool,
     pub enable_autostart: bool,
+    pub finishing: bool,
 }
 
 impl Default for SetupWizardState {
@@ -175,6 +176,7 @@ impl Default for SetupWizardState {
             default_root_path: String::new(),
             default_root_initialized_from_sys: false,
             enable_autostart: false,
+            finishing: false,
         }
     }
 }
@@ -455,5 +457,45 @@ mod tests {
         });
         assert!(title.contains("Missing"));
         assert!(detail.contains("/mnt/usb/Box"));
+    }
+
+    #[test]
+    fn test_ui_app_state_defaults_and_folder_cache_errors() {
+        let paths = AppPaths::from_root("/tmp/ui-test.home");
+        let mut app = UiAppState::new(paths, ActiveTab::Setup);
+        assert_eq!(app.effective_default_sync_root(), "~/Box");
+
+        app.system_info = Some(SystemCheckInfo {
+            state_root: "/tmp/ui-test.home".to_string(),
+            real_user_home: "/home/alice".to_string(),
+            default_sync_root: "/home/alice/Box".to_string(),
+            machine_id: "m1".to_string(),
+            inotify_max_user_watches: Some(500_000),
+            is_portable_appimage: true,
+            appimage_path: None,
+        });
+        assert_eq!(app.effective_default_sync_root(), "/home/alice/Box");
+
+        app.setup.default_root_path = "  /mnt/fast/Box  ".to_string();
+        assert_eq!(app.effective_default_sync_root(), "/mnt/fast/Box");
+
+        app.folder_cache.set_error("42", "rate limited".to_string());
+        assert!(matches!(
+            app.folder_cache.state_for("42"),
+            FolderChildrenState::Error(ref msg) if msg == "rate limited"
+        ));
+        app.folder_cache.clear();
+        assert!(matches!(
+            app.folder_cache.state_for("42"),
+            FolderChildrenState::NotLoaded
+        ));
+
+        let modal = DirtyDeselectModal {
+            root_id: 1,
+            root_name: "Box".to_string(),
+            rel_path_prefix: Some("Archive".to_string()),
+            dirty_paths: vec!["Archive/draft.txt".to_string()],
+        };
+        assert_eq!(modal.rel_path_prefix.as_deref(), Some("Archive"));
     }
 }

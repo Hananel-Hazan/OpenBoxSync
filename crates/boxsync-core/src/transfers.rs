@@ -345,6 +345,7 @@ async fn upload_file_chunked_delta(
     });
 
     let mut misses_to_upload: Vec<PartHash> = Vec::new();
+    let mut planned = false;
     if config.enable_delta_plan {
         if let Some(url) = plan_url {
             let plan_inputs: Vec<PlanPartInput> = manifest
@@ -366,28 +367,17 @@ async fn upload_file_chunked_delta(
                         &mut parts_reused,
                         &mut misses_to_upload,
                     );
+                    planned = true;
                 }
                 Err(BoxApiError::NotFound(_))
                 | Err(BoxApiError::Api {
                     status: 405 | 501, ..
-                }) => {
-                    // Fallback to uploading all parts not already resumed.
-                    for p in &manifest.parts {
-                        if !part_map.contains_key(&p.offset) {
-                            misses_to_upload.push(p.clone());
-                        }
-                    }
-                }
+                }) => {}
                 Err(err) => return Err(TransferError::Api(err)),
             }
-        } else {
-            for p in &manifest.parts {
-                if !part_map.contains_key(&p.offset) {
-                    misses_to_upload.push(p.clone());
-                }
-            }
         }
-    } else {
+    }
+    if !planned {
         for p in &manifest.parts {
             if !part_map.contains_key(&p.offset) {
                 misses_to_upload.push(p.clone());
@@ -898,5 +888,155 @@ mod tests {
 
         let expected_p4_sha512 = hex::encode(Sha512::digest(&payload[(4 * part_size as usize)..]));
         assert_eq!(manifest.parts[4].sha512_hex, expected_p4_sha512);
+    }
+
+    struct StaticTransferAuth;
+
+    #[async_trait::async_trait]
+    impl crate::auth::AuthProvider for StaticTransferAuth {
+        fn provider_name(&self) -> &'static str {
+            "Test"
+        }
+
+        async fn access_token(&self) -> Result<String, crate::auth::AuthError> {
+            Ok("tok".to_string())
+        }
+
+        async fn force_refresh(&self) -> Result<String, crate::auth::AuthError> {
+            Ok("tok".to_string())
+        }
+
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_part_coverage_validation_and_boxpart_416_recovery() {
+        assert_eq!(
+            boxpart_path_for(Path::new("/tmp/dir/file.bin")),
+            PathBuf::from("/tmp/dir/.file.bin.boxpart")
+        );
+
+        let gap = vec![UploadedPart {
+            part_id: "p1".to_string(),
+            offset: 10,
+            size: 10,
+            sha1: None,
+            sha512: None,
+        }];
+        assert!(matches!(
+            validate_part_coverage("a.bin", 20, &gap),
+            Err(TransferError::InvalidAssembly { .. })
+        ));
+        let short = vec![UploadedPart {
+            part_id: "p0".to_string(),
+            offset: 0,
+            size: 5,
+            sha1: None,
+            sha512: None,
+        }];
+        assert!(matches!(
+            validate_part_coverage("a.bin", 20, &short),
+            Err(TransferError::InvalidAssembly { .. })
+        ));
+        assert!(validate_part_coverage("a.bin", 5, &short).is_ok());
+
+        // 416 handling: (1) complete .boxpart matching expected_size finalizes cleanly
+        let server = wiremock::MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let sync_dir = tmp.path().join("Box");
+        let root = crate::startup::initialize_sync_root(
+            &store,
+            &crate::startup::MountTable::from_mount_points(["/"]),
+            "0",
+            "Box",
+            crate::db::SyncMode::ActiveTwoWay,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+
+        let payload = b"complete-416-payload";
+        let sha1 = hex::encode(Sha1::digest(payload));
+        let target_ok = sync_dir.join("ok.bin");
+        fs::write(boxpart_path_for(&target_ok), payload).unwrap();
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/2.0/files/f416-ok/content"))
+            .and(wiremock::matchers::header(
+                "range",
+                format!("bytes={}-", payload.len()).as_str(),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(416))
+            .mount(&server)
+            .await;
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticTransferAuth),
+            crate::box_api::BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 1,
+                base_retry_delay: std::time::Duration::from_millis(5),
+                request_timeout: std::time::Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        let dl_ok = download_file_resumable(
+            &client,
+            &store,
+            &DownloadRequest {
+                sync_root_id: root.id,
+                box_file_id: "f416-ok",
+                rel_path: "ok.bin",
+                target_path: &target_ok,
+                expected_etag: Some("e1"),
+                expected_sha1: Some(&sha1),
+                expected_size: Some(payload.len() as u64),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_ok.resumed_from_bytes, payload.len() as u64);
+        assert_eq!(fs::read(&target_ok).unwrap(), payload);
+
+        // (2) Oversized stale .boxpart triggers 416 -> removes stale .boxpart and retries fresh GET
+        let target_retry = sync_dir.join("retry.bin");
+        fs::write(boxpart_path_for(&target_retry), vec![9u8; payload.len() + 10]).unwrap();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/2.0/files/f416-retry/content"))
+            .and(wiremock::matchers::header(
+                "range",
+                format!("bytes={}-", payload.len() + 10).as_str(),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(416))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/2.0/files/f416-retry/content"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(payload.as_slice()))
+            .mount(&server)
+            .await;
+
+        let dl_retry = download_file_resumable(
+            &client,
+            &store,
+            &DownloadRequest {
+                sync_root_id: root.id,
+                box_file_id: "f416-retry",
+                rel_path: "retry.bin",
+                target_path: &target_retry,
+                expected_etag: Some("e1"),
+                expected_sha1: Some(&sha1),
+                expected_size: Some(payload.len() as u64),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_retry.resumed_from_bytes, 0);
+        assert_eq!(fs::read(&target_retry).unwrap(), payload);
     }
 }

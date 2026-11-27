@@ -343,7 +343,7 @@ impl NativeOAuth2Provider {
         if !status.is_success() {
             return Err(AuthError::TokenRefreshFailed {
                 status: status.as_u16(),
-                message: truncate_msg(&body, 300),
+                message: crate::truncate_utf8(&body, 300),
             });
         }
 
@@ -441,14 +441,6 @@ async fn send_http_html(
     );
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.flush().await;
-}
-
-fn truncate_msg(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len])
-    }
 }
 
 #[cfg(test)]

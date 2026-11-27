@@ -188,14 +188,11 @@ impl BoxSyncUiApp {
                         self.state.daemon_status = Some(*status);
                         self.state.banner = Some((false, msg));
                     }
-                    Ok(DeselectUiOutcome::DirtyBlocked {
-                        rel_path_prefix: pfx,
-                        dirty_paths,
-                    }) => {
+                    Ok(DeselectUiOutcome::DirtyBlocked { dirty_paths }) => {
                         self.state.dirty_modal = Some(DirtyDeselectModal {
                             root_id,
                             root_name,
-                            rel_path_prefix: rel_path_prefix.or(Some(pfx)),
+                            rel_path_prefix,
                             dirty_paths,
                         });
                     }
@@ -203,6 +200,19 @@ impl BoxSyncUiApp {
                         self.state.banner = Some((true, format!("Deselect failed: {err}")));
                     }
                 },
+                UiEvent::SetupCompleted(Ok((msg, status))) => {
+                    self.state.setup.finishing = false;
+                    self.state
+                        .folder_cache
+                        .sync_root_assignments(&status.roots);
+                    self.state.daemon_status = Some(status);
+                    self.state.banner = Some((false, msg));
+                    self.close_requested = true;
+                }
+                UiEvent::SetupCompleted(Err(err)) => {
+                    self.state.setup.finishing = false;
+                    self.state.banner = Some((true, format!("Setup failed: {err}")));
+                }
                 UiEvent::ActionFeedback(Ok((msg, status_opt))) => {
                     if let Some(status) = status_opt {
                         self.state
@@ -357,12 +367,7 @@ impl eframe::App for BoxSyncUiApp {
             }
 
             match self.state.active_tab {
-                ActiveTab::Setup => views::setup::render(
-                    ui,
-                    &mut self.state,
-                    &self.bridge,
-                    &mut self.close_requested,
-                ),
+                ActiveTab::Setup => views::setup::render(ui, &mut self.state, &self.bridge),
                 ActiveTab::Folders => views::folders::render(ui, &mut self.state, &self.bridge),
                 ActiveTab::Conflicts => {
                     views::conflicts::render(ui, &mut self.state, &self.bridge)

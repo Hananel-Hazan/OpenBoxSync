@@ -170,13 +170,55 @@ pub fn move_sync_root_local_dir(
     let root = store
         .get_sync_root(root_id)?
         .ok_or_else(|| DbError::NotFound(format!("sync_root {root_id}")))?;
+    let conflict = store.list_sync_roots()?.into_iter().any(|other| {
+        other.id != root.id
+            && normalize_lexical_path(effective_sync_root_path(&other))
+                == normalize_lexical_path(new_dir)
+    });
+    if conflict {
+        return Err(StartupError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "another sync root already uses local directory {}",
+                new_dir.display()
+            ),
+        )));
+    }
     let old_dir = effective_sync_root_path(&root).to_path_buf();
 
     if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
-        if move_existing_files && old_dir.is_dir() && !new_dir.exists() {
-            if let Some(parent) = new_dir.parent() {
+        if is_path_inside(new_dir, &old_dir) {
+            return Err(StartupError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot move sync root {} inside itself ({})",
+                    old_dir.display(),
+                    new_dir.display()
+                ),
+            )));
+        }
+
+        if move_existing_files && old_dir.is_dir() {
+            if new_dir.exists() {
+                if !new_dir.is_dir() {
+                    return Err(StartupError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("destination path {} is not a directory", new_dir.display()),
+                    )));
+                }
+                if fs::read_dir(new_dir)?.next().is_some() {
+                    return Err(StartupError::Io(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "destination directory {} already exists and is not empty",
+                            new_dir.display()
+                        ),
+                    )));
+                }
+            } else if let Some(parent) = new_dir.parent() {
                 fs::create_dir_all(parent)?;
             }
+
             match fs::rename(&old_dir, new_dir) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
@@ -321,14 +363,8 @@ pub fn initialize_sync_root(
     let marker = RootMarker::new(box_folder_id);
     write_root_marker(effective_dir, &marker)?;
 
-    let expected_mount_point = mount_table
-        .mount_point_for(effective_dir)
-        .map(|p| p.to_string_lossy().into_owned());
-
-    #[cfg(unix)]
-    let expected_device_id = Some(fs::metadata(effective_dir)?.dev() as i64);
-    #[cfg(not(unix))]
-    let expected_device_id = None;
+    let (expected_mount_point, expected_device_id) =
+        capture_mount_and_device(mount_table, effective_dir)?;
 
     let root = store.insert_sync_root(&NewSyncRoot {
         box_folder_id: box_folder_id.to_string(),
@@ -379,7 +415,7 @@ impl MountTable {
             // mount_id parent_id major:minor root mount_point options ... - fstype source super_opts
             let mut fields = trimmed.split(' ');
             if let Some(raw_mp) = fields.nth(4) {
-                mount_points.push(PathBuf::from(unescape_mountinfo_field(raw_mp)));
+                mount_points.push(unescape_mountinfo_field(raw_mp));
             }
         }
         mount_points.sort();
@@ -408,9 +444,9 @@ impl MountTable {
     }
 }
 
-fn unescape_mountinfo_field(raw: &str) -> String {
+fn unescape_mountinfo_field(raw: &str) -> PathBuf {
     let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
@@ -418,17 +454,27 @@ fn unescape_mountinfo_field(raw: &str) -> String {
             if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
                 if let Ok(oct_str) = std::str::from_utf8(oct) {
                     if let Ok(val) = u8::from_str_radix(oct_str, 8) {
-                        out.push(val as char);
+                        out.push(val);
                         i += 4;
                         continue;
                     }
                 }
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    }
 }
 
 fn resolve_existing_prefix(path: &Path) -> PathBuf {
@@ -1188,5 +1234,109 @@ mod tests {
         .unwrap();
         assert_eq!(relinked.local_path, relocated.to_string_lossy());
         assert_eq!(relinked.root_marker_uuid, existing_marker.uuid);
+    }
+
+    #[test]
+    fn test_mountinfo_utf8_paths_and_machine_id_validation() {
+        let sample = "\
+24 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+55 24 8:17 / /mnt/Données\\040Box rw,relatime shared:2 - ext4 /dev/sdb1 rw\n";
+        let table = MountTable::parse(sample);
+        assert!(table.is_mounted(Path::new("/mnt/Données Box")));
+        assert_eq!(
+            table.mount_point_for(Path::new("/mnt/Données Box/Archive")),
+            Some(Path::new("/mnt/Données Box"))
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let empty_mid = tmp.path().join("machine-id");
+        fs::write(&empty_mid, "   \n").unwrap();
+        assert!(matches!(
+            read_machine_id_from(&empty_mid),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        let valid_mid = tmp.path().join("machine-id-ok");
+        fs::write(&valid_mid, "abc123def456\n").unwrap();
+        assert_eq!(read_machine_id_from(&valid_mid).unwrap(), "abc123def456");
+    }
+
+    #[test]
+    fn test_move_sync_root_into_existing_empty_dir_and_reject_non_empty_or_self_subdir() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+
+        let orig = tmp.path().join("BoxOrig");
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "10",
+            "BoxOrig",
+            SyncMode::ActiveTwoWay,
+            &orig,
+            None,
+        )
+        .unwrap();
+        fs::write(orig.join("data.bin"), b"important-data").unwrap();
+
+        // 1. Reject moving into own subdirectory
+        let self_sub = orig.join("nested");
+        let err_sub = move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            root.id,
+            &self_sub,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err_sub, StartupError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput));
+
+        // 2. Reject moving into non-empty destination directory
+        let non_empty = tmp.path().join("NonEmptyDest");
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::write(non_empty.join("existing.txt"), b"keep").unwrap();
+        let err_non_empty = move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            root.id,
+            &non_empty,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_non_empty, StartupError::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
+        assert!(orig.join("data.bin").exists());
+
+        // 3. Moving into an existing EMPTY directory (e.g., created in kdialog/zenity) moves files + marker
+        let empty_dest = tmp.path().join("PickedEmptyDir");
+        fs::create_dir_all(&empty_dest).unwrap();
+        let moved = move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            root.id,
+            &empty_dest,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            moved.local_override_path.as_deref(),
+            Some(empty_dest.to_string_lossy().as_ref())
+        );
+        assert!(!orig.exists());
+        assert_eq!(fs::read(empty_dest.join("data.bin")).unwrap(), b"important-data");
+        assert_eq!(
+            read_root_marker(&empty_dest).unwrap().uuid,
+            root.root_marker_uuid
+        );
     }
 }

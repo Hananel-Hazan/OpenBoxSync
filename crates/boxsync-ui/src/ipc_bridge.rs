@@ -1,15 +1,14 @@
 use boxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use boxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use boxsync_core::auth::probe::probe_box_api;
-use boxsync_core::auth::AuthProvider;
+use boxsync_core::auth::{AuthModeConfig, AuthProvider};
 use boxsync_core::db::{ActivityEntry, SyncMode};
 use boxsync_core::ipc::{
     BoxFolderListing, ConflictResolutionDto, ConflictSummary, DaemonStatus, DeselectDirtyPolicyDto,
     IpcClient, IpcPayload, IpcRequest, IpcResponse, RecoveryAction, RootStatusSummary,
     SystemCheckInfo,
 };
-use boxsync_core::paths::{write_file_atomic_0600, AppPaths};
-use serde::Serialize;
+use boxsync_core::paths::AppPaths;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, OnceLock};
 use tokio::net::TcpListener;
@@ -27,7 +26,6 @@ pub struct AuthReloadInfo {
 pub enum DeselectUiOutcome {
     Done(String, Box<DaemonStatus>),
     DirtyBlocked {
-        rel_path_prefix: String,
         dirty_paths: Vec<String>,
     },
 }
@@ -61,6 +59,7 @@ pub enum UiEvent {
         result: Result<DeselectUiOutcome, String>,
     },
     ActionFeedback(Result<(String, Option<DaemonStatus>), String>),
+    SetupCompleted(Result<(String, DaemonStatus), String>),
     DirectoryPicked {
         target: DirPickTarget,
         path: Option<PathBuf>,
@@ -74,13 +73,6 @@ pub struct IpcBridge {
     tx: mpsc::Sender<UiEvent>,
     rx: mpsc::Receiver<UiEvent>,
     egui_ctx: Arc<OnceLock<egui::Context>>,
-}
-
-#[derive(Serialize)]
-struct AuthModeRecord {
-    mode: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cli_bin: Option<String>,
 }
 
 impl IpcBridge {
@@ -213,13 +205,12 @@ impl IpcBridge {
                 );
                 cfg.save(&paths.oauth_client_path())
                     .map_err(|e| e.to_string())?;
-                let mode_bytes = serde_json::to_vec_pretty(&AuthModeRecord {
-                    mode: "native",
+                AuthModeConfig {
+                    mode: "native".to_string(),
                     cli_bin: None,
-                })
+                }
+                .save(&paths.auth_mode_path())
                 .map_err(|e| e.to_string())?;
-                write_file_atomic_0600(&paths.auth_dir().join("auth_mode.json"), &mode_bytes)
-                    .map_err(|e| e.to_string())?;
 
                 let provider =
                     NativeOAuth2Provider::new(cfg.clone(), paths.oauth_tokens_path())
@@ -279,13 +270,12 @@ impl IpcBridge {
                 } else {
                     cli_bin.trim().to_string()
                 };
-                let mode_bytes = serde_json::to_vec_pretty(&AuthModeRecord {
-                    mode: "cli",
-                    cli_bin: Some(bin.clone()),
-                })
+                AuthModeConfig {
+                    mode: "cli".to_string(),
+                    cli_bin: Some(PathBuf::from(&bin)),
+                }
+                .save(&paths.auth_mode_path())
                 .map_err(|e| e.to_string())?;
-                write_file_atomic_0600(&paths.auth_dir().join("auth_mode.json"), &mode_bytes)
-                    .map_err(|e| e.to_string())?;
 
                 let mut cfg = BoxCliConfig::new(paths.root());
                 cfg.bin_path = PathBuf::from(bin);
@@ -390,31 +380,76 @@ impl IpcBridge {
                 root_id,
                 root_name,
                 rel_path_prefix: None,
-                result: res.and_then(|p| match p {
-                    IpcPayload::Ack { message, status } => {
-                        Ok(DeselectUiOutcome::Done(message, Box::new(status)))
-                    }
-                    IpcPayload::DirtyFilesBlocked {
-                        rel_path_prefix,
-                        dirty_paths,
-                    } => Ok(DeselectUiOutcome::DirtyBlocked {
-                        rel_path_prefix,
-                        dirty_paths,
-                    }),
-                    other => Err(format!("unexpected deselect payload: {other:?}")),
-                }),
+                result: map_deselect_payload(res),
             },
         );
     }
 
-    pub fn complete_setup(&self, default_root_path: String, enable_autostart: bool) {
+    pub fn deselect_subtree(
+        &self,
+        root_id: i64,
+        root_name: String,
+        rel_path_prefix: String,
+        dirty_policy: DeselectDirtyPolicyDto,
+    ) {
+        let pfx_for_event = rel_path_prefix.clone();
         self.spawn_ipc(
-            IpcRequest::CompleteSetup {
-                default_root_path,
-                enable_autostart,
+            IpcRequest::DeselectSubtree {
+                root_id,
+                rel_path_prefix,
+                dirty_policy,
             },
-            map_ack_feedback,
+            move |res| UiEvent::DeselectResult {
+                root_id,
+                root_name,
+                rel_path_prefix: Some(pfx_for_event),
+                result: map_deselect_payload(res),
+            },
         );
+    }
+
+    pub fn complete_setup_and_sync(&self, default_root_path: String, enable_autostart: bool) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let result: Result<(String, DaemonStatus), String> = (async {
+                let setup_resp = IpcClient::send(
+                    &sock,
+                    &IpcRequest::CompleteSetup {
+                        default_root_path,
+                        enable_autostart,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+                let (msg, mut status) = match setup_resp {
+                    IpcResponse::Ok(IpcPayload::Ack { message, status }) => (message, status),
+                    IpcResponse::Ok(other) => {
+                        return Err(format!("unexpected setup payload: {other:?}"));
+                    }
+                    IpcResponse::Error { code, message } => {
+                        return Err(format!("[{code}] {message}"));
+                    }
+                };
+
+                if status.auth_configured && !status.roots.is_empty() {
+                    if let Ok(IpcResponse::Ok(IpcPayload::Ack { status: synced, .. })) =
+                        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None }).await
+                    {
+                        status = synced;
+                    }
+                }
+                Ok((msg, status))
+            })
+            .await;
+
+            let _ = tx.send(UiEvent::SetupCompleted(result));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub fn sync_now(&self, root_id: Option<i64>) {
@@ -459,6 +494,18 @@ impl IpcBridge {
             }
         });
     }
+}
+
+fn map_deselect_payload(res: Result<IpcPayload, String>) -> Result<DeselectUiOutcome, String> {
+    res.and_then(|p| match p {
+        IpcPayload::Ack { message, status } => {
+            Ok(DeselectUiOutcome::Done(message, Box::new(status)))
+        }
+        IpcPayload::DirtyFilesBlocked { dirty_paths, .. } => {
+            Ok(DeselectUiOutcome::DirtyBlocked { dirty_paths })
+        }
+        other => Err(format!("unexpected deselect payload: {other:?}")),
+    })
 }
 
 fn map_ack_feedback(res: Result<IpcPayload, String>) -> UiEvent {

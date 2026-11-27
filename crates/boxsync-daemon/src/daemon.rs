@@ -5,7 +5,7 @@ use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE}
 use boxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use boxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use boxsync_core::auth::probe::probe_box_api;
-use boxsync_core::auth::AuthProvider;
+use boxsync_core::auth::{AuthModeConfig, AuthProvider};
 use boxsync_core::box_api::{
     BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
 };
@@ -26,7 +26,6 @@ use boxsync_core::startup::{
 };
 use boxsync_core::transfers::TransferConfig;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -487,20 +486,7 @@ impl DaemonController {
 
         let root_summaries: Vec<RootStatusSummary> = roots
             .iter()
-            .map(|r| RootStatusSummary {
-                id: r.id,
-                box_folder_id: r.box_folder_id.clone(),
-                name: r.name.clone(),
-                sync_mode: r.sync_mode,
-                effective_path: effective_sync_root_path(r).display().to_string(),
-                enabled: r.enabled,
-                watched_by_inotify: watched_ids.contains(&r.id),
-                tracked_items: self
-                    .store
-                    .count_tracked_items_for_root(r.id)
-                    .unwrap_or(0),
-                last_full_scan_at: r.last_full_scan_at.clone(),
-            })
+            .map(|r| self.root_summary_for(r, &watched_ids))
             .collect();
 
         DaemonStatus {
@@ -879,17 +865,14 @@ impl DaemonController {
             }
             st.paused = false;
             st.last_error = None;
-            st.phase = match (&st.auth_health, self.store.is_initialized().unwrap_or(false)) {
-                (_, false) => DaemonPhase::NeedsFirstRunSetup,
-                (AuthHealth::NeedsReauth(_), true) => DaemonPhase::AuthRequired,
-                _ => DaemonPhase::Idle,
-            };
+            st.phase = compute_active_phase(
+                &st.auth_health,
+                self.store.is_initialized().unwrap_or(false),
+                false,
+            );
         }
         self.executor.resume();
-        if let Ok(roots) = self.store.list_sync_roots() {
-            let mut guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.sync_roots(&roots);
-        }
+        self.sync_watcher_from_store();
         self.refresh_tray().await;
         Ok("Sync resumed".to_string())
     }
@@ -1125,11 +1108,7 @@ impl DaemonController {
             let mut st = self.state.lock().await;
             st.recovery_issues.clear();
             st.last_error = None;
-            st.phase = match (&st.auth_health, st.paused) {
-                (_, true) => DaemonPhase::Paused,
-                (AuthHealth::NeedsReauth(_), false) => DaemonPhase::AuthRequired,
-                _ => DaemonPhase::Idle,
-            };
+            st.phase = compute_active_phase(&st.auth_health, true, st.paused);
         }
         self.sync_watcher_from_store();
         self.refresh_tray().await;
@@ -1214,6 +1193,26 @@ impl DaemonController {
                     ),
                 ));
             }
+        }
+
+        let desired_eff = local_override_path
+            .map(str::trim)
+            .map(Path::new)
+            .unwrap_or(local_p);
+        let existing_roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+        if existing_roots.iter().any(|other| {
+            other.box_folder_id != box_folder_id && {
+                let other_eff = effective_sync_root_path(other);
+                is_path_inside(desired_eff, other_eff) && is_path_inside(other_eff, desired_eff)
+            }
+        }) {
+            return Err((
+                "invalid_path",
+                "Another sync root already uses that local directory".to_string(),
+            ));
         }
 
         let mount_table = self.current_mount_table();
@@ -1477,11 +1476,11 @@ impl DaemonController {
                     }
                     st.last_error = None;
                     st.paused = false;
-                    st.phase = match (&st.auth_health, self.store.is_initialized().unwrap_or(false)) {
-                        (_, false) => DaemonPhase::NeedsFirstRunSetup,
-                        (AuthHealth::NeedsReauth(_), true) => DaemonPhase::AuthRequired,
-                        _ => DaemonPhase::Idle,
-                    };
+                    st.phase = compute_active_phase(
+                        &st.auth_health,
+                        self.store.is_initialized().unwrap_or(false),
+                        false,
+                    );
                 }
                 self.executor.resume();
                 self.sync_watcher_from_store();
@@ -1517,10 +1516,7 @@ impl DaemonController {
                     st.paused = false;
                     st.last_error = None;
                     st.auth_health = report.auth_health.clone();
-                    st.phase = match &report.auth_health {
-                        AuthHealth::NeedsReauth(_) => DaemonPhase::AuthRequired,
-                        _ => DaemonPhase::Idle,
-                    };
+                    st.phase = compute_active_phase(&report.auth_health, true, false);
                 }
                 self.executor.resume();
                 self.sync_watcher_from_store();
@@ -1552,8 +1548,9 @@ impl DaemonController {
     }
 
     async fn sync_now(&self, root_id: Option<i64>) -> Result<String, (&'static str, String)> {
-        let engine = self.ensure_sync_allowed().await?;
+        self.ensure_sync_allowed().await?;
         let _sync_guard = self.sync_lock.lock().await;
+        let engine = self.ensure_sync_allowed().await?;
 
         let all_roots = self
             .store
@@ -1614,8 +1611,9 @@ impl DaemonController {
     }
 
     async fn scan_local_now(&self, root_id: Option<i64>) -> Result<String, (&'static str, String)> {
-        let engine = self.ensure_sync_allowed().await?;
+        self.ensure_sync_allowed().await?;
         let _sync_guard = self.sync_lock.lock().await;
+        let engine = self.ensure_sync_allowed().await?;
 
         let all_roots = self
             .store
@@ -1649,11 +1647,13 @@ impl DaemonController {
     }
 
     async fn handle_watch_trigger(&self, trigger: WatchTrigger) {
-        let engine = match self.current_engine().await {
-            Some(e) => e,
-            None => return,
-        };
+        if self.ensure_sync_allowed().await.is_err() {
+            return;
+        }
         let _sync_guard = self.sync_lock.lock().await;
+        let Ok(engine) = self.ensure_sync_allowed().await else {
+            return;
+        };
 
         let Ok(Some(root)) = self.store.get_sync_root(trigger.root_id) else {
             return;
@@ -1682,11 +1682,13 @@ impl DaemonController {
     }
 
     async fn run_due_low_freq_scans(&self) {
-        let engine = match self.current_engine().await {
-            Some(e) => e,
-            None => return,
-        };
+        if self.ensure_sync_allowed().await.is_err() {
+            return;
+        }
         let _sync_guard = self.sync_lock.lock().await;
+        let Ok(engine) = self.ensure_sync_allowed().await else {
+            return;
+        };
 
         let Ok(roots) = self.store.list_sync_roots() else {
             return;
@@ -1755,7 +1757,7 @@ impl DaemonController {
                 Ok(msg) => {
                     backoff = Duration::from_secs(2);
                     if msg.message == "new_change" {
-                        let _ = self.apply_remote_events_cycle(&engine).await;
+                        self.apply_remote_events_cycle().await;
                     }
                 }
                 Err(err) => {
@@ -1765,17 +1767,20 @@ impl DaemonController {
                         _ = tokio::time::sleep(backoff.min(poll_fallback)) => {}
                     }
                     backoff = (backoff * 2).min(poll_fallback);
-                    let _ = self.apply_remote_events_cycle(&engine).await;
+                    self.apply_remote_events_cycle().await;
                 }
             }
         }
     }
 
-    async fn apply_remote_events_cycle(&self, engine: &Arc<SyncEngine>) {
+    async fn apply_remote_events_cycle(&self) {
         if self.ensure_sync_allowed().await.is_err() {
             return;
         }
         let _sync_guard = self.sync_lock.lock().await;
+        let Ok(engine) = self.ensure_sync_allowed().await else {
+            return;
+        };
         let Ok(roots) = self.store.list_sync_roots() else {
             return;
         };
@@ -1918,6 +1923,22 @@ impl DaemonController {
     }
 }
 
+fn compute_active_phase(
+    auth_health: &AuthHealth,
+    initialized: bool,
+    paused: bool,
+) -> DaemonPhase {
+    if !initialized {
+        DaemonPhase::NeedsFirstRunSetup
+    } else if paused {
+        DaemonPhase::Paused
+    } else if matches!(auth_health, AuthHealth::NeedsReauth(_)) {
+        DaemonPhase::AuthRequired
+    } else {
+        DaemonPhase::Idle
+    }
+}
+
 enum DeselectIpcOutcome {
     Done(String),
     DirtyBlocked {
@@ -1926,26 +1947,15 @@ enum DeselectIpcOutcome {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AuthModeFile {
-    mode: String,
-    #[serde(default)]
-    cli_bin: Option<PathBuf>,
-}
-
 fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> {
-    let mode_path = paths.auth_dir().join("auth_mode.json");
-    if mode_path.is_file() {
-        if let Ok(raw) = std::fs::read(&mode_path) {
-            if let Ok(parsed) = serde_json::from_slice::<AuthModeFile>(&raw) {
-                if parsed.mode.eq_ignore_ascii_case("cli") {
-                    let mut cfg = BoxCliConfig::new(paths.root());
-                    if let Some(bin) = parsed.cli_bin {
-                        cfg.bin_path = bin;
-                    }
-                    return Some(Arc::new(BoxCliBridgeProvider::new(cfg)));
-                }
+    let mode_path = paths.auth_mode_path();
+    if let Ok(Some(parsed)) = AuthModeConfig::load(&mode_path) {
+        if parsed.mode.eq_ignore_ascii_case("cli") {
+            let mut cfg = BoxCliConfig::new(paths.root());
+            if let Some(bin) = parsed.cli_bin {
+                cfg.bin_path = bin;
             }
+            return Some(Arc::new(BoxCliBridgeProvider::new(cfg)));
         }
     }
 

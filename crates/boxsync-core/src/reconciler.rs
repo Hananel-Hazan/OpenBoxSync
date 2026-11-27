@@ -751,7 +751,7 @@ where
 
     // 4. Reconcile newly created items (present locally and/or remotely, absent from baseline).
     for r in remote {
-        if handled_box_id_in_remote(&handled_box_ids, r)
+        if handled_box_ids.contains(&r.box_id)
             || handled_remote_rels.contains(&r.rel_path)
             || base_by_box_id.contains_key(r.box_id.as_str())
         {
@@ -863,10 +863,6 @@ where
     }
 
     ReconcileOutcome::Planned { actions }
-}
-
-fn handled_box_id_in_remote(handled: &HashSet<String>, r: &RemoteSnapshotEntry) -> bool {
-    handled.contains(&r.box_id)
 }
 
 fn emit_local_move_actions<F>(
@@ -1063,20 +1059,14 @@ impl SyncEngine {
     /// Consumes Box User Event Stream updates since the persisted cursor and applies changes live
     /// for both `ActiveTwoWay` and `LowFreqClone` roots.
     pub async fn apply_remote_events(&self, root: &SyncRoot) -> Result<SyncRunReport, ReconcileError> {
-        let Some(pos) = self.store.event_stream_position()? else {
-            let now_pos = self.client.get_current_stream_position().await?;
-            self.store.set_event_stream_position(&now_pos)?;
-            return self
-                .reconcile_and_sync_root(root, root.sync_mode == SyncMode::ActiveTwoWay)
-                .await;
-        };
-
-        let events = self.client.get_events(&pos, 500).await?;
-        let report = if !events.entries.is_empty() {
-            let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
-            self.reconcile_and_sync_root(root, scan_local).await?
-        } else {
-            SyncRunReport::Completed {
+        let reports = self
+            .apply_remote_events_for_roots(std::slice::from_ref(root))
+            .await?;
+        Ok(reports
+            .into_iter()
+            .next()
+            .map(|(_, rep)| rep)
+            .unwrap_or(SyncRunReport::Completed {
                 actions_executed: 0,
                 uploads: 0,
                 downloads: 0,
@@ -1086,15 +1076,11 @@ impl SyncEngine {
                 local_deletes: 0,
                 small_conflicts_resolved: 0,
                 large_conflicts_flagged: 0,
-            }
-        };
-        self.store
-            .set_event_stream_position(&events.next_stream_position)?;
-        Ok(report)
+            }))
     }
 
     /// Consumes Box User Event Stream updates once for all enabled `roots`, advancing the persisted
-    /// cursor only after every root succeeds.
+    /// cursor only after every root succeeds without tripping the circuit breaker.
     pub async fn apply_remote_events_for_roots(
         &self,
         roots: &[SyncRoot],
@@ -1103,29 +1089,55 @@ impl SyncEngine {
             return Ok(Vec::new());
         }
 
-        let Some(pos) = self.store.event_stream_position()? else {
+        let Some(initial_pos) = self.store.event_stream_position()? else {
             let now_pos = self.client.get_current_stream_position().await?;
-            self.store.set_event_stream_position(&now_pos)?;
             let mut reports = Vec::with_capacity(roots.len());
             for root in roots {
                 let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
                 let report = self.reconcile_and_sync_root(root, scan_local).await?;
                 reports.push((root.id, report));
             }
+            if !reports
+                .iter()
+                .any(|(_, rep)| matches!(rep, SyncRunReport::CircuitBreakerTripped { .. }))
+            {
+                self.store.set_event_stream_position(&now_pos)?;
+            }
             return Ok(reports);
         };
 
-        let events = self.client.get_events(&pos, 500).await?;
+        const MAX_EVENT_PAGES: usize = 20;
+        let mut cursor = initial_pos;
+        let mut saw_events = false;
+        for _ in 0..MAX_EVENT_PAGES {
+            let events = self.client.get_events(&cursor, 500).await?;
+            let has_entries = !events.entries.is_empty();
+            if has_entries {
+                saw_events = true;
+            }
+            let next_pos = events.next_stream_position;
+            let unchanged = next_pos == cursor;
+            cursor = next_pos;
+            if !has_entries || unchanged {
+                break;
+            }
+        }
+
         let mut reports = Vec::with_capacity(roots.len());
-        if !events.entries.is_empty() {
+        if saw_events {
             for root in roots {
                 let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
                 let report = self.reconcile_and_sync_root(root, scan_local).await?;
                 reports.push((root.id, report));
             }
         }
-        self.store
-            .set_event_stream_position(&events.next_stream_position)?;
+
+        if !reports
+            .iter()
+            .any(|(_, rep)| matches!(rep, SyncRunReport::CircuitBreakerTripped { .. }))
+        {
+            self.store.set_event_stream_position(&cursor)?;
+        }
         Ok(reports)
     }
 
@@ -1197,6 +1209,10 @@ impl SyncEngine {
             actions_executed += 1;
         }
 
+        local_moves.sort_by_key(|a| match a {
+            SyncAction::LocalMoveRename { from_rel_path, .. } => path_depth(from_rel_path),
+            _ => 0,
+        });
         for mv in local_moves {
             if let SyncAction::LocalMoveRename {
                 box_id,
@@ -1209,15 +1225,25 @@ impl SyncEngine {
             {
                 let src = root_dir.join(&from_rel_path);
                 let dst = root_dir.join(&to_rel_path);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
+                let mut effective_also_download = also_download;
+                if src.exists() {
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::rename(&src, &dst)?;
+                    local_move_count += 1;
+                } else if !dst.exists() {
+                    if item_type == ItemType::Folder {
+                        fs::create_dir_all(&dst)?;
+                    } else {
+                        effective_also_download = true;
+                    }
                 }
-                fs::rename(&src, &dst)?;
                 if item_type == ItemType::Folder {
                     folder_id_map.remove(&from_rel_path);
                     folder_id_map.insert(to_rel_path.clone(), box_id.clone());
                 }
-                if also_download && item_type == ItemType::File {
+                if effective_also_download && item_type == ItemType::File {
                     let dl = download_file_resumable(
                         &self.client,
                         &self.store,
@@ -1242,7 +1268,6 @@ impl SyncEngine {
                     self.store
                         .upsert_tracked_item(&tracked_from_remote_and_path(&remote, root.id, &dst)?)?;
                 }
-                local_move_count += 1;
                 actions_executed += 1;
             }
         }
@@ -1276,6 +1301,7 @@ impl SyncEngine {
             SyncAction::RemoteMoveRename { to_rel_path, .. } => path_depth(to_rel_path),
             _ => 0,
         });
+        let mut moved_folder_prefixes: Vec<(String, String)> = Vec::new();
         for action in remote_moves {
             if let SyncAction::RemoteMoveRename {
                 box_id,
@@ -1286,6 +1312,40 @@ impl SyncEngine {
                 etag,
             } = action
             {
+                let moved_with_ancestor = moved_folder_prefixes.iter().any(|(from_pfx, to_pfx)| {
+                    from_rel_path
+                        .strip_prefix(from_pfx)
+                        .and_then(|s| s.strip_prefix('/'))
+                        .is_some_and(|tail| to_rel_path == format!("{to_pfx}/{tail}"))
+                });
+
+                let dst = root_dir.join(&to_rel_path);
+                let local_snap = snapshot_single_local(&dst, &to_rel_path).ok();
+
+                if moved_with_ancestor {
+                    if item_type == ItemType::Folder {
+                        folder_id_map.remove(&from_rel_path);
+                        folder_id_map.insert(to_rel_path.clone(), box_id.clone());
+                        moved_folder_prefixes.push((from_rel_path, to_rel_path.clone()));
+                    }
+                    if let Some(mut existing) = self.store.get_tracked_item_by_box_id(&box_id)? {
+                        let now = format_utc(Utc::now());
+                        existing.rel_path = to_rel_path;
+                        existing.name = new_name;
+                        if let Some(ref snap) = local_snap {
+                            existing.local_mtime_ns = Some(snap.mtime_ns);
+                            existing.local_dev = snap.dev;
+                            existing.local_ino = snap.ino;
+                        }
+                        existing.sync_state = SyncState::Synced;
+                        existing.last_synced_at = Some(now.clone());
+                        existing.updated_at = now;
+                        self.store.upsert_tracked_item(&existing)?;
+                    }
+                    actions_executed += 1;
+                    continue;
+                }
+
                 let new_parent_id =
                     resolve_parent_box_id(&to_rel_path, &root.box_folder_id, &folder_id_map)?;
                 let entry = match item_type {
@@ -1311,11 +1371,10 @@ impl SyncEngine {
                             .await?;
                         folder_id_map.remove(&from_rel_path);
                         folder_id_map.insert(to_rel_path.clone(), box_id.clone());
+                        moved_folder_prefixes.push((from_rel_path, to_rel_path.clone()));
                         e
                     }
                 };
-                let dst = root_dir.join(&to_rel_path);
-                let local_snap = snapshot_single_local(&dst, &to_rel_path).ok();
                 self.store.upsert_tracked_item(&tracked_from_box_entry(
                     root.id,
                     &entry,
@@ -1468,11 +1527,11 @@ impl SyncEngine {
             if let SyncAction::DeleteLocal {
                 box_id,
                 rel_path,
-                item_type,
+                ..
             } = action
             {
                 let target = root_dir.join(&rel_path);
-                unlink_local_path(&target, item_type)?;
+                unlink_local_path(&target)?;
                 self.store.delete_tracked_item(&box_id)?;
                 local_delete_count += 1;
                 actions_executed += 1;
@@ -1595,17 +1654,12 @@ impl SyncEngine {
                     },
                 )
                 .await?;
-                let remote_snap = RemoteSnapshotEntry {
-                    box_id: remote_entry.id.clone(),
-                    parent_box_id: remote_entry.parent.as_ref().map(|p| p.id.clone()),
-                    rel_path: item.rel_path.clone(),
-                    name: remote_entry.name.clone(),
-                    item_type: ItemType::File,
-                    size: remote_entry.size.unwrap_or(dl.size),
-                    sha1: remote_entry.sha1.clone().or_else(|| Some(dl.sha1_hex.clone())),
-                    etag: remote_entry.etag.clone(),
-                    modified_at: remote_entry.content_modified_at.or(remote_entry.modified_at),
-                };
+                let remote_snap = remote_snapshot_from_entry(
+                    &remote_entry,
+                    &item.rel_path,
+                    dl.size,
+                    Some(dl.sha1_hex.clone()),
+                );
                 tracked_from_download(root.id, &remote_snap, &dl)
             }
             ConflictResolutionChoice::KeepBoth => {
@@ -1660,17 +1714,12 @@ impl SyncEngine {
                     ))?;
                 }
 
-                let remote_snap = RemoteSnapshotEntry {
-                    box_id: remote_entry.id.clone(),
-                    parent_box_id: remote_entry.parent.as_ref().map(|p| p.id.clone()),
-                    rel_path: item.rel_path.clone(),
-                    name: remote_entry.name.clone(),
-                    item_type: ItemType::File,
-                    size: remote_entry.size.unwrap_or(dl.size),
-                    sha1: remote_entry.sha1.clone().or_else(|| Some(dl.sha1_hex.clone())),
-                    etag: remote_entry.etag.clone(),
-                    modified_at: remote_entry.content_modified_at.or(remote_entry.modified_at),
-                };
+                let remote_snap = remote_snapshot_from_entry(
+                    &remote_entry,
+                    &item.rel_path,
+                    dl.size,
+                    Some(dl.sha1_hex.clone()),
+                );
                 tracked_from_download(root.id, &remote_snap, &dl)
             }
         };
@@ -1715,7 +1764,8 @@ impl SyncEngine {
                     dirty_files.push((trimmed.clone(), tracked_by_rel.get(trimmed.as_str()).copied()));
                 }
             } else if meta.is_dir() {
-                let ignore = IgnoreFilter::load_from_root(&root_dir, &[]);
+                let exclusions = self.store.list_exclusion_rules(root.id)?;
+                let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
                 let local_items = scan_local_tree(&target_path, &ignore)?;
                 for l in local_items {
                     if l.item_type != ItemType::File {
@@ -1741,40 +1791,14 @@ impl SyncEngine {
                     });
                 }
                 DeselectDirtyPolicy::UploadDirtyThenRemove => {
-                    let mut folder_id_map: HashMap<String, String> = HashMap::new();
-                    for item in self.store.list_tracked_items_for_root(root.id)? {
-                        if item.item_type == ItemType::Folder {
-                            folder_id_map.insert(item.rel_path, item.box_id);
-                        }
-                    }
-                    for (rel, base_opt) in dirty_files {
-                        let parent_id = ensure_remote_parents_exist(
-                            &self.client,
-                            &self.store,
-                            root.id,
-                            &root.box_folder_id,
-                            &root_dir,
-                            &rel,
-                            &mut folder_id_map,
-                        )
-                        .await?;
-                        let full_path = root_dir.join(&rel);
-                        upload_file_smart(
-                            &self.client,
-                            &self.store,
-                            &UploadRequest {
-                                sync_root_id: root.id,
-                                rel_path: &rel,
-                                parent_folder_id: &parent_id,
-                                existing_file_id: base_opt.map(|b| b.box_id.as_str()),
-                                if_match_etag: base_opt.and_then(|b| b.etag.as_deref()),
-                                local_path: &full_path,
-                                content_modified_at: None,
-                            },
-                            &self.transfer_config,
-                        )
-                        .await?;
-                    }
+                    let all_tracked = self.store.list_tracked_items_for_root(root.id)?;
+                    self.upload_dirty_files_before_deselect(
+                        root,
+                        &root_dir,
+                        &all_tracked,
+                        dirty_files,
+                    )
+                    .await?;
                 }
                 DeselectDirtyPolicy::DiscardLocalEdits => {}
             }
@@ -1815,7 +1839,8 @@ impl SyncEngine {
             let tracked_by_rel: HashMap<&str, &TrackedItem> =
                 tracked.iter().map(|t| (t.rel_path.as_str(), t)).collect();
 
-            let ignore = IgnoreFilter::load_from_root(&root_dir, &[]);
+            let exclusions = self.store.list_exclusion_rules(root.id)?;
+            let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
             let local_items = scan_local_tree(&root_dir, &ignore)?;
             let mut dirty_files: Vec<(String, Option<&TrackedItem>)> = Vec::new();
             for l in local_items {
@@ -1839,40 +1864,13 @@ impl SyncEngine {
                         });
                     }
                     DeselectDirtyPolicy::UploadDirtyThenRemove => {
-                        let mut folder_id_map: HashMap<String, String> = HashMap::new();
-                        for item in &tracked {
-                            if item.item_type == ItemType::Folder {
-                                folder_id_map.insert(item.rel_path.clone(), item.box_id.clone());
-                            }
-                        }
-                        for (rel, base_opt) in dirty_files {
-                            let parent_id = ensure_remote_parents_exist(
-                                &self.client,
-                                &self.store,
-                                root.id,
-                                &root.box_folder_id,
-                                &root_dir,
-                                &rel,
-                                &mut folder_id_map,
-                            )
-                            .await?;
-                            let full_path = root_dir.join(&rel);
-                            upload_file_smart(
-                                &self.client,
-                                &self.store,
-                                &UploadRequest {
-                                    sync_root_id: root.id,
-                                    rel_path: &rel,
-                                    parent_folder_id: &parent_id,
-                                    existing_file_id: base_opt.map(|b| b.box_id.as_str()),
-                                    if_match_etag: base_opt.and_then(|b| b.etag.as_deref()),
-                                    local_path: &full_path,
-                                    content_modified_at: None,
-                                },
-                                &self.transfer_config,
-                            )
-                            .await?;
-                        }
+                        self.upload_dirty_files_before_deselect(
+                            root,
+                            &root_dir,
+                            &tracked,
+                            dirty_files,
+                        )
+                        .await?;
                     }
                     DeselectDirtyPolicy::DiscardLocalEdits => {}
                 }
@@ -1886,6 +1884,50 @@ impl SyncEngine {
         }
 
         Ok(self.store.deselect_sync_root(root.id)?)
+    }
+
+    async fn upload_dirty_files_before_deselect(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        tracked: &[TrackedItem],
+        dirty_files: Vec<(String, Option<&TrackedItem>)>,
+    ) -> Result<(), ReconcileError> {
+        let mut folder_id_map: HashMap<String, String> = HashMap::new();
+        for item in tracked {
+            if item.item_type == ItemType::Folder {
+                folder_id_map.insert(item.rel_path.clone(), item.box_id.clone());
+            }
+        }
+        for (rel, base_opt) in dirty_files {
+            let parent_id = ensure_remote_parents_exist(
+                &self.client,
+                &self.store,
+                root.id,
+                &root.box_folder_id,
+                root_dir,
+                &rel,
+                &mut folder_id_map,
+            )
+            .await?;
+            let full_path = root_dir.join(&rel);
+            upload_file_smart(
+                &self.client,
+                &self.store,
+                &UploadRequest {
+                    sync_root_id: root.id,
+                    rel_path: &rel,
+                    parent_folder_id: &parent_id,
+                    existing_file_id: base_opt.map(|b| b.box_id.as_str()),
+                    if_match_etag: base_opt.and_then(|b| b.etag.as_deref()),
+                    local_path: &full_path,
+                    content_modified_at: None,
+                },
+                &self.transfer_config,
+            )
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -2010,19 +2052,12 @@ async fn execute_single_transfer_action(
                             policy.effective_date(),
                             &policy.hostname,
                         );
-                        let remote_snap = RemoteSnapshotEntry {
-                            box_id: remote_entry.id.clone(),
-                            parent_box_id: remote_entry.parent.as_ref().map(|p| p.id.clone()),
-                            rel_path: rel_path.clone(),
-                            name: remote_entry.name.clone(),
-                            item_type: ItemType::File,
-                            size: remote_size,
-                            sha1: remote_entry.sha1.clone(),
-                            etag: remote_entry.etag.clone(),
-                            modified_at: remote_entry
-                                .content_modified_at
-                                .or(remote_entry.modified_at),
-                        };
+                        let remote_snap = remote_snapshot_from_entry(
+                            &remote_entry,
+                            &rel_path,
+                            remote_size,
+                            remote_entry.sha1.clone(),
+                        );
                         resolve_small_conflict_transfer(
                             client,
                             store,
@@ -2256,22 +2291,35 @@ fn path_depth(rel_path: &str) -> usize {
 }
 
 /// Directly unlinks a file or folder from Linux disk (NEVER moves to `$HOME/.local/share/Trash`).
-fn unlink_local_path(target: &Path, item_type: ItemType) -> io::Result<()> {
+fn unlink_local_path(target: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(target) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() || meta.is_file() || item_type == ItemType::File {
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            fs::remove_dir_all(target)
-        } else {
-            fs::remove_file(target)
-        }
-    } else if meta.is_dir() {
+    if meta.is_dir() && !meta.file_type().is_symlink() {
         fs::remove_dir_all(target)
     } else {
         fs::remove_file(target)
+    }
+}
+
+fn remote_snapshot_from_entry(
+    entry: &BoxEntry,
+    rel_path: &str,
+    fallback_size: u64,
+    fallback_sha1: Option<String>,
+) -> RemoteSnapshotEntry {
+    RemoteSnapshotEntry {
+        box_id: entry.id.clone(),
+        parent_box_id: entry.parent.as_ref().map(|p| p.id.clone()),
+        rel_path: rel_path.to_string(),
+        name: entry.name.clone(),
+        item_type: ItemType::File,
+        size: entry.size.unwrap_or(fallback_size),
+        sha1: entry.sha1.clone().or(fallback_sha1),
+        etag: entry.etag.clone(),
+        modified_at: entry.content_modified_at.clone().or_else(|| entry.modified_at.clone()),
     }
 }
 

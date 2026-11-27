@@ -959,12 +959,10 @@ fn map_error_status(status: StatusCode, body: &str, retry_after: Option<u64>) ->
         .and_then(|p| p.message)
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| {
-            if body.len() > 240 {
-                format!("{}...", &body[..240])
-            } else if body.is_empty() {
+            if body.is_empty() {
                 status.canonical_reason().unwrap_or("error").to_string()
             } else {
-                body.to_string()
+                crate::truncate_utf8(body, 240)
             }
         });
 
@@ -1247,5 +1245,129 @@ mod tests {
         let rate_err = client.delete_file("77", None).await.unwrap_err();
         assert!(matches!(rate_err, BoxApiError::RateLimited { .. }));
         assert!(!rate_err.to_string().contains("secret-tok"));
+    }
+
+    #[tokio::test]
+    async fn test_offset_pagination_folder_file_crud_and_session_parts() {
+        let server = MockServer::start().await;
+        let auth = Arc::new(StaticTestAuth::new("tok", "tok"));
+        let client = test_client(&server, auth);
+
+        // Offset pagination (no next_marker, uses offset + total_count)
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/10/items"))
+            .and(query_param("offset", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{ "id": "f2", "type": "file", "name": "two.txt" }],
+                "offset": 1,
+                "limit": 1000,
+                "total_count": 2
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/10/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{ "id": "f1", "type": "file", "name": "one.txt" }],
+                "offset": 0,
+                "limit": 1000,
+                "total_count": 2
+            })))
+            .mount(&server)
+            .await;
+
+        let all = client.list_all_folder_items("10").await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "one.txt");
+        assert_eq!(all[1].name, "two.txt");
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/55"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "55", "type": "file", "name": "spec.pdf", "size": 42, "etag": "e1"
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(client.get_file_info("55").await.unwrap().name, "spec.pdf");
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/10"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "10", "type": "folder", "name": "Research", "etag": "ef1"
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(client.get_folder_info("10").await.unwrap().name, "Research");
+
+        Mock::given(method("POST"))
+            .and(path("/2.0/folders"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "11", "type": "folder", "name": "NewSub", "etag": "ef2"
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(client.create_folder("10", "NewSub").await.unwrap().id, "11");
+
+        Mock::given(method("PUT"))
+            .and(path("/2.0/folders/11"))
+            .and(header("if-match", "ef2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "11", "type": "folder", "name": "RenamedSub", "etag": "ef3"
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .move_or_rename_folder("11", None, Some("RenamedSub"), Some("ef2"))
+                .await
+                .unwrap()
+                .name,
+            "RenamedSub"
+        );
+
+        Mock::given(method("DELETE"))
+            .and(path("/2.0/folders/11"))
+            .and(query_param("recursive", "true"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        client.delete_folder("11", true, None).await.unwrap();
+
+        // list_upload_session_parts pagination
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/files/upload_sessions/s1/parts"))
+            .and(query_param("offset", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{ "part_id": "p2", "offset": 100, "size": 50 }],
+                "offset": 1,
+                "total_count": 2
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/2.0/files/upload_sessions/s1/parts"))
+            .and(query_param("offset", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{ "part_id": "p1", "offset": 0, "size": 100 }],
+                "offset": 0,
+                "total_count": 2
+            })))
+            .mount(&server)
+            .await;
+        let parts = client
+            .list_upload_session_parts(&format!("{}/api/2.0/files/upload_sessions/s1/parts", server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].part_id, "p2");
+
+        // UploadSessionAborter treats 404 as already aborted
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/files/upload_sessions/expired-404"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+        client.abort_upload_session("expired-404").await.unwrap();
     }
 }

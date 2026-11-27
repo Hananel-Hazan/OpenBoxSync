@@ -204,6 +204,10 @@ impl AppPaths {
         self.auth_dir().join("oauth2_tokens.json")
     }
 
+    pub fn auth_mode_path(&self) -> PathBuf {
+        self.auth_dir().join("auth_mode.json")
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }
@@ -226,10 +230,6 @@ impl AppPaths {
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.root.join("tmp")
-    }
-
-    pub fn config_path(&self) -> PathBuf {
-        self.root.join("config.json")
     }
 
     /// Ensures the state root, `auth`, `logs`, and `tmp` directories exist with `0700` permissions on Unix.
@@ -292,7 +292,7 @@ pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
         )
     })?;
     ensure_dir_0700(parent)?;
-    write_file_atomic_in_existing_dir(path, bytes, 0o600)
+    write_file_atomic_in_existing_dir(parent, path, bytes, 0o600)
 }
 
 /// Atomically writes `bytes` to `path` via a sibling temporary file without altering `parent` permissions.
@@ -304,16 +304,15 @@ pub fn write_file_atomic_preserve_dir(path: &Path, bytes: &[u8], mode: u32) -> i
         )
     })?;
     fs::create_dir_all(parent)?;
-    write_file_atomic_in_existing_dir(path, bytes, mode)
+    write_file_atomic_in_existing_dir(parent, path, bytes, mode)
 }
 
-fn write_file_atomic_in_existing_dir(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path has no parent directory: {}", path.display()),
-        )
-    })?;
+fn write_file_atomic_in_existing_dir(
+    parent: &Path,
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> io::Result<()> {
 
     let mut suffix = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut suffix);
@@ -364,7 +363,10 @@ mod tests {
         assert!(paths.tmp_dir().is_dir());
         assert_eq!(paths.db_path(), paths.root().join("state.sqlite"));
         assert_eq!(paths.socket_path(), paths.root().join("run.sock"));
-        assert_eq!(paths.config_path(), paths.root().join("config.json"));
+        assert_eq!(
+            paths.auth_mode_path(),
+            paths.auth_dir().join("auth_mode.json")
+        );
         assert_eq!(paths.log_file_path(), paths.logs_dir().join("boxsync.log"));
         assert_eq!(
             paths.log_backup_path(),

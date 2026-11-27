@@ -937,6 +937,15 @@ async fn test_low_freq_clone_live_events_and_strict_deselect_with_vacuum() {
         })))
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "101"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "101",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
 
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
@@ -1146,4 +1155,280 @@ async fn test_deselect_root_strict_blocks_dirty_and_cleans_local_without_touchin
     assert!(!sync_dir.exists());
     assert!(store.get_sync_root(root.id).unwrap().is_none());
     assert_eq!(store.count_tracked_items().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn test_non_empty_folder_rename_local_and_remote_without_retransfer() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let old_dir = sync_dir.join("OldFolder");
+    fs::create_dir_all(&old_dir).unwrap();
+    let child_path = old_dir.join("nested.txt");
+    let payload = b"nested folder contents";
+    fs::write(&child_path, payload).unwrap();
+
+    let dir_meta = fs::metadata(&old_dir).unwrap();
+    store
+        .upsert_tracked_item(&TrackedItem {
+            box_id: "fld-1".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "OldFolder".to_string(),
+            name: "OldFolder".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("ef1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: Some(dir_meta.dev() as i64),
+            local_ino: Some(dir_meta.ino() as i64),
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: format_utc(Utc::now()),
+        })
+        .unwrap();
+    let child_base =
+        tracked_from_local_file(&root, "fil-1", "OldFolder/nested.txt", &child_path, payload, "e1");
+    store.upsert_tracked_item(&child_base).unwrap();
+
+    // 1. Local non-empty folder rename (OldFolder -> NewFolder) must issue 1 folder PUT and 0 file PUTs
+    let new_dir = sync_dir.join("NewFolder");
+    fs::rename(&old_dir, &new_dir).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{ "id": "fld-1", "type": "folder", "name": "OldFolder", "etag": "ef1" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-1/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "fil-1",
+                "type": "file",
+                "name": "nested.txt",
+                "size": payload.len(),
+                "sha1": child_base.sha1,
+                "etag": "e1",
+                "parent": { "id": "fld-1", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/2.0/folders/fld-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "fld-1",
+            "type": "folder",
+            "name": "NewFolder",
+            "etag": "ef2",
+            "parent": { "id": "0", "type": "folder" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/fil-1"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep1 = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    assert!(matches!(
+        rep1,
+        SyncRunReport::Completed {
+            remote_moves: 1,
+            uploads: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        store.get_tracked_item_by_box_id("fil-1").unwrap().unwrap().rel_path,
+        "NewFolder/nested.txt"
+    );
+
+    // 2. Remote non-empty folder rename (NewFolder -> FinalFolder) must rename once locally with 0 downloads
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{ "id": "fld-1", "type": "folder", "name": "FinalFolder", "etag": "ef3" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-1/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "fil-1",
+                "type": "file",
+                "name": "nested.txt",
+                "size": payload.len(),
+                "sha1": child_base.sha1,
+                "etag": "e1",
+                "parent": { "id": "fld-1", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/fil-1/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let rep2 = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    assert!(matches!(
+        rep2,
+        SyncRunReport::Completed {
+            local_moves: 1,
+            downloads: 0,
+            ..
+        }
+    ));
+    assert!(!new_dir.exists());
+    assert_eq!(
+        fs::read(sync_dir.join("FinalFolder/nested.txt")).unwrap(),
+        payload
+    );
+    assert_eq!(
+        store.get_tracked_item_by_box_id("fil-1").unwrap().unwrap().rel_path,
+        "FinalFolder/nested.txt"
+    );
+}
+
+#[tokio::test]
+async fn test_multipage_events_drain_and_circuit_breaker_preserves_cursor() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::LowFreqClone);
+    store.set_event_stream_position("200").unwrap();
+
+    // Two pages of events
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "201",
+            "entries": [{ "event_id": "e1", "event_type": "ITEM_CREATE" }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "201"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "202",
+            "entries": [{ "event_id": "e2", "event_type": "ITEM_CREATE" }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "202"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "202",
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let remote_bytes = b"page2-file";
+    let sha1 = hex::encode(Sha1::digest(remote_bytes));
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-page2",
+                "type": "file",
+                "name": "page2.txt",
+                "size": remote_bytes.len(),
+                "sha1": sha1,
+                "etag": "e1"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-page2/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_bytes.as_slice()))
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep = engine.apply_remote_events(&root).await.unwrap();
+    assert!(matches!(rep, SyncRunReport::Completed { downloads: 1, .. }));
+    assert_eq!(fs::read(sync_dir.join("page2.txt")).unwrap(), remote_bytes);
+    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("202"));
+
+    // Now test circuit breaker preserves cursor when an ActiveTwoWay root trips >50 deletes
+    let tmp2 = TempDir::new().unwrap();
+    let (store2, root2, sync_dir2) = setup_root(&tmp2, SyncMode::ActiveTwoWay);
+    store2.set_event_stream_position("300").unwrap();
+    let mut remote_entries = Vec::new();
+    for i in 0..51 {
+        let name = format!("cb_{i:02}.txt");
+        let p = sync_dir2.join(&name);
+        fs::write(&p, b"x").unwrap();
+        let item = tracked_from_local_file(&root2, &format!("cb-{i}"), &name, &p, b"x", "e1");
+        store2.upsert_tracked_item(&item).unwrap();
+        fs::remove_file(&p).unwrap();
+        remote_entries.push(serde_json::json!({
+            "id": format!("cb-{i}"),
+            "type": "file",
+            "name": name,
+            "size": 1,
+            "sha1": item.sha1,
+            "etag": "e1"
+        }));
+    }
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "300"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "301",
+            "entries": [{ "event_id": "e3", "event_type": "ITEM_CREATE" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "301"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "301",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": remote_entries
+        })))
+        .mount(&server)
+        .await;
+
+    let engine2 = make_engine(&server, store2.clone(), test_policy());
+    let rep2 = engine2.apply_remote_events(&root2).await.unwrap();
+    assert!(matches!(rep2, SyncRunReport::CircuitBreakerTripped { .. }));
+    assert_eq!(store2.event_stream_position().unwrap().as_deref(), Some("300"));
 }

@@ -2,9 +2,37 @@ pub mod box_cli;
 pub mod oauth2;
 pub mod probe;
 
+use crate::paths::write_file_atomic_0600;
 use async_trait::async_trait;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+/// Persisted authentication mode selection (`native` OAuth2 vs `cli` `@box/cli` bridge).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthModeConfig {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_bin: Option<PathBuf>,
+}
+
+impl AuthModeConfig {
+    pub fn load(path: &Path) -> Result<Option<Self>, AuthError> {
+        match fs::read(path) {
+            Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(AuthError::Io(e)),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), AuthError> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        write_file_atomic_0600(path, &bytes)?;
+        Ok(())
+    }
+}
 
 /// Errors raised during Box authentication, token refresh, or API probing.
 #[derive(Debug, Error)]

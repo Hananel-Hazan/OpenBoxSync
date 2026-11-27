@@ -134,13 +134,29 @@ pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
         bridge.load_box_folder("0".to_string(), None, false);
     }
 
+    let box_root_ctx = state
+        .daemon_status
+        .as_ref()
+        .and_then(|s| s.roots.iter().find(|r| r.box_folder_id == "0"))
+        .map(|r| (r.id, r.name.clone(), String::new()));
+
     egui::ScrollArea::vertical()
         .max_height(300.0)
         .show(ui, |ui| {
-            render_folder_node(ui, state, bridge, "0", "All Files (Box Root)", &default_root, 0);
+            render_folder_node(
+                ui,
+                state,
+                bridge,
+                "0",
+                "All Files (Box Root)",
+                &default_root,
+                box_root_ctx.as_ref().map(|(id, name, pfx)| (*id, name.as_str(), pfx.as_str())),
+                0,
+            );
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_folder_node(
     ui: &mut egui::Ui,
     state: &mut UiAppState,
@@ -148,6 +164,7 @@ fn render_folder_node(
     folder_id: &str,
     label: &str,
     default_local_root: &str,
+    enclosing_root: Option<(i64, &str, &str)>,
     depth: usize,
 ) {
     let is_expanded = state.expanded_folders.contains(folder_id);
@@ -215,6 +232,7 @@ fn render_folder_node(
                         bridge,
                         entry,
                         default_local_root,
+                        enclosing_root,
                         depth + 1,
                     );
                 } else {
@@ -241,12 +259,14 @@ fn render_folder_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_child_folder_row(
     ui: &mut egui::Ui,
     state: &mut UiAppState,
     bridge: &IpcBridge,
     entry: &BoxFolderItemDto,
     default_local_root: &str,
+    enclosing_root: Option<(i64, &str, &str)>,
     depth: usize,
 ) {
     let target_default = Path::new(default_local_root)
@@ -254,6 +274,13 @@ fn render_child_folder_row(
         .display()
         .to_string();
     let is_expanded = state.expanded_folders.contains(&entry.id);
+    let child_rel_prefix = enclosing_root.map(|(_, _, pfx)| {
+        if pfx.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{pfx}/{}", entry.name)
+        }
+    });
 
     ui.horizontal(|ui| {
         ui.add_space((depth * 18) as f32);
@@ -319,6 +346,18 @@ fn render_child_folder_row(
                         use_override: true,
                     });
                 }
+                if let (Some((enc_id, enc_name, _)), Some(ref rel_pfx)) =
+                    (enclosing_root, &child_rel_prefix)
+                {
+                    if ui.small_button("Exclude Subfolder").clicked() {
+                        bridge.deselect_subtree(
+                            enc_id,
+                            enc_name.to_string(),
+                            rel_pfx.clone(),
+                            DeselectDirtyPolicyDto::AbortIfDirty,
+                        );
+                    }
+                }
             }
         }
     });
@@ -349,9 +388,26 @@ fn render_child_folder_row(
                     .join(&entry.name)
                     .display()
                     .to_string();
+                let next_enclosing = if let Some(rid) = entry.selected_root_id {
+                    Some((rid, entry.name.as_str(), ""))
+                } else if let (Some((enc_id, enc_name, _)), Some(ref rel_pfx)) =
+                    (enclosing_root, &child_rel_prefix)
+                {
+                    Some((enc_id, enc_name, rel_pfx.as_str()))
+                } else {
+                    None
+                };
                 for sub in &entries {
                     if sub.item_type == "folder" {
-                        render_child_folder_row(ui, state, bridge, sub, &child_base, depth + 1);
+                        render_child_folder_row(
+                            ui,
+                            state,
+                            bridge,
+                            sub,
+                            &child_base,
+                            next_enclosing,
+                            depth + 1,
+                        );
                     } else {
                         ui.horizontal(|ui| {
                             ui.add_space(((depth + 1) * 18 + 20) as f32);
@@ -536,22 +592,40 @@ fn render_dirty_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Upload Dirty Edits & Deselect").clicked() {
-                    bridge.deselect_sync_root(
-                        modal.root_id,
-                        modal.root_name.clone(),
-                        DeselectDirtyPolicyDto::UploadDirtyThenRemove,
-                        true,
-                    );
+                    if let Some(ref pfx) = modal.rel_path_prefix {
+                        bridge.deselect_subtree(
+                            modal.root_id,
+                            modal.root_name.clone(),
+                            pfx.clone(),
+                            DeselectDirtyPolicyDto::UploadDirtyThenRemove,
+                        );
+                    } else {
+                        bridge.deselect_sync_root(
+                            modal.root_id,
+                            modal.root_name.clone(),
+                            DeselectDirtyPolicyDto::UploadDirtyThenRemove,
+                            true,
+                        );
+                    }
                     state.dirty_modal = None;
                     return;
                 }
                 if ui.button("Discard Local Edits & Deselect").clicked() {
-                    bridge.deselect_sync_root(
-                        modal.root_id,
-                        modal.root_name.clone(),
-                        DeselectDirtyPolicyDto::DiscardLocalEdits,
-                        true,
-                    );
+                    if let Some(ref pfx) = modal.rel_path_prefix {
+                        bridge.deselect_subtree(
+                            modal.root_id,
+                            modal.root_name.clone(),
+                            pfx.clone(),
+                            DeselectDirtyPolicyDto::DiscardLocalEdits,
+                        );
+                    } else {
+                        bridge.deselect_sync_root(
+                            modal.root_id,
+                            modal.root_name.clone(),
+                            DeselectDirtyPolicyDto::DiscardLocalEdits,
+                            true,
+                        );
+                    }
                     state.dirty_modal = None;
                     return;
                 }

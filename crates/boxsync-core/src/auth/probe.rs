@@ -103,11 +103,7 @@ async fn get_json<T: DeserializeOwned>(
         .map_err(|e| AuthError::Http(e.to_string()))?;
 
     if !status.is_success() {
-        let snippet = if body.len() > 240 {
-            format!("{}...", &body[..240])
-        } else {
-            body
-        };
+        let snippet = crate::truncate_utf8(&body, 240);
         return Err(AuthError::Http(format!(
             "Box API returned HTTP {} for {}: {}",
             status.as_u16(),

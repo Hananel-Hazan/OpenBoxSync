@@ -646,26 +646,6 @@ impl StateStore {
         Ok(out)
     }
 
-    pub fn update_sync_root_device_id(
-        &self,
-        id: i64,
-        expected_mount_point: Option<&str>,
-        expected_device_id: Option<i64>,
-    ) -> Result<(), DbError> {
-        let conn = self.lock_conn();
-        let now = format_utc(Utc::now());
-        let changed = conn.execute(
-            "UPDATE sync_roots
-             SET expected_mount_point = ?1, expected_device_id = ?2, updated_at = ?3
-             WHERE id = ?4;",
-            params![expected_mount_point, expected_device_id, now, id],
-        )?;
-        if changed == 0 {
-            return Err(DbError::NotFound(format!("sync_root {id}")));
-        }
-        Ok(())
-    }
-
     pub fn set_sync_root_enabled(&self, id: i64, enabled: bool) -> Result<(), DbError> {
         let conn = self.lock_conn();
         let now = format_utc(Utc::now());
@@ -1869,5 +1849,163 @@ mod tests {
         assert_eq!(updated_marker.root_marker_uuid, "uuid-new");
         assert_eq!(updated_marker.expected_mount_point.as_deref(), Some("/"));
         assert_eq!(updated_marker.expected_device_id, Some(99));
+    }
+
+    #[test]
+    fn test_enum_parse_errors_and_meta_exclusion_tracked_helpers() {
+        assert!(matches!(SyncMode::parse("invalid"), Err(DbError::InvalidEnum(_))));
+        assert!(matches!(ItemType::parse("web_link"), Err(DbError::InvalidEnum(_))));
+        assert!(matches!(SyncState::parse("unknown"), Err(DbError::InvalidEnum(_))));
+        assert!(matches!(
+            TransferDirection::parse("sideways"),
+            Err(DbError::InvalidEnum(_))
+        ));
+        assert!(matches!(ActivityLevel::parse("trace"), Err(DbError::InvalidEnum(_))));
+        assert!(matches!(
+            ExclusionRuleType::parse("regex"),
+            Err(DbError::InvalidEnum(_))
+        ));
+
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+
+        // Meta delete & stream cursor
+        store.set_event_stream_position("pos-42").unwrap();
+        assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("pos-42"));
+        assert!(store.delete_meta("event_stream_position").unwrap());
+        assert!(!store.delete_meta("event_stream_position").unwrap());
+        assert!(store.event_stream_position().unwrap().is_none());
+
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "888".to_string(),
+                name: "Data".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Data").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-888".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: Some(1),
+                enabled: true,
+            })
+            .unwrap();
+
+        // Sync root enable/disable & NotFound error
+        store.set_sync_root_enabled(root.id, false).unwrap();
+        assert!(!store.get_sync_root(root.id).unwrap().unwrap().enabled);
+        assert!(matches!(
+            store.set_sync_root_enabled(999_999, true),
+            Err(DbError::NotFound(_))
+        ));
+
+        // Exclusion rule CRUD
+        let rule = store
+            .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, "Archive_100%")
+            .unwrap();
+        assert_eq!(store.list_exclusion_rules(root.id).unwrap().len(), 1);
+        assert!(store.remove_exclusion_rule(rule.id).unwrap());
+        assert!(!store.remove_exclusion_rule(rule.id).unwrap());
+
+        // Tracked item helpers + LIKE escaping with `%`, `_`, `\`
+        let now = format_utc(Utc::now());
+        let item_special = TrackedItem {
+            box_id: "item-spec".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("888".to_string()),
+            item_type: ItemType::File,
+            rel_path: "100%_raw\\dir/data.csv".to_string(),
+            name: "data.csv".to_string(),
+            size: 128,
+            sha1: Some("a".repeat(40)),
+            etag: Some("e1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(1000),
+            local_dev: Some(77),
+            local_ino: Some(9001),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        };
+        let item_other = TrackedItem {
+            box_id: "item-other".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("888".to_string()),
+            item_type: ItemType::File,
+            rel_path: "100X_raw_dir/keep.csv".to_string(),
+            name: "keep.csv".to_string(),
+            size: 64,
+            sha1: Some("b".repeat(40)),
+            etag: Some("e2".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(1000),
+            local_dev: Some(77),
+            local_ino: Some(9002),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now,
+        };
+        store
+            .bulk_upsert_tracked_items(&[item_special.clone(), item_other])
+            .unwrap();
+
+        assert_eq!(
+            store
+                .find_tracked_item_by_dev_ino(root.id, 77, 9001)
+                .unwrap()
+                .unwrap()
+                .box_id,
+            "item-spec"
+        );
+        assert_eq!(
+            store
+                .get_tracked_item_by_rel_path(root.id, "100%_raw\\dir/data.csv")
+                .unwrap()
+                .unwrap()
+                .box_id,
+            "item-spec"
+        );
+
+        // LIKE metacharacters must only match the literal prefix
+        let under = store
+            .list_tracked_items_under_prefix(root.id, "100%_raw\\dir")
+            .unwrap();
+        assert_eq!(under.len(), 1);
+        assert_eq!(under[0].box_id, "item-spec");
+
+        store
+            .update_tracked_item_state("item-spec", SyncState::Error)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_tracked_item_by_box_id("item-spec")
+                .unwrap()
+                .unwrap()
+                .sync_state,
+            SyncState::Error
+        );
+        assert!(matches!(
+            store.update_tracked_item_state("missing-box-id", SyncState::Synced),
+            Err(DbError::NotFound(_))
+        ));
+
+        let rep = store.deselect_subtree(root.id, "100%_raw\\dir").unwrap();
+        assert_eq!(rep.deleted_items, 1);
+        assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 1);
+
+        for i in 0..15 {
+            store
+                .log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "test".to_string(),
+                    sync_root_id: Some(root.id),
+                    box_id: None,
+                    rel_path: None,
+                    message: format!("row-{i}"),
+                    details_json: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(store.prune_activity_log(5).unwrap(), 10);
+        assert_eq!(store.activity_log_count().unwrap(), 5);
     }
 }
