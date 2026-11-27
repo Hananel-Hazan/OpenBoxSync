@@ -1,4 +1,6 @@
 /target
+/dist
+*.AppImage
 **/*.rs.bk
 *.env
 .env*

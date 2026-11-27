@@ -530,6 +530,105 @@ impl StateStore {
         get_sync_root_conn(&conn, id)
     }
 
+    pub fn get_sync_root_by_box_folder_id(
+        &self,
+        box_folder_id: &str,
+    ) -> Result<Option<SyncRoot>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, box_folder_id, name, sync_mode, local_path, local_override_path,
+                    root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                    last_full_scan_at, created_at, updated_at
+             FROM sync_roots
+             WHERE box_folder_id = ?1;",
+        )?;
+        let mut rows = stmt.query([box_folder_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_sync_root(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn update_sync_root_mode(&self, id: i64, sync_mode: SyncMode) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots SET sync_mode = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![sync_mode.as_str(), now, id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        get_sync_root_conn(&conn, id)?
+            .ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
+    pub fn update_sync_root_paths(
+        &self,
+        id: i64,
+        local_path: &str,
+        local_override_path: Option<&str>,
+        expected_mount_point: Option<&str>,
+        expected_device_id: Option<i64>,
+    ) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots
+             SET local_path = ?1,
+                 local_override_path = ?2,
+                 expected_mount_point = ?3,
+                 expected_device_id = ?4,
+                 updated_at = ?5
+             WHERE id = ?6;",
+            params![
+                local_path,
+                local_override_path,
+                expected_mount_point,
+                expected_device_id,
+                now,
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        get_sync_root_conn(&conn, id)?
+            .ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
+    pub fn update_sync_root_marker(
+        &self,
+        id: i64,
+        root_marker_uuid: &str,
+        expected_mount_point: Option<&str>,
+        expected_device_id: Option<i64>,
+    ) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots
+             SET root_marker_uuid = ?1,
+                 expected_mount_point = ?2,
+                 expected_device_id = ?3,
+                 updated_at = ?4
+             WHERE id = ?5;",
+            params![
+                root_marker_uuid,
+                expected_mount_point,
+                expected_device_id,
+                now,
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        get_sync_root_conn(&conn, id)?
+            .ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
     pub fn list_sync_roots(&self) -> Result<Vec<SyncRoot>, DbError> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
@@ -1711,5 +1810,64 @@ mod tests {
         assert_eq!(conflicts.len(), 2);
         assert_eq!(conflicts[0].box_id, "b1");
         assert_eq!(conflicts[1].box_id, "b3");
+    }
+
+    #[test]
+    fn test_sync_root_lookup_mode_paths_and_marker_updates() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "777".to_string(),
+                name: "Projects".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Box/Projects").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-old".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: Some(10),
+                enabled: true,
+            })
+            .unwrap();
+
+        let by_box = store
+            .get_sync_root_by_box_folder_id("777")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_box.id, root.id);
+        assert!(store
+            .get_sync_root_by_box_folder_id("nonexistent")
+            .unwrap()
+            .is_none());
+
+        let updated_mode = store
+            .update_sync_root_mode(root.id, SyncMode::LowFreqClone)
+            .unwrap();
+        assert_eq!(updated_mode.sync_mode, SyncMode::LowFreqClone);
+
+        let override_dir = tmp.path().join("mnt/drive/Projects");
+        let updated_paths = store
+            .update_sync_root_paths(
+                root.id,
+                &root.local_path,
+                Some(&override_dir.display().to_string()),
+                Some("/mnt/drive"),
+                Some(42),
+            )
+            .unwrap();
+        assert_eq!(
+            updated_paths.local_override_path.as_deref(),
+            Some(override_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(updated_paths.expected_mount_point.as_deref(), Some("/mnt/drive"));
+        assert_eq!(updated_paths.expected_device_id, Some(42));
+
+        let updated_marker = store
+            .update_sync_root_marker(root.id, "uuid-new", Some("/"), Some(99))
+            .unwrap();
+        assert_eq!(updated_marker.root_marker_uuid, "uuid-new");
+        assert_eq!(updated_marker.expected_mount_point.as_deref(), Some("/"));
+        assert_eq!(updated_marker.expected_device_id, Some(99));
     }
 }

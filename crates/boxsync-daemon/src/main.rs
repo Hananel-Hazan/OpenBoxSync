@@ -9,7 +9,7 @@ use boxsync_core::ipc::{DaemonStatus, IpcClient, IpcPayload, IpcRequest, IpcResp
 use boxsync_core::logging::init_daemon_logging;
 use boxsync_core::paths::AppPaths;
 use boxsync_core::startup::{StartupEnvironment, StartupMode, StartupValidator};
-use boxsync_daemon::daemon::{start_daemon, DaemonConfig};
+use boxsync_daemon::daemon::{resolve_ui_binary_path, start_daemon, DaemonConfig};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -48,6 +48,18 @@ struct Cli {
     /// Disable FreeDesktop desktop notifications
     #[arg(long, global = true)]
     no_notifications: bool,
+
+    /// Do not automatically open --ui on first-run or recovery startup
+    #[arg(long, global = true)]
+    no_ui_on_startup: bool,
+
+    /// Automatically close the --ui helper window after N milliseconds (testing helper)
+    #[arg(long, hide = true, global = true)]
+    auto_close_ms: Option<u64>,
+
+    /// Validate --ui startup without opening a graphical window (testing helper)
+    #[arg(long, hide = true, global = true)]
+    smoke_check: bool,
 
     /// Local inotify write-settle debounce window in milliseconds
     #[arg(long, global = true, default_value_t = 1500)]
@@ -149,20 +161,7 @@ async fn main() -> Result<()> {
     let paths = AppPaths::resolve(cli.home.clone())?;
 
     if cli.ui {
-        let mode = if cli.recovery {
-            "--recovery"
-        } else if cli.conflicts {
-            "--conflicts"
-        } else if cli.folders {
-            "--folders"
-        } else {
-            "--setup"
-        };
-        println!(
-            "BoxSync UI helper ({mode}) will launch here in Phase 5 (state root: {}).",
-            paths.root().display()
-        );
-        return Ok(());
+        return exec_ui_helper(&paths, &cli);
     }
 
     match cli.command {
@@ -205,6 +204,11 @@ async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
     let mut cfg = DaemonConfig::new(paths, env);
     cfg.enable_tray = !cli.no_tray;
     cfg.enable_notifications = !cli.no_notifications;
+    cfg.use_live_mount_table = true;
+    cfg.spawn_ui_on_startup = !cli.no_ui_on_startup
+        && !cli.no_tray
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("DISPLAY").is_some());
     cfg.settle_debounce = Duration::from_millis(cli.debounce_ms.max(50));
     cfg.api_base_url = cli.api_base_url.clone();
     cfg.upload_base_url = cli.upload_base_url.clone();
@@ -223,6 +227,55 @@ async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
     handle.wait().await;
 
     Ok(())
+}
+
+fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
+    let ui_bin = resolve_ui_binary_path();
+    let mode_flag = if cli.recovery {
+        "--recovery"
+    } else if cli.conflicts {
+        "--conflicts"
+    } else if cli.folders {
+        "--folders"
+    } else {
+        "--setup"
+    };
+
+    let mut cmd = std::process::Command::new(&ui_bin);
+    cmd.arg("--home")
+        .arg(paths.root())
+        .arg(mode_flag)
+        .arg("--api-base-url")
+        .arg(&cli.api_base_url)
+        .arg("--upload-base-url")
+        .arg(&cli.upload_base_url);
+    if let Some(ms) = cli.auto_close_ms {
+        cmd.arg("--auto-close-ms").arg(ms.to_string());
+    }
+    if cli.smoke_check {
+        cmd.arg("--smoke-check");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        bail!(
+            "failed to exec boxsync-ui helper at {}: {err}",
+            ui_bin.display()
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        let status = cmd
+            .status()
+            .with_context(|| format!("failed to launch {}", ui_bin.display()))?;
+        if !status.success() {
+            bail!("boxsync-ui exited with status {status}");
+        }
+        Ok(())
+    }
 }
 
 async fn wait_for_termination_signal() {

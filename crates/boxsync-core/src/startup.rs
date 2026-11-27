@@ -98,6 +98,212 @@ pub fn effective_sync_root_path(root: &SyncRoot) -> &Path {
         .unwrap_or_else(|| Path::new(&root.local_path))
 }
 
+/// Returns `true` if `candidate` is equal to or nested inside `container` (lexical + canonical check).
+pub fn is_path_inside(candidate: &Path, container: &Path) -> bool {
+    let norm_candidate = resolve_existing_prefix(candidate);
+    let norm_container = resolve_existing_prefix(container);
+    if norm_candidate == norm_container || norm_candidate.starts_with(&norm_container) {
+        return true;
+    }
+    let lex_candidate = normalize_lexical_path(candidate);
+    let lex_container = normalize_lexical_path(container);
+    lex_candidate == lex_container || lex_candidate.starts_with(&lex_container)
+}
+
+fn ensure_path_outside_state_root(candidate: &Path, app_paths: &AppPaths) -> io::Result<()> {
+    if is_path_inside(candidate, app_paths.root()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sync path {} cannot be placed inside state directory {}",
+                candidate.display(),
+                app_paths.root().display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn capture_mount_and_device(mount_table: &MountTable, dir: &Path) -> io::Result<(Option<String>, Option<i64>)> {
+    let expected_mount_point = mount_table
+        .mount_point_for(dir)
+        .map(|p| p.to_string_lossy().into_owned());
+    #[cfg(unix)]
+    let expected_device_id = Some(fs::metadata(dir)?.dev() as i64);
+    #[cfg(not(unix))]
+    let expected_device_id = None;
+    Ok((expected_mount_point, expected_device_id))
+}
+
+/// Moves or re-maps a sync root directory (e.g., to a secondary drive) while preserving its
+/// `.boxsync-root` UUID marker and updating mount/device expectations in SQLite.
+pub fn move_sync_root_local_dir(
+    store: &StateStore,
+    mount_table: &MountTable,
+    app_paths: &AppPaths,
+    root_id: i64,
+    new_dir: &Path,
+    as_override: bool,
+    move_existing_files: bool,
+) -> Result<SyncRoot, StartupError> {
+    ensure_path_outside_state_root(new_dir, app_paths)?;
+
+    let root = store
+        .get_sync_root(root_id)?
+        .ok_or_else(|| DbError::NotFound(format!("sync_root {root_id}")))?;
+    let old_dir = effective_sync_root_path(&root).to_path_buf();
+
+    if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
+        if move_existing_files && old_dir.is_dir() && !new_dir.exists() {
+            if let Some(parent) = new_dir.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            match fs::rename(&old_dir, new_dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                    copy_dir_recursive(&old_dir, new_dir)?;
+                    let copied_marker = read_root_marker(new_dir).map_err(|e| {
+                        io::Error::other(format!("copied root marker verification failed: {e}"))
+                    })?;
+                    if copied_marker.uuid != root.root_marker_uuid {
+                        return Err(StartupError::Io(io::Error::other(
+                            "copied root marker UUID mismatch after cross-device move",
+                        )));
+                    }
+                    fs::remove_dir_all(&old_dir)?;
+                }
+                Err(err) => return Err(StartupError::Io(err)),
+            }
+        } else {
+            fs::create_dir_all(new_dir)?;
+        }
+    } else {
+        fs::create_dir_all(new_dir)?;
+    }
+
+    match read_root_marker(new_dir) {
+        Ok(m) if m.uuid == root.root_marker_uuid => {}
+        _ => {
+            let marker = RootMarker {
+                version: 1,
+                uuid: root.root_marker_uuid.clone(),
+                box_folder_id: root.box_folder_id.clone(),
+                created_at: format_utc(Utc::now()),
+            };
+            write_root_marker(new_dir, &marker)?;
+        }
+    }
+
+    let (expected_mount_point, expected_device_id) = capture_mount_and_device(mount_table, new_dir)?;
+    let new_dir_str = new_dir.to_string_lossy().into_owned();
+    let updated = if as_override {
+        store.update_sync_root_paths(
+            root.id,
+            &root.local_path,
+            Some(&new_dir_str),
+            expected_mount_point.as_deref(),
+            expected_device_id,
+        )?
+    } else {
+        store.update_sync_root_paths(
+            root.id,
+            &new_dir_str,
+            None,
+            expected_mount_point.as_deref(),
+            expected_device_id,
+        )?
+    };
+    Ok(updated)
+}
+
+/// Relinks a missing/moved sync root to `new_path` or recreates its `.boxsync-root` marker,
+/// adopting an existing matching marker UUID if present on disk.
+pub fn relink_or_recreate_root_marker(
+    store: &StateStore,
+    mount_table: &MountTable,
+    app_paths: &AppPaths,
+    root_id: i64,
+    new_path: Option<&Path>,
+) -> Result<SyncRoot, StartupError> {
+    if let Some(p) = new_path {
+        ensure_path_outside_state_root(p, app_paths)?;
+    }
+
+    let root = store
+        .get_sync_root(root_id)?
+        .ok_or_else(|| DbError::NotFound(format!("sync_root {root_id}")))?;
+
+    let target_dir = new_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| effective_sync_root_path(&root).to_path_buf());
+    fs::create_dir_all(&target_dir)?;
+
+    let marker_uuid = match read_root_marker(&target_dir) {
+        Ok(existing) if existing.box_folder_id == root.box_folder_id => existing.uuid,
+        _ => {
+            let marker = RootMarker {
+                version: 1,
+                uuid: root.root_marker_uuid.clone(),
+                box_folder_id: root.box_folder_id.clone(),
+                created_at: format_utc(Utc::now()),
+            };
+            write_root_marker(&target_dir, &marker)?;
+            marker.uuid
+        }
+    };
+
+    let (expected_mount_point, expected_device_id) =
+        capture_mount_and_device(mount_table, &target_dir)?;
+
+    if let Some(p) = new_path {
+        let p_str = p.to_string_lossy().into_owned();
+        if root.local_override_path.is_some() {
+            store.update_sync_root_paths(
+                root.id,
+                &root.local_path,
+                Some(&p_str),
+                expected_mount_point.as_deref(),
+                expected_device_id,
+            )?;
+        } else {
+            store.update_sync_root_paths(
+                root.id,
+                &p_str,
+                None,
+                expected_mount_point.as_deref(),
+                expected_device_id,
+            )?;
+        }
+    }
+
+    let updated = store.update_sync_root_marker(
+        root.id,
+        &marker_uuid,
+        expected_mount_point.as_deref(),
+        expected_device_id,
+    )?;
+    Ok(updated)
+}
+
 /// Creates a sync root directory on disk, writes `.boxsync-root`, captures mount/device metadata,
 /// and registers it in SQLite.
 pub fn initialize_sync_root(
@@ -884,5 +1090,103 @@ mod tests {
         let content =
             render_autostart_desktop(Path::new("/home/user/My Apps/BoxSync-x86_64.AppImage"));
         assert!(content.contains("Exec=\"/home/user/My Apps/BoxSync-x86_64.AppImage\"\n"));
+    }
+
+    #[test]
+    fn test_move_sync_root_rejects_state_dir_and_moves_files_with_marker() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("BoxSync.AppImage.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+
+        let initial_dir = tmp.path().join("Box");
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "0",
+            "Box",
+            SyncMode::ActiveTwoWay,
+            &initial_dir,
+            None,
+        )
+        .unwrap();
+        fs::write(initial_dir.join("hello.txt"), b"world").unwrap();
+
+        // Reject destination inside .AppImage.home
+        let forbidden = app_paths.root().join("Box");
+        let err = move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            root.id,
+            &forbidden,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StartupError::Io(ref io_e) if io_e.kind() == io::ErrorKind::InvalidInput));
+
+        // Move to secondary path preserving files and marker
+        let moved_dir = tmp.path().join("SecondaryDrive/BoxData");
+        let moved = move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            root.id,
+            &moved_dir,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(moved.local_override_path.as_deref(), Some(moved_dir.to_string_lossy().as_ref()));
+        assert!(!initial_dir.exists());
+        assert_eq!(fs::read(moved_dir.join("hello.txt")).unwrap(), b"world");
+        assert_eq!(read_root_marker(&moved_dir).unwrap().uuid, root.root_marker_uuid);
+    }
+
+    #[test]
+    fn test_relink_or_recreate_root_marker_adopts_or_writes_marker() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+
+        let orig = tmp.path().join("Box");
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "123",
+            "Datasets",
+            SyncMode::LowFreqClone,
+            &orig,
+            None,
+        )
+        .unwrap();
+
+        // Delete marker and recreate
+        fs::remove_file(orig.join(ROOT_MARKER_FILENAME)).unwrap();
+        let recreated =
+            relink_or_recreate_root_marker(&store, &mounts, &app_paths, root.id, None).unwrap();
+        assert_eq!(recreated.root_marker_uuid, root.root_marker_uuid);
+        assert_eq!(read_root_marker(&orig).unwrap().uuid, root.root_marker_uuid);
+
+        // Relink to a new directory that already has a valid marker for the same box_folder_id
+        let relocated = tmp.path().join("RelocatedDatasets");
+        fs::create_dir_all(&relocated).unwrap();
+        let existing_marker = RootMarker::new("123");
+        write_root_marker(&relocated, &existing_marker).unwrap();
+
+        let relinked = relink_or_recreate_root_marker(
+            &store,
+            &mounts,
+            &app_paths,
+            root.id,
+            Some(&relocated),
+        )
+        .unwrap();
+        assert_eq!(relinked.local_path, relocated.to_string_lossy());
+        assert_eq!(relinked.root_marker_uuid, existing_marker.uuid);
     }
 }

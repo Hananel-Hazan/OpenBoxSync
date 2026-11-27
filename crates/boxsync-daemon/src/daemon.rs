@@ -2,28 +2,32 @@ use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server, IpcServerError};
 use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier};
 use crate::tray::{spawn_tray, BoxSyncTray, TrayCommand, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
+use boxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use boxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
+use boxsync_core::auth::probe::probe_box_api;
 use boxsync_core::auth::AuthProvider;
 use boxsync_core::box_api::{
     BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
 };
 use boxsync_core::db::{format_utc, StateStore, SyncMode, SyncRoot, SyncState};
 use boxsync_core::ipc::{
-    ConflictSummary, DaemonPhase, DaemonStatus, IpcPayload, IpcRequest, IpcResponse,
-    QueueMetricsDto, RootStatusSummary,
+    BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, IpcPayload,
+    IpcRequest, IpcResponse, QueueMetricsDto, RecoveryAction, RootStatusSummary, SystemCheckInfo,
 };
 use boxsync_core::paths::AppPaths;
 use boxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use boxsync_core::reconciler::{
-    is_low_freq_scan_due, ReconcilePolicy, SyncEngine, SyncRunReport,
+    is_low_freq_scan_due, ReconcileError, ReconcilePolicy, SyncEngine, SyncRunReport,
 };
 use boxsync_core::startup::{
-    effective_sync_root_path, set_autostart_enabled, AuthHealth, RecoveryIssue, StartupEnvironment,
-    StartupMode, StartupValidator,
+    effective_sync_root_path, is_path_inside, move_sync_root_local_dir,
+    relink_or_recreate_root_marker, set_autostart_enabled, AuthHealth, MountTable, RecoveryIssue,
+    StartupEnvironment, StartupMode, StartupValidator,
 };
 use boxsync_core::transfers::TransferConfig;
 use chrono::Utc;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -67,6 +71,7 @@ pub struct DaemonConfig {
     pub auth_override: Option<Arc<dyn AuthProvider>>,
     pub notifier_override: Option<Arc<dyn Notifier>>,
     pub reconcile_policy: ReconcilePolicy,
+    pub use_live_mount_table: bool,
 }
 
 impl DaemonConfig {
@@ -85,8 +90,29 @@ impl DaemonConfig {
             auth_override: None,
             notifier_override: None,
             reconcile_policy: ReconcilePolicy::default(),
+            use_live_mount_table: false,
         }
     }
+}
+
+/// Resolves the on-demand `boxsync-ui` helper binary path:
+/// `$APPDIR/usr/bin/boxsync-ui`, sibling `boxsync-ui` next to `current_exe`, or `PATH` fallback.
+pub fn resolve_ui_binary_path() -> PathBuf {
+    if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(appdir).join("usr/bin/boxsync-ui");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("boxsync-ui");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("boxsync-ui")
 }
 
 struct RuntimeState {
@@ -103,7 +129,12 @@ pub struct DaemonController {
     paths: AppPaths,
     env: StartupEnvironment,
     store: Arc<StateStore>,
-    engine: Option<Arc<SyncEngine>>,
+    auth: Arc<Mutex<Option<Arc<dyn AuthProvider>>>>,
+    engine: Arc<Mutex<Option<Arc<SyncEngine>>>>,
+    auth_override: Option<Arc<dyn AuthProvider>>,
+    api_base_url: String,
+    upload_base_url: String,
+    use_live_mount_table: bool,
     executor: TwoLaneExecutor,
     watcher: Arc<StdMutex<ActiveFolderWatcher>>,
     notifier: Arc<dyn Notifier>,
@@ -227,7 +258,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         paths: config.paths.clone(),
         env: config.startup_env.clone(),
         store,
-        engine,
+        auth: Arc::new(Mutex::new(auth.clone())),
+        engine: Arc::new(Mutex::new(engine)),
+        auth_override: config.auth_override.clone(),
+        api_base_url: config.api_base_url.clone(),
+        upload_base_url: config.upload_base_url.clone(),
+        use_live_mount_table: config.use_live_mount_table,
         executor,
         watcher: Arc::new(StdMutex::new(watcher)),
         notifier: Arc::clone(&notifier),
@@ -387,6 +423,48 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 }
 
 impl DaemonController {
+    async fn current_engine(&self) -> Option<Arc<SyncEngine>> {
+        self.engine.lock().await.clone()
+    }
+
+    async fn current_auth(&self) -> Option<Arc<dyn AuthProvider>> {
+        self.auth.lock().await.clone()
+    }
+
+    fn current_mount_table(&self) -> MountTable {
+        if self.use_live_mount_table {
+            MountTable::from_proc_mountinfo().unwrap_or_else(|_| self.env.mount_table.clone())
+        } else {
+            self.env.mount_table.clone()
+        }
+    }
+
+    fn sync_watcher_from_store(&self) {
+        if let Ok(roots) = self.store.list_sync_roots() {
+            let mut guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = guard.sync_roots(&roots) {
+                tracing::warn!(error = %err, "failed to update inotify folder watches");
+            }
+        }
+    }
+
+    fn root_summary_for(&self, r: &SyncRoot, watched_ids: &[i64]) -> RootStatusSummary {
+        RootStatusSummary {
+            id: r.id,
+            box_folder_id: r.box_folder_id.clone(),
+            name: r.name.clone(),
+            sync_mode: r.sync_mode,
+            effective_path: effective_sync_root_path(r).display().to_string(),
+            enabled: r.enabled,
+            watched_by_inotify: watched_ids.contains(&r.id),
+            tracked_items: self
+                .store
+                .count_tracked_items_for_root(r.id)
+                .unwrap_or(0),
+            last_full_scan_at: r.last_full_scan_at.clone(),
+        }
+    }
+
     pub fn watched_root_ids(&self) -> Vec<i64> {
         let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
         guard.watched_root_ids()
@@ -467,6 +545,179 @@ impl DaemonController {
                 pid: std::process::id(),
             }),
             IpcRequest::Status => IpcResponse::Ok(IpcPayload::Status(self.build_status().await)),
+            IpcRequest::SystemInfo => IpcResponse::Ok(IpcPayload::SystemInfo(self.system_info())),
+            IpcRequest::ReloadAuth => match self.reload_auth().await {
+                Ok((user_name, user_login, enterprise, status)) => {
+                    IpcResponse::Ok(IpcPayload::AuthReloaded {
+                        user_name,
+                        user_login,
+                        enterprise,
+                        status,
+                    })
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::CompleteSetup {
+                default_root_path,
+                enable_autostart,
+            } => match self
+                .complete_setup(&default_root_path, enable_autostart)
+                .await
+            {
+                Ok(msg) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::Ack {
+                        message: msg,
+                        status,
+                    })
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::ListBoxFolder {
+                folder_id,
+                marker,
+                limit,
+            } => match self
+                .list_box_folder(&folder_id, marker.as_deref(), limit)
+                .await
+            {
+                Ok(listing) => IpcResponse::Ok(IpcPayload::FolderListing(listing)),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::UpsertSyncRoot {
+                box_folder_id,
+                name,
+                sync_mode,
+                local_path,
+                local_override_path,
+            } => match self
+                .upsert_sync_root(
+                    &box_folder_id,
+                    &name,
+                    sync_mode,
+                    &local_path,
+                    local_override_path.as_deref(),
+                )
+                .await
+            {
+                Ok(root) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::RootUpdated { root, status })
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::MoveSyncRoot {
+                root_id,
+                new_path,
+                as_override,
+                move_existing_files,
+            } => match self
+                .move_sync_root(root_id, &new_path, as_override, move_existing_files)
+                .await
+            {
+                Ok(root) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::RootUpdated { root, status })
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::DeselectSyncRoot {
+                root_id,
+                dirty_policy,
+                delete_local_files,
+            } => match self
+                .deselect_sync_root(root_id, dirty_policy.into(), delete_local_files)
+                .await
+            {
+                Ok(DeselectIpcOutcome::Done(msg)) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::Ack {
+                        message: msg,
+                        status,
+                    })
+                }
+                Ok(DeselectIpcOutcome::DirtyBlocked {
+                    rel_path_prefix,
+                    dirty_paths,
+                }) => IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+                    rel_path_prefix,
+                    dirty_paths,
+                }),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::DeselectSubtree {
+                root_id,
+                rel_path_prefix,
+                dirty_policy,
+            } => match self
+                .deselect_subtree(root_id, &rel_path_prefix, dirty_policy.into())
+                .await
+            {
+                Ok(DeselectIpcOutcome::Done(msg)) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::Ack {
+                        message: msg,
+                        status,
+                    })
+                }
+                Ok(DeselectIpcOutcome::DirtyBlocked {
+                    rel_path_prefix,
+                    dirty_paths,
+                }) => IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+                    rel_path_prefix,
+                    dirty_paths,
+                }),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::ResolveConflict { box_id, choice } => {
+                match self.resolve_conflict(&box_id, choice.into()).await {
+                    Ok(msg) => {
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack {
+                            message: msg,
+                            status,
+                        })
+                    }
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::ApplyRecovery { action } => match self.apply_recovery(action).await {
+                Ok(msg) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::Ack {
+                        message: msg,
+                        status,
+                    })
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
             IpcRequest::Pause => {
                 self.pause_sync().await;
                 let status = self.build_status().await;
@@ -675,10 +926,629 @@ impl DaemonController {
         }
         drop(st);
 
-        self.engine.clone().ok_or((
+        self.current_engine().await.ok_or((
             "auth_missing",
             "Box authentication is not configured yet".to_string(),
         ))
+    }
+
+    fn system_info(&self) -> SystemCheckInfo {
+        let inotify_max_user_watches =
+            std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+        let appimage_path = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).display().to_string());
+        let non_portable = self
+            .env
+            .real_user_home
+            .path()
+            .join(".local/share/boxsync");
+        let is_portable_appimage = appimage_path.is_some() && self.paths.root() != non_portable;
+
+        SystemCheckInfo {
+            state_root: self.paths.root().display().to_string(),
+            real_user_home: self.env.real_user_home.path().display().to_string(),
+            default_sync_root: self
+                .env
+                .real_user_home
+                .default_sync_root()
+                .display()
+                .to_string(),
+            machine_id: self.env.machine_id.clone(),
+            inotify_max_user_watches,
+            is_portable_appimage,
+            appimage_path,
+        }
+    }
+
+    async fn reload_auth(
+        &self,
+    ) -> Result<(Option<String>, Option<String>, Option<String>, DaemonStatus), (&'static str, String)>
+    {
+        let auth_opt: Option<Arc<dyn AuthProvider>> = self
+            .auth_override
+            .clone()
+            .or_else(|| resolve_auth_provider(&self.paths));
+
+        let Some(provider) = auth_opt else {
+            {
+                let mut a_guard = self.auth.lock().await;
+                *a_guard = None;
+            }
+            {
+                let mut e_guard = self.engine.lock().await;
+                *e_guard = None;
+            }
+            {
+                let mut st = self.state.lock().await;
+                st.auth_configured = false;
+                st.auth_health = AuthHealth::NotChecked;
+            }
+            self.refresh_tray().await;
+            return Err((
+                "auth_missing",
+                "No Box OAuth2 or CLI credentials found in state directory".to_string(),
+            ));
+        };
+
+        let api_cfg = BoxApiConfig {
+            api_base_url: self.api_base_url.clone(),
+            upload_base_url: self.upload_base_url.clone(),
+            ..BoxApiConfig::default()
+        };
+        let client = BoxApiClient::new(Arc::clone(&provider), api_cfg)
+            .map_err(|e| ("http_client_error", e.to_string()))?;
+        let new_engine = Arc::new(SyncEngine::new(
+            client,
+            Arc::clone(&self.store),
+            self.executor.clone(),
+            TransferConfig::default(),
+            self.reconcile_policy.clone(),
+        ));
+
+        {
+            let mut a_guard = self.auth.lock().await;
+            *a_guard = Some(Arc::clone(&provider));
+        }
+        {
+            let mut e_guard = self.engine.lock().await;
+            *e_guard = Some(new_engine);
+        }
+
+        let token = match provider.access_token().await {
+            Ok(t) => t,
+            Err(err) => {
+                {
+                    let mut st = self.state.lock().await;
+                    st.auth_configured = true;
+                    st.auth_health = AuthHealth::NeedsReauth(err.to_string());
+                    if st.recovery_issues.is_empty()
+                        && st.phase != DaemonPhase::NeedsFirstRunSetup
+                        && !st.paused
+                    {
+                        st.phase = DaemonPhase::AuthRequired;
+                    }
+                }
+                self.refresh_tray().await;
+                return Err(("auth_failed", err.to_string()));
+            }
+        };
+
+        let probe_res = probe_box_api(&self.api_base_url, &token).await;
+        let (user_name, user_login, enterprise, auth_health) = match probe_res {
+            Ok(rep) => (
+                Some(rep.user.name),
+                Some(rep.user.login),
+                rep.user.enterprise.map(|e| e.name),
+                AuthHealth::Healthy,
+            ),
+            Err(err) => (None, None, None, AuthHealth::NeedsReauth(err.to_string())),
+        };
+
+        {
+            let mut st = self.state.lock().await;
+            st.auth_configured = true;
+            st.auth_health = auth_health.clone();
+            if st.recovery_issues.is_empty() && st.phase != DaemonPhase::NeedsFirstRunSetup {
+                match (&auth_health, st.paused) {
+                    (AuthHealth::NeedsReauth(_), false) => st.phase = DaemonPhase::AuthRequired,
+                    (AuthHealth::Healthy, false)
+                        if matches!(st.phase, DaemonPhase::AuthRequired | DaemonPhase::Error) =>
+                    {
+                        st.phase = DaemonPhase::Idle;
+                        st.last_error = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.refresh_tray().await;
+        let status = self.build_status().await;
+
+        if let AuthHealth::NeedsReauth(msg) = auth_health {
+            return Err(("auth_probe_failed", msg));
+        }
+
+        Ok((user_name, user_login, enterprise, status))
+    }
+
+    async fn complete_setup(
+        &self,
+        default_root_path: &str,
+        enable_autostart: bool,
+    ) -> Result<String, (&'static str, String)> {
+        let trimmed = default_root_path.trim();
+        if trimmed.is_empty() {
+            return Err(("invalid_path", "Default sync folder path cannot be empty".to_string()));
+        }
+        let target = Path::new(trimmed);
+        if is_path_inside(target, self.paths.root()) {
+            return Err((
+                "invalid_path",
+                format!(
+                    "Sync folder {} cannot be inside state directory {}",
+                    target.display(),
+                    self.paths.root().display()
+                ),
+            ));
+        }
+
+        std::fs::create_dir_all(target).map_err(|e| ("io_error", e.to_string()))?;
+        self.store
+            .set_machine_id(&self.env.machine_id)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        self.store
+            .set_meta("default_sync_root", trimmed)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        self.store
+            .set_initialized(true)
+            .map_err(|e| ("db_error", e.to_string()))?;
+
+        if enable_autostart {
+            if let Some(exec_path) = self.env.current_exec.as_deref() {
+                set_autostart_enabled(&self.store, &self.env.real_user_home, exec_path, true)
+                    .map_err(|e| ("autostart_failed", e.to_string()))?;
+            } else {
+                self.store
+                    .set_autostart_enabled_meta(true)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+            }
+        } else {
+            self.store
+                .set_autostart_enabled_meta(false)
+                .map_err(|e| ("db_error", e.to_string()))?;
+        }
+
+        {
+            let mut st = self.state.lock().await;
+            st.recovery_issues.clear();
+            st.last_error = None;
+            st.phase = match (&st.auth_health, st.paused) {
+                (_, true) => DaemonPhase::Paused,
+                (AuthHealth::NeedsReauth(_), false) => DaemonPhase::AuthRequired,
+                _ => DaemonPhase::Idle,
+            };
+        }
+        self.sync_watcher_from_store();
+        self.refresh_tray().await;
+        Ok("Setup completed".to_string())
+    }
+
+    async fn list_box_folder(
+        &self,
+        folder_id: &str,
+        marker: Option<&str>,
+        limit: u64,
+    ) -> Result<BoxFolderListing, (&'static str, String)> {
+        let engine = self.current_engine().await.ok_or((
+            "auth_missing",
+            "Box authentication is not configured yet".to_string(),
+        ))?;
+
+        let page = engine
+            .client
+            .list_folder_items_page(folder_id, marker, None, limit.clamp(1, 500))
+            .await
+            .map_err(|e| ("box_api_error", e.to_string()))?;
+
+        let roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+
+        let entries = page
+            .entries
+            .into_iter()
+            .map(|e| {
+                let matched = roots.iter().find(|r| r.box_folder_id == e.id);
+                BoxFolderItemDto {
+                    id: e.id,
+                    name: e.name,
+                    item_type: e.item_type,
+                    size: e.size.map(|v| v as i64),
+                    modified_at: e.content_modified_at.or(e.modified_at),
+                    selected_root_id: matched.map(|r| r.id),
+                    sync_mode: matched.map(|r| r.sync_mode),
+                }
+            })
+            .collect();
+
+        Ok(BoxFolderListing {
+            folder_id: folder_id.to_string(),
+            entries,
+            next_marker: page.next_marker,
+            total_count: page.total_count,
+        })
+    }
+
+    async fn upsert_sync_root(
+        &self,
+        box_folder_id: &str,
+        name: &str,
+        sync_mode: SyncMode,
+        local_path: &str,
+        local_override_path: Option<&str>,
+    ) -> Result<RootStatusSummary, (&'static str, String)> {
+        let local_p = Path::new(local_path.trim());
+        if local_path.trim().is_empty() || is_path_inside(local_p, self.paths.root()) {
+            return Err((
+                "invalid_path",
+                format!(
+                    "Local sync path {} cannot be empty or inside {}",
+                    local_p.display(),
+                    self.paths.root().display()
+                ),
+            ));
+        }
+        if let Some(ov) = local_override_path {
+            let ov_p = Path::new(ov.trim());
+            if ov.trim().is_empty() || is_path_inside(ov_p, self.paths.root()) {
+                return Err((
+                    "invalid_path",
+                    format!(
+                        "Override sync path {} cannot be empty or inside {}",
+                        ov_p.display(),
+                        self.paths.root().display()
+                    ),
+                ));
+            }
+        }
+
+        let mount_table = self.current_mount_table();
+        let root = if let Some(existing) = self
+            .store
+            .get_sync_root_by_box_folder_id(box_folder_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+        {
+            if !existing.enabled {
+                self.store
+                    .set_sync_root_enabled(existing.id, true)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+            }
+            let updated_mode = self
+                .store
+                .update_sync_root_mode(existing.id, sync_mode)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            let new_eff = local_override_path
+                .map(str::trim)
+                .unwrap_or_else(|| local_path.trim());
+            if effective_sync_root_path(&updated_mode) != Path::new(new_eff) {
+                move_sync_root_local_dir(
+                    &self.store,
+                    &mount_table,
+                    &self.paths,
+                    updated_mode.id,
+                    Path::new(new_eff),
+                    local_override_path.is_some(),
+                    false,
+                )
+                .map_err(|e| ("root_update_failed", e.to_string()))?
+            } else {
+                updated_mode
+            }
+        } else {
+            boxsync_core::startup::initialize_sync_root(
+                &self.store,
+                &mount_table,
+                box_folder_id,
+                name,
+                sync_mode,
+                local_p,
+                local_override_path.map(|s| PathBuf::from(s.trim())),
+            )
+            .map_err(|e| ("root_init_failed", e.to_string()))?
+        };
+
+        self.sync_watcher_from_store();
+        self.refresh_tray().await;
+        let watched_ids = self.watched_root_ids();
+        Ok(self.root_summary_for(&root, &watched_ids))
+    }
+
+    async fn move_sync_root(
+        &self,
+        root_id: i64,
+        new_path: &str,
+        as_override: bool,
+        move_existing_files: bool,
+    ) -> Result<RootStatusSummary, (&'static str, String)> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let trimmed = new_path.trim();
+        if trimmed.is_empty() {
+            return Err(("invalid_path", "Destination path cannot be empty".to_string()));
+        }
+
+        let mount_table = self.current_mount_table();
+        let updated = move_sync_root_local_dir(
+            &self.store,
+            &mount_table,
+            &self.paths,
+            root_id,
+            Path::new(trimmed),
+            as_override,
+            move_existing_files,
+        )
+        .map_err(|e| ("move_root_failed", e.to_string()))?;
+
+        self.sync_watcher_from_store();
+        self.refresh_tray().await;
+        let watched_ids = self.watched_root_ids();
+        Ok(self.root_summary_for(&updated, &watched_ids))
+    }
+
+    async fn deselect_sync_root(
+        &self,
+        root_id: i64,
+        dirty_policy: boxsync_core::reconciler::DeselectDirtyPolicy,
+        delete_local_files: bool,
+    ) -> Result<DeselectIpcOutcome, (&'static str, String)> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let root = self
+            .store
+            .get_sync_root(root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Sync root {root_id} not found")))?;
+
+        let report = if let Some(engine) = self.current_engine().await {
+            match engine
+                .deselect_root_strict(&root, dirty_policy, delete_local_files)
+                .await
+            {
+                Ok(rep) => rep,
+                Err(ReconcileError::DirtyLocalEdits {
+                    rel_path_prefix,
+                    dirty_paths,
+                }) => {
+                    return Ok(DeselectIpcOutcome::DirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    });
+                }
+                Err(err) => return Err(("deselect_failed", err.to_string())),
+            }
+        } else {
+            if delete_local_files {
+                let root_dir = effective_sync_root_path(&root);
+                if root_dir.is_dir() {
+                    if let Ok(meta) = std::fs::symlink_metadata(root_dir) {
+                        if !meta.file_type().is_symlink() {
+                            std::fs::remove_dir_all(root_dir)
+                                .map_err(|e| ("io_error", e.to_string()))?;
+                        }
+                    }
+                }
+            }
+            self.store
+                .deselect_sync_root(root_id)
+                .map_err(|e| ("db_error", e.to_string()))?
+        };
+
+        self.sync_watcher_from_store();
+        self.refresh_tray().await;
+        Ok(DeselectIpcOutcome::Done(format!(
+            "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
+            root.name, report.deleted_items, report.reclaimed_pages
+        )))
+    }
+
+    async fn deselect_subtree(
+        &self,
+        root_id: i64,
+        rel_path_prefix: &str,
+        dirty_policy: boxsync_core::reconciler::DeselectDirtyPolicy,
+    ) -> Result<DeselectIpcOutcome, (&'static str, String)> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let engine = self.current_engine().await.ok_or((
+            "auth_missing",
+            "Box authentication is not configured yet".to_string(),
+        ))?;
+        let root = self
+            .store
+            .get_sync_root(root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Sync root {root_id} not found")))?;
+
+        match engine
+            .deselect_subtree_strict(&root, rel_path_prefix, dirty_policy)
+            .await
+        {
+            Ok(rep) => {
+                self.refresh_tray().await;
+                Ok(DeselectIpcOutcome::Done(format!(
+                    "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
+                    rel_path_prefix, rep.deleted_items, rep.reclaimed_pages
+                )))
+            }
+            Err(ReconcileError::DirtyLocalEdits {
+                rel_path_prefix,
+                dirty_paths,
+            }) => Ok(DeselectIpcOutcome::DirtyBlocked {
+                rel_path_prefix,
+                dirty_paths,
+            }),
+            Err(err) => Err(("deselect_failed", err.to_string())),
+        }
+    }
+
+    async fn resolve_conflict(
+        &self,
+        box_id: &str,
+        choice: boxsync_core::reconciler::ConflictResolutionChoice,
+    ) -> Result<String, (&'static str, String)> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let engine = self.current_engine().await.ok_or((
+            "auth_missing",
+            "Box authentication is not configured yet".to_string(),
+        ))?;
+        let item = self
+            .store
+            .get_tracked_item_by_box_id(box_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Conflict item {box_id} not found")))?;
+        let root = self
+            .store
+            .get_sync_root(item.sync_root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or((
+                "not_found",
+                format!("Sync root {} not found", item.sync_root_id),
+            ))?;
+
+        let updated = engine
+            .resolve_large_conflict(&root, box_id, choice)
+            .await
+            .map_err(|e| ("conflict_resolve_failed", e.to_string()))?;
+        self.refresh_tray().await;
+        Ok(format!(
+            "Resolved conflict for '{}' ({choice:?})",
+            updated.rel_path
+        ))
+    }
+
+    async fn apply_recovery(&self, action: RecoveryAction) -> Result<String, (&'static str, String)> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let mount_table = self.current_mount_table();
+
+        match action {
+            RecoveryAction::AcceptNewMachineId => {
+                self.store
+                    .set_machine_id(&self.env.machine_id)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+            }
+            RecoveryAction::RelinkRoot { root_id, new_path } => {
+                relink_or_recreate_root_marker(
+                    &self.store,
+                    &mount_table,
+                    &self.paths,
+                    root_id,
+                    Some(Path::new(new_path.trim())),
+                )
+                .map_err(|e| ("relink_failed", e.to_string()))?;
+            }
+            RecoveryAction::RecreateRootMarker { root_id } => {
+                relink_or_recreate_root_marker(
+                    &self.store,
+                    &mount_table,
+                    &self.paths,
+                    root_id,
+                    None,
+                )
+                .map_err(|e| ("recreate_marker_failed", e.to_string()))?;
+            }
+            RecoveryAction::DisableRoot { root_id } => {
+                self.store
+                    .set_sync_root_enabled(root_id, false)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+            }
+            RecoveryAction::Revalidate => {}
+            RecoveryAction::ClearCircuitBreakerAndResume => {
+                {
+                    let mut st = self.state.lock().await;
+                    if !st.recovery_issues.is_empty() {
+                        return Err((
+                            "recovery_required",
+                            format!(
+                                "Cannot clear circuit breaker while {} recovery issue(s) remain",
+                                st.recovery_issues.len()
+                            ),
+                        ));
+                    }
+                    st.last_error = None;
+                    st.paused = false;
+                    st.phase = match (&st.auth_health, self.store.is_initialized().unwrap_or(false)) {
+                        (_, false) => DaemonPhase::NeedsFirstRunSetup,
+                        (AuthHealth::NeedsReauth(_), true) => DaemonPhase::AuthRequired,
+                        _ => DaemonPhase::Idle,
+                    };
+                }
+                self.executor.resume();
+                self.sync_watcher_from_store();
+                self.refresh_tray().await;
+                return Ok("Cleared circuit breaker and resumed syncing".to_string());
+            }
+        }
+
+        let mut fresh_env = self.env.clone();
+        fresh_env.mount_table = mount_table;
+        fresh_env.now = Utc::now();
+        fresh_env.now_system = std::time::SystemTime::now();
+
+        let auth_opt = self.current_auth().await;
+        let engine_opt = self.current_engine().await;
+        let aborter_ref = engine_opt
+            .as_ref()
+            .map(|e| &e.client as &dyn boxsync_core::startup::UploadSessionAborter);
+        let report = StartupValidator::validate(
+            &self.store,
+            &fresh_env,
+            auth_opt.as_deref(),
+            aborter_ref,
+        )
+        .await
+        .map_err(|e| ("validation_failed", e.to_string()))?;
+
+        let msg = match report.mode {
+            StartupMode::Ready => {
+                {
+                    let mut st = self.state.lock().await;
+                    st.recovery_issues.clear();
+                    st.paused = false;
+                    st.last_error = None;
+                    st.auth_health = report.auth_health.clone();
+                    st.phase = match &report.auth_health {
+                        AuthHealth::NeedsReauth(_) => DaemonPhase::AuthRequired,
+                        _ => DaemonPhase::Idle,
+                    };
+                }
+                self.executor.resume();
+                self.sync_watcher_from_store();
+                "All recovery checks passed; syncing resumed".to_string()
+            }
+            StartupMode::PausedNeedsRecovery(issues) => {
+                let count = issues.len();
+                {
+                    let mut st = self.state.lock().await;
+                    st.recovery_issues = issues;
+                    st.paused = true;
+                    st.phase = DaemonPhase::PausedNeedsRecovery;
+                }
+                format!("Recovery action applied; {count} issue(s) still require attention")
+            }
+            StartupMode::NeedsFirstRunSetup => {
+                {
+                    let mut st = self.state.lock().await;
+                    st.recovery_issues.clear();
+                    st.paused = false;
+                    st.phase = DaemonPhase::NeedsFirstRunSetup;
+                }
+                "First-run setup is required".to_string()
+            }
+        };
+
+        self.refresh_tray().await;
+        Ok(msg)
     }
 
     async fn sync_now(&self, root_id: Option<i64>) -> Result<String, (&'static str, String)> {
@@ -779,8 +1649,9 @@ impl DaemonController {
     }
 
     async fn handle_watch_trigger(&self, trigger: WatchTrigger) {
-        let Ok(engine) = self.ensure_sync_allowed().await else {
-            return;
+        let engine = match self.current_engine().await {
+            Some(e) => e,
+            None => return,
         };
         let _sync_guard = self.sync_lock.lock().await;
 
@@ -811,8 +1682,9 @@ impl DaemonController {
     }
 
     async fn run_due_low_freq_scans(&self) {
-        let Ok(engine) = self.ensure_sync_allowed().await else {
-            return;
+        let engine = match self.current_engine().await {
+            Some(e) => e,
+            None => return,
         };
         let _sync_guard = self.sync_lock.lock().await;
 
@@ -1016,24 +1888,67 @@ impl DaemonController {
     }
 
     fn spawn_ui_helper(&self, flag: &'static str) {
-        let Some(exec_path) = self.env.current_exec.as_deref() else {
-            return;
-        };
-        let mut cmd = std::process::Command::new(exec_path);
+        let ui_bin = resolve_ui_binary_path();
+        let mut cmd = tokio::process::Command::new(&ui_bin);
         cmd.arg("--home")
             .arg(self.paths.root())
-            .arg("--ui")
             .arg(flag)
+            .arg("--api-base-url")
+            .arg(&self.api_base_url)
+            .arg("--upload-base-url")
+            .arg(&self.upload_base_url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Err(err) = cmd.spawn() {
-            tracing::warn!(flag, error = %err, "failed to spawn --ui helper");
+        match cmd.spawn() {
+            Ok(mut child) => {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    bin = %ui_bin.display(),
+                    flag,
+                    error = %err,
+                    "failed to spawn boxsync-ui helper"
+                );
+            }
         }
     }
 }
 
+enum DeselectIpcOutcome {
+    Done(String),
+    DirtyBlocked {
+        rel_path_prefix: String,
+        dirty_paths: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuthModeFile {
+    mode: String,
+    #[serde(default)]
+    cli_bin: Option<PathBuf>,
+}
+
 fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> {
+    let mode_path = paths.auth_dir().join("auth_mode.json");
+    if mode_path.is_file() {
+        if let Ok(raw) = std::fs::read(&mode_path) {
+            if let Ok(parsed) = serde_json::from_slice::<AuthModeFile>(&raw) {
+                if parsed.mode.eq_ignore_ascii_case("cli") {
+                    let mut cfg = BoxCliConfig::new(paths.root());
+                    if let Some(bin) = parsed.cli_bin {
+                        cfg.bin_path = bin;
+                    }
+                    return Some(Arc::new(BoxCliBridgeProvider::new(cfg)));
+                }
+            }
+        }
+    }
+
     let client_path = paths.oauth_client_path();
     if !client_path.exists() {
         return None;

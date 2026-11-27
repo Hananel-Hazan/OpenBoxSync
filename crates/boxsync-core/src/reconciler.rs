@@ -1796,6 +1796,97 @@ impl SyncEngine {
         let report = self.store.deselect_subtree(root.id, &trimmed)?;
         Ok(report)
     }
+
+    /// Strict Dropbox-style full sync root deselect:
+    /// checks for unsynced local edits first (`AbortIfDirty` / `UploadDirtyThenRemove` / `DiscardLocalEdits`),
+    /// optionally deletes clean local files directly from Linux disk (never Trash, never touching Box),
+    /// removes the `sync_roots` row (cascading `tracked_items`), and runs `PRAGMA incremental_vacuum`.
+    pub async fn deselect_root_strict(
+        &self,
+        root: &SyncRoot,
+        dirty_policy: DeselectDirtyPolicy,
+        delete_local_files: bool,
+    ) -> Result<DeselectReport, ReconcileError> {
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        if delete_local_files && root_dir.is_dir() {
+            verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+
+            let tracked = self.store.list_tracked_items_for_root(root.id)?;
+            let tracked_by_rel: HashMap<&str, &TrackedItem> =
+                tracked.iter().map(|t| (t.rel_path.as_str(), t)).collect();
+
+            let ignore = IgnoreFilter::load_from_root(&root_dir, &[]);
+            let local_items = scan_local_tree(&root_dir, &ignore)?;
+            let mut dirty_files: Vec<(String, Option<&TrackedItem>)> = Vec::new();
+            for l in local_items {
+                if l.item_type != ItemType::File {
+                    continue;
+                }
+                let full_path = root_dir.join(&l.rel_path);
+                let meta = fs::symlink_metadata(&full_path)?;
+                let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
+                if is_path_dirty_for_deselect(&full_path, &meta, base_opt) {
+                    dirty_files.push((l.rel_path, base_opt));
+                }
+            }
+
+            if !dirty_files.is_empty() {
+                match dirty_policy {
+                    DeselectDirtyPolicy::AbortIfDirty => {
+                        return Err(ReconcileError::DirtyLocalEdits {
+                            rel_path_prefix: root.name.clone(),
+                            dirty_paths: dirty_files.into_iter().map(|(p, _)| p).collect(),
+                        });
+                    }
+                    DeselectDirtyPolicy::UploadDirtyThenRemove => {
+                        let mut folder_id_map: HashMap<String, String> = HashMap::new();
+                        for item in &tracked {
+                            if item.item_type == ItemType::Folder {
+                                folder_id_map.insert(item.rel_path.clone(), item.box_id.clone());
+                            }
+                        }
+                        for (rel, base_opt) in dirty_files {
+                            let parent_id = ensure_remote_parents_exist(
+                                &self.client,
+                                &self.store,
+                                root.id,
+                                &root.box_folder_id,
+                                &root_dir,
+                                &rel,
+                                &mut folder_id_map,
+                            )
+                            .await?;
+                            let full_path = root_dir.join(&rel);
+                            upload_file_smart(
+                                &self.client,
+                                &self.store,
+                                &UploadRequest {
+                                    sync_root_id: root.id,
+                                    rel_path: &rel,
+                                    parent_folder_id: &parent_id,
+                                    existing_file_id: base_opt.map(|b| b.box_id.as_str()),
+                                    if_match_etag: base_opt.and_then(|b| b.etag.as_deref()),
+                                    local_path: &full_path,
+                                    content_modified_at: None,
+                                },
+                                &self.transfer_config,
+                            )
+                            .await?;
+                        }
+                    }
+                    DeselectDirtyPolicy::DiscardLocalEdits => {}
+                }
+            }
+
+            if let Ok(meta) = fs::symlink_metadata(&root_dir) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    fs::remove_dir_all(&root_dir)?;
+                }
+            }
+        }
+
+        Ok(self.store.deselect_sync_root(root.id)?)
+    }
 }
 
 enum TransferOutcomeKind {

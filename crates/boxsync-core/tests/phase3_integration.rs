@@ -1100,3 +1100,50 @@ async fn test_low_freq_clone_live_events_and_strict_deselect_with_vacuum() {
     assert_eq!(remote_after.len(), 1);
     assert_eq!(remote_after[0].rel_path, "remote_new.txt");
 }
+
+#[tokio::test]
+async fn test_deselect_root_strict_blocks_dirty_and_cleans_local_without_touching_box() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let file_a = sync_dir.join("clean.txt");
+    fs::write(&file_a, b"v1").unwrap();
+    store
+        .upsert_tracked_item(&tracked_from_local_file(
+            &root,
+            "f-root-clean",
+            "clean.txt",
+            &file_a,
+            b"v1",
+            "ec1",
+        ))
+        .unwrap();
+
+    // Dirty local edit blocks AbortIfDirty
+    fs::write(&file_a, b"dirty-edit").unwrap();
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let err = engine
+        .deselect_root_strict(&root, DeselectDirtyPolicy::AbortIfDirty, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ReconcileError::DirtyLocalEdits { .. }));
+    assert!(sync_dir.exists());
+
+    // Box DELETE must never be called
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // DiscardLocalEdits removes local dir directly and removes root + rows from SQLite
+    let rep = engine
+        .deselect_root_strict(&root, DeselectDirtyPolicy::DiscardLocalEdits, true)
+        .await
+        .unwrap();
+    assert_eq!(rep.deleted_items, 1);
+    assert!(!sync_dir.exists());
+    assert!(store.get_sync_root(root.id).unwrap().is_none());
+    assert_eq!(store.count_tracked_items().unwrap(), 0);
+}

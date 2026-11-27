@@ -1,5 +1,6 @@
 use crate::db::{ActivityEntry, SyncMode};
 use crate::queue::QueueMetricsSnapshot;
+use crate::reconciler::{ConflictResolutionChoice, DeselectDirtyPolicy};
 use crate::startup::{AuthHealth, RecoveryIssue};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -133,10 +134,128 @@ pub struct DaemonStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxFolderItemDto {
+    pub id: String,
+    pub name: String,
+    pub item_type: String,
+    pub size: Option<i64>,
+    pub modified_at: Option<String>,
+    pub selected_root_id: Option<i64>,
+    pub sync_mode: Option<SyncMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxFolderListing {
+    pub folder_id: String,
+    pub entries: Vec<BoxFolderItemDto>,
+    pub next_marker: Option<String>,
+    pub total_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictResolutionDto {
+    KeepLocal,
+    KeepBox,
+    KeepBoth,
+}
+
+impl From<ConflictResolutionDto> for ConflictResolutionChoice {
+    fn from(value: ConflictResolutionDto) -> Self {
+        match value {
+            ConflictResolutionDto::KeepLocal => Self::KeepLocal,
+            ConflictResolutionDto::KeepBox => Self::KeepBox,
+            ConflictResolutionDto::KeepBoth => Self::KeepBoth,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeselectDirtyPolicyDto {
+    AbortIfDirty,
+    UploadDirtyThenRemove,
+    DiscardLocalEdits,
+}
+
+impl From<DeselectDirtyPolicyDto> for DeselectDirtyPolicy {
+    fn from(value: DeselectDirtyPolicyDto) -> Self {
+        match value {
+            DeselectDirtyPolicyDto::AbortIfDirty => Self::AbortIfDirty,
+            DeselectDirtyPolicyDto::UploadDirtyThenRemove => Self::UploadDirtyThenRemove,
+            DeselectDirtyPolicyDto::DiscardLocalEdits => Self::DiscardLocalEdits,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecoveryAction {
+    AcceptNewMachineId,
+    RelinkRoot { root_id: i64, new_path: String },
+    RecreateRootMarker { root_id: i64 },
+    DisableRoot { root_id: i64 },
+    Revalidate,
+    ClearCircuitBreakerAndResume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemCheckInfo {
+    pub state_root: String,
+    pub real_user_home: String,
+    pub default_sync_root: String,
+    pub machine_id: String,
+    pub inotify_max_user_watches: Option<u64>,
+    pub is_portable_appimage: bool,
+    pub appimage_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
     Status,
+    SystemInfo,
+    ReloadAuth,
+    CompleteSetup {
+        default_root_path: String,
+        enable_autostart: bool,
+    },
+    ListBoxFolder {
+        folder_id: String,
+        marker: Option<String>,
+        limit: u64,
+    },
+    UpsertSyncRoot {
+        box_folder_id: String,
+        name: String,
+        sync_mode: SyncMode,
+        local_path: String,
+        local_override_path: Option<String>,
+    },
+    MoveSyncRoot {
+        root_id: i64,
+        new_path: String,
+        as_override: bool,
+        move_existing_files: bool,
+    },
+    DeselectSyncRoot {
+        root_id: i64,
+        dirty_policy: DeselectDirtyPolicyDto,
+        delete_local_files: bool,
+    },
+    DeselectSubtree {
+        root_id: i64,
+        rel_path_prefix: String,
+        dirty_policy: DeselectDirtyPolicyDto,
+    },
+    ResolveConflict {
+        box_id: String,
+        choice: ConflictResolutionDto,
+    },
+    ApplyRecovery {
+        action: RecoveryAction,
+    },
     SyncNow { root_id: Option<i64> },
     Scan { root_id: Option<i64> },
     Pause,
@@ -162,6 +281,22 @@ pub enum IpcPayload {
     Pong { pid: u32 },
     Status(DaemonStatus),
     Ack { message: String, status: DaemonStatus },
+    SystemInfo(SystemCheckInfo),
+    AuthReloaded {
+        user_name: Option<String>,
+        user_login: Option<String>,
+        enterprise: Option<String>,
+        status: DaemonStatus,
+    },
+    FolderListing(BoxFolderListing),
+    RootUpdated {
+        root: RootStatusSummary,
+        status: DaemonStatus,
+    },
+    DirtyFilesBlocked {
+        rel_path_prefix: String,
+        dirty_paths: Vec<String>,
+    },
     Conflicts(Vec<ConflictSummary>),
     Activity(Vec<ActivityEntry>),
 }
@@ -256,6 +391,50 @@ mod tests {
         let requests = vec![
             IpcRequest::Ping,
             IpcRequest::Status,
+            IpcRequest::SystemInfo,
+            IpcRequest::ReloadAuth,
+            IpcRequest::CompleteSetup {
+                default_root_path: "/home/alice/Box".to_string(),
+                enable_autostart: false,
+            },
+            IpcRequest::ListBoxFolder {
+                folder_id: "0".to_string(),
+                marker: Some("m1".to_string()),
+                limit: 200,
+            },
+            IpcRequest::UpsertSyncRoot {
+                box_folder_id: "123".to_string(),
+                name: "Datasets".to_string(),
+                sync_mode: SyncMode::LowFreqClone,
+                local_path: "/home/alice/Box/Datasets".to_string(),
+                local_override_path: Some("/mnt/nvme/Datasets".to_string()),
+            },
+            IpcRequest::MoveSyncRoot {
+                root_id: 2,
+                new_path: "/mnt/data/Datasets".to_string(),
+                as_override: true,
+                move_existing_files: true,
+            },
+            IpcRequest::DeselectSyncRoot {
+                root_id: 2,
+                dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                delete_local_files: true,
+            },
+            IpcRequest::DeselectSubtree {
+                root_id: 1,
+                rel_path_prefix: "Archive".to_string(),
+                dirty_policy: DeselectDirtyPolicyDto::UploadDirtyThenRemove,
+            },
+            IpcRequest::ResolveConflict {
+                box_id: "999".to_string(),
+                choice: ConflictResolutionDto::KeepBoth,
+            },
+            IpcRequest::ApplyRecovery {
+                action: RecoveryAction::RelinkRoot {
+                    root_id: 1,
+                    new_path: "/mnt/usb/Box".to_string(),
+                },
+            },
             IpcRequest::SyncNow { root_id: Some(7) },
             IpcRequest::Scan { root_id: None },
             IpcRequest::Pause,
@@ -314,5 +493,40 @@ mod tests {
             serde_json::from_str::<IpcResponse>(&raw_err).unwrap(),
             err_resp
         );
+
+        let extra_payloads = vec![
+            IpcPayload::SystemInfo(SystemCheckInfo {
+                state_root: "/opt/BoxSync.AppImage.home".to_string(),
+                real_user_home: "/home/alice".to_string(),
+                default_sync_root: "/home/alice/Box".to_string(),
+                machine_id: "abc123".to_string(),
+                inotify_max_user_watches: Some(516750),
+                is_portable_appimage: true,
+                appimage_path: Some("/opt/BoxSync.AppImage".to_string()),
+            }),
+            IpcPayload::FolderListing(BoxFolderListing {
+                folder_id: "0".to_string(),
+                entries: vec![BoxFolderItemDto {
+                    id: "10".to_string(),
+                    name: "Work".to_string(),
+                    item_type: "folder".to_string(),
+                    size: None,
+                    modified_at: None,
+                    selected_root_id: Some(1),
+                    sync_mode: Some(SyncMode::ActiveTwoWay),
+                }],
+                next_marker: None,
+                total_count: Some(1),
+            }),
+            IpcPayload::DirtyFilesBlocked {
+                rel_path_prefix: "Work".to_string(),
+                dirty_paths: vec!["Work/draft.txt".to_string()],
+            },
+        ];
+        for p in extra_payloads {
+            let r = IpcResponse::Ok(p);
+            let s = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<IpcResponse>(&s).unwrap(), r);
+        }
     }
 }
