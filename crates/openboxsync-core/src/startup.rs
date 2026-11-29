@@ -157,7 +157,11 @@ fn capture_mount_and_device(mount_table: &MountTable, dir: &Path) -> io::Result<
         .mount_point_for(dir)
         .map(|p| p.to_string_lossy().into_owned());
     #[cfg(unix)]
-    let expected_device_id = Some(fs::metadata(dir)?.dev() as i64);
+    let expected_device_id = if mount_table.supports_reliable_posix_inodes(dir) {
+        Some(fs::metadata(dir)?.dev() as i64)
+    } else {
+        None
+    };
     #[cfg(not(unix))]
     let expected_device_id = None;
     Ok((expected_mount_point, expected_device_id))
@@ -390,10 +394,55 @@ pub fn initialize_sync_root(
     Ok(root)
 }
 
+/// Single mount record parsed from `/proc/self/mountinfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntry {
+    pub mount_point: PathBuf,
+    pub fstype: Option<String>,
+}
+
+/// Returns `false` for filesystems that synthesize or recycle transient inode numbers (`exFAT`,
+/// `vfat`, `NTFS`, `FUSE`, `CIFS`/`SMB`, etc.), where `(dev, ino)` move detection is unsafe and
+/// content-verified `(size, sha1)` matching must be used instead.
+pub fn fstype_has_reliable_posix_inodes(fstype: &str) -> bool {
+    let lc = fstype.trim().to_ascii_lowercase();
+    if lc.is_empty() {
+        return true;
+    }
+    if lc.starts_with("fuse.") {
+        return false;
+    }
+    !matches!(
+        lc.as_str(),
+        "exfat"
+            | "vfat"
+            | "fat"
+            | "msdos"
+            | "umsdos"
+            | "ntfs"
+            | "ntfs3"
+            | "ntfs-3g"
+            | "fuse"
+            | "fuseblk"
+            | "fusectl"
+            | "cifs"
+            | "smb"
+            | "smb2"
+            | "smb3"
+            | "smbfs"
+            | "davfs"
+            | "vboxsf"
+            | "9p"
+            | "prl_fs"
+            | "vmhgfs"
+            | "vmhgfs-fuse"
+    )
+}
+
 /// Parsed Linux mount table from `/proc/self/mountinfo`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MountTable {
-    mount_points: Vec<PathBuf>,
+    entries: Vec<MountEntry>,
 }
 
 impl MountTable {
@@ -407,14 +456,40 @@ impl MountTable {
         I: IntoIterator<Item = P>,
         P: Into<PathBuf>,
     {
-        let mut mount_points: Vec<PathBuf> = points.into_iter().map(Into::into).collect();
-        mount_points.sort();
-        mount_points.dedup();
-        Self { mount_points }
+        Self::from_entries(points.into_iter().map(|p| (p.into(), None::<String>)))
+    }
+
+    pub fn from_entries<I, P, S>(items: I) -> Self
+    where
+        I: IntoIterator<Item = (P, Option<S>)>,
+        P: Into<PathBuf>,
+        S: Into<String>,
+    {
+        let mut entries: Vec<MountEntry> = Vec::new();
+        for (raw_mp, raw_fs) in items {
+            let mp = raw_mp.into();
+            let norm_mp = normalize_lexical_path(&mp);
+            let fstype = raw_fs.map(Into::into).filter(|s| !s.trim().is_empty());
+            // Later entries shadow earlier mounts at the exact same mount point (Linux stacked mounts).
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|e| normalize_lexical_path(&e.mount_point) == norm_mp)
+            {
+                existing.mount_point = mp;
+                existing.fstype = fstype;
+            } else {
+                entries.push(MountEntry {
+                    mount_point: mp,
+                    fstype,
+                });
+            }
+        }
+        entries.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+        Self { entries }
     }
 
     pub fn parse(content: &str) -> Self {
-        let mut mount_points = Vec::new();
+        let mut raw_entries: Vec<(PathBuf, Option<String>)> = Vec::new();
         for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -422,34 +497,59 @@ impl MountTable {
             }
             // mountinfo format:
             // mount_id parent_id major:minor root mount_point options ... - fstype source super_opts
-            let mut fields = trimmed.split(' ');
-            if let Some(raw_mp) = fields.nth(4) {
-                mount_points.push(unescape_mountinfo_field(raw_mp));
-            }
+            let tokens: Vec<&str> = trimmed.split(' ').collect();
+            let Some(&raw_mp) = tokens.get(4) else {
+                continue;
+            };
+            let mount_point = unescape_mountinfo_field(raw_mp);
+            let fstype = tokens
+                .iter()
+                .skip(6)
+                .position(|&tok| tok == "-")
+                .and_then(|rel_sep_idx| tokens.get(6 + rel_sep_idx + 1))
+                .map(|raw_fs| unescape_mountinfo_field(raw_fs).to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty());
+            raw_entries.push((mount_point, fstype));
         }
-        mount_points.sort();
-        mount_points.dedup();
-        Self { mount_points }
+        Self::from_entries(raw_entries)
     }
 
     pub fn is_mounted(&self, mount_point: &Path) -> bool {
         let norm = normalize_lexical_path(mount_point);
-        self.mount_points
+        self.entries
             .iter()
-            .any(|mp| normalize_lexical_path(mp) == norm)
+            .any(|e| normalize_lexical_path(&e.mount_point) == norm)
+    }
+
+    fn deepest_entry_for(&self, path: &Path) -> Option<&MountEntry> {
+        let resolved = resolve_existing_prefix(path);
+        self.entries
+            .iter()
+            .filter(|e| {
+                let norm_mp = normalize_lexical_path(&e.mount_point);
+                resolved == norm_mp || resolved.starts_with(&norm_mp)
+            })
+            .max_by_key(|e| e.mount_point.as_os_str().len())
     }
 
     /// Finds the deepest mounted ancestor matching `path`.
     pub fn mount_point_for(&self, path: &Path) -> Option<&Path> {
-        let resolved = resolve_existing_prefix(path);
-        self.mount_points
-            .iter()
-            .filter(|mp| {
-                let norm_mp = normalize_lexical_path(mp);
-                resolved == norm_mp || resolved.starts_with(&norm_mp)
-            })
-            .max_by_key(|mp| mp.as_os_str().len())
-            .map(|p| p.as_path())
+        self.deepest_entry_for(path)
+            .map(|e| e.mount_point.as_path())
+    }
+
+    /// Returns the filesystem type (`fstype`, e.g. `"ext4"`, `"exfat"`, `"fuseblk"`) of the
+    /// deepest mounted ancestor matching `path`, if known.
+    pub fn fstype_for(&self, path: &Path) -> Option<&str> {
+        self.deepest_entry_for(path)
+            .and_then(|e| e.fstype.as_deref())
+    }
+
+    /// Returns `true` when `path` resides on a filesystem with stable POSIX `(dev, ino)` semantics.
+    /// Returns `false` on `exFAT`, `vfat`, `NTFS`, `FUSE`, `CIFS`/`SMB`, etc.
+    pub fn supports_reliable_posix_inodes(&self, path: &Path) -> bool {
+        self.fstype_for(path)
+            .is_none_or(fstype_has_reliable_posix_inodes)
     }
 }
 
@@ -1045,15 +1145,17 @@ impl StartupValidator {
             }
 
             #[cfg(unix)]
-            if let Some(expected_dev) = root.expected_device_id {
-                let actual_dev = fs::metadata(&effective_path)?.dev() as i64;
-                if actual_dev != expected_dev {
-                    issues.push(RecoveryIssue::SyncRootUnmounted {
-                        root_id: root.id,
-                        path: effective_path,
-                        expected_mount_point: root.expected_mount_point.map(PathBuf::from),
-                    });
-                    continue;
+            if env.mount_table.supports_reliable_posix_inodes(&effective_path) {
+                if let Some(expected_dev) = root.expected_device_id {
+                    let actual_dev = fs::metadata(&effective_path)?.dev() as i64;
+                    if actual_dev != expected_dev {
+                        issues.push(RecoveryIssue::SyncRootUnmounted {
+                            root_id: root.id,
+                            path: effective_path,
+                            expected_mount_point: root.expected_mount_point.map(PathBuf::from),
+                        });
+                        continue;
+                    }
                 }
             }
 
@@ -1522,5 +1624,133 @@ mod tests {
             read_root_marker(&empty_dest).unwrap().uuid,
             root.root_marker_uuid
         );
+    }
+
+    #[test]
+    fn test_mountinfo_fstype_detection_and_posix_inode_support() {
+        let sample = "\
+24 1 8:1 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n\
+55 24 8:17 / /mnt/External\\040SSD rw,nosuid,nodev - exfat /dev/sda1 rw,uid=1000,gid=1000\n\
+56 24 0:42 / /mnt/WindowsShare rw,relatime - cifs //nas/box rw\n\
+57 24 8:33 / /mnt/WinNTFS rw,relatime - fuseblk /dev/sdb1 rw\n\
+58 24 0:55 / /mnt/Rclone rw,nosuid - fuse.rclone rclone:box rw\n\
+59 24 8:49 / /mnt/Stacked rw,relatime - btrfs /dev/sdc1 rw\n\
+60 59 0:66 / /mnt/Stacked rw,nosuid - fuse.sshfs user@host:/data rw\n";
+
+        let table = MountTable::parse(sample);
+        assert_eq!(table.fstype_for(Path::new("/home/alice/Box")), Some("ext4"));
+        assert!(table.supports_reliable_posix_inodes(Path::new("/home/alice/Box")));
+
+        assert_eq!(
+            table.fstype_for(Path::new("/mnt/External SSD/BoxArchive")),
+            Some("exfat")
+        );
+        assert!(!table.supports_reliable_posix_inodes(Path::new("/mnt/External SSD/BoxArchive")));
+
+        assert_eq!(
+            table.fstype_for(Path::new("/mnt/WindowsShare/Team")),
+            Some("cifs")
+        );
+        assert!(!table.supports_reliable_posix_inodes(Path::new("/mnt/WindowsShare/Team")));
+
+        assert_eq!(
+            table.fstype_for(Path::new("/mnt/WinNTFS/Data")),
+            Some("fuseblk")
+        );
+        assert!(!table.supports_reliable_posix_inodes(Path::new("/mnt/WinNTFS/Data")));
+
+        assert_eq!(
+            table.fstype_for(Path::new("/mnt/Rclone/Sub")),
+            Some("fuse.rclone")
+        );
+        assert!(!table.supports_reliable_posix_inodes(Path::new("/mnt/Rclone/Sub")));
+
+        // Stacked mount at `/mnt/Stacked`: topmost `fuse.sshfs` shadows underlying `btrfs`
+        assert_eq!(
+            table.fstype_for(Path::new("/mnt/Stacked/Project")),
+            Some("fuse.sshfs")
+        );
+        assert!(!table.supports_reliable_posix_inodes(Path::new("/mnt/Stacked/Project")));
+    }
+
+    #[tokio::test]
+    async fn test_exfat_sync_root_skips_volatile_device_id_check_while_enforcing_mount_and_uuid_marker() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+        app_paths.ensure_dirs().unwrap();
+        let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+        fs::create_dir_all(real_home.path()).unwrap();
+
+        let exfat_mount = tmp.path().join("media/ExfatDrive");
+        let sync_dir = exfat_mount.join("BoxClone");
+        fs::create_dir_all(&exfat_mount).unwrap();
+
+        let mounts = MountTable::from_entries([
+            (PathBuf::from("/"), Some("ext4".to_string())),
+            (exfat_mount.clone(), Some("exfat".to_string())),
+        ]);
+
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+        store.set_initialized(true).unwrap();
+        store.set_machine_id("mach-exfat-1").unwrap();
+
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "777",
+            "BoxClone",
+            SyncMode::LowFreqClone,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            root.expected_mount_point.as_deref(),
+            Some(exfat_mount.to_string_lossy().as_ref())
+        );
+        // exFAT roots do not pin volatile anonymous block device IDs:
+        assert_eq!(root.expected_device_id, None);
+
+        // Even if an older DB row recorded a stale synthetic device_id (`999_999_999`),
+        // StartupValidator must succeed when the exFAT mount is present and `.openboxsync-root` matches:
+        store
+            .update_sync_root_paths(
+                root.id,
+                &root.local_path,
+                root.local_override_path.as_deref(),
+                root.expected_mount_point.as_deref(),
+                Some(999_999_999),
+            )
+            .unwrap();
+
+        let env = StartupEnvironment {
+            app_paths: app_paths.clone(),
+            real_user_home: real_home.clone(),
+            machine_id: "mach-exfat-1".to_string(),
+            mount_table: mounts,
+            current_exec: None,
+            now: Utc::now(),
+            now_system: SystemTime::now(),
+            stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+        };
+        let ok_report = StartupValidator::validate(&store, &env, None, None)
+            .await
+            .unwrap();
+        assert_eq!(ok_report.mode, StartupMode::Ready);
+        assert_eq!(ok_report.healthy_roots, vec![root.id]);
+
+        // Unmounting the exFAT drive MUST still trip `SyncRootUnmounted`!
+        let unmounted_env = StartupEnvironment {
+            mount_table: MountTable::from_entries([(PathBuf::from("/"), Some("ext4".to_string()))]),
+            ..env
+        };
+        let unmounted_report = StartupValidator::validate(&store, &unmounted_env, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            unmounted_report.mode,
+            StartupMode::PausedNeedsRecovery(ref issues)
+                if matches!(issues.as_slice(), [RecoveryIssue::SyncRootUnmounted { root_id, .. }] if *root_id == root.id)
+        ));
     }
 }

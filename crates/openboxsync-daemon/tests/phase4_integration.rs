@@ -715,3 +715,137 @@ async fn test_inotify_subfolder_edit_uses_scoped_reconcile_without_listing_sibli
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[tokio::test]
+async fn test_daemon_status_surfaces_rejected_uploads_and_readonly_warnings_over_ipc() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "10",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [],
+            "total_count": 0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(413).set_body_json(json!({
+            "type": "error",
+            "status": 413,
+            "code": "file_size_limit_exceeded",
+            "message": "Exceeds 250 MB Personal Free cap"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-warn").unwrap();
+
+    let active_dir = tmp.path().join("ActiveWarn");
+    let mounts = MountTable::from_mount_points(["/"]);
+    let active_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "100",
+        "ActiveWarn",
+        SyncMode::ActiveTwoWay,
+        &active_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    // Create a sibling case collision AND an oversize file before running Scan over IPC:
+    fs::write(active_dir.join("movie.mp4"), b"oversize-payload").unwrap();
+    fs::write(active_dir.join("Budget.xlsx"), b"first").unwrap();
+    fs::write(active_dir.join("budget.xlsx"), b"second").unwrap();
+
+    // Expect 2 POSTs total: `movie.mp4` + one of `Budget.xlsx`/`budget.xlsx` (the other is skipped locally!)
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [],
+            "total_count": 0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(|req: &wiremock::Request| {
+            let body_str = String::from_utf8_lossy(&req.body);
+            if body_str.contains("movie.mp4") {
+                ResponseTemplate::new(413).set_body_json(json!({
+                    "type": "error",
+                    "status": 413,
+                    "code": "file_size_limit_exceeded",
+                    "message": "Exceeds 250 MB Personal Free cap"
+                }))
+            } else {
+                ResponseTemplate::new(507).set_body_json(json!({
+                    "type": "error",
+                    "status": 507,
+                    "code": "storage_limit_exceeded",
+                    "message": "Box 10 GB storage quota full"
+                }))
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let env = make_test_env(paths.clone(), real_home, "machine-warn");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.settle_debounce = Duration::from_secs(60);
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    let scan_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::Scan {
+            root_id: Some(active_root.id),
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::Ack { status, .. }) = scan_resp else {
+        panic!("expected Ack from Scan, got {scan_resp:?}");
+    };
+
+    assert_eq!(status.rejected_uploads_count, 3);
+    assert_eq!(status.warnings.len(), 3);
+    assert!(status
+        .warnings
+        .iter()
+        .any(|w| w.contains("[413 File Size Limit]") && w.contains("movie.mp4")));
+    assert!(status.warnings.iter().any(|w| w.contains("[507 Quota Full]")));
+    assert!(status.warnings.iter().any(|w| w.contains("[Case Collision]")));
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

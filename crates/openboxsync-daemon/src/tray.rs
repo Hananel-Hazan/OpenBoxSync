@@ -67,6 +67,7 @@ pub struct TraySnapshot {
     pub fast_in_flight: usize,
     pub heavy_in_flight: usize,
     pub pending_conflicts: usize,
+    pub rejected_uploads_count: usize,
     pub recovery_issues_count: usize,
     pub last_error: Option<String>,
 }
@@ -82,6 +83,7 @@ impl Default for TraySnapshot {
             fast_in_flight: 0,
             heavy_in_flight: 0,
             pending_conflicts: 0,
+            rejected_uploads_count: 0,
             recovery_issues_count: 0,
             last_error: None,
         }
@@ -99,6 +101,7 @@ impl From<&DaemonStatus> for TraySnapshot {
             fast_in_flight: s.queue.fast_in_flight,
             heavy_in_flight: s.queue.heavy_in_flight,
             pending_conflicts: s.pending_conflicts,
+            rejected_uploads_count: s.rejected_uploads_count,
             recovery_issues_count: s.recovery_issues.len(),
             last_error: s.last_error.clone(),
         }
@@ -133,11 +136,22 @@ impl TraySnapshot {
 
     pub fn status_line(&self) -> String {
         match self.visual_state() {
-            TrayVisualState::Idle => format!(
-                "Up to date ({} active folder{})",
-                self.watched_roots_count,
-                if self.watched_roots_count == 1 { "" } else { "s" }
-            ),
+            TrayVisualState::Idle => {
+                let base = format!(
+                    "Up to date ({} active folder{})",
+                    self.watched_roots_count,
+                    if self.watched_roots_count == 1 { "" } else { "s" }
+                );
+                if self.rejected_uploads_count > 0 {
+                    format!(
+                        "{base} — {} skipped upload{}",
+                        self.rejected_uploads_count,
+                        if self.rejected_uploads_count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    base
+                }
+            }
             TrayVisualState::Syncing => {
                 let total = self.fast_in_flight + self.heavy_in_flight;
                 if total > 0 {
@@ -541,6 +555,7 @@ mod tests {
                 fast_in_flight: 0,
                 heavy_in_flight: 0,
                 pending_conflicts: 2,
+                rejected_uploads_count: 0,
                 recovery_issues_count: 1,
                 last_error: None,
             },

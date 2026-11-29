@@ -309,7 +309,8 @@ pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` via a sibling temporary file with `0600` permissions on Unix.
+/// Atomically writes `bytes` to `path` via a sibling temporary file with strict `0600` permissions on Unix.
+/// Strictly enforced inside `.AppImage.home` (fails if `chmod 0600` is rejected).
 pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -318,10 +319,12 @@ pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
         )
     })?;
     ensure_dir_0700(parent)?;
-    write_file_atomic_in_existing_dir(parent, path, bytes, 0o600)
+    write_file_atomic_in_existing_dir(parent, path, bytes, 0o600, true)
 }
 
 /// Atomically writes `bytes` to `path` via a sibling temporary file without altering `parent` permissions.
+/// Used outside `.AppImage.home` (e.g. `.openboxsync-root` on `exFAT`/`NTFS`/`FUSE` drives and `.desktop` entries),
+/// tolerating `EPERM`/`EOPNOTSUPP` when the host filesystem does not support POSIX `chmod`.
 pub fn write_file_atomic_preserve_dir(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -330,7 +333,42 @@ pub fn write_file_atomic_preserve_dir(path: &Path, bytes: &[u8], mode: u32) -> i
         )
     })?;
     fs::create_dir_all(parent)?;
-    write_file_atomic_in_existing_dir(parent, path, bytes, mode)
+    write_file_atomic_in_existing_dir(parent, path, bytes, mode, false)
+}
+
+/// Returns `true` if `err` is a non-POSIX filesystem `chmod` rejection (`EPERM`, `EOPNOTSUPP`,
+/// `ENOTSUP`, or `ENOSYS`) commonly returned on `exFAT`, `vfat`, `NTFS`, or `FUSE` mounts.
+pub fn is_ignorable_external_chmod_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        if let Some(code) = err.raw_os_error() {
+            return code == libc::EPERM
+                || code == libc::EOPNOTSUPP
+                || code == libc::ENOTSUP
+                || code == libc::ENOSYS;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+pub(crate) fn apply_file_permissions_with<F>(
+    mode: u32,
+    strict_permissions: bool,
+    set_perm: F,
+) -> io::Result<()>
+where
+    F: FnOnce(u32) -> io::Result<()>,
+{
+    match set_perm(mode) {
+        Ok(()) => Ok(()),
+        Err(err) if !strict_permissions && is_ignorable_external_chmod_error(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 fn write_file_atomic_in_existing_dir(
@@ -338,8 +376,8 @@ fn write_file_atomic_in_existing_dir(
     path: &Path,
     bytes: &[u8],
     mode: u32,
+    strict_permissions: bool,
 ) -> io::Result<()> {
-
     let mut suffix = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut suffix);
     let tmp_name = format!(
@@ -362,7 +400,11 @@ fn write_file_atomic_in_existing_dir(
         file.write_all(bytes)?;
         file.sync_all()?;
         #[cfg(unix)]
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+        apply_file_permissions_with(mode, strict_permissions, |m| {
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(m))
+        })?;
+        #[cfg(not(unix))]
+        let _ = strict_permissions;
         fs::rename(&tmp_path, path)?;
         Ok(())
     })();
@@ -858,5 +900,36 @@ mod tests {
             std_map.get("XDG_CONFIG_HOME").map(String::as_str),
             Some(custom_xdg_cfg.to_str().unwrap())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_external_chmod_tolerates_eperm_and_eopnotsupp_while_strict_0600_enforces() {
+        for ignorable_errno in [libc::EPERM, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS] {
+            let err = io::Error::from_raw_os_error(ignorable_errno);
+            assert!(
+                is_ignorable_external_chmod_error(&err),
+                "errno {ignorable_errno} must be treated as ignorable on external non-POSIX mounts"
+            );
+            // Non-strict (outside .AppImage.home, e.g. exFAT/NTFS/FUSE .openboxsync-root) tolerates it:
+            assert!(apply_file_permissions_with(0o600, false, |_| {
+                Err(io::Error::from_raw_os_error(ignorable_errno))
+            })
+            .is_ok());
+            // Strict (inside .AppImage.home) NEVER ignores chmod failures:
+            assert!(apply_file_permissions_with(0o600, true, |_| {
+                Err(io::Error::from_raw_os_error(ignorable_errno))
+            })
+            .is_err());
+        }
+
+        for fatal_errno in [libc::EACCES, libc::EROFS, libc::ENOENT] {
+            let err = io::Error::from_raw_os_error(fatal_errno);
+            assert!(!is_ignorable_external_chmod_error(&err));
+            assert!(apply_file_permissions_with(0o600, false, |_| {
+                Err(io::Error::from_raw_os_error(fatal_errno))
+            })
+            .is_err());
+        }
     }
 }

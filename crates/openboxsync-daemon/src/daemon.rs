@@ -11,7 +11,9 @@ use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthPr
 use openboxsync_core::box_api::{
     BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
 };
-use openboxsync_core::db::{format_utc, StateStore, SyncMode, SyncRoot, SyncState};
+use openboxsync_core::db::{
+    format_utc, ActivityLevel, StateStore, SyncMode, SyncRoot, SyncState,
+};
 use openboxsync_core::ipc::{
     BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, IpcPayload,
     IpcRequest, IpcResponse, QueueMetricsDto, RecoveryAction, RootStatusSummary, SystemCheckInfo,
@@ -208,13 +210,17 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
                 ..BoxApiConfig::default()
             };
             let client = BoxApiClient::new(Arc::clone(provider), api_cfg)?;
-            Some(Arc::new(SyncEngine::new(
+            let mut eng = SyncEngine::new(
                 client,
                 Arc::clone(&store),
                 executor.clone(),
                 TransferConfig::default(),
                 config.reconcile_policy.clone(),
-            )))
+            );
+            if !config.use_live_mount_table {
+                eng = eng.with_mount_table(config.startup_env.mount_table.clone());
+            }
+            Some(Arc::new(eng))
         }
         None => None,
     };
@@ -497,6 +503,36 @@ impl DaemonController {
             .map(|r| self.root_summary_for(r, &watched_ids))
             .collect();
 
+        let rejected = self.store.list_all_rejected_uploads().unwrap_or_default();
+        let rejected_uploads_count = rejected.len();
+        let mut warnings: Vec<String> = Vec::new();
+        for r in rejected.iter().take(10) {
+            warnings.push(format!(
+                "[{}] {}: {}",
+                r.reason.short_label(),
+                r.rel_path,
+                r.message
+            ));
+        }
+        if warnings.len() < 10 {
+            if let Ok(recent) = self.store.recent_activity(25) {
+                for entry in recent {
+                    if warnings.len() >= 10 {
+                        break;
+                    }
+                    if entry.level == ActivityLevel::Warn
+                        && matches!(
+                            entry.category.as_str(),
+                            "read_only_preserved" | "read_only_restored"
+                        )
+                        && !warnings.iter().any(|w| w.contains(&entry.message))
+                    {
+                        warnings.push(format!("[read-only] {}", entry.message));
+                    }
+                }
+            }
+        }
+
         DaemonStatus {
             pid: std::process::id(),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -511,6 +547,8 @@ impl DaemonController {
             roots: root_summaries,
             queue: QueueMetricsDto::from(self.executor.metrics()),
             pending_conflicts,
+            rejected_uploads_count,
+            warnings,
             recovery_issues: st.recovery_issues.clone(),
             last_sync_at: st.last_sync_at.clone(),
             last_error: st.last_error.clone(),
@@ -1036,13 +1074,17 @@ impl DaemonController {
         };
         let client = BoxApiClient::new(Arc::clone(&provider), api_cfg)
             .map_err(|e| ("http_client_error", e.to_string()))?;
-        let new_engine = Arc::new(SyncEngine::new(
+        let mut eng = SyncEngine::new(
             client,
             Arc::clone(&self.store),
             self.executor.clone(),
             TransferConfig::default(),
             self.reconcile_policy.clone(),
-        ));
+        );
+        if !self.use_live_mount_table {
+            eng = eng.with_mount_table(self.env.mount_table.clone());
+        }
+        let new_engine = Arc::new(eng);
 
         {
             let mut a_guard = self.auth.lock().await;
@@ -1929,9 +1971,16 @@ impl DaemonController {
                 local_moves,
                 local_deletes,
                 large_conflicts_flagged,
+                read_only_preserved,
+                read_only_restored,
                 ..
             } => {
-                if downloads > 0 || local_moves > 0 || local_deletes > 0 {
+                if downloads > 0
+                    || local_moves > 0
+                    || local_deletes > 0
+                    || read_only_preserved > 0
+                    || read_only_restored > 0
+                {
                     let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                     guard.suppress_root(root_id, Duration::from_secs(2));
                 }

@@ -12,6 +12,27 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     ui.label("Unselected Box folders are never stored in SQLite. Choose Active Two-Way (real-time inotify) or Low-Freq Clone (24h/manual local scan + live remote events).");
     ui.add_space(6.0);
 
+    if let Some(warnings) = state
+        .daemon_status
+        .as_ref()
+        .map(|s| &s.warnings)
+        .filter(|w| !w.is_empty())
+    {
+        ui.group(|ui| {
+            ui.colored_label(
+                egui::Color32::from_rgb(245, 158, 11),
+                format!(
+                    "Sync Warnings & Skipped Uploads ({})",
+                    warnings.len()
+                ),
+            );
+            for warn in warnings {
+                ui.label(format!("• {warn}"));
+            }
+        });
+        ui.add_space(6.0);
+    }
+
     // Section 1: Configured Sync Roots
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {

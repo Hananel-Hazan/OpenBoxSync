@@ -386,11 +386,20 @@ fn print_status(status: &DaemonStatus) {
         status.queue.heavy_failed
     );
     println!("  Pending Conflicts:{}", status.pending_conflicts);
+    if status.rejected_uploads_count > 0 {
+        println!("  Skipped Uploads:  {}", status.rejected_uploads_count);
+    }
     if let Some(ref last) = status.last_sync_at {
         println!("  Last Sync:        {last}");
     }
     if let Some(ref err) = status.last_error {
         println!("  Last Error:       {err}");
+    }
+    if !status.warnings.is_empty() {
+        println!("  Warnings:");
+        for warn in &status.warnings {
+            println!("    - {warn}");
+        }
     }
     if !status.recovery_issues.is_empty() {
         println!("  Recovery Issues:");

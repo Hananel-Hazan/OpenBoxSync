@@ -418,7 +418,17 @@ async fn upload_file_chunked_delta(
         }
 
         while let Some(res) = futs.next().await {
-            let uploaded = res?;
+            let uploaded = match res {
+                Ok(u) => u,
+                Err(TransferError::Api(api_err))
+                    if api_err.is_non_retried_transfer_rejection() =>
+                {
+                    let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+                    let _ = store.delete_transfer_session(&session_id);
+                    return Err(TransferError::Api(api_err));
+                }
+                Err(err) => return Err(err),
+            };
             part_map.insert(uploaded.offset, uploaded);
             persist_upload_session(
                 store,
@@ -438,7 +448,7 @@ async fn upload_file_chunked_delta(
     let ordered_parts: Vec<UploadedPart> = part_map.into_values().collect();
     validate_part_coverage(req.rel_path, total_size, &ordered_parts)?;
 
-    let entry = client
+    let entry = match client
         .commit_upload_session(
             &endpoints.commit,
             &ordered_parts,
@@ -446,7 +456,16 @@ async fn upload_file_chunked_delta(
             req.if_match_etag,
             req.content_modified_at,
         )
-        .await?;
+        .await
+    {
+        Ok(e) => e,
+        Err(api_err) if api_err.is_non_retried_transfer_rejection() => {
+            let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+            let _ = store.delete_transfer_session(&session_id);
+            return Err(TransferError::Api(api_err));
+        }
+        Err(api_err) => return Err(TransferError::Api(api_err)),
+    };
 
     let _ = store.delete_transfer_session(&session_id);
 

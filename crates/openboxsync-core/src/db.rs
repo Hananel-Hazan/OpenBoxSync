@@ -193,6 +193,63 @@ impl ExclusionRuleType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadRejectionReason {
+    Forbidden,
+    FileSizeLimitExceeded,
+    StorageQuotaExceeded,
+    NameConflict,
+    CaseCollision,
+}
+
+impl UploadRejectionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbidden => "forbidden",
+            Self::FileSizeLimitExceeded => "file_size_limit_exceeded",
+            Self::StorageQuotaExceeded => "storage_quota_exceeded",
+            Self::NameConflict => "name_conflict",
+            Self::CaseCollision => "case_collision",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Forbidden => "403 Read-Only",
+            Self::FileSizeLimitExceeded => "413 File Size Limit",
+            Self::StorageQuotaExceeded => "507 Quota Full",
+            Self::NameConflict => "409 Name Conflict",
+            Self::CaseCollision => "Case Collision",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "forbidden" => Ok(Self::Forbidden),
+            "file_size_limit_exceeded" => Ok(Self::FileSizeLimitExceeded),
+            "storage_quota_exceeded" => Ok(Self::StorageQuotaExceeded),
+            "name_conflict" => Ok(Self::NameConflict),
+            "case_collision" => Ok(Self::CaseCollision),
+            other => Err(DbError::InvalidEnum(format!("rejection_reason `{other}`"))),
+        }
+    }
+}
+
+/// Formats a deterministic `size:mtime_ns:reason` signature for rejected local uploads
+/// (`0:0:reason` for directories so child modifications do not re-trigger folder retry loops).
+pub fn format_rejection_signature(
+    item_type: ItemType,
+    size: u64,
+    mtime_ns: i64,
+    reason: UploadRejectionReason,
+) -> String {
+    match item_type {
+        ItemType::File => format!("{size}:{mtime_ns}:{}", reason.as_str()),
+        ItemType::Folder => format!("0:0:{}", reason.as_str()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PragmaStatus {
     pub journal_mode: String,
@@ -303,6 +360,44 @@ pub struct NewActivityEntry {
     pub rel_path: Option<String>,
     pub message: String,
     pub details_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedUpload {
+    pub id: i64,
+    pub sync_root_id: i64,
+    pub rel_path: String,
+    pub item_type: ItemType,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub reason: UploadRejectionReason,
+    pub signature: String,
+    pub message: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl RejectedUpload {
+    /// Returns `true` when the local item still has the exact same `(size, mtime_ns)` signature
+    /// as when Box rejected it, meaning scans should skip re-attempting the upload.
+    pub fn matches_local(&self, item_type: ItemType, size: u64, mtime_ns: i64) -> bool {
+        if self.item_type != item_type {
+            return false;
+        }
+        let expected = format_rejection_signature(item_type, size, mtime_ns, self.reason);
+        self.signature == expected
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NewRejectedUpload {
+    pub sync_root_id: i64,
+    pub rel_path: String,
+    pub item_type: ItemType,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub reason: UploadRejectionReason,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -994,6 +1089,28 @@ impl StateStore {
         }
     }
 
+    pub fn list_tracked_files_by_size(
+        &self,
+        sync_root_id: i64,
+        size: i64,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND item_type = 'file' AND size = ?2
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, size])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_tracked_item(row)?);
+        }
+        Ok(out)
+    }
+
     pub fn delete_tracked_item(&self, box_id: &str) -> Result<bool, DbError> {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM tracked_items WHERE box_id = ?1;", [box_id])?;
@@ -1284,6 +1401,164 @@ impl StateStore {
         Ok(deleted)
     }
 
+    // --- rejected_uploads ---
+
+    pub fn upsert_rejected_upload(
+        &self,
+        entry: &NewRejectedUpload,
+    ) -> Result<RejectedUpload, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let signature = format_rejection_signature(
+            entry.item_type,
+            entry.size,
+            entry.mtime_ns,
+            entry.reason,
+        );
+        conn.execute(
+            "INSERT INTO rejected_uploads (
+                sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                signature, message, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(sync_root_id, rel_path) DO UPDATE SET
+                item_type = excluded.item_type,
+                size = excluded.size,
+                mtime_ns = excluded.mtime_ns,
+                reason = excluded.reason,
+                signature = excluded.signature,
+                message = excluded.message,
+                updated_at = excluded.updated_at;",
+            params![
+                entry.sync_root_id,
+                entry.rel_path,
+                entry.item_type.as_str(),
+                entry.size as i64,
+                entry.mtime_ns,
+                entry.reason.as_str(),
+                signature,
+                entry.message,
+                now,
+            ],
+        )?;
+        conn.query_row(
+            "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                    signature, message, created_at, updated_at
+             FROM rejected_uploads
+             WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            params![entry.sync_root_id, entry.rel_path],
+            |row| Ok(row_to_rejected_upload(row)),
+        )?
+    }
+
+    pub fn get_rejected_upload(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<Option<RejectedUpload>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                    signature, message, created_at, updated_at
+             FROM rejected_uploads
+             WHERE sync_root_id = ?1 AND rel_path = ?2;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, rel_path])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_rejected_upload(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_rejected_uploads_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<Vec<RejectedUpload>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                    signature, message, created_at, updated_at
+             FROM rejected_uploads
+             WHERE sync_root_id = ?1
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_rejected_upload(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_rejected_uploads_by_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+    ) -> Result<Vec<RejectedUpload>, DbError> {
+        let trimmed = rel_path_prefix.trim_matches('/');
+        if trimmed.is_empty() {
+            return self.list_rejected_uploads_for_root(sync_root_id);
+        }
+        let like_pattern = format!("{}/%", escape_like(trimmed));
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                    signature, message, created_at, updated_at
+             FROM rejected_uploads
+             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_rejected_upload(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_rejected_uploads(&self) -> Result<Vec<RejectedUpload>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                    signature, message, created_at, updated_at
+             FROM rejected_uploads
+             ORDER BY updated_at DESC, id DESC;",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_rejected_upload(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_rejected_uploads(&self) -> Result<i64, DbError> {
+        let conn = self.lock_conn();
+        Ok(conn.query_row("SELECT COUNT(*) FROM rejected_uploads;", [], |r| r.get(0))?)
+    }
+
+    pub fn delete_rejected_upload(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            params![sync_root_id, rel_path],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_rejected_uploads_for_root(&self, sync_root_id: i64) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
+            [sync_root_id],
+        )?;
+        Ok(changed)
+    }
+
     // --- deselect & incremental vacuum ---
 
     /// Removes an entire sync root (and cascades its `tracked_items`, `exclusion_rules`,
@@ -1365,6 +1640,19 @@ impl StateStore {
                     params![sync_root_id, trimmed, like_pattern],
                 )?
             };
+
+            if trimmed.is_empty() {
+                tx.execute(
+                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
+                    [sync_root_id],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM rejected_uploads
+                     WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
+                    params![sync_root_id, trimmed, like_pattern],
+                )?;
+            }
 
             tx.commit()?;
             (deleted_items, deleted_sessions)
@@ -1538,6 +1826,24 @@ fn row_to_transfer_session(row: &rusqlite::Row<'_>) -> Result<TransferSession, D
     })
 }
 
+fn row_to_rejected_upload(row: &rusqlite::Row<'_>) -> Result<RejectedUpload, DbError> {
+    let item_type_str: String = row.get(3)?;
+    let reason_str: String = row.get(6)?;
+    Ok(RejectedUpload {
+        id: row.get(0)?,
+        sync_root_id: row.get(1)?,
+        rel_path: row.get(2)?,
+        item_type: ItemType::parse(&item_type_str)?,
+        size: row.get(4)?,
+        mtime_ns: row.get(5)?,
+        reason: UploadRejectionReason::parse(&reason_str)?,
+        signature: row.get(7)?,
+        message: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     key        TEXT PRIMARY KEY,
@@ -1614,6 +1920,23 @@ CREATE TABLE IF NOT EXISTS transfer_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root ON transfer_sessions(sync_root_id);
 CREATE INDEX IF NOT EXISTS idx_transfer_sessions_expires ON transfer_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS rejected_uploads (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_root_id INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path     TEXT NOT NULL,
+    item_type    TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+    size         INTEGER NOT NULL DEFAULT 0,
+    mtime_ns     INTEGER NOT NULL DEFAULT 0,
+    reason       TEXT NOT NULL CHECK (reason IN ('forbidden', 'file_size_limit_exceeded', 'storage_quota_exceeded', 'name_conflict', 'case_collision')),
+    signature    TEXT NOT NULL,
+    message      TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    UNIQUE(sync_root_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rejected_uploads_root ON rejected_uploads(sync_root_id);
 
 CREATE TABLE IF NOT EXISTS activity_log (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2177,5 +2500,70 @@ mod tests {
 
         let prefix_sub = store.list_tracked_items_by_prefix(root.id, "a/sub").unwrap();
         assert_eq!(prefix_sub.len(), 3);
+    }
+
+    #[test]
+    fn test_rejected_uploads_signature_matching_and_deselect_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: "/tmp/box".to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-rej".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: Some(1),
+                enabled: true,
+            })
+            .unwrap();
+
+        let r1 = store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: "sub/oversize.mp4".to_string(),
+                item_type: ItemType::File,
+                size: 300_000_000,
+                mtime_ns: 1_700_000_000_000,
+                reason: UploadRejectionReason::FileSizeLimitExceeded,
+                message: "exceeds 250 MB cap".to_string(),
+            })
+            .unwrap();
+        assert!(r1.matches_local(ItemType::File, 300_000_000, 1_700_000_000_000));
+        assert!(!r1.matches_local(ItemType::File, 200_000_000, 1_700_000_000_000));
+        assert!(!r1.matches_local(ItemType::File, 300_000_000, 1_700_000_000_001));
+
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: "keep/quota.iso".to_string(),
+                item_type: ItemType::File,
+                size: 50_000,
+                mtime_ns: 999,
+                reason: UploadRejectionReason::StorageQuotaExceeded,
+                message: "quota full".to_string(),
+            })
+            .unwrap();
+
+        assert_eq!(store.count_rejected_uploads().unwrap(), 2);
+        let sub_only = store
+            .list_rejected_uploads_by_prefix(root.id, "sub")
+            .unwrap();
+        assert_eq!(sub_only.len(), 1);
+        assert_eq!(sub_only[0].rel_path, "sub/oversize.mp4");
+
+        // deselect_subtree removes rejected_uploads under `sub` while keeping `keep/quota.iso`
+        store.deselect_subtree(root.id, "sub").unwrap();
+        assert!(store
+            .get_rejected_upload(root.id, "sub/oversize.mp4")
+            .unwrap()
+            .is_none());
+        assert_eq!(store.count_rejected_uploads().unwrap(), 1);
+
+        // deselect_sync_root cascades remaining rejected_uploads and runs incremental_vacuum
+        store.deselect_sync_root(root.id).unwrap();
+        assert_eq!(store.count_rejected_uploads().unwrap(), 0);
     }
 }

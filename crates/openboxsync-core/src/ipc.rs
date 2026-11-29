@@ -130,6 +130,10 @@ pub struct DaemonStatus {
     pub roots: Vec<RootStatusSummary>,
     pub queue: QueueMetricsDto,
     pub pending_conflicts: usize,
+    #[serde(default)]
+    pub rejected_uploads_count: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub recovery_issues: Vec<RecoveryIssue>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
@@ -484,6 +488,8 @@ mod tests {
             }],
             queue: QueueMetricsDto::default(),
             pending_conflicts: 0,
+            rejected_uploads_count: 1,
+            warnings: vec!["[413 File Size Limit] video.mp4: exceeds account limit".to_string()],
             recovery_issues: Vec::new(),
             last_sync_at: None,
             last_error: None,

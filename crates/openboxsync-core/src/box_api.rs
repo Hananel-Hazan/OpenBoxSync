@@ -39,6 +39,16 @@ impl Default for BoxApiConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxConflictItem {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    pub id: String,
+    #[serde(rename = "type", default)]
+    pub item_type: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum BoxApiError {
     #[error("authentication error: {0}")]
@@ -47,14 +57,38 @@ pub enum BoxApiError {
     #[error("HTTP transport error: {0}")]
     Http(String),
 
+    #[error("forbidden (403): {message}")]
+    Forbidden {
+        code: Option<String>,
+        message: String,
+    },
+
     #[error("precondition failed (412 If-Match): {message}")]
     PreconditionFailed { message: String },
 
     #[error("resource not found (404): {0}")]
     NotFound(String),
 
-    #[error("conflict (409): {0}")]
-    Conflict(String),
+    #[error("conflict (409): {message}")]
+    Conflict {
+        code: Option<String>,
+        message: String,
+        conflicts: Vec<BoxConflictItem>,
+    },
+
+    #[error("file size limit exceeded (HTTP {status}): {message}")]
+    FileSizeLimitExceeded {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+
+    #[error("Box storage quota exceeded (HTTP {status}): {message}")]
+    StorageQuotaExceeded {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
 
     #[error("rate limited (429, retry after {retry_after_secs}s): {message}")]
     RateLimited {
@@ -74,6 +108,49 @@ pub enum BoxApiError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl BoxApiError {
+    /// Returns `true` when this error is a `409` `item_name_in_use` name collision on Box.
+    pub fn is_item_name_in_use(&self) -> bool {
+        match self {
+            Self::Conflict { code, .. } => code
+                .as_deref()
+                .is_none_or(|c| c.eq_ignore_ascii_case("item_name_in_use")),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when an upload/mutation was deterministically rejected by Box policy/permissions
+    /// and an active chunked upload session should be aborted rather than kept for retry.
+    pub fn is_non_retried_transfer_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::Forbidden { .. }
+                | Self::FileSizeLimitExceeded { .. }
+                | Self::StorageQuotaExceeded { .. }
+                | Self::Conflict { .. }
+                | Self::PreconditionFailed { .. }
+        )
+    }
+
+    fn is_transient_http_error(&self, status: StatusCode) -> bool {
+        match self {
+            Self::RateLimited { .. } => true,
+            Self::Forbidden { .. }
+            | Self::FileSizeLimitExceeded { .. }
+            | Self::StorageQuotaExceeded { .. }
+            | Self::Conflict { .. }
+            | Self::PreconditionFailed { .. }
+            | Self::NotFound(_) => false,
+            Self::Api { .. } => {
+                status.is_server_error()
+                    && status != StatusCode::INSUFFICIENT_STORAGE
+                    && status != StatusCode::NOT_IMPLEMENTED
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,11 +366,20 @@ impl EntryOrEntries {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum BoxConflictsField {
+    Many(Vec<BoxConflictItem>),
+    One(BoxConflictItem),
+}
+
+#[derive(Debug, Deserialize)]
 struct BoxErrorBody {
     #[serde(default)]
     code: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    context_info: Option<serde_json::Value>,
 }
 
 /// Box REST v2.0 HTTP/2 client backed by `reqwest` + `rustls` and `AuthProvider`.
@@ -926,10 +1012,9 @@ impl BoxApiClient {
             let retry_after = parse_retry_after(resp.headers());
             let body_text = resp.text().await.unwrap_or_default();
             let clean_body = redact_token(&body_text, &token);
+            let mapped = map_error_status(status, &clean_body, retry_after);
 
-            let is_transient = status == StatusCode::TOO_MANY_REQUESTS
-                || status.is_server_error();
-            if is_transient && attempt < self.config.max_retries {
+            if mapped.is_transient_http_error(status) && attempt < self.config.max_retries {
                 let delay = retry_after
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt));
@@ -937,7 +1022,7 @@ impl BoxApiClient {
                 continue;
             }
 
-            return Err(map_error_status(status, &clean_body, retry_after));
+            return Err(mapped);
         }
 
         Err(BoxApiError::Http(
@@ -985,12 +1070,29 @@ async fn parse_json_response<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_str(&body)?)
 }
 
-fn map_error_status(status: StatusCode, body: &str, retry_after: Option<u64>) -> BoxApiError {
+pub(crate) fn map_error_status(
+    status: StatusCode,
+    body: &str,
+    retry_after: Option<u64>,
+) -> BoxApiError {
     let parsed: Option<BoxErrorBody> = serde_json::from_str(body).ok();
-    let code = parsed.as_ref().and_then(|p| p.code.clone());
+    let code = parsed
+        .as_ref()
+        .and_then(|p| p.code.clone())
+        .filter(|c| !c.trim().is_empty());
+    let conflicts = parsed
+        .as_ref()
+        .and_then(|p| p.context_info.as_ref())
+        .and_then(|ci| ci.get("conflicts"))
+        .and_then(|raw| serde_json::from_value::<BoxConflictsField>(raw.clone()).ok())
+        .map(|cf| match cf {
+            BoxConflictsField::Many(v) => v,
+            BoxConflictsField::One(one) => vec![one],
+        })
+        .unwrap_or_default();
     let message = parsed
         .and_then(|p| p.message)
-        .filter(|m| !m.is_empty())
+        .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| {
             if body.is_empty() {
                 status.canonical_reason().unwrap_or("error").to_string()
@@ -999,10 +1101,52 @@ fn map_error_status(status: StatusCode, body: &str, retry_after: Option<u64>) ->
             }
         });
 
+    if let Some(code_lc) = code.as_deref().map(|c| c.trim().to_ascii_lowercase()) {
+        match code_lc.as_str() {
+            "storage_limit_exceeded" | "insufficient_storage" => {
+                return BoxApiError::StorageQuotaExceeded {
+                    status: status.as_u16(),
+                    code,
+                    message,
+                };
+            }
+            "file_size_limit_exceeded" | "total_size_too_large" => {
+                return BoxApiError::FileSizeLimitExceeded {
+                    status: status.as_u16(),
+                    code,
+                    message,
+                };
+            }
+            "item_name_in_use" => {
+                return BoxApiError::Conflict {
+                    code,
+                    message,
+                    conflicts,
+                };
+            }
+            _ => {}
+        }
+    }
+
     match status {
+        StatusCode::FORBIDDEN => BoxApiError::Forbidden { code, message },
+        StatusCode::PAYLOAD_TOO_LARGE => BoxApiError::FileSizeLimitExceeded {
+            status: status.as_u16(),
+            code,
+            message,
+        },
+        StatusCode::INSUFFICIENT_STORAGE => BoxApiError::StorageQuotaExceeded {
+            status: status.as_u16(),
+            code,
+            message,
+        },
         StatusCode::PRECONDITION_FAILED => BoxApiError::PreconditionFailed { message },
         StatusCode::NOT_FOUND => BoxApiError::NotFound(message),
-        StatusCode::CONFLICT => BoxApiError::Conflict(message),
+        StatusCode::CONFLICT => BoxApiError::Conflict {
+            code,
+            message,
+            conflicts,
+        },
         StatusCode::TOO_MANY_REQUESTS => BoxApiError::RateLimited {
             retry_after_secs: retry_after.unwrap_or(1),
             message,
@@ -1061,6 +1205,14 @@ where
 
         fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
             Ok(value.to_string())
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
         }
     }
 
@@ -1418,5 +1570,183 @@ mod tests {
             normalize_box_rfc3339("2024-06-15T12:34:56Z"),
             "2024-06-15T12:34:56Z"
         );
+    }
+
+    #[tokio::test]
+    async fn test_non_retried_403_413_507_and_409_error_envelopes() {
+        let server = MockServer::start().await;
+        let auth = Arc::new(StaticTestAuth::new("secret-bearer", "secret-bearer"));
+        let client = test_client(&server, auth);
+
+        // 1. 403 Forbidden (read-only shared folder) — exact .expect(1) proves zero retries
+        Mock::given(method("POST"))
+            .and(path("/2.0/folders"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 403,
+                "code": "access_denied_insufficient_permissions",
+                "message": "Access denied - insufficient permission (secret-bearer)"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err_403 = client.create_folder("0", "ReadOnlySub").await.unwrap_err();
+        assert!(err_403.is_non_retried_transfer_rejection());
+        assert!(!err_403.to_string().contains("secret-bearer"));
+        assert!(matches!(
+            err_403,
+            BoxApiError::Forbidden {
+                ref code,
+                ref message,
+            } if code.as_deref() == Some("access_denied_insufficient_permissions")
+                && message.contains("insufficient permission")
+        ));
+
+        // 2a. 413 Payload Too Large -> FileSizeLimitExceeded without retrying
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/files/content"))
+            .respond_with(ResponseTemplate::new(413).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 413,
+                "code": "file_size_limit_exceeded",
+                "message": "File size exceeds the 250 MB Personal Free account limit"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err_413 = client
+            .upload_new_file("0", "movie.mp4", Bytes::from_static(b"tiny-mock"), None)
+            .await
+            .unwrap_err();
+        assert!(err_413.is_non_retried_transfer_rejection());
+        assert!(matches!(
+            err_413,
+            BoxApiError::FileSizeLimitExceeded {
+                status: 413,
+                ref code,
+                ..
+            } if code.as_deref() == Some("file_size_limit_exceeded")
+        ));
+
+        // 2b. HTTP 400 with Box JSON code `file_size_limit_exceeded` (e.g. session preflight) -> FileSizeLimitExceeded
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/files/upload_sessions"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "code": "file_size_limit_exceeded",
+                "message": "File size exceeds folder owner's limit"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err_400_size = client
+            .create_upload_session("0", "big.iso", 600 * 1024 * 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_400_size,
+            BoxApiError::FileSizeLimitExceeded { status: 400, .. }
+        ));
+
+        // 3. HTTP 507 Insufficient Storage / `storage_limit_exceeded` -> StorageQuotaExceeded with ZERO 5xx retries!
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/files/f-quota/content"))
+            .respond_with(ResponseTemplate::new(507).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 507,
+                "code": "storage_limit_exceeded",
+                "message": "Account storage limit reached"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err_507 = client
+            .upload_file_version(
+                "f-quota",
+                "report.pdf",
+                Bytes::from_static(b"updated"),
+                Some("e1"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_507.is_non_retried_transfer_rejection());
+        assert!(matches!(
+            err_507,
+            BoxApiError::StorageQuotaExceeded {
+                status: 507,
+                ref code,
+                ..
+            } if code.as_deref() == Some("storage_limit_exceeded")
+        ));
+
+        // 4a. 409 item_name_in_use with array `context_info.conflicts`
+        Mock::given(method("PUT"))
+            .and(path("/2.0/files/f-conflict-arr"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 409,
+                "code": "item_name_in_use",
+                "message": "Item with the same name already exists",
+                "context_info": {
+                    "conflicts": [
+                        { "id": "8801", "type": "file", "name": "Report.pdf" }
+                    ]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err_409_arr = client
+            .move_or_rename_file("f-conflict-arr", None, Some("report.pdf"), None)
+            .await
+            .unwrap_err();
+        assert!(err_409_arr.is_item_name_in_use());
+        match err_409_arr {
+            BoxApiError::Conflict { conflicts, .. } => {
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].id, "8801");
+                assert_eq!(conflicts[0].item_type, "file");
+                assert_eq!(conflicts[0].name.as_deref(), Some("Report.pdf"));
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // 4b. 409 item_name_in_use with single-object `context_info.conflicts` (Box folder create shape)
+        Mock::given(method("PUT"))
+            .and(path("/2.0/folders/fld-conflict-obj"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 409,
+                "code": "item_name_in_use",
+                "message": "Item with the same name already exists",
+                "context_info": {
+                    "conflicts": { "id": 9902, "type": "folder", "name": "Archive" }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err_409_obj = client
+            .move_or_rename_folder("fld-conflict-obj", None, Some("archive"), None)
+            .await
+            .unwrap_err();
+        assert!(err_409_obj.is_item_name_in_use());
+        match err_409_obj {
+            BoxApiError::Conflict { conflicts, .. } => {
+                assert_eq!(conflicts.len(), 1);
+                assert_eq!(conflicts[0].id, "9902");
+                assert_eq!(conflicts[0].item_type, "folder");
+                assert_eq!(conflicts[0].name.as_deref(), Some("Archive"));
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
     }
 }
