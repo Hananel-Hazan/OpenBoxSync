@@ -29,7 +29,7 @@ OpenBoxSync uses a strict split-process design so that background syncing never 
 
 ### Workspace Crates
 
-- **`crates/openboxsync-core`** — Path and real-home resolution, host subprocess environment sanitization, self-cleaning WAL SQLite state store, startup health validator, authentication providers (`NativeOAuth2Provider` and `BoxCliBridgeProvider`), HTTP/2 Box REST v2.0 client, streaming chunk-delta transfer engine, 3-way reconciler, and two-lane priority queue.
+- **`crates/openboxsync-core`** — Path and real-home resolution, host subprocess environment sanitization, self-cleaning WAL SQLite state store, startup health validator, authentication providers (`NativeOAuth2Provider` and `BoxCliBridgeProvider`), HTTP/2 Box REST v2.0 client, streaming chunk-delta transfer engine, zero-at-rest `OnlineOnly` chunked LRU hydration cache (`HydrationCacheManager`), 3-way reconciler, and two-lane priority queue.
 - **`crates/openboxsync-daemon` (`openboxsync`)** — Always-on headless `tokio` daemon, subtree-scoped `inotify` watcher, Unix domain socket IPC server/client, pure-Rust D-Bus `ksni` tray + watcher probe, FreeDesktop notifications, and CLI subcommands.
 - **`crates/openboxsync-ui` (`openboxsync-ui`)** — Short-lived `eframe`/`egui` (`glow` on Wayland/X11) helper invoked on demand (`--setup`, `--folders`, `--conflicts`, `--recovery`), embedded pan-Unicode/RTL BiDi display support, and fallback directory picker. Terminates completely when the window closes.
 
@@ -73,6 +73,7 @@ OpenBoxSync uses a strict split-process design so that background syncing never 
 3. **Sync Modes & Incremental Reconciliation:**
    - **`ActiveTwoWay`:** Subtree-scoped `inotify` local directory watches (with write-settle debouncing and cross-subfolder `(dev, ino)` move protection) paired with delta `/2.0/events` stream reconciliation.
    - **`LowFreqClone`:** Live remote `/2.0/events` updates with zero `inotify` watches; local disk is scanned on a 24-hour schedule or manual `scan` / *Sync Now*.
+   - **`OnlineOnly` Hydration Cache & Pin/Dirty Persistence:** Unpinned clean remote items in `OnlineOnly` roots write zero rows to SQLite; `HydrationCacheManager` streams fixed `4 MiB` HTTP `Range` + `If-Range` read blocks inside a bounded `max_cache_bytes` LRU pool (sweeping closed clean blocks to `0 bytes` after `idle_evict_secs` and rejecting cache paths that overlap sync roots), while SQLite persists only `pinned_items` (`PinnedOffline` file/subtree overrides) and copy-on-write `dirty_staging_files` locked against eviction until Box confirms upload.
    - **Multi-Root & Overlap Safety:** Supports mapping individual Box folders to custom local paths (e.g., secondary drives) while preventing overlapping local sync paths and automatically excluding mapped child subtrees from ancestor roots.
 
 ---

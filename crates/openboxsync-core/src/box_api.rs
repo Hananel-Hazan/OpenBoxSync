@@ -910,6 +910,47 @@ impl BoxApiClient {
         .await
     }
 
+    /// Downloads a bounded inclusive byte range (`Range: bytes={start_offset}-{end_inclusive}`)
+    /// for `GET /2.0/files/{id}/content`, optionally guarded by `If-Range: <etag>`.
+    /// Returns `Ok(Response)` for `206 Partial Content`, `200 OK` (if `If-Range` did not match),
+    /// or `416 Range Not Satisfiable`.
+    pub async fn download_file_byte_range(
+        &self,
+        file_id: &str,
+        start_offset: u64,
+        end_inclusive: u64,
+        if_range_etag: Option<&str>,
+    ) -> Result<Response, BoxApiError> {
+        if end_inclusive < start_offset {
+            return Err(BoxApiError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid byte range {start_offset}..={end_inclusive}"),
+            )));
+        }
+        let url = self.api_url(&format!("2.0/files/{file_id}/content"));
+        let mut headers = HeaderMap::new();
+        let range_val = format!("bytes={start_offset}-{end_inclusive}");
+        headers.insert(
+            RANGE,
+            HeaderValue::from_str(&range_val).map_err(|e| BoxApiError::Http(e.to_string()))?,
+        );
+        if let Some(etag) = if_range_etag {
+            headers.insert(
+                IF_RANGE,
+                HeaderValue::from_str(etag).map_err(|e| BoxApiError::Http(e.to_string()))?,
+            );
+        }
+
+        self.send_with_retry_allowing_416(|| {
+            let mut req = self.http.get(&url);
+            if !headers.is_empty() {
+                req = req.headers(headers.clone());
+            }
+            Ok(req)
+        })
+        .await
+    }
+
     async fn request_json<T: serde::de::DeserializeOwned>(
         &self,
         method: Method,

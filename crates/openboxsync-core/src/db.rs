@@ -13,6 +13,15 @@ use std::os::unix::fs::PermissionsExt;
 /// Maximum rows retained in `activity_log` by the SQLite ring-buffer trigger.
 pub const ACTIVITY_LOG_MAX_ROWS: usize = 1000;
 
+/// Fixed HTTP `Range` read-block size used by the `OnlineOnly` hydration cache (`4 MiB`).
+pub const DEFAULT_HYDRATION_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
+/// Default maximum disk budget for clean unpinned `OnlineOnly` hydration blocks (`2 GiB`).
+pub const DEFAULT_HYDRATION_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default idle timeout (`300s` = 5 minutes) after which closed clean unpinned blocks are swept to `0 bytes`.
+pub const DEFAULT_HYDRATION_IDLE_EVICT_SECS: u64 = 300;
+/// Default unpinned file size threshold (`2 MiB`) above which background thumbnailers/indexers are blocked.
+pub const DEFAULT_THUMBNAILER_GUARD_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("SQLite error: {0}")]
@@ -36,6 +45,7 @@ pub enum DbError {
 pub enum SyncMode {
     ActiveTwoWay,
     LowFreqClone,
+    OnlineOnly,
 }
 
 impl SyncMode {
@@ -43,6 +53,7 @@ impl SyncMode {
         match self {
             Self::ActiveTwoWay => "active_two_way",
             Self::LowFreqClone => "low_freq_clone",
+            Self::OnlineOnly => "online_only",
         }
     }
 
@@ -50,6 +61,7 @@ impl SyncMode {
         match s {
             "active_two_way" => Ok(Self::ActiveTwoWay),
             "low_freq_clone" => Ok(Self::LowFreqClone),
+            "online_only" => Ok(Self::OnlineOnly),
             other => Err(DbError::InvalidEnum(format!("sync_mode `{other}`"))),
         }
     }
@@ -401,6 +413,121 @@ pub struct NewRejectedUpload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrationSettings {
+    pub cache_dir: PathBuf,
+    pub max_cache_bytes: u64,
+    pub idle_evict_secs: u64,
+    pub thumbnailer_guard_bytes: u64,
+}
+
+impl HydrationSettings {
+    pub fn default_for_paths(paths: &AppPaths) -> Self {
+        Self {
+            cache_dir: paths.default_hydration_cache_dir(),
+            max_cache_bytes: DEFAULT_HYDRATION_MAX_CACHE_BYTES,
+            idle_evict_secs: DEFAULT_HYDRATION_IDLE_EVICT_SECS,
+            thumbnailer_guard_bytes: DEFAULT_THUMBNAILER_GUARD_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedItem {
+    pub id: i64,
+    pub sync_root_id: i64,
+    pub box_id: String,
+    pub item_type: ItemType,
+    pub rel_path: String,
+    pub pinned_path: Option<String>,
+    pub expected_size: Option<i64>,
+    pub expected_sha1: Option<String>,
+    pub expected_etag: Option<String>,
+    pub hydrated: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPinnedItem {
+    pub sync_root_id: i64,
+    pub box_id: String,
+    pub item_type: ItemType,
+    pub rel_path: String,
+    pub pinned_path: Option<String>,
+    pub expected_size: Option<u64>,
+    pub expected_sha1: Option<String>,
+    pub expected_etag: Option<String>,
+    pub hydrated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyStagingState {
+    PendingUpload,
+    Uploading,
+    Rejected,
+    Conflict,
+}
+
+impl DirtyStagingState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingUpload => "pending_upload",
+            Self::Uploading => "uploading",
+            Self::Rejected => "rejected",
+            Self::Conflict => "conflict",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "pending_upload" => Ok(Self::PendingUpload),
+            "uploading" => Ok(Self::Uploading),
+            "rejected" => Ok(Self::Rejected),
+            "conflict" => Ok(Self::Conflict),
+            other => Err(DbError::InvalidEnum(format!("dirty_state `{other}`"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyStagingFile {
+    pub id: i64,
+    pub sync_root_id: i64,
+    pub rel_path: String,
+    pub parent_box_id: String,
+    pub box_file_id: Option<String>,
+    pub base_etag: Option<String>,
+    pub base_sha1: Option<String>,
+    pub content_modified_at: Option<String>,
+    pub staging_path: String,
+    pub size: i64,
+    pub local_mtime_ns: i64,
+    pub dirty_state: DirtyStagingState,
+    pub rejection_reason: Option<UploadRejectionReason>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewDirtyStagingFile {
+    pub sync_root_id: i64,
+    pub rel_path: String,
+    pub parent_box_id: String,
+    pub box_file_id: Option<String>,
+    pub base_etag: Option<String>,
+    pub base_sha1: Option<String>,
+    pub content_modified_at: Option<String>,
+    pub staging_path: String,
+    pub size: u64,
+    pub local_mtime_ns: i64,
+    pub dirty_state: DirtyStagingState,
+    pub rejection_reason: Option<UploadRejectionReason>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeselectReport {
     pub deleted_items: usize,
     pub deleted_sessions: usize,
@@ -409,7 +536,7 @@ pub struct DeselectReport {
 }
 
 /// Self-cleaning SQLite state store backed by `WAL` + `auto_vacuum = INCREMENTAL`.
-/// Never stores unselected remote Box items.
+/// Never stores unselected remote Box items or unpinned clean `OnlineOnly` items.
 pub struct StateStore {
     conn: Mutex<Connection>,
 }
@@ -422,7 +549,8 @@ impl StateStore {
     }
 
     /// Opens (or initializes) the SQLite database at `path`, configuring `auto_vacuum = INCREMENTAL`,
-    /// `WAL`, `foreign_keys = ON`, and all schema tables + ring-buffer trigger.
+    /// `WAL`, `foreign_keys = ON`, migrating legacy `sync_roots` `CHECK` constraints if needed,
+    /// and creating all schema tables + ring-buffer trigger.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -430,7 +558,7 @@ impl StateStore {
             }
         }
 
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
 
         // auto_vacuum must be configured BEFORE creating tables (or followed by VACUUM if tables exist).
         let current_auto_vacuum: i64 =
@@ -457,13 +585,14 @@ impl StateStore {
             ",
         )?;
 
+        migrate_v1_sync_roots_if_needed(&mut conn)?;
         conn.execute_batch(SCHEMA_SQL)?;
 
         let store = Self {
             conn: Mutex::new(conn),
         };
-        if store.get_meta("schema_version")?.is_none() {
-            store.set_meta("schema_version", "1")?;
+        if store.get_meta("schema_version")?.as_deref() != Some("2") {
+            store.set_meta("schema_version", "2")?;
         }
 
         #[cfg(unix)]
@@ -1643,9 +1772,27 @@ impl StateStore {
                     "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
                     [sync_root_id],
                 )?;
+                tx.execute(
+                    "DELETE FROM pinned_items WHERE sync_root_id = ?1;",
+                    [sync_root_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1;",
+                    [sync_root_id],
+                )?;
             } else {
                 tx.execute(
                     "DELETE FROM rejected_uploads
+                     WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
+                    params![sync_root_id, trimmed, like_pattern],
+                )?;
+                tx.execute(
+                    "DELETE FROM pinned_items
+                     WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
+                    params![sync_root_id, trimmed, like_pattern],
+                )?;
+                tx.execute(
+                    "DELETE FROM dirty_staging_files
                      WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
                     params![sync_root_id, trimmed, like_pattern],
                 )?;
@@ -1666,6 +1813,792 @@ impl StateStore {
             reclaimed_pages,
         })
     }
+
+    // --- hydration settings (meta) ---
+
+    /// Returns an explicitly configured custom hydration cache directory, or `None` when using
+    /// the portable-safe default `<state_root>/hydration-cache/`.
+    pub fn custom_hydration_cache_dir(&self) -> Result<Option<PathBuf>, DbError> {
+        Ok(self
+            .get_meta("hydration_cache_dir")?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from))
+    }
+
+    /// Loads active [`HydrationSettings`], falling back to portable-safe `<state_root>/hydration-cache/`
+    /// and standard defaults when unset.
+    pub fn load_hydration_settings(&self, paths: &AppPaths) -> Result<HydrationSettings, DbError> {
+        let cache_dir = self
+            .custom_hydration_cache_dir()?
+            .unwrap_or_else(|| paths.default_hydration_cache_dir());
+        let max_cache_bytes = self
+            .get_meta("hydration_max_cache_bytes")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_HYDRATION_MAX_CACHE_BYTES);
+        let idle_evict_secs = self
+            .get_meta("hydration_idle_evict_secs")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_HYDRATION_IDLE_EVICT_SECS);
+        let thumbnailer_guard_bytes = self
+            .get_meta("hydration_thumbnailer_guard_bytes")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_THUMBNAILER_GUARD_BYTES);
+
+        Ok(HydrationSettings {
+            cache_dir,
+            max_cache_bytes,
+            idle_evict_secs,
+            thumbnailer_guard_bytes,
+        })
+    }
+
+    /// Persists [`HydrationSettings`] in `meta`. When `settings.cache_dir` matches the default
+    /// `<state_root>/hydration-cache/`, `hydration_cache_dir` is cleared from `meta` so portable
+    /// `.AppImage.home` directories remain relocatable across folders/drives.
+    pub fn save_hydration_settings(
+        &self,
+        paths: &AppPaths,
+        settings: &HydrationSettings,
+    ) -> Result<(), DbError> {
+        if settings.max_cache_bytes == 0 {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "max_cache_bytes must be greater than 0",
+            )));
+        }
+        let default_dir = normalize_db_path(&paths.default_hydration_cache_dir());
+        let chosen_dir = normalize_db_path(&settings.cache_dir);
+        if chosen_dir == default_dir {
+            let _ = self.delete_meta("hydration_cache_dir")?;
+        } else {
+            self.set_meta("hydration_cache_dir", &settings.cache_dir.to_string_lossy())?;
+        }
+        self.set_meta(
+            "hydration_max_cache_bytes",
+            &settings.max_cache_bytes.to_string(),
+        )?;
+        self.set_meta(
+            "hydration_idle_evict_secs",
+            &settings.idle_evict_secs.to_string(),
+        )?;
+        self.set_meta(
+            "hydration_thumbnailer_guard_bytes",
+            &settings.thumbnailer_guard_bytes.to_string(),
+        )?;
+        Ok(())
+    }
+
+    // --- pinned_items ---
+
+    pub fn upsert_pinned_item(&self, entry: &NewPinnedItem) -> Result<PinnedItem, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let norm_rel = entry.rel_path.trim_matches('/');
+        conn.execute(
+            "INSERT INTO pinned_items (
+                sync_root_id, box_id, item_type, rel_path, pinned_path,
+                expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT(sync_root_id, box_id) DO UPDATE SET
+                item_type = excluded.item_type,
+                rel_path = excluded.rel_path,
+                pinned_path = excluded.pinned_path,
+                expected_size = excluded.expected_size,
+                expected_sha1 = excluded.expected_sha1,
+                expected_etag = excluded.expected_etag,
+                hydrated = excluded.hydrated,
+                updated_at = excluded.updated_at;",
+            params![
+                entry.sync_root_id,
+                entry.box_id,
+                entry.item_type.as_str(),
+                norm_rel,
+                entry.pinned_path,
+                entry.expected_size.map(|v| v as i64),
+                entry.expected_sha1,
+                entry.expected_etag,
+                if entry.hydrated { 1 } else { 0 },
+                now,
+            ],
+        )?;
+        conn.query_row(
+            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             FROM pinned_items
+             WHERE sync_root_id = ?1 AND box_id = ?2;",
+            params![entry.sync_root_id, entry.box_id],
+            |row| Ok(row_to_pinned_item(row)),
+        )?
+    }
+
+    pub fn get_pinned_item_by_box_id(
+        &self,
+        sync_root_id: i64,
+        box_id: &str,
+    ) -> Result<Option<PinnedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             FROM pinned_items
+             WHERE sync_root_id = ?1 AND box_id = ?2;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, box_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_pinned_item(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_pinned_item_by_rel_path(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<Option<PinnedItem>, DbError> {
+        let norm_rel = rel_path.trim_matches('/');
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             FROM pinned_items
+             WHERE sync_root_id = ?1 AND rel_path = ?2
+             ORDER BY id ASC
+             LIMIT 1;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, norm_rel])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_pinned_item(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_pinned_items_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<Vec<PinnedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             FROM pinned_items
+             WHERE sync_root_id = ?1
+             ORDER BY rel_path ASC, id ASC;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_pinned_item(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_pinned_items(&self) -> Result<Vec<PinnedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             FROM pinned_items
+             ORDER BY sync_root_id ASC, rel_path ASC, id ASC;",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_pinned_item(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_pinned_items(&self) -> Result<i64, DbError> {
+        let conn = self.lock_conn();
+        Ok(conn.query_row("SELECT COUNT(*) FROM pinned_items;", [], |r| r.get(0))?)
+    }
+
+    /// Returns `true` when the item is directly pinned (by `box_id` or `rel_path`) OR lies inside
+    /// any pinned ancestor folder (`PinnedOffline` subtree override) for `sync_root_id`.
+    pub fn is_item_pinned(
+        &self,
+        sync_root_id: i64,
+        box_id: Option<&str>,
+        rel_path: &str,
+    ) -> Result<bool, DbError> {
+        let norm_rel = rel_path.trim_matches('/');
+        let conn = self.lock_conn();
+
+        if let Some(bid) = box_id.filter(|s| !s.is_empty()) {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pinned_items WHERE sync_root_id = ?1 AND box_id = ?2 LIMIT 1;",
+                    params![sync_root_id, bid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+
+        let direct: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pinned_items WHERE sync_root_id = ?1 AND rel_path = ?2 LIMIT 1;",
+                params![sync_root_id, norm_rel],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if direct.is_some() {
+            return Ok(true);
+        }
+
+        // Check ancestor folders (including "" if the entire root was pinned).
+        let mut cur = norm_rel;
+        loop {
+            let ancestor = match cur.rsplit_once('/') {
+                Some((parent, _)) => parent,
+                None if !cur.is_empty() => "",
+                None => break,
+            };
+            let anc_found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM pinned_items
+                     WHERE sync_root_id = ?1 AND item_type = 'folder' AND rel_path = ?2
+                     LIMIT 1;",
+                    params![sync_root_id, ancestor],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if anc_found.is_some() {
+                return Ok(true);
+            }
+            if ancestor.is_empty() {
+                break;
+            }
+            cur = ancestor;
+        }
+
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pinned_item_hydration(
+        &self,
+        sync_root_id: i64,
+        box_id: &str,
+        pinned_path: Option<&str>,
+        expected_size: Option<u64>,
+        expected_sha1: Option<&str>,
+        expected_etag: Option<&str>,
+        hydrated: bool,
+    ) -> Result<PinnedItem, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE pinned_items
+             SET pinned_path = ?1,
+                 expected_size = ?2,
+                 expected_sha1 = ?3,
+                 expected_etag = ?4,
+                 hydrated = ?5,
+                 updated_at = ?6
+             WHERE sync_root_id = ?7 AND box_id = ?8;",
+            params![
+                pinned_path,
+                expected_size.map(|v| v as i64),
+                expected_sha1,
+                expected_etag,
+                if hydrated { 1 } else { 0 },
+                now,
+                sync_root_id,
+                box_id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!(
+                "pinned_item root={sync_root_id} box_id={box_id}"
+            )));
+        }
+        conn.query_row(
+            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             FROM pinned_items
+             WHERE sync_root_id = ?1 AND box_id = ?2;",
+            params![sync_root_id, box_id],
+            |row| Ok(row_to_pinned_item(row)),
+        )?
+    }
+
+    pub fn delete_pinned_item_by_box_id(
+        &self,
+        sync_root_id: i64,
+        box_id: &str,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM pinned_items WHERE sync_root_id = ?1 AND box_id = ?2;",
+            params![sync_root_id, box_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_pinned_items_by_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+    ) -> Result<usize, DbError> {
+        let trimmed = rel_path_prefix.trim_matches('/');
+        let conn = self.lock_conn();
+        let changed = if trimmed.is_empty() {
+            conn.execute(
+                "DELETE FROM pinned_items WHERE sync_root_id = ?1;",
+                [sync_root_id],
+            )?
+        } else {
+            let like_pattern = format!("{}/%", escape_like(trimmed));
+            conn.execute(
+                "DELETE FROM pinned_items
+                 WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
+                params![sync_root_id, trimmed, like_pattern],
+            )?
+        };
+        Ok(changed)
+    }
+
+    // --- dirty_staging_files ---
+
+    pub fn upsert_dirty_staging_file(
+        &self,
+        entry: &NewDirtyStagingFile,
+    ) -> Result<DirtyStagingFile, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let norm_rel = entry.rel_path.trim_matches('/');
+        conn.execute(
+            "INSERT INTO dirty_staging_files (
+                sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                rejection_reason, last_error, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+             ON CONFLICT(sync_root_id, rel_path) DO UPDATE SET
+                parent_box_id = excluded.parent_box_id,
+                box_file_id = excluded.box_file_id,
+                base_etag = excluded.base_etag,
+                base_sha1 = excluded.base_sha1,
+                content_modified_at = excluded.content_modified_at,
+                staging_path = excluded.staging_path,
+                size = excluded.size,
+                local_mtime_ns = excluded.local_mtime_ns,
+                dirty_state = excluded.dirty_state,
+                rejection_reason = excluded.rejection_reason,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at;",
+            params![
+                entry.sync_root_id,
+                norm_rel,
+                entry.parent_box_id,
+                entry.box_file_id,
+                entry.base_etag,
+                entry.base_sha1,
+                entry.content_modified_at,
+                entry.staging_path,
+                entry.size as i64,
+                entry.local_mtime_ns,
+                entry.dirty_state.as_str(),
+                entry.rejection_reason.map(|r| r.as_str()),
+                entry.last_error,
+                now,
+            ],
+        )?;
+        conn.query_row(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            params![entry.sync_root_id, norm_rel],
+            |row| Ok(row_to_dirty_staging_file(row)),
+        )?
+    }
+
+    pub fn get_dirty_staging_by_id(&self, id: i64) -> Result<Option<DirtyStagingFile>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE id = ?1;",
+        )?;
+        let mut rows = stmt.query([id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_dirty_staging_file(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_dirty_staging_by_rel_path(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<Option<DirtyStagingFile>, DbError> {
+        let norm_rel = rel_path.trim_matches('/');
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE sync_root_id = ?1 AND rel_path = ?2;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, norm_rel])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_dirty_staging_file(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_dirty_staging_by_box_id(
+        &self,
+        sync_root_id: i64,
+        box_file_id: &str,
+    ) -> Result<Option<DirtyStagingFile>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE sync_root_id = ?1 AND box_file_id = ?2
+             ORDER BY id ASC
+             LIMIT 1;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, box_file_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_dirty_staging_file(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_dirty_staging_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<Vec<DirtyStagingFile>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE sync_root_id = ?1
+             ORDER BY rel_path ASC, id ASC;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_dirty_staging_file(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_dirty_staging_files(&self) -> Result<Vec<DirtyStagingFile>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             ORDER BY sync_root_id ASC, rel_path ASC, id ASC;",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_dirty_staging_file(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_dirty_staging_files(&self) -> Result<i64, DbError> {
+        let conn = self.lock_conn();
+        Ok(
+            conn.query_row("SELECT COUNT(*) FROM dirty_staging_files;", [], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    /// Resets any rows left in `uploading` (e.g. after a crash or power loss) back to `pending_upload`.
+    pub fn reset_interrupted_dirty_uploads(&self) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE dirty_staging_files
+             SET dirty_state = 'pending_upload', updated_at = ?1
+             WHERE dirty_state = 'uploading';",
+            [now],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn update_dirty_staging_state(
+        &self,
+        id: i64,
+        dirty_state: DirtyStagingState,
+        rejection_reason: Option<UploadRejectionReason>,
+        last_error: Option<&str>,
+    ) -> Result<DirtyStagingFile, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE dirty_staging_files
+             SET dirty_state = ?1,
+                 rejection_reason = ?2,
+                 last_error = ?3,
+                 updated_at = ?4
+             WHERE id = ?5;",
+            params![
+                dirty_state.as_str(),
+                rejection_reason.map(|r| r.as_str()),
+                last_error,
+                now,
+                id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("dirty_staging_file {id}")));
+        }
+        conn.query_row(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_dirty_staging_file(row)),
+        )?
+    }
+
+    pub fn update_dirty_staging_metadata(
+        &self,
+        id: i64,
+        size: u64,
+        local_mtime_ns: i64,
+        content_modified_at: Option<&str>,
+        dirty_state: DirtyStagingState,
+    ) -> Result<DirtyStagingFile, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE dirty_staging_files
+             SET size = ?1,
+                 local_mtime_ns = ?2,
+                 content_modified_at = ?3,
+                 dirty_state = ?4,
+                 rejection_reason = NULL,
+                 last_error = NULL,
+                 updated_at = ?5
+             WHERE id = ?6;",
+            params![
+                size as i64,
+                local_mtime_ns,
+                content_modified_at,
+                dirty_state.as_str(),
+                now,
+                id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("dirty_staging_file {id}")));
+        }
+        conn.query_row(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_dirty_staging_file(row)),
+        )?
+    }
+
+    pub fn update_dirty_staging_path(
+        &self,
+        id: i64,
+        staging_path: &str,
+    ) -> Result<DirtyStagingFile, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE dirty_staging_files
+             SET staging_path = ?1, updated_at = ?2
+             WHERE id = ?3;",
+            params![staging_path, now, id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("dirty_staging_file {id}")));
+        }
+        conn.query_row(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_dirty_staging_file(row)),
+        )?
+    }
+
+    /// Rebinds a dirty staging file to a new `rel_path` without an existing `box_file_id`
+    /// (used to preserve `<stem> (read-only local copy YYYY-MM-DD <host>).<ext>` on `403 Forbidden`
+    /// while detaching the dirty override from the authoritative remote file).
+    pub fn relocate_dirty_staging_as_local_copy(
+        &self,
+        id: i64,
+        new_rel_path: &str,
+        dirty_state: DirtyStagingState,
+        rejection_reason: Option<UploadRejectionReason>,
+        last_error: Option<&str>,
+    ) -> Result<DirtyStagingFile, DbError> {
+        let norm_rel = new_rel_path.trim_matches('/');
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE dirty_staging_files
+             SET rel_path = ?1,
+                 box_file_id = NULL,
+                 base_etag = NULL,
+                 base_sha1 = NULL,
+                 dirty_state = ?2,
+                 rejection_reason = ?3,
+                 last_error = ?4,
+                 updated_at = ?5
+             WHERE id = ?6;",
+            params![
+                norm_rel,
+                dirty_state.as_str(),
+                rejection_reason.map(|r| r.as_str()),
+                last_error,
+                now,
+                id,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("dirty_staging_file {id}")));
+        }
+        conn.query_row(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_dirty_staging_file(row)),
+        )?
+    }
+
+    pub fn delete_dirty_staging_file(&self, id: i64) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute("DELETE FROM dirty_staging_files WHERE id = ?1;", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_dirty_staging_by_rel_path(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<bool, DbError> {
+        let norm_rel = rel_path.trim_matches('/');
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            params![sync_root_id, norm_rel],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+fn normalize_db_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn migrate_v1_sync_roots_if_needed(conn: &mut Connection) -> Result<(), DbError> {
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sync_roots';",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(sql) = existing_sql else {
+        return Ok(());
+    };
+    if sql.contains("'online_only'") {
+        return Ok(());
+    }
+
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let migrate_res = (|| -> Result<(), DbError> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE sync_roots_v2 (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                box_folder_id        TEXT NOT NULL UNIQUE,
+                name                 TEXT NOT NULL,
+                sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only')),
+                local_path           TEXT NOT NULL UNIQUE,
+                local_override_path  TEXT,
+                root_marker_uuid     TEXT NOT NULL UNIQUE,
+                expected_mount_point TEXT,
+                expected_device_id   INTEGER,
+                enabled              INTEGER NOT NULL DEFAULT 1,
+                last_full_scan_at    TEXT,
+                created_at           TEXT NOT NULL,
+                updated_at           TEXT NOT NULL
+            );
+            INSERT INTO sync_roots_v2 (
+                id, box_folder_id, name, sync_mode, local_path, local_override_path,
+                root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                last_full_scan_at, created_at, updated_at
+            )
+            SELECT
+                id, box_folder_id, name, sync_mode, local_path, local_override_path,
+                root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                last_full_scan_at, created_at, updated_at
+            FROM sync_roots;
+            DROP TABLE sync_roots;
+            ALTER TABLE sync_roots_v2 RENAME TO sync_roots;
+            ",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    migrate_res?;
+
+    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+    let mut fk_rows = fk_stmt.query([])?;
+    if let Some(row) = fk_rows.next()? {
+        let tbl: String = row.get(0)?;
+        return Err(DbError::IntegrityFailed(vec![format!(
+            "foreign_key_check failed on table {tbl} after sync_roots migration"
+        )]));
+    }
+    Ok(())
 }
 
 pub fn format_utc(dt: DateTime<Utc>) -> String {
@@ -1841,6 +2774,52 @@ fn row_to_rejected_upload(row: &rusqlite::Row<'_>) -> Result<RejectedUpload, DbE
     })
 }
 
+fn row_to_pinned_item(row: &rusqlite::Row<'_>) -> Result<PinnedItem, DbError> {
+    let item_type_str: String = row.get(3)?;
+    let hydrated_int: i64 = row.get(9)?;
+    Ok(PinnedItem {
+        id: row.get(0)?,
+        sync_root_id: row.get(1)?,
+        box_id: row.get(2)?,
+        item_type: ItemType::parse(&item_type_str)?,
+        rel_path: row.get(4)?,
+        pinned_path: row.get(5)?,
+        expected_size: row.get(6)?,
+        expected_sha1: row.get(7)?,
+        expected_etag: row.get(8)?,
+        hydrated: hydrated_int != 0,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn row_to_dirty_staging_file(row: &rusqlite::Row<'_>) -> Result<DirtyStagingFile, DbError> {
+    let dirty_state_str: String = row.get(11)?;
+    let rejection_opt: Option<String> = row.get(12)?;
+    let rejection_reason = match rejection_opt {
+        Some(s) => Some(UploadRejectionReason::parse(&s)?),
+        None => None,
+    };
+    Ok(DirtyStagingFile {
+        id: row.get(0)?,
+        sync_root_id: row.get(1)?,
+        rel_path: row.get(2)?,
+        parent_box_id: row.get(3)?,
+        box_file_id: row.get(4)?,
+        base_etag: row.get(5)?,
+        base_sha1: row.get(6)?,
+        content_modified_at: row.get(7)?,
+        staging_path: row.get(8)?,
+        size: row.get(9)?,
+        local_mtime_ns: row.get(10)?,
+        dirty_state: DirtyStagingState::parse(&dirty_state_str)?,
+        rejection_reason,
+        last_error: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     key        TEXT PRIMARY KEY,
@@ -1852,7 +2831,7 @@ CREATE TABLE IF NOT EXISTS sync_roots (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     box_folder_id        TEXT NOT NULL UNIQUE,
     name                 TEXT NOT NULL,
-    sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone')),
+    sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only')),
     local_path           TEXT NOT NULL UNIQUE,
     local_override_path  TEXT,
     root_marker_uuid     TEXT NOT NULL UNIQUE,
@@ -1934,6 +2913,48 @@ CREATE TABLE IF NOT EXISTS rejected_uploads (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rejected_uploads_root ON rejected_uploads(sync_root_id);
+
+CREATE TABLE IF NOT EXISTS pinned_items (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_root_id  INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    box_id        TEXT NOT NULL,
+    item_type     TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+    rel_path      TEXT NOT NULL,
+    pinned_path   TEXT,
+    expected_size INTEGER,
+    expected_sha1 TEXT,
+    expected_etag TEXT,
+    hydrated      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    UNIQUE(sync_root_id, box_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pinned_items_root_rel ON pinned_items(sync_root_id, rel_path);
+
+CREATE TABLE IF NOT EXISTS dirty_staging_files (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_root_id        INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path            TEXT NOT NULL,
+    parent_box_id       TEXT NOT NULL,
+    box_file_id         TEXT,
+    base_etag           TEXT,
+    base_sha1           TEXT,
+    content_modified_at TEXT,
+    staging_path        TEXT NOT NULL,
+    size                INTEGER NOT NULL DEFAULT 0,
+    local_mtime_ns      INTEGER NOT NULL DEFAULT 0,
+    dirty_state         TEXT NOT NULL DEFAULT 'pending_upload'
+                        CHECK (dirty_state IN ('pending_upload', 'uploading', 'rejected', 'conflict')),
+    rejection_reason    TEXT CHECK (rejection_reason IS NULL OR rejection_reason IN ('forbidden', 'file_size_limit_exceeded', 'storage_quota_exceeded', 'name_conflict', 'case_collision')),
+    last_error          TEXT,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    UNIQUE(sync_root_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dirty_staging_root_state ON dirty_staging_files(sync_root_id, dirty_state);
+CREATE INDEX IF NOT EXISTS idx_dirty_staging_box_file ON dirty_staging_files(sync_root_id, box_file_id);
 
 CREATE TABLE IF NOT EXISTS activity_log (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2597,5 +3618,255 @@ mod tests {
         // deselect_sync_root cascades remaining rejected_uploads and runs incremental_vacuum
         store.deselect_sync_root(root.id).unwrap();
         assert_eq!(store.count_rejected_uploads().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_sync_mode_online_only_roundtrip_and_v1_schema_migration_preserves_children() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy_v1.sqlite");
+
+        // Build a genuine v0.2.0 (schema_version=1) SQLite file with the two-variant CHECK constraint.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .unwrap();
+            conn.execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+                INSERT INTO meta VALUES ('schema_version', '1', '2026-11-01T00:00:00Z');
+                CREATE TABLE sync_roots (
+                    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                    box_folder_id        TEXT NOT NULL UNIQUE,
+                    name                 TEXT NOT NULL,
+                    sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone')),
+                    local_path           TEXT NOT NULL UNIQUE,
+                    local_override_path  TEXT,
+                    root_marker_uuid     TEXT NOT NULL UNIQUE,
+                    expected_mount_point TEXT,
+                    expected_device_id   INTEGER,
+                    enabled              INTEGER NOT NULL DEFAULT 1,
+                    last_full_scan_at    TEXT,
+                    created_at           TEXT NOT NULL,
+                    updated_at           TEXT NOT NULL
+                );
+                CREATE TABLE tracked_items (
+                    box_id             TEXT PRIMARY KEY NOT NULL,
+                    sync_root_id       INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+                    parent_box_id      TEXT,
+                    item_type          TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+                    rel_path           TEXT NOT NULL,
+                    name               TEXT NOT NULL,
+                    size               INTEGER NOT NULL DEFAULT 0,
+                    sha1               TEXT,
+                    etag               TEXT,
+                    remote_modified_at TEXT,
+                    local_mtime_ns     INTEGER,
+                    local_dev          INTEGER,
+                    local_ino          INTEGER,
+                    sync_state         TEXT NOT NULL DEFAULT 'synced',
+                    last_synced_at     TEXT,
+                    updated_at         TEXT NOT NULL,
+                    UNIQUE(sync_root_id, rel_path)
+                );
+                INSERT INTO sync_roots (box_folder_id, name, sync_mode, local_path, root_marker_uuid, enabled, created_at, updated_at)
+                VALUES ('100', 'ActiveDocs', 'active_two_way', '/tmp/active', 'uuid-v1-100', 1, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+                INSERT INTO tracked_items (box_id, sync_root_id, parent_box_id, item_type, rel_path, name, size, sync_state, updated_at)
+                VALUES ('file-1', 1, '100', 'file', 'note.txt', 'note.txt', 42, 'synced', '2026-11-01T00:00:00Z');
+                ",
+            )
+            .unwrap();
+        }
+
+        // Reopen with current StateStore::open -> migrates sync_roots CHECK constraint seamlessly.
+        let store = StateStore::open(&db_path).unwrap();
+        store.quick_check().unwrap();
+        assert_eq!(
+            store.get_meta("schema_version").unwrap().as_deref(),
+            Some("2")
+        );
+
+        // Existing root and child tracked_item remain intact.
+        let r1 = store.get_sync_root(1).unwrap().unwrap();
+        assert_eq!(r1.box_folder_id, "100");
+        assert_eq!(r1.sync_mode, SyncMode::ActiveTwoWay);
+        assert_eq!(store.count_tracked_items_for_root(1).unwrap(), 1);
+
+        // Switching existing v1 root to OnlineOnly and inserting a new OnlineOnly root both succeed!
+        let switched = store
+            .update_sync_root_mode(1, SyncMode::OnlineOnly)
+            .unwrap();
+        assert_eq!(switched.sync_mode, SyncMode::OnlineOnly);
+
+        let r2 = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "200".to_string(),
+                name: "CloudMount".to_string(),
+                sync_mode: SyncMode::OnlineOnly,
+                local_path: "/tmp/cloud".to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-v2-200".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(r2.sync_mode, SyncMode::OnlineOnly);
+
+        // Foreign key ON DELETE CASCADE on migrated sync_roots still works cleanly.
+        store.deselect_sync_root(1).unwrap();
+        assert_eq!(store.count_tracked_items().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_hydration_settings_portable_default_and_custom_override_persistence() {
+        let tmp = TempDir::new().unwrap();
+        let paths_a = AppPaths::from_root(tmp.path().join("usb_a/OpenBoxSync.AppImage.home"));
+        let store = StateStore::open_in_app_paths(&paths_a).unwrap();
+
+        let defaults = store.load_hydration_settings(&paths_a).unwrap();
+        assert_eq!(defaults.cache_dir, paths_a.default_hydration_cache_dir());
+        assert_eq!(defaults.max_cache_bytes, DEFAULT_HYDRATION_MAX_CACHE_BYTES);
+        assert_eq!(defaults.idle_evict_secs, DEFAULT_HYDRATION_IDLE_EVICT_SECS);
+        assert_eq!(
+            defaults.thumbnailer_guard_bytes,
+            DEFAULT_THUMBNAILER_GUARD_BYTES
+        );
+        assert!(store.custom_hydration_cache_dir().unwrap().is_none());
+
+        // Saving customized limits with default cache_dir omits `hydration_cache_dir` in meta so
+        // relocating a portable `.AppImage.home` resolves `<new_state_root>/hydration-cache` automatically.
+        let mut tuned = defaults.clone();
+        tuned.max_cache_bytes = 512 * 1024 * 1024;
+        tuned.idle_evict_secs = 60;
+        store.save_hydration_settings(&paths_a, &tuned).unwrap();
+        assert!(store.custom_hydration_cache_dir().unwrap().is_none());
+
+        let paths_relocated =
+            AppPaths::from_root(tmp.path().join("ssd_b/OpenBoxSync.AppImage.home"));
+        let loaded_after_move = store.load_hydration_settings(&paths_relocated).unwrap();
+        assert_eq!(
+            loaded_after_move.cache_dir,
+            paths_relocated.default_hydration_cache_dir()
+        );
+        assert_eq!(loaded_after_move.max_cache_bytes, 512 * 1024 * 1024);
+        assert_eq!(loaded_after_move.idle_evict_secs, 60);
+
+        // Explicit custom cache_dir outside state_root is persisted.
+        let custom_dir = tmp.path().join("fast_nvme_cache");
+        let mut custom = loaded_after_move;
+        custom.cache_dir = custom_dir.clone();
+        store
+            .save_hydration_settings(&paths_relocated, &custom)
+            .unwrap();
+        assert_eq!(
+            store.custom_hydration_cache_dir().unwrap(),
+            Some(custom_dir.clone())
+        );
+        assert_eq!(
+            store
+                .load_hydration_settings(&paths_relocated)
+                .unwrap()
+                .cache_dir,
+            custom_dir
+        );
+    }
+
+    #[test]
+    fn test_pinned_items_and_dirty_staging_crud_subtree_inheritance_and_deselect_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "500".to_string(),
+                name: "Datasets".to_string(),
+                sync_mode: SyncMode::OnlineOnly,
+                local_path: "/tmp/datasets".to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-online-500".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // Pin a subfolder `papers/2026` and an individual file `README.md`.
+        store
+            .upsert_pinned_item(&NewPinnedItem {
+                sync_root_id: root.id,
+                box_id: "fld-2026".to_string(),
+                item_type: ItemType::Folder,
+                rel_path: "papers/2026".to_string(),
+                pinned_path: None,
+                expected_size: None,
+                expected_sha1: None,
+                expected_etag: None,
+                hydrated: true,
+            })
+            .unwrap();
+        store
+            .upsert_pinned_item(&NewPinnedItem {
+                sync_root_id: root.id,
+                box_id: "file-readme".to_string(),
+                item_type: ItemType::File,
+                rel_path: "README.md".to_string(),
+                pinned_path: Some("/tmp/cache/pinned/readme.pin".to_string()),
+                expected_size: Some(128),
+                expected_sha1: Some("abcd".to_string()),
+                expected_etag: Some("1".to_string()),
+                hydrated: true,
+            })
+            .unwrap();
+
+        assert!(store
+            .is_item_pinned(root.id, Some("file-readme"), "README.md")
+            .unwrap());
+        assert!(store
+            .is_item_pinned(root.id, Some("unknown-child"), "papers/2026/deep/draft.pdf")
+            .unwrap());
+        assert!(!store
+            .is_item_pinned(root.id, Some("unpinned-id"), "papers/2025/old.pdf")
+            .unwrap());
+
+        // Dirty staging lifecycle including interrupted `uploading` crash recovery.
+        let dirty = store
+            .upsert_dirty_staging_file(&NewDirtyStagingFile {
+                sync_root_id: root.id,
+                rel_path: "papers/2026/edit.tex".to_string(),
+                parent_box_id: "fld-2026".to_string(),
+                box_file_id: Some("file-tex".to_string()),
+                base_etag: Some("3".to_string()),
+                base_sha1: None,
+                content_modified_at: None,
+                staging_path: "/tmp/cache/staging/edit.stg".to_string(),
+                size: 2048,
+                local_mtime_ns: 999_000,
+                dirty_state: DirtyStagingState::Uploading,
+                rejection_reason: None,
+                last_error: None,
+            })
+            .unwrap();
+        assert_eq!(dirty.dirty_state, DirtyStagingState::Uploading);
+        assert_eq!(store.reset_interrupted_dirty_uploads().unwrap(), 1);
+        assert_eq!(
+            store
+                .get_dirty_staging_by_id(dirty.id)
+                .unwrap()
+                .unwrap()
+                .dirty_state,
+            DirtyStagingState::PendingUpload
+        );
+
+        // deselect_subtree cleans pinned_items and dirty_staging_files under `papers` while keeping `README.md`.
+        store.deselect_subtree(root.id, "papers").unwrap();
+        assert_eq!(store.count_dirty_staging_files().unwrap(), 0);
+        assert_eq!(store.count_pinned_items().unwrap(), 1);
+        assert!(store
+            .is_item_pinned(root.id, Some("file-readme"), "README.md")
+            .unwrap());
+
+        store.deselect_sync_root(root.id).unwrap();
+        assert_eq!(store.count_pinned_items().unwrap(), 0);
     }
 }

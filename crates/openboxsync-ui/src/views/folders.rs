@@ -145,6 +145,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 });
                 ui.horizontal(|ui| {
                     let is_active = root.sync_mode == SyncMode::ActiveTwoWay;
+                    let is_clone = root.sync_mode == SyncMode::LowFreqClone;
                     if ui
                         .selectable_label(is_active, "Active Two-Way")
                         .on_hover_text(
@@ -162,12 +163,12 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                         );
                     }
                     if ui
-                        .selectable_label(!is_active, "Low-Freq Clone (24h)")
+                        .selectable_label(is_clone, "Low-Freq Clone (24h)")
                         .on_hover_text(
                             "Archive / secondary-drive mode: still downloads remote Box changes live, but scans local disk changes once every 24 hours (or when you click 'Scan Now') using zero inotify watches.\nRecommended for huge reference archives or external drives.",
                         )
                         .clicked()
-                        && is_active
+                        && !is_clone
                     {
                         bridge.upsert_sync_root(
                             root.box_folder_id.clone(),

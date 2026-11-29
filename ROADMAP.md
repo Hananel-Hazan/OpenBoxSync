@@ -24,8 +24,9 @@
 - Support per-file and per-subfolder **Always Keep Offline** (`PinnedOffline`) overrides and safe dirty-checked transitions between `ActiveTwoWay`/`LowFreqClone` and `OnlineOnly`.
 
 ### 2. Configurable Zero-At-Rest Hydration Cache
-- Fixed-size (`4 MB`) HTTP `Range` + `If-Range` read-block LRU cache bounded by user-configurable **Max Cache Size** (`max_cache_bytes`), enabling seamless streaming of multi-gigabyte files larger than the cache cap.
-- Configurable **Idle Clean-Up Timeout** (`idle_evict_secs`) and **Cache Location** (defaulting to `<state_root>/hydration-cache/`, forbidden inside sync roots), sweeping closed, clean, unpinned blocks back to **`0 bytes` when idle** while strictly locking dirty (`PendingUpload`) edits against eviction until Box confirms upload.
+- [x] Fixed-size (`4 MB`) HTTP `Range` + `If-Range` read-block LRU cache (`HydrationCacheManager`) bounded by **Max Cache Size** (`max_cache_bytes`), enabling seamless streaming of multi-gigabyte files larger than the cache cap with zero unpinned SQLite bloat.
+- [x] Configurable **Idle Clean-Up Timeout** (`idle_evict_secs`) and **Cache Location** (defaulting to `<state_root>/hydration-cache/`, forbidden inside sync roots), sweeping closed, clean, unpinned blocks back to **`0 bytes` when idle** while strictly locking dirty (`PendingUpload`) edits and `PinnedOffline` overrides against eviction until Box confirms upload.
+- [ ] Interactive `--ui` and CLI hydration cache controls (*Max Cache Size*, *Idle Clean-Up Timeout*, *Cache Location* picker, live usage meter, and *Empty Cache Now*).
 
 ### 3. Linux Desktop, Editor & Anti-Storm Guardrails
 - Prevent accidental hydration storms from background desktop thumbnailers and search indexers via caller-PID checks and `.noindex` / `user.xdg.robots.index="false"` hints on unpinned files above a configurable size threshold.

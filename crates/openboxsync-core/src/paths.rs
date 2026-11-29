@@ -258,6 +258,11 @@ impl AppPaths {
         self.root.join("tmp")
     }
 
+    /// Default zero-at-rest hydration cache directory (`<state_root>/hydration-cache`).
+    pub fn default_hydration_cache_dir(&self) -> PathBuf {
+        self.root.join("hydration-cache")
+    }
+
     /// Ensures the state root, `auth`, `logs`, and `tmp` directories exist with `0700` permissions on Unix.
     pub fn ensure_dirs(&self) -> io::Result<()> {
         ensure_dir_0700(&self.root)?;
@@ -303,9 +308,20 @@ fn normalize_trailing_slash(path: &Path) -> PathBuf {
 
 /// Creates `dir` (and parents if needed) and enforces `0700` mode on `dir` on Unix.
 pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
+    ensure_dir_0700_with_policy(dir, true)
+}
+
+/// Creates `dir` and sets `0700` permissions on Unix. When `strict_permissions` is `false`
+/// (for user-chosen external cache directories on `exFAT`/`NTFS`/`FUSE`), `EPERM`/`EOPNOTSUPP`
+/// on `chmod` is tolerated; inside `<state_root>` (`strict_permissions == true`) it is enforced.
+pub fn ensure_dir_0700_with_policy(dir: &Path, strict_permissions: bool) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    apply_file_permissions_with(0o700, strict_permissions, |m| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(m))
+    })?;
+    #[cfg(not(unix))]
+    let _ = strict_permissions;
     Ok(())
 }
 
@@ -627,6 +643,10 @@ mod tests {
         assert_eq!(
             paths.log_backup_path(),
             paths.logs_dir().join("openboxsync.log.1")
+        );
+        assert_eq!(
+            paths.default_hydration_cache_dir(),
+            paths.root().join("hydration-cache")
         );
 
         let target = paths.oauth_tokens_path();

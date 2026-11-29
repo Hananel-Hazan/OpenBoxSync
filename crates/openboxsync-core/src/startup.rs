@@ -144,6 +144,110 @@ fn ensure_path_outside_state_root(candidate: &Path, app_paths: &AppPaths) -> io:
     Ok(())
 }
 
+fn ensure_path_outside_custom_cache_dir(
+    candidate: &Path,
+    store: &StateStore,
+) -> Result<(), StartupError> {
+    if let Some(custom_cache) = store.custom_hydration_cache_dir()? {
+        if paths_overlap(candidate, &custom_cache) {
+            return Err(StartupError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "sync path {} cannot overlap hydration cache directory {}",
+                    candidate.display(),
+                    custom_cache.display()
+                ),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that a proposed `OnlineOnly` hydration cache directory:
+/// 1. Is a non-empty absolute path.
+/// 2. Does not equal `<state_root>` itself or overlap internal state subdirectories/files
+///    (`auth/`, `logs/`, `tmp/`, `state.sqlite`, `run.sock`), while permitting `<state_root>/hydration-cache/`.
+/// 3. Never overlaps (neither inside nor enclosing) any configured `SyncRoot`'s local or override path,
+///    preventing recursive sync / FUSE / `inotify` loops.
+pub fn validate_cache_path_not_in_sync_roots(
+    cache_dir: &Path,
+    app_paths: &AppPaths,
+    roots: &[SyncRoot],
+) -> io::Result<()> {
+    if cache_dir.as_os_str().is_empty() || !cache_dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "hydration cache path '{}' must be an absolute directory path",
+                cache_dir.display()
+            ),
+        ));
+    }
+
+    let state_root = app_paths.root();
+    if resolve_existing_prefix(cache_dir) == resolve_existing_prefix(state_root)
+        || normalize_lexical_path(cache_dir) == normalize_lexical_path(state_root)
+        || is_path_inside(state_root, cache_dir)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "hydration cache path {} cannot be or enclose state directory {}",
+                cache_dir.display(),
+                state_root.display()
+            ),
+        ));
+    }
+
+    for reserved in [
+        app_paths.auth_dir(),
+        app_paths.logs_dir(),
+        app_paths.tmp_dir(),
+        app_paths.db_path(),
+        app_paths.socket_path(),
+    ] {
+        if paths_overlap(cache_dir, &reserved) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "hydration cache path {} cannot overlap reserved state path {}",
+                    cache_dir.display(),
+                    reserved.display()
+                ),
+            ));
+        }
+    }
+
+    for root in roots {
+        let effective = effective_sync_root_path(root);
+        let base_local = Path::new(&root.local_path);
+        if paths_overlap(cache_dir, effective) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "hydration cache path {} cannot be inside or enclose sync root '{}' ({})",
+                    cache_dir.display(),
+                    root.name,
+                    effective.display()
+                ),
+            ));
+        }
+        if effective != base_local && paths_overlap(cache_dir, base_local) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "hydration cache path {} cannot be inside or enclose sync root '{}' ({})",
+                    cache_dir.display(),
+                    root.name,
+                    base_local.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -314,6 +418,7 @@ pub fn move_sync_root_local_dir(
     move_existing_files: bool,
 ) -> Result<SyncRoot, StartupError> {
     ensure_path_outside_state_root(new_dir, app_paths)?;
+    ensure_path_outside_custom_cache_dir(new_dir, store)?;
 
     let root = store
         .get_sync_root(root_id)?
@@ -439,6 +544,7 @@ pub fn relink_or_recreate_root_marker(
 ) -> Result<SyncRoot, StartupError> {
     if let Some(p) = new_path {
         ensure_path_outside_state_root(p, app_paths)?;
+        ensure_path_outside_custom_cache_dir(p, store)?;
     }
 
     let root = store
@@ -523,6 +629,7 @@ pub fn initialize_sync_root(
     local_override_path: Option<PathBuf>,
 ) -> Result<SyncRoot, StartupError> {
     let effective_dir = local_override_path.as_deref().unwrap_or(local_path);
+    ensure_path_outside_custom_cache_dir(effective_dir, store)?;
     if let Some(other) = store.list_sync_roots()?.into_iter().find(|other| {
         other.box_folder_id != box_folder_id
             && paths_overlap(effective_sync_root_path(other), effective_dir)

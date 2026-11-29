@@ -422,6 +422,9 @@ pub fn unique_readonly_copy_rel_path(
 
 /// Returns true when a `LowFreqClone` sync root is due for its periodic local disk scan.
 pub fn is_low_freq_scan_due(root: &SyncRoot, now: DateTime<Utc>, policy: &ReconcilePolicy) -> bool {
+    if root.sync_mode == SyncMode::OnlineOnly {
+        return false;
+    }
     if root.sync_mode == SyncMode::ActiveTwoWay {
         return true;
     }
@@ -1537,6 +1540,9 @@ impl SyncEngine {
         root: &SyncRoot,
         scan_local: bool,
     ) -> Result<SyncRunReport, ReconcileError> {
+        if root.sync_mode == SyncMode::OnlineOnly {
+            return Ok(SyncRunReport::empty_completed());
+        }
         let root_dir = effective_sync_root_path(root).to_path_buf();
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
@@ -1630,6 +1636,9 @@ impl SyncEngine {
         root: &SyncRoot,
         dirty_prefixes: &[String],
     ) -> Result<SyncRunReport, ReconcileError> {
+        if root.sync_mode == SyncMode::OnlineOnly {
+            return Ok(SyncRunReport::empty_completed());
+        }
         let Some(prefixes) = coalesce_rel_prefixes(dirty_prefixes) else {
             return self.reconcile_and_sync_root(root, true).await;
         };
@@ -2020,6 +2029,12 @@ impl SyncEngine {
         &self,
         roots: &[SyncRoot],
     ) -> Result<Vec<(i64, SyncRunReport)>, ReconcileError> {
+        let roots_owned: Vec<SyncRoot> = roots
+            .iter()
+            .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
+            .cloned()
+            .collect();
+        let roots = roots_owned.as_slice();
         if roots.is_empty() {
             return Ok(Vec::new());
         }
