@@ -3,9 +3,11 @@ use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, N
 use crate::tray::{spawn_tray, OpenBoxSyncTray, TrayCommand, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
-use openboxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
+use openboxsync_core::auth::oauth2::{
+    resolve_compile_time_default_credentials, NativeOAuth2Provider, OAuth2ClientConfig,
+};
 use openboxsync_core::auth::probe::probe_box_api;
-use openboxsync_core::auth::{AuthModeConfig, AuthProvider};
+use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthProvider};
 use openboxsync_core::box_api::{
     BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
 };
@@ -193,11 +195,16 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     };
 
     let executor = TwoLaneExecutor::new(QueueConfig::default());
+    let (effective_api_url, effective_upload_url) = resolve_configured_api_urls(
+        &config.paths,
+        &config.api_base_url,
+        &config.upload_base_url,
+    );
     let engine = match auth.as_ref() {
         Some(provider) => {
             let api_cfg = BoxApiConfig {
-                api_base_url: config.api_base_url.clone(),
-                upload_base_url: config.upload_base_url.clone(),
+                api_base_url: effective_api_url,
+                upload_base_url: effective_upload_url,
                 ..BoxApiConfig::default()
             };
             let client = BoxApiClient::new(Arc::clone(provider), api_cfg)?;
@@ -1017,9 +1024,14 @@ impl DaemonController {
             ));
         };
 
+        let (effective_api_url, effective_upload_url) = resolve_configured_api_urls(
+            &self.paths,
+            &self.api_base_url,
+            &self.upload_base_url,
+        );
         let api_cfg = BoxApiConfig {
-            api_base_url: self.api_base_url.clone(),
-            upload_base_url: self.upload_base_url.clone(),
+            api_base_url: effective_api_url.clone(),
+            upload_base_url: effective_upload_url,
             ..BoxApiConfig::default()
         };
         let client = BoxApiClient::new(Arc::clone(&provider), api_cfg)
@@ -1060,7 +1072,7 @@ impl DaemonController {
             }
         };
 
-        let probe_res = probe_box_api(&self.api_base_url, &token).await;
+        let probe_res = probe_box_api(&effective_api_url, &token).await;
         let (user_name, user_login, enterprise, auth_health) = match probe_res {
             Ok(rep) => (
                 Some(rep.user.name),
@@ -2032,10 +2044,11 @@ fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> {
     }
 
     let client_path = paths.oauth_client_path();
-    if !client_path.exists() {
+    let has_compile_defaults = resolve_compile_time_default_credentials().is_some();
+    if !client_path.exists() && !(has_compile_defaults && paths.oauth_tokens_path().exists()) {
         return None;
     }
-    match OAuth2ClientConfig::load(&client_path)
+    match OAuth2ClientConfig::load_or_compile_time_default(&client_path)
         .and_then(|cfg| NativeOAuth2Provider::new(cfg, paths.oauth_tokens_path()))
     {
         Ok(provider) => Some(Arc::new(provider)),

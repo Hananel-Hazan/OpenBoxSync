@@ -1,9 +1,14 @@
-use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
+use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig, CliLoginEvent};
 use openboxsync_core::auth::oauth2::{
-    NativeOAuth2Provider, OAuth2ClientConfig, DEFAULT_OAUTH_LOGIN_TIMEOUT,
+    parse_loopback_callback_target, sanitize_oauth_input, NativeOAuth2Provider,
+    OAuth2ClientConfig, DEFAULT_OAUTH_LOGIN_TIMEOUT,
 };
 use openboxsync_core::auth::probe::probe_box_api;
-use openboxsync_core::auth::{AuthError, AuthModeConfig, AuthProvider};
+use openboxsync_core::auth::{
+    format_loopback_bind_error, resolve_configured_api_urls, AuthError, AuthModeConfig,
+    AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
+};
+use openboxsync_core::box_api::DEFAULT_BOX_UPLOAD_BASE_URL;
 use openboxsync_core::db::{ActivityEntry, SyncMode};
 use openboxsync_core::ipc::{
     BoxFolderListing, ConflictResolutionDto, ConflictSummary, DaemonStatus, DeselectDirtyPolicyDto,
@@ -19,7 +24,6 @@ use std::sync::{mpsc, Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use url::Url;
 
 #[derive(Debug, Clone)]
 pub struct AuthReloadInfo {
@@ -65,6 +69,7 @@ pub enum UiEvent {
     ConflictsUpdated(Result<Vec<ConflictSummary>, String>),
     ActivityUpdated(Result<Vec<ActivityEntry>, String>),
     AuthUrlGenerated(String),
+    CliLoginOutputLine(String),
     AuthFlowCompleted(Result<AuthReloadInfo, String>),
     AuthFlowCancelled,
     FolderPageLoaded {
@@ -126,7 +131,8 @@ impl IpcBridge {
         })
     }
 
-    /// Signals any in-flight Native OAuth2 loopback login to abort and immediately release its port.
+    /// Signals any in-flight Native OAuth2 or `@box/cli` login to abort immediately
+    /// (releasing the loopback callback port or terminating the `@box/cli` process group).
     /// Returns `true` if an active login was signalled.
     pub fn cancel_auth_login(&self) -> bool {
         let mut guard = self
@@ -233,21 +239,48 @@ impl IpcBridge {
         client_id: String,
         client_secret: String,
         redirect_uri: String,
+        preset: BoxCloudPreset,
+        endpoints: BoxCloudEndpoints,
     ) {
-        self.start_native_oauth_login_with_options(
+        self.start_native_oauth_login_with_endpoints(
             client_id,
             client_secret,
             redirect_uri,
+            preset,
+            endpoints,
             DEFAULT_OAUTH_LOGIN_TIMEOUT,
             true,
         );
     }
 
+    #[cfg(test)]
     pub fn start_native_oauth_login_with_options(
         &self,
         client_id: String,
         client_secret: String,
         redirect_uri: String,
+        timeout: Duration,
+        open_browser: bool,
+    ) {
+        self.start_native_oauth_login_with_endpoints(
+            client_id,
+            client_secret,
+            redirect_uri,
+            BoxCloudPreset::Standard,
+            BoxCloudPreset::Standard.endpoints(),
+            timeout,
+            open_browser,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_native_oauth_login_with_endpoints(
+        &self,
+        client_id: String,
+        client_secret: String,
+        redirect_uri: String,
+        preset: BoxCloudPreset,
+        endpoints: BoxCloudEndpoints,
         timeout: Duration,
         open_browser: bool,
     ) {
@@ -271,39 +304,38 @@ impl IpcBridge {
         self.rt.spawn(async move {
             let ev = match (async {
                 paths.ensure_dirs().map_err(AuthError::Io)?;
-                let redirect_opt = if redirect_uri.trim().is_empty() {
+                let clean_redirect = sanitize_oauth_input(&redirect_uri);
+                let redirect_opt = if clean_redirect.is_empty() {
                     None
                 } else {
-                    Some(redirect_uri.trim().to_string())
+                    Some(clean_redirect)
                 };
-                let cfg = OAuth2ClientConfig::new(
-                    client_id.trim().to_string(),
-                    client_secret.trim().to_string(),
+                let cfg = OAuth2ClientConfig::with_endpoints(
+                    client_id,
+                    client_secret,
                     redirect_opt,
+                    preset,
+                    endpoints,
                 );
                 cfg.save(&paths.oauth_client_path())?;
-                AuthModeConfig {
-                    mode: "native".to_string(),
-                    cli_bin: None,
-                }
-                .save(&paths.auth_mode_path())?;
+                AuthModeConfig::native(preset, &cfg.endpoints()).save(&paths.auth_mode_path())?;
 
                 let provider = NativeOAuth2Provider::new(cfg.clone(), paths.oauth_tokens_path())?;
-                let redirect = Url::parse(&cfg.redirect_uri)?;
-                let host = redirect.host_str().unwrap_or("127.0.0.1");
-                let port = redirect.port_or_known_default().unwrap_or(53682);
-                let expected_path = redirect.path().to_string();
+                let (host, port, expected_path) =
+                    parse_loopback_callback_target(&cfg.redirect_uri)?;
 
                 if *cancel_rx.borrow() {
                     return Err(AuthError::LoginCancelled);
                 }
 
-                let listener = TcpListener::bind((host, port)).await.map_err(|e| {
-                    AuthError::Io(std::io::Error::new(
-                        e.kind(),
-                        format!("failed to bind OAuth callback {host}:{port}: {e}"),
-                    ))
-                })?;
+                let listener = TcpListener::bind((host.as_str(), port))
+                    .await
+                    .map_err(|e| {
+                        AuthError::Io(std::io::Error::new(
+                            e.kind(),
+                            format_loopback_bind_error(&host, port, &e),
+                        ))
+                    })?;
                 let state = NativeOAuth2Provider::generate_state();
                 let auth_url = provider.build_authorize_url(&state)?;
 
@@ -326,7 +358,9 @@ impl IpcBridge {
                     )
                     .await?;
 
-                reload_or_probe_daemon(&paths, &api_base, &provider)
+                let (effective_api, _) =
+                    resolve_configured_api_urls(&paths, &api_base, DEFAULT_BOX_UPLOAD_BASE_URL);
+                reload_or_probe_daemon(&paths, &effective_api, &provider)
                     .await
                     .map_err(AuthError::Http)
             })
@@ -351,40 +385,101 @@ impl IpcBridge {
         });
     }
 
-    pub fn start_cli_login(&self, cli_bin: String) {
+    pub fn start_cli_login(
+        &self,
+        cli_bin: String,
+        preset: BoxCloudPreset,
+        endpoints: BoxCloudEndpoints,
+    ) {
+        self.start_cli_login_with_options(
+            cli_bin,
+            preset,
+            endpoints,
+            DEFAULT_OAUTH_LOGIN_TIMEOUT,
+            true,
+        );
+    }
+
+    pub fn start_cli_login_with_options(
+        &self,
+        cli_bin: String,
+        preset: BoxCloudPreset,
+        endpoints: BoxCloudEndpoints,
+        timeout: Duration,
+        open_browser: bool,
+    ) {
+        self.cancel_auth_login();
+        let gen = self.auth_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .auth_cancel_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some((gen, cancel_tx));
+        }
+
         let paths = self.paths.clone();
         let api_base = self.api_base_url.clone();
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
+        let cancel_slot = Arc::clone(&self.auth_cancel_tx);
 
         self.rt.spawn(async move {
-            let result: Result<AuthReloadInfo, String> = (async {
-                paths.ensure_dirs().map_err(|e| e.to_string())?;
-                let bin = if cli_bin.trim().is_empty() {
+            let tx_stream = tx.clone();
+            let ctx_stream = Arc::clone(&ctx_cell);
+            let ev = match (async {
+                paths.ensure_dirs().map_err(AuthError::Io)?;
+                let cleaned_bin = sanitize_oauth_input(&cli_bin);
+                let bin = if cleaned_bin.is_empty() {
                     "box".to_string()
                 } else {
-                    cli_bin.trim().to_string()
+                    cleaned_bin
                 };
-                AuthModeConfig {
-                    mode: "cli".to_string(),
-                    cli_bin: Some(PathBuf::from(&bin)),
-                }
-                .save(&paths.auth_mode_path())
-                .map_err(|e| e.to_string())?;
+                AuthModeConfig::cli(PathBuf::from(&bin), preset, &endpoints)
+                    .save(&paths.auth_mode_path())?;
 
                 let mut cfg = BoxCliConfig::new(paths.root());
                 cfg.bin_path = PathBuf::from(bin);
                 let provider = BoxCliBridgeProvider::new(cfg);
+
                 provider
-                    .interactive_login()
+                    .stream_login(timeout, open_browser, Some(cancel_rx), move |cli_ev| {
+                        match cli_ev {
+                            CliLoginEvent::OutputLine(line) => {
+                                let _ = tx_stream.send(UiEvent::CliLoginOutputLine(line));
+                            }
+                            CliLoginEvent::AuthUrl(url) => {
+                                let _ = tx_stream.send(UiEvent::AuthUrlGenerated(url));
+                            }
+                        }
+                        if let Some(ctx) = ctx_stream.get() {
+                            ctx.request_repaint();
+                        }
+                    })
+                    .await?;
+
+                let (effective_api, _) =
+                    resolve_configured_api_urls(&paths, &api_base, DEFAULT_BOX_UPLOAD_BASE_URL);
+                reload_or_probe_daemon(&paths, &effective_api, &provider)
                     .await
-                    .map_err(|e| e.to_string())?;
-
-                reload_or_probe_daemon(&paths, &api_base, &provider).await
+                    .map_err(AuthError::Http)
             })
-            .await;
+            .await
+            {
+                Ok(info) => UiEvent::AuthFlowCompleted(Ok(info)),
+                Err(AuthError::LoginCancelled) => UiEvent::AuthFlowCancelled,
+                Err(err) => UiEvent::AuthFlowCompleted(Err(err.to_string())),
+            };
 
-            let _ = tx.send(UiEvent::AuthFlowCompleted(result));
+            {
+                let mut guard = cancel_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|(id, _)| *id == gen) {
+                    *guard = None;
+                }
+            }
+
+            let _ = tx.send(ev);
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
             }
@@ -914,5 +1009,157 @@ mod tests {
             ),
             NativeDirPickOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn test_ipc_bridge_streamed_cli_login_emits_live_lines_url_and_cancels_cleanly() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let state_root = tmp.path().join("OpenBoxSync-x86_64.AppImage.home");
+        let paths = AppPaths::from_root(&state_root);
+        let bridge = IpcBridge::new(paths.clone(), "http://127.0.0.1:1".to_string()).unwrap();
+
+        let mock_cli = tmp.path().join("mock-box-gui");
+        let script = r#"#!/usr/bin/env bash
+echo "Starting enterprise @box/cli login..."
+xdg-open "https://account.box-gov.com/api/oauth2/authorize?response_type=code&client_id=govcli&state=g1"
+sleep 60
+"#;
+        std::fs::write(&mock_cli, script).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        bridge.start_cli_login_with_options(
+            format!("  \"{}\"  ", mock_cli.display()),
+            BoxCloudPreset::GovCloud,
+            BoxCloudPreset::GovCloud.endpoints(),
+            Duration::from_secs(60),
+            false,
+        );
+
+        let mut saw_line = false;
+        let mut saw_url = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !(saw_line && saw_url) {
+            if let Some(ev) = bridge.try_recv() {
+                match ev {
+                    UiEvent::CliLoginOutputLine(line)
+                        if line.contains("Starting enterprise @box/cli login...") =>
+                    {
+                        saw_line = true;
+                    }
+                    UiEvent::AuthUrlGenerated(url)
+                        if url.starts_with("https://account.box-gov.com/api/oauth2/authorize") =>
+                    {
+                        saw_url = true;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_line, "expected live streamed CLI output line");
+        assert!(saw_url, "expected live intercepted GovCloud CLI auth URL");
+
+        assert!(bridge.cancel_auth_login());
+        let mut saw_cancelled = false;
+        let cancel_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < cancel_deadline {
+            if let Some(UiEvent::AuthFlowCancelled) = bridge.try_recv() {
+                saw_cancelled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_cancelled, "expected AuthFlowCancelled after cancelling CLI login");
+
+        // Verify persisted auth_mode.json recorded GovCloud preset and trimmed binary path,
+        // with zero browser profile directories inside .AppImage.home
+        let saved_mode = AuthModeConfig::load(&paths.auth_mode_path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved_mode.mode, "cli");
+        assert_eq!(saved_mode.cloud_preset, BoxCloudPreset::GovCloud);
+        assert_eq!(
+            saved_mode.api_base_url.as_deref(),
+            Some("https://api.box-gov.com")
+        );
+        assert_eq!(saved_mode.cli_bin, Some(mock_cli));
+        assert!(!state_root.join(".mozilla").exists());
+        assert!(!state_root.join(".config/google-chrome").exists());
+    }
+
+    #[test]
+    fn test_ipc_bridge_native_oauth_port_in_use_diagnostic_and_govcloud_url() {
+        use openboxsync_core::auth::explain_auth_error;
+        use tempfile::TempDir;
+
+        let held = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let redirect = format!("http://127.0.0.1:{port}/callback");
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        let bridge = IpcBridge::new(paths.clone(), "http://127.0.0.1:1".to_string()).unwrap();
+
+        // 1. Port already held -> fails fast with port-in-use diagnostic
+        bridge.start_native_oauth_login_with_endpoints(
+            " \"gov-cid\" ".to_string(),
+            " 'gov-csec' ".to_string(),
+            format!(" \"{redirect}\" "),
+            BoxCloudPreset::GovCloud,
+            BoxCloudPreset::GovCloud.endpoints(),
+            Duration::from_secs(10),
+            false,
+        );
+
+        let mut bind_err_msg = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Some(UiEvent::AuthFlowCompleted(Err(msg))) = bridge.try_recv() {
+                bind_err_msg = Some(msg);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let msg = bind_err_msg.expect("expected port-in-use error");
+        assert!(msg.contains("address already in use"));
+        assert!(explain_auth_error(&msg, &redirect).is_some());
+
+        // 2. Bind atomic ephemeral port -> GovCloud authorize URL generated and credentials saved trimmed
+        drop(held);
+        bridge.start_native_oauth_login_with_endpoints(
+            " \"gov-cid\" ".to_string(),
+            " 'gov-csec' ".to_string(),
+            "http://127.0.0.1:0/callback".to_string(),
+            BoxCloudPreset::GovCloud,
+            BoxCloudPreset::GovCloud.endpoints(),
+            Duration::from_secs(30),
+            false,
+        );
+
+        let mut gen_url = None;
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline2 {
+            if let Some(UiEvent::AuthUrlGenerated(u)) = bridge.try_recv() {
+                gen_url = Some(u);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let url = gen_url.expect("expected GovCloud authorize URL");
+        assert!(url.starts_with("https://account.box-gov.com/api/oauth2/authorize?"));
+        assert!(url.contains("client_id=gov-cid"));
+
+        let saved_oauth = OAuth2ClientConfig::load(&paths.oauth_client_path()).unwrap();
+        assert_eq!(saved_oauth.client_id, "gov-cid");
+        assert_eq!(saved_oauth.client_secret, "gov-csec");
+        assert_eq!(saved_oauth.cloud_preset, BoxCloudPreset::GovCloud);
+        assert_eq!(saved_oauth.api_base_url, "https://api.box-gov.com");
+
+        assert!(bridge.cancel_auth_login());
     }
 }

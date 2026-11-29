@@ -1,5 +1,12 @@
 use crate::ipc_bridge::DirPickTarget;
 use crate::views::dir_picker::DirPickerModalState;
+use openboxsync_core::auth::oauth2::{
+    resolve_compile_time_default_credentials, sanitize_oauth_input, OAuth2ClientConfig,
+    DEFAULT_REDIRECT_URI,
+};
+use openboxsync_core::auth::{
+    explain_auth_error, AuthModeConfig, BoxCloudEndpoints, BoxCloudPreset, OAuthErrorHint,
+};
 use openboxsync_core::db::{ActivityEntry, SyncMode};
 use openboxsync_core::ipc::{
     BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonStatus, RootStatusSummary,
@@ -9,6 +16,7 @@ use openboxsync_core::paths::AppPaths;
 use openboxsync_core::startup::{is_path_inside, RecoveryIssue};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -144,17 +152,30 @@ pub struct CustomSelectModal {
     pub use_override: bool,
 }
 
+const MAX_CLI_OUTPUT_LINES: usize = 200;
+
 #[derive(Debug, Clone)]
 pub struct SetupWizardState {
     pub step: usize,
+    pub cloud_preset: BoxCloudPreset,
+    pub custom_authorize_url: String,
+    pub custom_token_url: String,
+    pub custom_api_base_url: String,
+    pub custom_upload_base_url: String,
     pub client_id: String,
     pub client_secret: String,
+    pub using_compile_time_defaults: bool,
     pub redirect_uri: String,
+    pub redirect_copied: bool,
+    pub port_check_status: Option<(bool, String)>,
     pub cli_bin: String,
+    pub cli_output_lines: Vec<String>,
     pub auth_tab: AuthMethodTab,
     pub auth_busy: bool,
-    pub oauth_login_in_flight: bool,
+    pub login_in_flight: bool,
     pub auth_url_preview: Option<String>,
+    pub last_auth_error: Option<String>,
+    pub last_auth_hint: Option<OAuthErrorHint>,
     pub verified_user: Option<String>,
     pub verified_enterprise: Option<String>,
     pub default_root_path: String,
@@ -166,16 +187,33 @@ pub struct SetupWizardState {
 
 impl Default for SetupWizardState {
     fn default() -> Self {
+        let std_eps = BoxCloudEndpoints::standard();
+        let (client_id, client_secret, using_compile_time_defaults) =
+            match resolve_compile_time_default_credentials() {
+                Some((id, secret)) => (id, secret, true),
+                None => (String::new(), String::new(), false),
+            };
         Self {
             step: 0,
-            client_id: String::new(),
-            client_secret: String::new(),
-            redirect_uri: "http://127.0.0.1:53682/callback".to_string(),
+            cloud_preset: BoxCloudPreset::Standard,
+            custom_authorize_url: std_eps.authorize_url,
+            custom_token_url: std_eps.token_url,
+            custom_api_base_url: std_eps.api_base_url,
+            custom_upload_base_url: std_eps.upload_base_url,
+            client_id,
+            client_secret,
+            using_compile_time_defaults,
+            redirect_uri: DEFAULT_REDIRECT_URI.to_string(),
+            redirect_copied: false,
+            port_check_status: None,
             cli_bin: "box".to_string(),
+            cli_output_lines: Vec::new(),
             auth_tab: AuthMethodTab::NativeOAuth2,
             auth_busy: false,
-            oauth_login_in_flight: false,
+            login_in_flight: false,
             auth_url_preview: None,
+            last_auth_error: None,
+            last_auth_hint: None,
             verified_user: None,
             verified_enterprise: None,
             default_root_path: String::new(),
@@ -184,6 +222,149 @@ impl Default for SetupWizardState {
             enable_desktop_shortcut: false,
             finishing: false,
         }
+    }
+}
+
+impl SetupWizardState {
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        let mut st = Self::default();
+
+        if let Ok(cfg) = OAuth2ClientConfig::load(&paths.oauth_client_path()) {
+            st.client_id = cfg.client_id.clone();
+            st.client_secret = cfg.client_secret.clone();
+            st.using_compile_time_defaults = false;
+            st.redirect_uri = cfg.redirect_uri.clone();
+            let eps = cfg.endpoints();
+            st.cloud_preset = if cfg.cloud_preset == BoxCloudPreset::Standard {
+                BoxCloudPreset::detect(&eps)
+            } else {
+                cfg.cloud_preset
+            };
+            st.custom_authorize_url = eps.authorize_url;
+            st.custom_token_url = eps.token_url;
+            st.custom_api_base_url = eps.api_base_url;
+            st.custom_upload_base_url = eps.upload_base_url;
+        }
+
+        if let Ok(Some(mode_cfg)) = AuthModeConfig::load(&paths.auth_mode_path()) {
+            if mode_cfg.mode.eq_ignore_ascii_case("cli") {
+                st.auth_tab = AuthMethodTab::BoxCliBridge;
+            }
+            if let Some(bin) = mode_cfg.cli_bin {
+                let s = bin.display().to_string();
+                if !s.trim().is_empty() {
+                    st.cli_bin = s;
+                }
+            }
+            if mode_cfg.cloud_preset != BoxCloudPreset::Standard {
+                st.cloud_preset = mode_cfg.cloud_preset;
+            }
+            if let Some(api) = mode_cfg.api_base_url.filter(|s| !s.trim().is_empty()) {
+                st.custom_api_base_url = api;
+            }
+            if let Some(up) = mode_cfg.upload_base_url.filter(|s| !s.trim().is_empty()) {
+                st.custom_upload_base_url = up;
+            }
+        }
+
+        st
+    }
+
+    pub fn apply_preset_selection(&mut self, next: BoxCloudPreset) {
+        if self.cloud_preset == next {
+            return;
+        }
+        if next == BoxCloudPreset::Custom && self.cloud_preset != BoxCloudPreset::Custom {
+            let seed = self.cloud_preset.endpoints();
+            self.custom_authorize_url = seed.authorize_url;
+            self.custom_token_url = seed.token_url;
+            self.custom_api_base_url = seed.api_base_url;
+            self.custom_upload_base_url = seed.upload_base_url;
+        }
+        self.cloud_preset = next;
+    }
+
+    pub fn effective_endpoints(&self) -> BoxCloudEndpoints {
+        match self.cloud_preset {
+            BoxCloudPreset::Standard | BoxCloudPreset::GovCloud => self.cloud_preset.endpoints(),
+            BoxCloudPreset::Custom => BoxCloudEndpoints {
+                authorize_url: self.custom_authorize_url.clone(),
+                token_url: self.custom_token_url.clone(),
+                api_base_url: self.custom_api_base_url.clone(),
+                upload_base_url: self.custom_upload_base_url.clone(),
+            }
+            .normalized(),
+        }
+    }
+
+    pub fn validate_custom_endpoints(&self) -> Result<(), String> {
+        if self.cloud_preset != BoxCloudPreset::Custom {
+            return Ok(());
+        }
+        let eps = self.effective_endpoints();
+        let mut checks = vec![
+            ("API Base URL", eps.api_base_url.as_str()),
+            ("Upload Base URL", eps.upload_base_url.as_str()),
+        ];
+        if self.auth_tab == AuthMethodTab::NativeOAuth2 {
+            checks.push(("Authorize URL", eps.authorize_url.as_str()));
+            checks.push(("Token URL", eps.token_url.as_str()));
+        }
+        for (label, raw) in checks {
+            let parsed =
+                Url::parse(raw).map_err(|e| format!("Invalid {label} `{raw}`: {e}"))?;
+            if parsed.scheme() != "https" && parsed.scheme() != "http" {
+                return Err(format!(
+                    "{label} `{raw}` must start with `https://` (or `http://` for local test servers)."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sanitized_redirect_uri(&self) -> String {
+        let s = sanitize_oauth_input(&self.redirect_uri);
+        if s.is_empty() {
+            DEFAULT_REDIRECT_URI.to_string()
+        } else {
+            s
+        }
+    }
+
+    pub fn trim_inputs_in_place(&mut self) {
+        self.client_id = sanitize_oauth_input(&self.client_id);
+        self.client_secret = sanitize_oauth_input(&self.client_secret);
+        self.redirect_uri = self.sanitized_redirect_uri();
+        let cleaned_cli = sanitize_oauth_input(&self.cli_bin);
+        self.cli_bin = if cleaned_cli.is_empty() {
+            "box".to_string()
+        } else {
+            cleaned_cli
+        };
+        if self.cloud_preset == BoxCloudPreset::Custom {
+            let eps = self.effective_endpoints();
+            self.custom_authorize_url = eps.authorize_url;
+            self.custom_token_url = eps.token_url;
+            self.custom_api_base_url = eps.api_base_url;
+            self.custom_upload_base_url = eps.upload_base_url;
+        }
+    }
+
+    pub fn push_cli_output_line(&mut self, line: String) {
+        if self.cli_output_lines.len() >= MAX_CLI_OUTPUT_LINES {
+            self.cli_output_lines.remove(0);
+        }
+        self.cli_output_lines.push(line);
+    }
+
+    pub fn clear_auth_feedback(&mut self) {
+        self.last_auth_error = None;
+        self.last_auth_hint = None;
+    }
+
+    pub fn record_auth_error(&mut self, err: String) {
+        self.last_auth_hint = explain_auth_error(&err, &self.redirect_uri);
+        self.last_auth_error = Some(err);
     }
 }
 
@@ -210,6 +391,7 @@ impl UiAppState {
     pub fn new(paths: AppPaths, initial_tab: ActiveTab) -> Self {
         let mut expanded = HashSet::new();
         expanded.insert("0".to_string());
+        let setup = SetupWizardState::from_paths(&paths);
         Self {
             paths,
             active_tab: initial_tab,
@@ -226,7 +408,7 @@ impl UiAppState {
             dir_picker_modal: None,
             banner: None,
             last_ipc_error: None,
-            setup: SetupWizardState::default(),
+            setup,
         }
     }
 
@@ -592,5 +774,98 @@ mod tests {
 
         app.open_fallback_dir_picker(DirPickTarget::SetupDefaultRoot, Path::new("/nonexistent"));
         assert!(app.dir_picker_modal.is_some());
+    }
+
+    #[test]
+    fn test_setup_wizard_state_presets_trimming_error_hints_and_disk_reload() {
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        paths.ensure_dirs().unwrap();
+
+        let mut setup = SetupWizardState::from_paths(&paths);
+        assert_eq!(setup.cloud_preset, BoxCloudPreset::Standard);
+        assert!(setup.validate_custom_endpoints().is_ok());
+
+        // Switch Standard -> GovCloud -> Custom (seeds GovCloud URLs)
+        setup.apply_preset_selection(BoxCloudPreset::GovCloud);
+        assert_eq!(
+            setup.effective_endpoints().api_base_url,
+            "https://api.box-gov.com"
+        );
+        setup.apply_preset_selection(BoxCloudPreset::Custom);
+        assert_eq!(setup.custom_api_base_url, "https://api.box-gov.com");
+
+        setup.custom_api_base_url = "ftp://bad.example.com".to_string();
+        assert!(setup.validate_custom_endpoints().is_err());
+        setup.custom_api_base_url = " \"https://api.ent.box.com/\" ".to_string();
+        assert!(setup.validate_custom_endpoints().is_ok());
+
+        setup.client_id = "  \"cid-trimmed\" \n".to_string();
+        setup.client_secret = " 'sec-trimmed' ".to_string();
+        setup.redirect_uri = " `http://127.0.0.1:53682/callback` ".to_string();
+        setup.cli_bin = "   ".to_string();
+        setup.trim_inputs_in_place();
+        assert_eq!(setup.client_id, "cid-trimmed");
+        assert_eq!(setup.client_secret, "sec-trimmed");
+        assert_eq!(setup.redirect_uri, "http://127.0.0.1:53682/callback");
+        assert_eq!(setup.cli_bin, "box");
+        assert_eq!(setup.custom_api_base_url, "https://api.ent.box.com");
+
+        // Error hints populate cleanly across all major Box OAuth failure modes
+        setup.record_auth_error(
+            "OAuth callback error `redirect_uri_mismatch`: Mismatched redirect URI".to_string(),
+        );
+        assert!(setup
+            .last_auth_hint
+            .as_ref()
+            .is_some_and(|h| h.title.contains("Redirect URI Mismatch")));
+
+        setup.record_auth_error(
+            "token refresh failed (HTTP 400): invalid_client: Invalid credentials".to_string(),
+        );
+        assert!(setup
+            .last_auth_hint
+            .as_ref()
+            .is_some_and(|h| h.title.contains("Invalid Client ID")));
+
+        setup.record_auth_error(
+            "OAuth callback error `unauthorized_client`: Disabled by your enterprise administrator"
+                .to_string(),
+        );
+        assert!(setup
+            .last_auth_hint
+            .as_ref()
+            .is_some_and(|h| h.title.contains("Enterprise Administrator")));
+
+        setup.clear_auth_feedback();
+        assert!(setup.last_auth_error.is_none());
+        assert!(setup.last_auth_hint.is_none());
+
+        // CLI output ring buffer caps at MAX_CLI_OUTPUT_LINES (200)
+        for i in 0..210 {
+            setup.push_cli_output_line(format!("line-{i}"));
+        }
+        assert_eq!(setup.cli_output_lines.len(), 200);
+        assert_eq!(setup.cli_output_lines[0], "line-10");
+
+        // Reload persisted GovCloud CLI configuration from disk
+        OAuth2ClientConfig::with_preset("saved-cid", "saved-sec", None, BoxCloudPreset::GovCloud)
+            .save(&paths.oauth_client_path())
+            .unwrap();
+        AuthModeConfig::cli(
+            PathBuf::from("/opt/box/bin/box"),
+            BoxCloudPreset::GovCloud,
+            &BoxCloudPreset::GovCloud.endpoints(),
+        )
+        .save(&paths.auth_mode_path())
+        .unwrap();
+
+        let reloaded = SetupWizardState::from_paths(&paths);
+        assert_eq!(reloaded.auth_tab, AuthMethodTab::BoxCliBridge);
+        assert_eq!(reloaded.cloud_preset, BoxCloudPreset::GovCloud);
+        assert_eq!(reloaded.client_id, "saved-cid");
+        assert_eq!(reloaded.cli_bin, "/opt/box/bin/box");
     }
 }

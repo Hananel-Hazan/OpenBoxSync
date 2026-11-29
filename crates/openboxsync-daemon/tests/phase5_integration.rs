@@ -921,3 +921,120 @@ async fn test_reload_auth_deselect_subtree_and_malformed_ipc_requests() {
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[tokio::test]
+async fn test_daemon_honors_persisted_custom_cloud_endpoints_on_reload_and_folder_listing() {
+    use openboxsync_core::auth::oauth2::{OAuth2ClientConfig, StoredOAuth2Tokens};
+    use openboxsync_core::auth::{AuthModeConfig, BoxCloudEndpoints, BoxCloudPreset};
+
+    let custom_cloud = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "u-gov-1",
+            "name": "GovCloud User",
+            "login": "user@agency.gov",
+            "enterprise": { "id": "gov1", "name": "Agency FedRAMP" }
+        })))
+        .expect(1)
+        .mount(&custom_cloud)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "0",
+            "name": "All Files",
+            "item_collection": { "total_count": 1, "entries": [] }
+        })))
+        .expect(1)
+        .mount(&custom_cloud)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                { "id": "777", "type": "folder", "name": "MissionData" }
+            ],
+            "next_marker": null,
+            "total_count": 1
+        })))
+        .expect(1)
+        .mount(&custom_cloud)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    // Start daemon WITHOUT CLI api_base_url override (leaves DEFAULT_BOX_API_BASE_URL)
+    let env = make_test_env(paths.clone(), real_home, "machine-gov");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.reconcile_policy = make_test_policy();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    let endpoints = BoxCloudEndpoints {
+        authorize_url: format!("{}/oauth2/authorize", custom_cloud.uri()),
+        token_url: format!("{}/oauth2/token", custom_cloud.uri()),
+        api_base_url: custom_cloud.uri(),
+        upload_base_url: custom_cloud.uri(),
+    };
+    OAuth2ClientConfig::with_endpoints(
+        "gov-cid",
+        "gov-csec",
+        None,
+        BoxCloudPreset::Custom,
+        endpoints.clone(),
+    )
+    .save(&paths.oauth_client_path())
+    .unwrap();
+    AuthModeConfig::native(BoxCloudPreset::Custom, &endpoints)
+        .save(&paths.auth_mode_path())
+        .unwrap();
+    StoredOAuth2Tokens {
+        access_token: "gov-access-tok".to_string(),
+        refresh_token: "gov-refresh-tok".to_string(),
+        expires_in: 3600,
+        obtained_at: Utc::now().timestamp(),
+        token_type: "bearer".to_string(),
+    }
+    .save(&paths.oauth_tokens_path())
+    .unwrap();
+
+    let reloaded = IpcClient::send(&sock, &IpcRequest::ReloadAuth).await.unwrap();
+    let IpcResponse::Ok(IpcPayload::AuthReloaded {
+        user_name,
+        enterprise,
+        status,
+        ..
+    }) = reloaded
+    else {
+        panic!("expected AuthReloaded against custom cloud server, got {reloaded:?}");
+    };
+    assert_eq!(user_name.as_deref(), Some("GovCloud User"));
+    assert_eq!(enterprise.as_deref(), Some("Agency FedRAMP"));
+    assert!(status.auth_configured);
+
+    let listing_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::ListBoxFolder {
+            folder_id: "0".to_string(),
+            marker: None,
+            limit: 100,
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::FolderListing(listing)) = listing_resp else {
+        panic!("expected FolderListing from custom cloud server, got {listing_resp:?}");
+    };
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "MissionData");
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

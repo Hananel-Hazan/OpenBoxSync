@@ -1,6 +1,8 @@
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 use crate::state::{validate_sync_path_not_in_state_root, AuthMethodTab, UiAppState};
+use openboxsync_core::auth::{probe_loopback_redirect_uri, BoxCloudPreset};
 use openboxsync_core::db::SyncMode;
+use openboxsync_core::paths::open_url_on_host;
 use openboxsync_core::startup::AuthHealth;
 use std::path::PathBuf;
 
@@ -115,6 +117,14 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
 }
 
 fn render_step_auth(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            render_step_auth_inner(ui, state, bridge);
+        });
+}
+
+fn render_step_auth_inner(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     let auth_ok = state
         .daemon_status
         .as_ref()
@@ -137,6 +147,73 @@ fn render_step_auth(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridg
         );
     }
 
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Box Environment:");
+        for preset in [
+            BoxCloudPreset::Standard,
+            BoxCloudPreset::GovCloud,
+            BoxCloudPreset::Custom,
+        ] {
+            let selected = state.setup.cloud_preset == preset;
+            if ui.selectable_label(selected, preset.label()).clicked() {
+                state.setup.apply_preset_selection(preset);
+                state.setup.clear_auth_feedback();
+            }
+        }
+    });
+
+    match state.setup.cloud_preset {
+        BoxCloudPreset::Standard => {}
+        BoxCloudPreset::GovCloud => {
+            ui.weak(
+                "GovCloud / FedRAMP High endpoints: account.box-gov.com • api.box-gov.com • upload.box-gov.com",
+            );
+        }
+        BoxCloudPreset::Custom => {
+            ui.add_space(4.0);
+            egui::Grid::new("custom_box_endpoints_grid")
+                .num_columns(2)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    if state.setup.auth_tab == AuthMethodTab::NativeOAuth2 {
+                        ui.label("Authorize URL:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.setup.custom_authorize_url)
+                                .desired_width(420.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Token URL:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.setup.custom_token_url)
+                                .desired_width(420.0),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label("API Base URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.setup.custom_api_base_url)
+                            .desired_width(420.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Upload Base URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.setup.custom_upload_base_url)
+                            .desired_width(420.0),
+                    );
+                    ui.end_row();
+                });
+        }
+    }
+
+    let custom_url_check = state.setup.validate_custom_endpoints();
+    if let Err(ref url_err) = custom_url_check {
+        ui.colored_label(egui::Color32::from_rgb(239, 68, 68), url_err);
+    }
+
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.selectable_value(
@@ -147,108 +224,50 @@ fn render_step_auth(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridg
         ui.selectable_value(
             &mut state.setup.auth_tab,
             AuthMethodTab::BoxCliBridge,
-            "@box/cli Bridge (Fallback)",
+            "@box/cli Bridge (Enterprise Fallback)",
         );
     });
     ui.separator();
 
     match state.setup.auth_tab {
-        AuthMethodTab::NativeOAuth2 => {
-            egui::Grid::new("oauth_grid")
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Client ID:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.setup.client_id)
-                            .desired_width(380.0),
-                    );
-                    ui.end_row();
+        AuthMethodTab::NativeOAuth2 => render_native_oauth_section(ui, state, bridge, custom_url_check.is_ok()),
+        AuthMethodTab::BoxCliBridge => render_box_cli_section(ui, state, bridge, custom_url_check.is_ok()),
+    }
 
-                    ui.label("Client Secret:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.setup.client_secret)
-                            .password(true)
-                            .desired_width(380.0),
-                    );
-                    ui.end_row();
-
-                    ui.label("Redirect URI:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.setup.redirect_uri)
-                            .desired_width(380.0),
-                    );
-                    ui.end_row();
-                });
-
-            ui.add_space(8.0);
+    if let Some(ref url) = state.setup.auth_url_preview.clone() {
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label("Authorization URL (if your browser did not open automatically):");
             ui.horizontal(|ui| {
-                let can_login = !state.setup.auth_busy
-                    && !state.setup.client_id.trim().is_empty()
-                    && !state.setup.client_secret.trim().is_empty();
-                if ui
-                    .add_enabled(can_login, egui::Button::new("Sign In with Box (Browser)"))
-                    .clicked()
-                {
-                    state.setup.auth_busy = true;
-                    state.setup.oauth_login_in_flight = true;
-                    state.setup.auth_url_preview = None;
-                    bridge.start_native_oauth_login(
-                        state.setup.client_id.clone(),
-                        state.setup.client_secret.clone(),
-                        state.setup.redirect_uri.clone(),
-                    );
+                let mut copy_buf = url.clone();
+                ui.add(egui::TextEdit::singleline(&mut copy_buf).desired_width(460.0));
+                if ui.button("Copy URL").clicked() {
+                    ui.ctx().copy_text(url.clone());
                 }
-
-                if ui
-                    .add_enabled(
-                        !state.setup.auth_busy,
-                        egui::Button::new("Test Existing Token"),
-                    )
-                    .clicked()
-                {
-                    state.setup.auth_busy = true;
-                    state.setup.oauth_login_in_flight = false;
-                    bridge.reload_auth();
-                }
-
-                if state.setup.auth_busy {
-                    ui.spinner();
-                    ui.label("Waiting for Box OAuth callback...");
-                    if state.setup.oauth_login_in_flight && ui.button("Cancel Login").clicked() {
-                        bridge.cancel_auth_login();
+                if ui.button("Open in Browser").clicked() {
+                    if let Err(err) = open_url_on_host(url, Some(state.paths.root())) {
+                        state.banner = Some((
+                            true,
+                            format!("Could not launch host browser via xdg-open: {err}"),
+                        ));
                     }
                 }
             });
-        }
-        AuthMethodTab::BoxCliBridge => {
-            ui.label("Uses `@box/cli` (`box login -d`) isolated strictly inside your state directory.");
-            ui.horizontal(|ui| {
-                ui.label("CLI binary:");
-                ui.add(egui::TextEdit::singleline(&mut state.setup.cli_bin).desired_width(220.0));
-            });
-            ui.add_space(6.0);
-            if ui
-                .add_enabled(
-                    !state.setup.auth_busy,
-                    egui::Button::new("Run `box login -d`"),
-                )
-                .clicked()
-            {
-                state.setup.auth_busy = true;
-                bridge.start_cli_login(state.setup.cli_bin.clone());
-            }
-        }
+        });
     }
 
-    if let Some(ref url) = state.setup.auth_url_preview {
-        ui.add_space(6.0);
-        ui.label("If your browser did not open automatically, copy this URL:");
-        ui.horizontal(|ui| {
-            let mut copy_buf = url.clone();
-            ui.add(egui::TextEdit::singleline(&mut copy_buf).desired_width(520.0));
-            if ui.button("Copy URL").clicked() {
-                ui.ctx().copy_text(url.clone());
+    if state.setup.last_auth_hint.is_some() || state.setup.last_auth_error.is_some() {
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            if let Some(ref hint) = state.setup.last_auth_hint {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 158, 11),
+                    format!("Troubleshooting — {}", hint.title),
+                );
+                ui.label(&hint.guidance);
+            }
+            if let Some(ref raw_err) = state.setup.last_auth_error {
+                ui.weak(format!("Details: {raw_err}"));
             }
         });
     }
@@ -262,6 +281,296 @@ fn render_step_auth(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridg
             state.setup.step = 2;
         }
     });
+}
+
+fn render_native_oauth_section(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    custom_urls_ok: bool,
+) {
+    if state.setup.using_compile_time_defaults {
+        ui.colored_label(
+            egui::Color32::from_rgb(56, 189, 248),
+            "Built-in OAuth credentials detected in this custom build — click 'Sign In with Box (Browser)' below or supply your own Custom App credentials.",
+        );
+        ui.add_space(4.0);
+    }
+
+    let default_open = state.setup.client_id.trim().is_empty() && state.setup.verified_user.is_none();
+    let console_url = state.setup.cloud_preset.developer_console_url();
+    let clean_redirect = state.setup.sanitized_redirect_uri();
+
+    egui::CollapsingHeader::new("4-Step Bring-Your-Own-App Setup Guide (Free, ~2 minutes)")
+        .default_open(default_open)
+        .show(ui, |ui| {
+            ui.label(
+                "OpenBoxSync runs 100% locally with no maintainer server or shared secret. Create your own personal Box Custom App once:",
+            );
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("1. Enable 2FA & Open Developer Console:");
+                ui.label(
+                    "Personal/Free Box accounts require 2-Factor Authentication (2FA) enabled in Box Account Settings before Box unlocks the Developer Console.",
+                );
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Open Box Developer Console").clicked() {
+                    if let Err(err) = open_url_on_host(console_url, Some(state.paths.root())) {
+                        state.banner = Some((
+                            true,
+                            format!(
+                                "Failed to open browser via xdg-open ({err}). Copy {console_url} into your browser."
+                            ),
+                        ));
+                    }
+                }
+                if ui.small_button("Copy Console URL").clicked() {
+                    ui.ctx().copy_text(console_url.to_string());
+                }
+                ui.weak(console_url);
+            });
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("2. Create Custom OAuth 2.0 App:");
+                ui.label(
+                    "Click 'Create Platform App' (or 'Create New App') -> 'Custom App', select 'User Authentication (OAuth 2.0)', and name it `OpenBoxSync`.",
+                );
+            });
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("3. Set Redirect URI & Save:");
+                ui.label(
+                    "Open the 'Configuration' tab, paste this exact Redirect URI under 'OAuth 2.0 Redirect URIs', ensure 'Read and write all files and folders stored in Box' is checked, and click 'Save Changes':",
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.monospace(&clean_redirect);
+                if ui.button("Copy Redirect URI").clicked() {
+                    state.setup.redirect_uri = clean_redirect.clone();
+                    ui.ctx().copy_text(clean_redirect.clone());
+                    state.setup.redirect_copied = true;
+                }
+                if state.setup.redirect_copied {
+                    ui.colored_label(egui::Color32::from_rgb(34, 197, 94), "Copied!");
+                }
+            });
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("4. Paste Credentials Below:");
+                ui.label(
+                    "Copy Client ID and Client Secret from 'OAuth 2.0 Credentials' below. Leave admin-only scopes (such as `as-user` / 'Perform Actions as Users') UNCHECKED so enterprise IT approval is not required.",
+                );
+            });
+        });
+
+    ui.add_space(6.0);
+    egui::Grid::new("oauth_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Client ID:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.setup.client_id)
+                    .hint_text("Paste Box OAuth 2.0 Client ID")
+                    .desired_width(380.0),
+            );
+            ui.end_row();
+
+            ui.label("Client Secret:");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.setup.client_secret)
+                    .password(true)
+                    .hint_text("Paste Box OAuth 2.0 Client Secret")
+                    .desired_width(380.0),
+            );
+            ui.end_row();
+
+            ui.label("Redirect URI:");
+            ui.horizontal(|ui| {
+                let changed = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.setup.redirect_uri)
+                            .desired_width(290.0),
+                    )
+                    .changed();
+                if changed {
+                    state.setup.redirect_copied = false;
+                    state.setup.port_check_status = None;
+                }
+                if ui.small_button("Copy Redirect URI").clicked() {
+                    let uri = state.setup.sanitized_redirect_uri();
+                    state.setup.redirect_uri = uri.clone();
+                    ui.ctx().copy_text(uri);
+                    state.setup.redirect_copied = true;
+                }
+                if ui.small_button("Check Port").clicked() {
+                    let uri = state.setup.sanitized_redirect_uri();
+                    state.setup.redirect_uri = uri.clone();
+                    state.setup.port_check_status = match probe_loopback_redirect_uri(&uri) {
+                        Ok((host, port)) => Some((
+                            true,
+                            format!("Loopback callback port {host}:{port} is free and ready."),
+                        )),
+                        Err(diag) => Some((false, diag)),
+                    };
+                }
+            });
+            ui.end_row();
+        });
+
+    if let Some((ok, ref msg)) = state.setup.port_check_status {
+        let color = if ok {
+            egui::Color32::from_rgb(34, 197, 94)
+        } else {
+            egui::Color32::from_rgb(245, 158, 11)
+        };
+        ui.colored_label(color, msg);
+    }
+
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let can_login = !state.setup.auth_busy
+            && custom_urls_ok
+            && !state.setup.client_id.trim().trim_matches(['"', '\'', '`']).trim().is_empty()
+            && !state.setup.client_secret.trim().trim_matches(['"', '\'', '`']).trim().is_empty();
+        if ui
+            .add_enabled(can_login, egui::Button::new("Sign In with Box (Browser)"))
+            .clicked()
+        {
+            state.setup.trim_inputs_in_place();
+            state.setup.clear_auth_feedback();
+            state.setup.port_check_status = None;
+            state.setup.auth_busy = true;
+            state.setup.login_in_flight = true;
+            state.setup.auth_url_preview = None;
+            let endpoints = state.setup.effective_endpoints();
+            bridge.start_native_oauth_login(
+                state.setup.client_id.clone(),
+                state.setup.client_secret.clone(),
+                state.setup.redirect_uri.clone(),
+                state.setup.cloud_preset,
+                endpoints,
+            );
+        }
+
+        if ui
+            .add_enabled(
+                !state.setup.auth_busy,
+                egui::Button::new("Test Existing Token"),
+            )
+            .clicked()
+        {
+            state.setup.clear_auth_feedback();
+            state.setup.auth_busy = true;
+            state.setup.login_in_flight = false;
+            bridge.reload_auth();
+        }
+
+        if state.setup.auth_busy {
+            ui.spinner();
+            ui.label("Waiting for Box OAuth callback...");
+            if state.setup.login_in_flight && ui.button("Cancel Login").clicked() {
+                bridge.cancel_auth_login();
+            }
+        }
+    });
+}
+
+fn render_box_cli_section(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    custom_urls_ok: bool,
+) {
+    ui.label(
+        "Uses official `@box/cli` (`box login -d`) with `.box` tokens isolated in your state directory and browser launches routed cleanly through your real host user profile.",
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("CLI binary:");
+        ui.add(egui::TextEdit::singleline(&mut state.setup.cli_bin).desired_width(240.0));
+    });
+    ui.add_space(6.0);
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !state.setup.auth_busy && custom_urls_ok,
+                egui::Button::new("Run `box login -d`"),
+            )
+            .clicked()
+        {
+            state.setup.trim_inputs_in_place();
+            state.setup.clear_auth_feedback();
+            state.setup.cli_output_lines.clear();
+            state.setup.auth_url_preview = None;
+            state.setup.auth_busy = true;
+            state.setup.login_in_flight = true;
+            let endpoints = state.setup.effective_endpoints();
+            bridge.start_cli_login(
+                state.setup.cli_bin.clone(),
+                state.setup.cloud_preset,
+                endpoints,
+            );
+        }
+
+        if ui
+            .add_enabled(
+                !state.setup.auth_busy,
+                egui::Button::new("Test Existing CLI Token"),
+            )
+            .clicked()
+        {
+            state.setup.clear_auth_feedback();
+            state.setup.auth_busy = true;
+            state.setup.login_in_flight = false;
+            bridge.reload_auth();
+        }
+
+        if state.setup.auth_busy {
+            ui.spinner();
+            ui.label("Running `box login -d`...");
+            if state.setup.login_in_flight && ui.button("Cancel Login").clicked() {
+                bridge.cancel_auth_login();
+            }
+        }
+    });
+
+    if state.setup.auth_busy || !state.setup.cli_output_lines.is_empty() {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.strong("Live `@box/cli` Output:");
+            if !state.setup.cli_output_lines.is_empty() {
+                if ui.small_button("Copy Output").clicked() {
+                    ui.ctx().copy_text(state.setup.cli_output_lines.join("\n"));
+                }
+                if !state.setup.auth_busy && ui.small_button("Clear").clicked() {
+                    state.setup.cli_output_lines.clear();
+                }
+            }
+        });
+        egui::Frame::canvas(ui.style()).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("box_cli_live_output_scroll")
+                .max_height(150.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if state.setup.cli_output_lines.is_empty() {
+                        ui.weak("Waiting for `@box/cli` output...");
+                    } else {
+                        for line in &state.setup.cli_output_lines {
+                            ui.monospace(line);
+                        }
+                    }
+                });
+        });
+    }
 }
 
 fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {

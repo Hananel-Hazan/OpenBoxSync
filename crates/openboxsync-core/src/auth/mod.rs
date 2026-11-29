@@ -2,23 +2,165 @@ pub mod box_cli;
 pub mod oauth2;
 pub mod probe;
 
-use crate::paths::write_file_atomic_0600;
+use crate::auth::oauth2::{
+    sanitize_oauth_input, OAuth2ClientConfig, DEFAULT_AUTHORIZE_URL, DEFAULT_REDIRECT_URI,
+    DEFAULT_TOKEN_URL,
+};
+use crate::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
+use crate::paths::{write_file_atomic_0600, AppPaths};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
+use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use url::Url;
 
-/// Persisted authentication mode selection (`native` OAuth2 vs `cli` `@box/cli` bridge).
+pub const GOVCLOUD_BOX_API_BASE_URL: &str = "https://api.box-gov.com";
+pub const GOVCLOUD_BOX_UPLOAD_BASE_URL: &str = "https://upload.box-gov.com";
+pub const GOVCLOUD_AUTHORIZE_URL: &str = "https://account.box-gov.com/api/oauth2/authorize";
+pub const GOVCLOUD_TOKEN_URL: &str = "https://api.box-gov.com/oauth2/token";
+
+pub const STANDARD_DEVELOPER_CONSOLE_URL: &str = "https://app.box.com/developers/console";
+pub const GOVCLOUD_DEVELOPER_CONSOLE_URL: &str = "https://app.box-gov.com/developers/console";
+
+/// Box cloud environment preset for OAuth 2.0, REST API, and upload endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoxCloudPreset {
+    #[default]
+    Standard,
+    GovCloud,
+    Custom,
+}
+
+impl BoxCloudPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard Box (box.com)",
+            Self::GovCloud => "Box GovCloud (box-gov.com)",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn developer_console_url(self) -> &'static str {
+        match self {
+            Self::Standard | Self::Custom => STANDARD_DEVELOPER_CONSOLE_URL,
+            Self::GovCloud => GOVCLOUD_DEVELOPER_CONSOLE_URL,
+        }
+    }
+
+    pub fn endpoints(self) -> BoxCloudEndpoints {
+        match self {
+            Self::Standard | Self::Custom => BoxCloudEndpoints::standard(),
+            Self::GovCloud => BoxCloudEndpoints::govcloud(),
+        }
+    }
+
+    pub fn detect(endpoints: &BoxCloudEndpoints) -> Self {
+        let norm = endpoints.normalized();
+        if norm == BoxCloudEndpoints::standard() {
+            Self::Standard
+        } else if norm == BoxCloudEndpoints::govcloud() {
+            Self::GovCloud
+        } else {
+            Self::Custom
+        }
+    }
+}
+
+/// Complete endpoint set for a Box cloud environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxCloudEndpoints {
+    pub authorize_url: String,
+    pub token_url: String,
+    pub api_base_url: String,
+    pub upload_base_url: String,
+}
+
+impl Default for BoxCloudEndpoints {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+impl BoxCloudEndpoints {
+    pub fn standard() -> Self {
+        Self {
+            authorize_url: DEFAULT_AUTHORIZE_URL.to_string(),
+            token_url: DEFAULT_TOKEN_URL.to_string(),
+            api_base_url: DEFAULT_BOX_API_BASE_URL.to_string(),
+            upload_base_url: DEFAULT_BOX_UPLOAD_BASE_URL.to_string(),
+        }
+    }
+
+    pub fn govcloud() -> Self {
+        Self {
+            authorize_url: GOVCLOUD_AUTHORIZE_URL.to_string(),
+            token_url: GOVCLOUD_TOKEN_URL.to_string(),
+            api_base_url: GOVCLOUD_BOX_API_BASE_URL.to_string(),
+            upload_base_url: GOVCLOUD_BOX_UPLOAD_BASE_URL.to_string(),
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        let trim_url = |raw: &str, fallback: &str| {
+            let cleaned = sanitize_oauth_input(raw);
+            let trimmed = cleaned.trim_end_matches('/');
+            if trimmed.is_empty() {
+                fallback.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        Self {
+            authorize_url: trim_url(&self.authorize_url, DEFAULT_AUTHORIZE_URL),
+            token_url: trim_url(&self.token_url, DEFAULT_TOKEN_URL),
+            api_base_url: trim_url(&self.api_base_url, DEFAULT_BOX_API_BASE_URL),
+            upload_base_url: trim_url(&self.upload_base_url, DEFAULT_BOX_UPLOAD_BASE_URL),
+        }
+    }
+}
+
+/// Persisted authentication mode selection (`native` OAuth2 vs `cli` `@box/cli` bridge)
+/// and selected Box cloud endpoint configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthModeConfig {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub cloud_preset: BoxCloudPreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_base_url: Option<String>,
 }
 
 impl AuthModeConfig {
+    pub fn native(preset: BoxCloudPreset, endpoints: &BoxCloudEndpoints) -> Self {
+        let norm = endpoints.normalized();
+        Self {
+            mode: "native".to_string(),
+            cli_bin: None,
+            cloud_preset: preset,
+            api_base_url: Some(norm.api_base_url),
+            upload_base_url: Some(norm.upload_base_url),
+        }
+    }
+
+    pub fn cli(cli_bin: PathBuf, preset: BoxCloudPreset, endpoints: &BoxCloudEndpoints) -> Self {
+        let norm = endpoints.normalized();
+        Self {
+            mode: "cli".to_string(),
+            cli_bin: Some(cli_bin),
+            cloud_preset: preset,
+            api_base_url: Some(norm.api_base_url),
+            upload_base_url: Some(norm.upload_base_url),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Option<Self>, AuthError> {
         match fs::read(path) {
             Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
@@ -32,6 +174,250 @@ impl AuthModeConfig {
         write_file_atomic_0600(path, &bytes)?;
         Ok(())
     }
+}
+
+/// Resolves the effective `(api_base_url, upload_base_url)` for the daemon or CLI:
+/// 1. Explicit CLI/test overrides (`!= DEFAULT_BOX_*_BASE_URL`) take highest priority.
+/// 2. Otherwise, persisted URLs from `auth_mode.json` or `oauth_client.json` (e.g. GovCloud or Custom) are used.
+/// 3. Falls back to Standard Box URLs (`https://api.box.com`, `https://upload.box.com`).
+pub fn resolve_configured_api_urls(
+    paths: &AppPaths,
+    cli_api_base_url: &str,
+    cli_upload_base_url: &str,
+) -> (String, String) {
+    let mut saved_api: Option<String> = None;
+    let mut saved_upload: Option<String> = None;
+
+    if let Ok(Some(mode_cfg)) = AuthModeConfig::load(&paths.auth_mode_path()) {
+        let preset_defaults = mode_cfg.cloud_preset.endpoints();
+        saved_api = mode_cfg
+            .api_base_url
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (mode_cfg.cloud_preset == BoxCloudPreset::GovCloud)
+                    .then_some(preset_defaults.api_base_url)
+            });
+        saved_upload = mode_cfg
+            .upload_base_url
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (mode_cfg.cloud_preset == BoxCloudPreset::GovCloud)
+                    .then_some(preset_defaults.upload_base_url)
+            });
+    }
+
+    if (saved_api.is_none() || saved_upload.is_none()) && paths.oauth_client_path().exists() {
+        if let Ok(oauth_cfg) = OAuth2ClientConfig::load(&paths.oauth_client_path()) {
+            let eps = oauth_cfg.endpoints();
+            if saved_api.is_none() {
+                saved_api = Some(eps.api_base_url);
+            }
+            if saved_upload.is_none() {
+                saved_upload = Some(eps.upload_base_url);
+            }
+        }
+    }
+
+    let api_trimmed = cli_api_base_url.trim().trim_end_matches('/');
+    let effective_api = if !api_trimmed.is_empty() && api_trimmed != DEFAULT_BOX_API_BASE_URL {
+        api_trimmed.to_string()
+    } else {
+        saved_api.unwrap_or_else(|| DEFAULT_BOX_API_BASE_URL.to_string())
+    };
+
+    let upload_trimmed = cli_upload_base_url.trim().trim_end_matches('/');
+    let effective_upload =
+        if !upload_trimmed.is_empty() && upload_trimmed != DEFAULT_BOX_UPLOAD_BASE_URL {
+            upload_trimmed.to_string()
+        } else {
+            saved_upload.unwrap_or_else(|| DEFAULT_BOX_UPLOAD_BASE_URL.to_string())
+        };
+
+    (effective_api, effective_upload)
+}
+
+/// Plain-English troubleshooting guidance mapped from Box OAuth 2.0 or local listener errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthErrorHint {
+    pub title: &'static str,
+    pub guidance: String,
+}
+
+/// Formats a clear diagnostic message when binding the local loopback OAuth callback port fails.
+pub fn format_loopback_bind_error(host: &str, port: u16, err: &std::io::Error) -> String {
+    match err.kind() {
+        ErrorKind::AddrInUse => format!(
+            "failed to bind OAuth callback {host}:{port} (address already in use): \
+             another login attempt or local process is already listening on {host}:{port}. \
+             Cancel any active login, stop the process using port {port}, or update the Redirect URI port in both Box Developer Console and OpenBoxSync."
+        ),
+        ErrorKind::PermissionDenied => format!(
+            "failed to bind OAuth callback {host}:{port} (permission denied): \
+             ports below 1024 require root privileges on Linux; use an unprivileged port such as 53682."
+        ),
+        ErrorKind::AddrNotAvailable => format!(
+            "failed to bind OAuth callback {host}:{port} (address not available): \
+             use a local loopback host such as 127.0.0.1 (e.g. {DEFAULT_REDIRECT_URI})."
+        ),
+        _ => format!("failed to bind OAuth callback {host}:{port}: {err}"),
+    }
+}
+
+/// Validates a loopback Redirect URI and probes whether its local TCP port can be bound right now.
+pub fn probe_loopback_redirect_uri(redirect_uri: &str) -> Result<(String, u16), String> {
+    let cleaned = sanitize_oauth_input(redirect_uri);
+    let target = if cleaned.is_empty() {
+        DEFAULT_REDIRECT_URI
+    } else {
+        cleaned.as_str()
+    };
+
+    let parsed = Url::parse(target)
+        .map_err(|e| format!("Invalid Redirect URI `{target}`: {e}"))?;
+
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "Loopback Redirect URI must use `http://` (found `{}://`). Local OAuth callback listeners do not use TLS; try `{DEFAULT_REDIRECT_URI}`.",
+            parsed.scheme()
+        ));
+    }
+
+    let host = parsed.host_str().unwrap_or("127.0.0.1").to_string();
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+        return Err(format!(
+            "Redirect URI host `{host}` is not a local loopback address (`127.0.0.1` or `localhost`). Use `{DEFAULT_REDIRECT_URI}`."
+        ));
+    }
+
+    let port = parsed.port().ok_or_else(|| {
+        format!(
+            "Redirect URI `{target}` does not specify an explicit port (port 80 requires root). Use `{DEFAULT_REDIRECT_URI}`."
+        )
+    })?;
+
+    let listener = StdTcpListener::bind((host.as_str(), port))
+        .map_err(|e| format_loopback_bind_error(&host, port, &e))?;
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    drop(listener);
+    Ok((host, bound_port))
+}
+
+/// Maps raw Box OAuth2, callback, loopback-port, or `@box/cli` error strings into actionable plain-English hints.
+pub fn explain_auth_error(raw_error: &str, redirect_uri: &str) -> Option<OAuthErrorHint> {
+    let lower = raw_error.to_ascii_lowercase();
+    let clean_redirect = {
+        let s = sanitize_oauth_input(redirect_uri);
+        if s.is_empty() {
+            DEFAULT_REDIRECT_URI.to_string()
+        } else {
+            s
+        }
+    };
+
+    if lower.contains("redirect_uri_mismatch")
+        || lower.contains("redirect uri mismatch")
+        || lower.contains("invalid redirect_uri")
+        || lower.contains("redirect_uri is invalid")
+    {
+        return Some(OAuthErrorHint {
+            title: "Redirect URI Mismatch (`redirect_uri_mismatch`)",
+            guidance: format!(
+                "Open Box Developer Console -> your Custom App -> Configuration -> OAuth 2.0 Redirect URIs, \
+                 set the URI to `{clean_redirect}` character-for-character (note `http://` and `127.0.0.1` vs `localhost`), \
+                 and click 'Save Changes' in the top-right corner of Box before retrying."
+            ),
+        });
+    }
+
+    if lower.contains("invalid_client") || lower.contains("client credentials are invalid") {
+        return Some(OAuthErrorHint {
+            title: "Invalid Client ID or Client Secret (`invalid_client`)",
+            guidance: "Verify both Client ID and Client Secret in Box Developer Console -> Configuration -> OAuth 2.0 Credentials. \
+                       Make sure your app was created with 'User Authentication (OAuth 2.0)' (not Server Authentication / JWT / CCG), \
+                       and click 'Save Changes' in Box if you recently reset the Client Secret."
+                .to_string(),
+        });
+    }
+
+    if lower.contains("disabled_by_administrator")
+        || lower.contains("disabled by your enterprise administrator")
+        || lower.contains("disabled by administrator")
+        || lower.contains("app_not_authorized")
+        || lower.contains("unauthorized_client")
+        || lower.contains("restricted_client")
+        || lower.contains("blocked by admin")
+        || lower.contains("enterprise administrator")
+        || (lower.contains("access_denied")
+            && (lower.contains("admin")
+                || lower.contains("enterprise")
+                || lower.contains("disabled")
+                || lower.contains("policy")))
+    {
+        return Some(OAuthErrorHint {
+            title: "Custom App Restricted by Enterprise Administrator",
+            guidance: "First, in Box Developer Console -> Configuration -> Application Scopes, uncheck admin-only scopes \
+                       (such as 'Perform Actions as Users' / `as-user`, 'Manage users', and 'Manage enterprise properties') and click 'Save Changes'. \
+                       If your organization blocks all unpublished custom OAuth apps, switch to the '@box/cli Bridge' tab above (`box login -d`), \
+                       which authenticates via Box's official first-party CLI app."
+                .to_string(),
+        });
+    }
+
+    if lower.contains("access_denied") {
+        return Some(OAuthErrorHint {
+            title: "Authorization Denied (`access_denied`)",
+            guidance: "Access was declined on the Box consent page or blocked by enterprise policy. \
+                       Click 'Grant access to Box' when prompted, ensure admin-only scopes (`as-user`) are unchecked in Box Developer Console, \
+                       or try the '@box/cli Bridge' tab (`box login -d`) if your IT admin restricts custom apps."
+                .to_string(),
+        });
+    }
+
+    if lower.contains("address already in use")
+        || lower.contains("addrinuse")
+        || lower.contains("failed to bind oauth callback")
+        || lower.contains("loopback redirect uri must use `http://`")
+    {
+        return Some(OAuthErrorHint {
+            title: "Local Loopback Callback Port Issue",
+            guidance: format!(
+                "OpenBoxSync could not bind the local callback listener for `{clean_redirect}`. \
+                 Cancel any earlier login attempt, check that no other process is listening on that port (click 'Check Port'), \
+                 and ensure the Redirect URI starts with `http://127.0.0.1:` (not `https://`)."
+            ),
+        });
+    }
+
+    if lower.contains("invalid_grant") {
+        return Some(OAuthErrorHint {
+            title: "Expired Authorization Code or Refresh Token (`invalid_grant`)",
+            guidance: "Box authorization codes expire after ~30 seconds and refresh tokens are single-use. \
+                       Click 'Sign In with Box (Browser)' to complete a fresh sign-in."
+                .to_string(),
+        });
+    }
+
+    if lower.contains("timed out") {
+        return Some(OAuthErrorHint {
+            title: "Login Timed Out Waiting for Browser Callback",
+            guidance: format!(
+                "Complete Box SSO and 2FA in your browser within 3 minutes. If Box showed an error page in the browser instead of redirecting back \
+                 (for example `Error: redirect_uri_mismatch` or 'Disabled by Administrator'), verify `{clean_redirect}` is saved in Box Developer Console \
+                 or switch to the '@box/cli Bridge' tab."
+            ),
+        });
+    }
+
+    if lower.contains("box cli binary not found") {
+        return Some(OAuthErrorHint {
+            title: "`@box/cli` (`box`) Not Found",
+            guidance: "Install the official Box CLI (`npm install --global @box/cli` or download a standalone `@box/cli` release) \
+                       and verify `box --version` works, provide the full binary path, or use the 'Native OAuth 2.0 (Recommended)' tab (zero Node.js required)."
+                .to_string(),
+        });
+    }
+
+    None
 }
 
 /// Errors raised during Box authentication, token refresh, or API probing.
@@ -80,6 +466,12 @@ pub enum AuthError {
     InvalidUrl(#[from] url::ParseError),
 }
 
+impl AuthError {
+    pub fn user_hint(&self, redirect_uri: &str) -> Option<OAuthErrorHint> {
+        explain_auth_error(&self.to_string(), redirect_uri)
+    }
+}
+
 /// Unified async authentication provider for Box REST v2.0 clients.
 #[async_trait]
 pub trait AuthProvider: Send + Sync {
@@ -94,4 +486,159 @@ pub trait AuthProvider: Send + Sync {
 
     /// Returns true if persisted or cached credentials appear available.
     async fn is_authenticated(&self) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_box_cloud_preset_endpoints_and_detection() {
+        let std_eps = BoxCloudPreset::Standard.endpoints();
+        assert_eq!(std_eps.authorize_url, DEFAULT_AUTHORIZE_URL);
+        assert_eq!(std_eps.token_url, DEFAULT_TOKEN_URL);
+        assert_eq!(std_eps.api_base_url, DEFAULT_BOX_API_BASE_URL);
+        assert_eq!(std_eps.upload_base_url, DEFAULT_BOX_UPLOAD_BASE_URL);
+        assert_eq!(BoxCloudPreset::detect(&std_eps), BoxCloudPreset::Standard);
+        assert_eq!(
+            BoxCloudPreset::Standard.developer_console_url(),
+            "https://app.box.com/developers/console"
+        );
+
+        let gov_eps = BoxCloudPreset::GovCloud.endpoints();
+        assert_eq!(gov_eps.authorize_url, "https://account.box-gov.com/api/oauth2/authorize");
+        assert_eq!(gov_eps.token_url, "https://api.box-gov.com/oauth2/token");
+        assert_eq!(gov_eps.api_base_url, "https://api.box-gov.com");
+        assert_eq!(gov_eps.upload_base_url, "https://upload.box-gov.com");
+        assert_eq!(BoxCloudPreset::detect(&gov_eps), BoxCloudPreset::GovCloud);
+        assert_eq!(
+            BoxCloudPreset::GovCloud.developer_console_url(),
+            "https://app.box-gov.com/developers/console"
+        );
+
+        let mut custom_eps = std_eps;
+        custom_eps.api_base_url = "https://api.ent.box.com/".to_string();
+        assert_eq!(BoxCloudPreset::detect(&custom_eps), BoxCloudPreset::Custom);
+        assert_eq!(custom_eps.normalized().api_base_url, "https://api.ent.box.com");
+    }
+
+    #[test]
+    fn test_resolve_configured_api_urls_respects_override_and_saved_govcloud() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        paths.ensure_dirs().unwrap();
+
+        // 1. Unconfigured defaults -> Standard Box
+        assert_eq!(
+            resolve_configured_api_urls(
+                &paths,
+                DEFAULT_BOX_API_BASE_URL,
+                DEFAULT_BOX_UPLOAD_BASE_URL
+            ),
+            (
+                DEFAULT_BOX_API_BASE_URL.to_string(),
+                DEFAULT_BOX_UPLOAD_BASE_URL.to_string()
+            )
+        );
+
+        // 2. Saved GovCloud in auth_mode.json -> returns GovCloud URLs when CLI uses defaults
+        AuthModeConfig::native(BoxCloudPreset::GovCloud, &BoxCloudPreset::GovCloud.endpoints())
+            .save(&paths.auth_mode_path())
+            .unwrap();
+        assert_eq!(
+            resolve_configured_api_urls(
+                &paths,
+                DEFAULT_BOX_API_BASE_URL,
+                DEFAULT_BOX_UPLOAD_BASE_URL
+            ),
+            (
+                GOVCLOUD_BOX_API_BASE_URL.to_string(),
+                GOVCLOUD_BOX_UPLOAD_BASE_URL.to_string()
+            )
+        );
+
+        // 3. Explicit CLI/test wiremock override wins over saved GovCloud
+        assert_eq!(
+            resolve_configured_api_urls(
+                &paths,
+                "http://127.0.0.1:19999/",
+                "http://127.0.0.1:29999/"
+            ),
+            (
+                "http://127.0.0.1:19999".to_string(),
+                "http://127.0.0.1:29999".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_explain_auth_error_covers_redirect_mismatch_invalid_client_and_admin_disabled() {
+        let redirect = "http://127.0.0.1:53682/callback";
+
+        let h_mismatch = explain_auth_error(
+            "OAuth callback error `redirect_uri_mismatch`: The redirect URI does not match",
+            redirect,
+        )
+        .expect("expected redirect_uri_mismatch hint");
+        assert!(h_mismatch.title.contains("Redirect URI Mismatch"));
+        assert!(h_mismatch.guidance.contains(redirect));
+        assert!(h_mismatch.guidance.contains("Save Changes"));
+
+        let h_client = explain_auth_error(
+            "token refresh failed (HTTP 400): invalid_client: The client credentials are invalid",
+            redirect,
+        )
+        .expect("expected invalid_client hint");
+        assert!(h_client.title.contains("Invalid Client ID"));
+        assert!(h_client.guidance.contains("User Authentication (OAuth 2.0)"));
+
+        let h_admin = explain_auth_error(
+            "OAuth callback error `unauthorized_client`: This app is disabled by your enterprise administrator",
+            redirect,
+        )
+        .expect("expected admin-disabled hint");
+        assert!(h_admin.title.contains("Enterprise Administrator"));
+        assert!(h_admin.guidance.contains("@box/cli"));
+        assert!(h_admin.guidance.contains("as-user"));
+
+        let h_port = explain_auth_error(
+            "failed to bind OAuth callback 127.0.0.1:53682 (address already in use)",
+            redirect,
+        )
+        .expect("expected port-in-use hint");
+        assert!(h_port.title.contains("Port"));
+
+        assert!(explain_auth_error("completely unrelated custom string", redirect).is_none());
+    }
+
+    #[test]
+    fn test_probe_loopback_redirect_uri_detects_in_use_and_bad_scheme() {
+        // Bad scheme (https instead of http)
+        let https_err =
+            probe_loopback_redirect_uri("https://127.0.0.1:53682/callback").unwrap_err();
+        assert!(https_err.contains("must use `http://`"));
+
+        // Non-loopback host
+        let remote_err =
+            probe_loopback_redirect_uri("http://example.com:53682/callback").unwrap_err();
+        assert!(remote_err.contains("not a local loopback"));
+
+        // Held port -> AddrInUse diagnostic
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let in_use_err =
+            probe_loopback_redirect_uri(&format!(" \"http://127.0.0.1:{port}/callback\" "))
+                .unwrap_err();
+        assert!(in_use_err.contains("address already in use"));
+        assert!(in_use_err.contains(&port.to_string()));
+        drop(held);
+
+        // Available loopback port -> succeeds cleanly without ephemeral port race
+        let (host, ok_port) =
+            probe_loopback_redirect_uri("http://127.0.0.1:0/callback").unwrap();
+        assert_eq!(host, "127.0.0.1");
+        assert!(ok_port > 0);
+    }
 }

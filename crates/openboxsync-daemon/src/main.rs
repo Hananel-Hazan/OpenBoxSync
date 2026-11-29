@@ -2,7 +2,9 @@ use anyhow::{bail, Context, Result};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use openboxsync_core::auth::probe::probe_box_api;
-use openboxsync_core::auth::AuthProvider;
+use openboxsync_core::auth::{
+    resolve_configured_api_urls, AuthModeConfig, AuthProvider, BoxCloudPreset,
+};
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use openboxsync_core::db::StateStore;
 use openboxsync_core::ipc::{DaemonStatus, IpcClient, IpcPayload, IpcRequest, IpcResponse};
@@ -123,10 +125,29 @@ enum ProviderKind {
     Cli,
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum CloudPresetArg {
+    Standard,
+    GovCloud,
+}
+
+impl From<CloudPresetArg> for BoxCloudPreset {
+    fn from(arg: CloudPresetArg) -> Self {
+        match arg {
+            CloudPresetArg::Standard => BoxCloudPreset::Standard,
+            CloudPresetArg::GovCloud => BoxCloudPreset::GovCloud,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 struct AuthTestArgs {
     #[arg(long, value_enum, default_value_t = ProviderKind::Native)]
     provider: ProviderKind,
+
+    /// Box cloud environment preset (`standard` or `gov-cloud`)
+    #[arg(long, value_enum)]
+    cloud_preset: Option<CloudPresetArg>,
 
     /// Run interactive browser login flow before probing the Box API
     #[arg(long)]
@@ -445,21 +466,41 @@ async fn run_health_check(paths: &AppPaths) -> Result<()> {
 async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
     paths.ensure_dirs()?;
 
+    let explicit_preset = args.cloud_preset.map(BoxCloudPreset::from);
+
     let provider: Box<dyn AuthProvider> = match args.provider {
         ProviderKind::Native => {
             let client_path = paths.oauth_client_path();
             let config = match (args.client_id, args.client_secret) {
                 (Some(id), Some(secret)) => {
-                    let cfg = OAuth2ClientConfig::new(id, secret, args.redirect_uri);
+                    let preset = explicit_preset.unwrap_or(BoxCloudPreset::Standard);
+                    let cfg = OAuth2ClientConfig::with_preset(id, secret, args.redirect_uri, preset);
                     cfg.save(&client_path)?;
+                    AuthModeConfig::native(preset, &cfg.endpoints())
+                        .save(&paths.auth_mode_path())?;
                     cfg
                 }
-                (None, None) => OAuth2ClientConfig::load(&client_path).with_context(|| {
-                    format!(
-                        "missing OAuth2 client config at {}; pass --client-id and --client-secret",
-                        client_path.display()
-                    )
-                })?,
+                (None, None) => {
+                    let mut cfg = OAuth2ClientConfig::load_or_compile_time_default(&client_path)
+                        .with_context(|| {
+                            format!(
+                                "missing OAuth2 client config at {}; pass --client-id and --client-secret",
+                                client_path.display()
+                            )
+                        })?;
+                    if let Some(preset) = explicit_preset {
+                        cfg = OAuth2ClientConfig::with_preset(
+                            cfg.client_id,
+                            cfg.client_secret,
+                            Some(cfg.redirect_uri),
+                            preset,
+                        );
+                        cfg.save(&client_path)?;
+                        AuthModeConfig::native(preset, &cfg.endpoints())
+                            .save(&paths.auth_mode_path())?;
+                    }
+                    cfg
+                }
                 _ => bail!("both --client-id and --client-secret must be provided together"),
             };
 
@@ -470,6 +511,11 @@ async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
             Box::new(native)
         }
         ProviderKind::Cli => {
+            let preset = explicit_preset.unwrap_or(BoxCloudPreset::Standard);
+            if explicit_preset.is_some() || args.login {
+                AuthModeConfig::cli(args.box_bin.clone(), preset, &preset.endpoints())
+                    .save(&paths.auth_mode_path())?;
+            }
             let mut cfg = BoxCliConfig::new(paths.root());
             cfg.bin_path = args.box_bin;
             let cli_provider = BoxCliBridgeProvider::new(cfg);
@@ -486,7 +532,9 @@ async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
         provider.access_token().await?
     };
 
-    let report = probe_box_api(&args.api_base_url, &token).await?;
+    let (effective_api_url, _) =
+        resolve_configured_api_urls(paths, &args.api_base_url, DEFAULT_BOX_UPLOAD_BASE_URL);
+    let report = probe_box_api(&effective_api_url, &token).await?;
     let enterprise = report
         .user
         .enterprise

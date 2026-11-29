@@ -141,10 +141,14 @@ impl OpenBoxSyncUiApp {
                 UiEvent::AuthUrlGenerated(url) => {
                     self.state.setup.auth_url_preview = Some(url);
                 }
+                UiEvent::CliLoginOutputLine(line) => {
+                    self.state.setup.push_cli_output_line(line);
+                }
                 UiEvent::AuthFlowCompleted(Ok(info)) => {
                     self.state.setup.auth_busy = false;
-                    self.state.setup.oauth_login_in_flight = false;
+                    self.state.setup.login_in_flight = false;
                     self.state.setup.auth_url_preview = None;
+                    self.state.setup.clear_auth_feedback();
                     self.state.setup.verified_user = info.user_name.or(info.user_login);
                     self.state.setup.verified_enterprise = info.enterprise;
                     if let Some(status) = info.status {
@@ -157,14 +161,15 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::AuthFlowCompleted(Err(err)) => {
                     self.state.setup.auth_busy = false;
-                    self.state.setup.oauth_login_in_flight = false;
+                    self.state.setup.login_in_flight = false;
+                    self.state.setup.record_auth_error(err.clone());
                     self.state.banner = Some((true, format!("Authentication failed: {err}")));
                 }
                 UiEvent::AuthFlowCancelled => {
                     self.state.setup.auth_busy = false;
-                    self.state.setup.oauth_login_in_flight = false;
+                    self.state.setup.login_in_flight = false;
                     self.state.setup.auth_url_preview = None;
-                    self.state.banner = Some((false, "Box OAuth login cancelled.".to_string()));
+                    self.state.banner = Some((false, "Box login cancelled.".to_string()));
                 }
                 UiEvent::FolderPageLoaded {
                     folder_id,

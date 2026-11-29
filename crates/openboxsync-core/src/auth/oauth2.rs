@@ -1,4 +1,7 @@
-use crate::auth::{AuthError, AuthProvider};
+use crate::auth::{
+    format_loopback_bind_error, AuthError, AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
+};
+use crate::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use crate::paths::write_file_atomic_0600;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -21,8 +24,62 @@ pub const DEFAULT_AUTHORIZE_URL: &str = "https://account.box.com/api/oauth2/auth
 pub const DEFAULT_TOKEN_URL: &str = "https://api.box.com/oauth2/token";
 pub const DEFAULT_OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Optional compile-time OAuth 2.0 Client ID for custom/enterprise builds (unset in public builds).
+pub const COMPILE_TIME_DEFAULT_CLIENT_ID: Option<&str> =
+    option_env!("OPENBOXSYNC_DEFAULT_CLIENT_ID");
+
+/// Optional compile-time OAuth 2.0 Client Secret for custom/enterprise builds (unset in public builds).
+pub const COMPILE_TIME_DEFAULT_CLIENT_SECRET: Option<&str> =
+    option_env!("OPENBOXSYNC_DEFAULT_CLIENT_SECRET");
+
 const REFRESH_MARGIN_SECS: i64 = 120;
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+
+/// Trims leading/trailing whitespace and removes matching surrounding quotes (`"..."`, `'...'`, `` `...` ``)
+/// from pasted OAuth credentials or URLs.
+pub fn sanitize_oauth_input(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        if s.len() >= 2 {
+            let bytes = s.as_bytes();
+            let first = bytes[0];
+            let last = bytes[bytes.len() - 1];
+            if (first == b'"' && last == b'"')
+                || (first == b'\'' && last == b'\'')
+                || (first == b'`' && last == b'`')
+            {
+                s = s[1..s.len() - 1].trim();
+                continue;
+            }
+        }
+        break;
+    }
+    s.to_string()
+}
+
+/// Resolves sanitized `(client_id, client_secret)` from optional raw compile-time values,
+/// returning `None` if either is unset or blank after trimming.
+pub fn resolve_default_credentials_from_raw(
+    raw_id: Option<&str>,
+    raw_secret: Option<&str>,
+) -> Option<(String, String)> {
+    let id = sanitize_oauth_input(raw_id?);
+    let secret = sanitize_oauth_input(raw_secret?);
+    if id.is_empty() || secret.is_empty() {
+        None
+    } else {
+        Some((id, secret))
+    }
+}
+
+/// Returns optional compile-time default OAuth credentials if both `OPENBOXSYNC_DEFAULT_CLIENT_ID`
+/// and `OPENBOXSYNC_DEFAULT_CLIENT_SECRET` were provided at build time.
+pub fn resolve_compile_time_default_credentials() -> Option<(String, String)> {
+    resolve_default_credentials_from_raw(
+        COMPILE_TIME_DEFAULT_CLIENT_ID,
+        COMPILE_TIME_DEFAULT_CLIENT_SECRET,
+    )
+}
 
 fn default_redirect_uri() -> String {
     DEFAULT_REDIRECT_URI.to_string()
@@ -34,6 +91,14 @@ fn default_authorize_url() -> String {
 
 fn default_token_url() -> String {
     DEFAULT_TOKEN_URL.to_string()
+}
+
+fn default_api_base_url() -> String {
+    DEFAULT_BOX_API_BASE_URL.to_string()
+}
+
+fn default_upload_base_url() -> String {
+    DEFAULT_BOX_UPLOAD_BASE_URL.to_string()
 }
 
 fn default_token_type() -> String {
@@ -52,6 +117,12 @@ pub struct OAuth2ClientConfig {
     pub authorize_url: String,
     #[serde(default = "default_token_url")]
     pub token_url: String,
+    #[serde(default)]
+    pub cloud_preset: BoxCloudPreset,
+    #[serde(default = "default_api_base_url")]
+    pub api_base_url: String,
+    #[serde(default = "default_upload_base_url")]
+    pub upload_base_url: String,
 }
 
 impl fmt::Debug for OAuth2ClientConfig {
@@ -60,8 +131,11 @@ impl fmt::Debug for OAuth2ClientConfig {
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("redirect_uri", &self.redirect_uri)
+            .field("cloud_preset", &self.cloud_preset)
             .field("authorize_url", &self.authorize_url)
             .field("token_url", &self.token_url)
+            .field("api_base_url", &self.api_base_url)
+            .field("upload_base_url", &self.upload_base_url)
             .finish()
     }
 }
@@ -72,20 +146,108 @@ impl OAuth2ClientConfig {
         client_secret: impl Into<String>,
         redirect_uri: Option<String>,
     ) -> Self {
+        Self::with_preset(
+            client_id,
+            client_secret,
+            redirect_uri,
+            BoxCloudPreset::Standard,
+        )
+    }
+
+    pub fn with_preset(
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+        redirect_uri: Option<String>,
+        preset: BoxCloudPreset,
+    ) -> Self {
+        let endpoints = preset.endpoints();
+        Self::with_endpoints(client_id, client_secret, redirect_uri, preset, endpoints)
+    }
+
+    pub fn with_endpoints(
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+        redirect_uri: Option<String>,
+        preset: BoxCloudPreset,
+        endpoints: BoxCloudEndpoints,
+    ) -> Self {
+        let norm_eps = endpoints.normalized();
+        let clean_redirect = redirect_uri
+            .map(|r| sanitize_oauth_input(&r))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(default_redirect_uri);
+
         Self {
-            client_id: client_id.into(),
-            client_secret: client_secret.into(),
-            redirect_uri: redirect_uri.unwrap_or_else(default_redirect_uri),
-            authorize_url: default_authorize_url(),
-            token_url: default_token_url(),
+            client_id: sanitize_oauth_input(&client_id.into()),
+            client_secret: sanitize_oauth_input(&client_secret.into()),
+            redirect_uri: clean_redirect,
+            authorize_url: norm_eps.authorize_url,
+            token_url: norm_eps.token_url,
+            cloud_preset: preset,
+            api_base_url: norm_eps.api_base_url,
+            upload_base_url: norm_eps.upload_base_url,
         }
+    }
+
+    pub fn endpoints(&self) -> BoxCloudEndpoints {
+        BoxCloudEndpoints {
+            authorize_url: self.authorize_url.clone(),
+            token_url: self.token_url.clone(),
+            api_base_url: self.api_base_url.clone(),
+            upload_base_url: self.upload_base_url.clone(),
+        }
+        .normalized()
     }
 
     pub fn load(path: &Path) -> Result<Self, AuthError> {
         match fs::read_to_string(path) {
-            Ok(raw) => Ok(serde_json::from_str(&raw)?),
-            Err(e) if e.kind() == ErrorKind::NotFound => Err(AuthError::ConfigMissing(path.to_path_buf())),
+            Ok(raw) => {
+                let mut parsed: Self = serde_json::from_str(&raw)?;
+                parsed.client_id = sanitize_oauth_input(&parsed.client_id);
+                parsed.client_secret = sanitize_oauth_input(&parsed.client_secret);
+                parsed.redirect_uri = {
+                    let r = sanitize_oauth_input(&parsed.redirect_uri);
+                    if r.is_empty() {
+                        default_redirect_uri()
+                    } else {
+                        r
+                    }
+                };
+                Ok(parsed)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                Err(AuthError::ConfigMissing(path.to_path_buf()))
+            }
             Err(e) => Err(AuthError::Io(e)),
+        }
+    }
+
+    /// Loads `oauth_client.json` from `path`, falling back to optional compile-time default credentials
+    /// (`OPENBOXSYNC_DEFAULT_CLIENT_ID` / `OPENBOXSYNC_DEFAULT_CLIENT_SECRET`) when `path` is missing.
+    pub fn load_or_compile_time_default(path: &Path) -> Result<Self, AuthError> {
+        Self::load_or_default_from_raw(
+            path,
+            COMPILE_TIME_DEFAULT_CLIENT_ID,
+            COMPILE_TIME_DEFAULT_CLIENT_SECRET,
+        )
+    }
+
+    pub fn load_or_default_from_raw(
+        path: &Path,
+        raw_id: Option<&str>,
+        raw_secret: Option<&str>,
+    ) -> Result<Self, AuthError> {
+        match Self::load(path) {
+            Ok(cfg) => Ok(cfg),
+            Err(AuthError::ConfigMissing(missing_path)) => {
+                if let Some((id, secret)) = resolve_default_credentials_from_raw(raw_id, raw_secret)
+                {
+                    Ok(Self::new(id, secret, None))
+                } else {
+                    Err(AuthError::ConfigMissing(missing_path))
+                }
+            }
+            Err(other) => Err(other),
         }
     }
 
@@ -199,12 +361,17 @@ impl NativeOAuth2Provider {
         &self,
         open_browser: bool,
     ) -> Result<StoredOAuth2Tokens, AuthError> {
-        let redirect = Url::parse(&self.config.redirect_uri)?;
-        let host = redirect.host_str().unwrap_or("127.0.0.1");
-        let port = redirect.port_or_known_default().unwrap_or(53682);
-        let expected_path = redirect.path().to_string();
+        let (host, port, expected_path) =
+            parse_loopback_callback_target(&self.config.redirect_uri)?;
 
-        let listener = TcpListener::bind((host, port)).await?;
+        let listener = TcpListener::bind((host.as_str(), port))
+            .await
+            .map_err(|e| {
+                AuthError::Io(std::io::Error::new(
+                    e.kind(),
+                    format_loopback_bind_error(&host, port, &e),
+                ))
+            })?;
         let state = Self::generate_state();
         let auth_url = self.build_authorize_url(&state)?;
 
@@ -395,7 +562,7 @@ impl NativeOAuth2Provider {
         if !status.is_success() {
             return Err(AuthError::TokenRefreshFailed {
                 status: status.as_u16(),
-                message: crate::truncate_utf8(&body, 300),
+                message: format_oauth_token_error_body(&body),
             });
         }
 
@@ -476,6 +643,54 @@ impl AuthProvider for NativeOAuth2Provider {
     }
 }
 
+/// Parses and validates the loopback `(host, port, path)` from a Box OAuth 2.0 Redirect URI.
+pub fn parse_loopback_callback_target(redirect_uri: &str) -> Result<(String, u16, String), AuthError> {
+    let cleaned = sanitize_oauth_input(redirect_uri);
+    let target = if cleaned.is_empty() {
+        DEFAULT_REDIRECT_URI
+    } else {
+        cleaned.as_str()
+    };
+    let redirect = Url::parse(target)?;
+    if redirect.scheme() != "http" {
+        return Err(AuthError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "Loopback Redirect URI must use `http://` (found `{}://`); try `{DEFAULT_REDIRECT_URI}`",
+                redirect.scheme()
+            ),
+        )));
+    }
+    let host = redirect.host_str().unwrap_or("127.0.0.1").to_string();
+    let port = redirect.port_or_known_default().unwrap_or(53682);
+    let expected_path = redirect.path().to_string();
+    Ok((host, port, expected_path))
+}
+
+#[derive(Deserialize)]
+struct BoxOAuthErrorEnvelope {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+fn format_oauth_token_error_body(body: &str) -> String {
+    if let Ok(env) = serde_json::from_str::<BoxOAuthErrorEnvelope>(body) {
+        match (
+            env.error.filter(|s| !s.trim().is_empty()),
+            env.error_description.filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(err), Some(desc)) => {
+                return crate::truncate_utf8(&format!("{err}: {desc}"), 300);
+            }
+            (Some(err), None) => return crate::truncate_utf8(&err, 300),
+            _ => {}
+        }
+    }
+    crate::truncate_utf8(body.trim(), 300)
+}
+
 async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
     match cancel_rx {
         Some(rx) => loop {
@@ -526,6 +741,9 @@ mod tests {
             redirect_uri: "http://127.0.0.1:0/callback".to_string(),
             authorize_url: format!("{}/authorize", server.uri()),
             token_url: format!("{}/oauth2/token", server.uri()),
+            cloud_preset: BoxCloudPreset::Custom,
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
         }
     }
 
@@ -807,5 +1025,120 @@ mod tests {
             .await
             .expect("port must be released immediately after timeout");
         drop(rebound2);
+    }
+
+    #[test]
+    fn test_sanitize_oauth_input_and_compile_time_default_hooks() {
+        assert_eq!(sanitize_oauth_input("  \"abc-123\" \n"), "abc-123");
+        assert_eq!(sanitize_oauth_input(" '  sec-xyz  ' "), "sec-xyz");
+        assert_eq!(sanitize_oauth_input("`http://127.0.0.1:53682/callback`"), "http://127.0.0.1:53682/callback");
+        assert_eq!(sanitize_oauth_input("   \"\"   "), "");
+
+        // Default open-source build ships zero embedded client credentials unless explicitly set at compile time
+        if COMPILE_TIME_DEFAULT_CLIENT_ID.is_none() && COMPILE_TIME_DEFAULT_CLIENT_SECRET.is_none()
+        {
+            assert!(resolve_compile_time_default_credentials().is_none());
+        } else if COMPILE_TIME_DEFAULT_CLIENT_ID.is_some()
+            && COMPILE_TIME_DEFAULT_CLIENT_SECRET.is_some()
+        {
+            assert!(resolve_compile_time_default_credentials().is_some());
+        }
+        assert!(resolve_default_credentials_from_raw(None, Some("sec")).is_none());
+        assert!(resolve_default_credentials_from_raw(Some("id"), None).is_none());
+        assert!(resolve_default_credentials_from_raw(Some("   "), Some("sec")).is_none());
+        assert_eq!(
+            resolve_default_credentials_from_raw(Some(" \"my-id\" "), Some(" 'my-sec'\n")),
+            Some(("my-id".to_string(), "my-sec".to_string()))
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let missing_cfg = tmp.path().join("oauth_client.json");
+        assert!(matches!(
+            OAuth2ClientConfig::load_or_default_from_raw(&missing_cfg, None, None),
+            Err(AuthError::ConfigMissing(_))
+        ));
+
+        let fallback_cfg = OAuth2ClientConfig::load_or_default_from_raw(
+            &missing_cfg,
+            Some(" \"built-in-id\" "),
+            Some(" \"built-in-secret\" "),
+        )
+        .unwrap();
+        assert_eq!(fallback_cfg.client_id, "built-in-id");
+        assert_eq!(fallback_cfg.client_secret, "built-in-secret");
+        assert_eq!(fallback_cfg.cloud_preset, BoxCloudPreset::Standard);
+
+        // Saved oauth_client.json on disk overrides compile-time defaults
+        let disk_cfg = OAuth2ClientConfig::with_preset(
+            " \"disk-id\" ",
+            " 'disk-secret' ",
+            Some(" \"http://127.0.0.1:54321/callback\" ".to_string()),
+            BoxCloudPreset::GovCloud,
+        );
+        disk_cfg.save(&missing_cfg).unwrap();
+        let loaded = OAuth2ClientConfig::load_or_default_from_raw(
+            &missing_cfg,
+            Some("built-in-id"),
+            Some("built-in-secret"),
+        )
+        .unwrap();
+        assert_eq!(loaded.client_id, "disk-id");
+        assert_eq!(loaded.client_secret, "disk-secret");
+        assert_eq!(loaded.redirect_uri, "http://127.0.0.1:54321/callback");
+        assert_eq!(loaded.cloud_preset, BoxCloudPreset::GovCloud);
+        assert_eq!(
+            loaded.authorize_url,
+            "https://account.box-gov.com/api/oauth2/authorize"
+        );
+        assert_eq!(loaded.token_url, "https://api.box-gov.com/oauth2/token");
+        assert_eq!(loaded.api_base_url, "https://api.box-gov.com");
+        assert_eq!(loaded.upload_base_url, "https://upload.box-gov.com");
+    }
+
+    #[tokio::test]
+    async fn test_govcloud_authorize_url_and_token_error_envelope_hints() {
+        let gov_cfg = OAuth2ClientConfig::with_preset(
+            "gov-cid",
+            "gov-csec",
+            None,
+            BoxCloudPreset::GovCloud,
+        );
+        let tmp = TempDir::new().unwrap();
+        let gov_provider =
+            NativeOAuth2Provider::new(gov_cfg, tmp.path().join("tokens.json")).unwrap();
+        let auth_url = gov_provider.build_authorize_url("csrf-123").unwrap();
+        assert_eq!(auth_url.host_str(), Some("account.box-gov.com"));
+        assert_eq!(auth_url.path(), "/api/oauth2/authorize");
+
+        // Verify structured OAuth error JSON from /oauth2/token produces clean error + hint
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_client",
+                "error_description": "The client credentials are invalid"
+            })))
+            .mount(&server)
+            .await;
+
+        let tok_path = tmp.path().join("expired.json");
+        StoredOAuth2Tokens {
+            access_token: "stale".to_string(),
+            refresh_token: "ref-1".to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp() - 7200,
+            token_type: "bearer".to_string(),
+        }
+        .save(&tok_path)
+        .unwrap();
+
+        let provider = NativeOAuth2Provider::new(test_config(&server), tok_path).unwrap();
+        let err = provider.access_token().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid_client: The client credentials are invalid"));
+        let hint = err
+            .user_hint(DEFAULT_REDIRECT_URI)
+            .expect("expected invalid_client hint");
+        assert!(hint.title.contains("Invalid Client ID"));
     }
 }
