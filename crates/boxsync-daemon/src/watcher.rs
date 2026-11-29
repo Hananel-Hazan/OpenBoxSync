@@ -1,10 +1,11 @@
 use boxsync_core::db::{SyncMode, SyncRoot};
-use boxsync_core::ignore::is_builtin_local_ignored_name;
+use boxsync_core::ignore::{is_builtin_local_ignored_name, BOXIGNORE_FILENAME};
 use boxsync_core::startup::effective_sync_root_path;
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -12,11 +13,26 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
 pub const DEFAULT_SETTLE_DEBOUNCE: Duration = Duration::from_millis(1500);
+pub const MAX_DIRTY_PREFIXES_PER_TRIGGER: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchTrigger {
     pub root_id: i64,
     pub sample_paths: Vec<PathBuf>,
+    /// Coalesced relative dirty prefixes inside the sync root (e.g. `["docs/sub"]`).
+    /// Empty when `full_root_scan` is `true`.
+    pub dirty_prefixes: Vec<String>,
+    /// True when the daemon must fall back to a full-root scan (path-cap overflow,
+    /// root-level rename, `.boxignore` edit, or rescan flag).
+    pub full_root_scan: bool,
+}
+
+#[derive(Debug)]
+struct RawWatchChange {
+    root_id: i64,
+    path: PathBuf,
+    dirty_prefix: Option<String>,
+    force_full: bool,
 }
 
 /// Manages Linux `inotify` watches strictly for enabled `ActiveTwoWay` sync roots
@@ -37,7 +53,7 @@ impl ActiveFolderWatcher {
         let suppress_until: Arc<Mutex<HashMap<i64, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<(i64, PathBuf)>();
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<RawWatchChange>();
 
         let roots_for_cb = Arc::clone(&watched_roots);
         let suppress_for_cb = Arc::clone(&suppress_until);
@@ -55,11 +71,30 @@ impl ActiveFolderWatcher {
                 return;
             }
 
+            let need_rescan = event.need_rescan();
             let now = Instant::now();
             let roots_snapshot: Vec<(i64, PathBuf)> = {
                 let guard = roots_for_cb.lock().unwrap_or_else(|e| e.into_inner());
                 guard.iter().map(|(&id, p)| (id, p.clone())).collect()
             };
+
+            if need_rescan && event.paths.is_empty() {
+                for (root_id, root_dir) in &roots_snapshot {
+                    let suppressed = {
+                        let guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.get(root_id).is_some_and(|until| now < *until)
+                    };
+                    if !suppressed {
+                        let _ = raw_tx.send(RawWatchChange {
+                            root_id: *root_id,
+                            path: root_dir.clone(),
+                            dirty_prefix: None,
+                            force_full: true,
+                        });
+                    }
+                }
+                return;
+            }
 
             for path in event.paths {
                 if path
@@ -75,9 +110,9 @@ impl ActiveFolderWatcher {
                     .iter()
                     .filter(|(_, root_dir)| path == *root_dir || path.starts_with(root_dir))
                     .max_by_key(|(_, root_dir)| root_dir.as_os_str().len())
-                    .map(|(id, _)| *id);
+                    .map(|(id, root_dir)| (*id, root_dir.clone()));
 
-                let Some(root_id) = matched_root else {
+                let Some((root_id, root_dir)) = matched_root else {
                     continue;
                 };
 
@@ -90,7 +125,14 @@ impl ActiveFolderWatcher {
                     continue;
                 }
 
-                let _ = raw_tx.send((root_id, path));
+                let (dirty_prefix, force_full) =
+                    classify_watch_path(&root_dir, &path, &event.kind, need_rescan);
+                let _ = raw_tx.send(RawWatchChange {
+                    root_id,
+                    path,
+                    dirty_prefix,
+                    force_full,
+                });
             }
         })?;
 
@@ -208,14 +250,123 @@ fn is_relevant_event_kind(kind: &EventKind) -> bool {
     !matches!(kind, EventKind::Access(_) | EventKind::Other)
 }
 
+/// Classifies an `inotify` path into either a dirty relative parent prefix or a full-root fallback.
+/// Falls back to full-root scan on root-level renames, `.boxignore` edits, root-dir events,
+/// non-UTF8 paths, or `need_rescan` overflow flags.
+fn classify_watch_path(
+    root_dir: &Path,
+    path: &Path,
+    kind: &EventKind,
+    need_rescan: bool,
+) -> (Option<String>, bool) {
+    if need_rescan || matches!(kind, EventKind::Any) {
+        return (None, true);
+    }
+
+    let Ok(rel_path) = path.strip_prefix(root_dir) else {
+        return (None, true);
+    };
+    if rel_path.as_os_str().is_empty() {
+        return (None, true);
+    }
+
+    let mut segments = Vec::new();
+    for comp in rel_path.components() {
+        let Some(s) = comp.as_os_str().to_str() else {
+            return (None, true);
+        };
+        if s == BOXIGNORE_FILENAME {
+            return (None, true);
+        }
+        segments.push(s);
+    }
+    if segments.is_empty() {
+        return (None, true);
+    }
+
+    let is_rename = matches!(kind, EventKind::Modify(ModifyKind::Name(_)));
+    if is_rename && segments.len() == 1 {
+        return (None, true);
+    }
+
+    let rel_norm = segments.join("/");
+    let is_dir_now = fs::symlink_metadata(path)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+
+    if segments.len() == 1 {
+        // Direct child of root (non-rename): scope to this exact top-level item or directory.
+        (Some(rel_norm), false)
+    } else if is_dir_now {
+        (Some(rel_norm), false)
+    } else {
+        // File (or removed/moved child) inside a subdirectory: mark its parent directory dirty.
+        let parent_prefix = segments[..segments.len() - 1].join("/");
+        (Some(parent_prefix), false)
+    }
+}
+
+/// Removes redundant descendant prefixes when an ancestor prefix is already present.
+pub fn coalesce_dirty_prefixes(prefixes: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut cleaned: Vec<String> = prefixes
+        .into_iter()
+        .map(|p| p.trim_matches('/').to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    cleaned.sort();
+    cleaned.dedup();
+
+    let mut out: Vec<String> = Vec::with_capacity(cleaned.len());
+    for cand in cleaned {
+        let covered_by_ancestor = out.iter().any(|existing| {
+            cand == *existing
+                || cand
+                    .strip_prefix(existing.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if !covered_by_ancestor {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 async fn run_debouncer_loop(
-    mut raw_rx: mpsc::UnboundedReceiver<(i64, PathBuf)>,
+    mut raw_rx: mpsc::UnboundedReceiver<RawWatchChange>,
     trigger_tx: mpsc::UnboundedSender<WatchTrigger>,
     settle_debounce: Duration,
 ) {
     struct PendingRoot {
         deadline: Instant,
         paths: HashSet<PathBuf>,
+        prefixes: HashSet<String>,
+        full_root_scan: bool,
+    }
+
+    fn record_change(entry: &mut PendingRoot, change: RawWatchChange, settle_debounce: Duration) {
+        entry.deadline = Instant::now() + settle_debounce;
+        if entry.paths.len() < MAX_DIRTY_PREFIXES_PER_TRIGGER {
+            entry.paths.insert(change.path);
+        }
+        if entry.full_root_scan || change.force_full {
+            entry.full_root_scan = true;
+            entry.prefixes.clear();
+            return;
+        }
+        if let Some(pfx) = change.dirty_prefix {
+            entry.prefixes.insert(pfx);
+            if entry.prefixes.len() > MAX_DIRTY_PREFIXES_PER_TRIGGER {
+                let coalesced = coalesce_dirty_prefixes(entry.prefixes.drain());
+                if coalesced.len() > MAX_DIRTY_PREFIXES_PER_TRIGGER {
+                    entry.full_root_scan = true;
+                } else {
+                    entry.prefixes.extend(coalesced);
+                }
+            }
+        } else {
+            entry.full_root_scan = true;
+            entry.prefixes.clear();
+        }
     }
 
     let mut pending: HashMap<i64, PendingRoot> = HashMap::new();
@@ -225,33 +376,32 @@ async fn run_debouncer_loop(
 
         match next_deadline {
             None => {
-                let Some((root_id, path)) = raw_rx.recv().await else {
+                let Some(change) = raw_rx.recv().await else {
                     break;
                 };
-                let mut paths = HashSet::new();
-                paths.insert(path);
-                pending.insert(
-                    root_id,
-                    PendingRoot {
-                        deadline: Instant::now() + settle_debounce,
-                        paths,
-                    },
-                );
+                let root_id = change.root_id;
+                let mut entry = PendingRoot {
+                    deadline: Instant::now() + settle_debounce,
+                    paths: HashSet::new(),
+                    prefixes: HashSet::new(),
+                    full_root_scan: false,
+                };
+                record_change(&mut entry, change, settle_debounce);
+                pending.insert(root_id, entry);
             }
             Some(deadline) => {
                 tokio::select! {
                     maybe_item = raw_rx.recv() => {
-                        let Some((root_id, path)) = maybe_item else {
+                        let Some(change) = maybe_item else {
                             break;
                         };
-                        let entry = pending.entry(root_id).or_insert_with(|| PendingRoot {
+                        let entry = pending.entry(change.root_id).or_insert_with(|| PendingRoot {
                             deadline: Instant::now() + settle_debounce,
                             paths: HashSet::new(),
+                            prefixes: HashSet::new(),
+                            full_root_scan: false,
                         });
-                        entry.deadline = Instant::now() + settle_debounce;
-                        if entry.paths.len() < 32 {
-                            entry.paths.insert(path);
-                        }
+                        record_change(entry, change, settle_debounce);
                     }
                     _ = sleep_until(deadline) => {
                         let now = Instant::now();
@@ -265,9 +415,18 @@ async fn run_debouncer_loop(
                             if let Some(item) = pending.remove(&root_id) {
                                 let mut sample_paths: Vec<PathBuf> = item.paths.into_iter().collect();
                                 sample_paths.sort();
+                                let (dirty_prefixes, full_root_scan) = if item.full_root_scan {
+                                    (Vec::new(), true)
+                                } else {
+                                    let coalesced = coalesce_dirty_prefixes(item.prefixes);
+                                    let fallback = coalesced.is_empty();
+                                    (coalesced, fallback)
+                                };
                                 let _ = trigger_tx.send(WatchTrigger {
                                     root_id,
                                     sample_paths,
+                                    dirty_prefixes,
+                                    full_root_scan,
                                 });
                             }
                         }
@@ -347,6 +506,8 @@ mod tests {
             .expect("channel open");
         assert_eq!(trigger.root_id, active_root.id);
         assert!(!trigger.sample_paths.is_empty());
+        assert!(!trigger.full_root_scan);
+        assert_eq!(trigger.dirty_prefixes, vec!["nested".to_string()]);
 
         // No second duplicate trigger should immediately follow.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -358,6 +519,49 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(rx.try_recv().is_err());
 
+        // Wait past suppression window, then edit `.boxignore` -> must trigger full_root_scan fallback!
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        fs::write(active_dir.join(".boxignore"), b"*.tmp\n").unwrap();
+        let boxignore_trigger = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected boxignore trigger")
+            .expect("channel open");
+        assert!(boxignore_trigger.full_root_scan);
+        assert!(boxignore_trigger.dirty_prefixes.is_empty());
+
+        // Root-level rename must also trigger full_root_scan fallback.
+        let top_a = active_dir.join("top_a.txt");
+        let top_b = active_dir.join("top_b.txt");
+        fs::write(&top_a, b"move me").unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected initial create trigger");
+        fs::rename(&top_a, &top_b).unwrap();
+        let rename_trigger = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected root rename trigger")
+            .expect("channel open");
+        assert!(rename_trigger.full_root_scan);
+
         watcher.shutdown();
+    }
+
+    #[test]
+    fn test_coalesce_dirty_prefixes_and_path_cap_fallback() {
+        assert_eq!(
+            coalesce_dirty_prefixes([
+                "docs/sub/a".to_string(),
+                "docs".to_string(),
+                "media/photos".to_string(),
+                "docs/sub".to_string(),
+                "/media/photos/2026/".to_string(),
+            ]),
+            vec!["docs".to_string(), "media/photos".to_string()]
+        );
+        // Sibling with shared string prefix (`doc` vs `docs`) must NOT be merged.
+        assert_eq!(
+            coalesce_dirty_prefixes(["doc".to_string(), "docs".to_string()]),
+            vec!["doc".to_string(), "docs".to_string()]
+        );
     }
 }

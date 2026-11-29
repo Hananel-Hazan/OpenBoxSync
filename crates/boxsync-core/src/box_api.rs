@@ -78,18 +78,29 @@ pub enum BoxApiError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxMiniRef {
+    #[serde(default)]
     pub id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub item_type: String,
     #[serde(default)]
     pub name: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BoxPathCollection {
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub entries: Vec<BoxMiniRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxEntry {
+    #[serde(default)]
     pub id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub item_type: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub size: Option<u64>,
@@ -104,7 +115,19 @@ pub struct BoxEntry {
     #[serde(default)]
     pub parent: Option<BoxMiniRef>,
     #[serde(default)]
+    pub path_collection: Option<BoxPathCollection>,
+    #[serde(default)]
     pub item_status: Option<String>,
+}
+
+impl BoxEntry {
+    /// Returns Box's `content_modified_at` if present and non-empty, falling back to `modified_at`.
+    pub fn effective_modified_at(&self) -> Option<&str> {
+        self.content_modified_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.modified_at.as_deref().filter(|s| !s.trim().is_empty()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,7 +553,7 @@ impl BoxApiClient {
             "parent": { "id": parent_folder_id }
         });
         if let Some(ts) = content_modified_at {
-            attrs["content_modified_at"] = serde_json::json!(ts);
+            attrs["content_modified_at"] = serde_json::json!(normalize_box_rfc3339(ts));
         }
         let attrs_json = serde_json::to_string(&attrs)?;
         let file_name_owned = file_name.to_string();
@@ -563,7 +586,7 @@ impl BoxApiClient {
             "name": file_name,
         });
         if let Some(ts) = content_modified_at {
-            attrs["content_modified_at"] = serde_json::json!(ts);
+            attrs["content_modified_at"] = serde_json::json!(normalize_box_rfc3339(ts));
         }
         let attrs_json = serde_json::to_string(&attrs)?;
         let file_name_owned = file_name.to_string();
@@ -705,7 +728,8 @@ impl BoxApiClient {
     ) -> Result<BoxEntry, BoxApiError> {
         let mut payload = serde_json::json!({ "parts": parts });
         if let Some(ts) = content_modified_at {
-            payload["attributes"] = serde_json::json!({ "content_modified_at": ts });
+            payload["attributes"] =
+                serde_json::json!({ "content_modified_at": normalize_box_rfc3339(ts) });
         }
         let digest = format!("sha={whole_file_sha1_base64}");
         let mut headers = if_match_headers(if_match_etag)?.unwrap_or_default();
@@ -930,6 +954,15 @@ impl UploadSessionAborter for BoxApiClient {
             Err(err) => Err(err.to_string()),
         }
     }
+}
+
+fn normalize_box_rfc3339(raw: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map(|dt| {
+            dt.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        })
+        .unwrap_or_else(|_| raw.trim().to_string())
 }
 
 fn if_match_headers(if_match_etag: Option<&str>) -> Result<Option<HeaderMap>, BoxApiError> {
@@ -1369,5 +1402,21 @@ mod tests {
             .mount(&server)
             .await;
         client.abort_upload_session("expired-404").await.unwrap();
+    }
+
+    #[test]
+    fn test_normalize_box_rfc3339_strips_fractional_seconds_for_upload_api() {
+        assert_eq!(
+            normalize_box_rfc3339("2024-06-15T12:34:56.789123Z"),
+            "2024-06-15T12:34:56Z"
+        );
+        assert_eq!(
+            normalize_box_rfc3339("2024-06-15T05:34:56.500-07:00"),
+            "2024-06-15T12:34:56Z"
+        );
+        assert_eq!(
+            normalize_box_rfc3339("2024-06-15T12:34:56Z"),
+            "2024-06-15T12:34:56Z"
+        );
     }
 }

@@ -137,6 +137,8 @@ impl BoxSyncUiApp {
                 }
                 UiEvent::AuthFlowCompleted(Ok(info)) => {
                     self.state.setup.auth_busy = false;
+                    self.state.setup.oauth_login_in_flight = false;
+                    self.state.setup.auth_url_preview = None;
                     self.state.setup.verified_user = info.user_name.or(info.user_login);
                     self.state.setup.verified_enterprise = info.enterprise;
                     if let Some(status) = info.status {
@@ -149,7 +151,14 @@ impl BoxSyncUiApp {
                 }
                 UiEvent::AuthFlowCompleted(Err(err)) => {
                     self.state.setup.auth_busy = false;
+                    self.state.setup.oauth_login_in_flight = false;
                     self.state.banner = Some((true, format!("Authentication failed: {err}")));
+                }
+                UiEvent::AuthFlowCancelled => {
+                    self.state.setup.auth_busy = false;
+                    self.state.setup.oauth_login_in_flight = false;
+                    self.state.setup.auth_url_preview = None;
+                    self.state.banner = Some((false, "Box OAuth login cancelled.".to_string()));
                 }
                 UiEvent::FolderPageLoaded {
                     folder_id,

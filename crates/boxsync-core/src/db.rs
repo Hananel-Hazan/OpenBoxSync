@@ -808,6 +808,15 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<TrackedItem>, DbError> {
+        self.list_tracked_items_by_prefix(sync_root_id, rel_path_prefix)
+    }
+
+    /// Queries tracked items matching `rel_path_prefix` or any descendant under `rel_path_prefix/`.
+    pub fn list_tracked_items_by_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+    ) -> Result<Vec<TrackedItem>, DbError> {
         let trimmed = rel_path_prefix.trim_matches('/');
         if trimmed.is_empty() {
             return self.list_tracked_items_for_root(sync_root_id);
@@ -826,6 +835,86 @@ impl StateStore {
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             out.push(row_to_tracked_item(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Lists only tracked folder rows for `sync_root_id` (used to build parent Box folder maps
+    /// without loading 500K+ file rows into memory).
+    pub fn list_tracked_folders_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND item_type = 'folder'
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_tracked_item(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Lists direct tracked children of a folder (`parent_box_id` / `parent_rel_path`),
+    /// using the `parent_box_id` index while also matching legacy rows whose `parent_box_id` is NULL.
+    pub fn list_direct_tracked_children(
+        &self,
+        sync_root_id: i64,
+        parent_box_id: &str,
+        parent_rel_path: &str,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        let trimmed = parent_rel_path.trim_matches('/');
+        let conn = self.lock_conn();
+        let mut out = Vec::new();
+        if trimmed.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1
+                   AND (parent_box_id = ?2 OR (parent_box_id IS NULL AND rel_path NOT LIKE '%/%'))
+                 ORDER BY rel_path ASC;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, parent_box_id])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+            }
+        } else {
+            let child_like = format!("{}/%", escape_like(trimmed));
+            let grandchild_like = format!("{}/%/%", escape_like(trimmed));
+            let mut stmt = conn.prepare(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1
+                   AND (
+                       parent_box_id = ?2
+                       OR (
+                           parent_box_id IS NULL
+                           AND rel_path LIKE ?3 ESCAPE '\\'
+                           AND rel_path NOT LIKE ?4 ESCAPE '\\'
+                       )
+                   )
+                 ORDER BY rel_path ASC;",
+            )?;
+            let mut rows = stmt.query(params![
+                sync_root_id,
+                parent_box_id,
+                child_like,
+                grandchild_like
+            ])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+            }
         }
         Ok(out)
     }
@@ -2007,5 +2096,72 @@ mod tests {
         }
         assert_eq!(store.prune_activity_log(5).unwrap(), 10);
         assert_eq!(store.activity_log_count().unwrap(), 5);
+    }
+
+    #[test]
+    fn test_tracked_prefix_folders_and_direct_children_queries() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: "/tmp/box".to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-direct".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: Some(1),
+                enabled: true,
+            })
+            .unwrap();
+
+        let mk = |box_id: &str, parent: Option<&str>, ty: ItemType, rel: &str| TrackedItem {
+            box_id: box_id.to_string(),
+            sync_root_id: root.id,
+            parent_box_id: parent.map(str::to_string),
+            item_type: ty,
+            rel_path: rel.to_string(),
+            name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+            size: 10,
+            sha1: None,
+            etag: Some("e1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: format_utc(Utc::now()),
+        };
+
+        store
+            .bulk_upsert_tracked_items(&[
+                mk("fld-a", Some("0"), ItemType::Folder, "a"),
+                mk("fld-a-sub", Some("fld-a"), ItemType::Folder, "a/sub"),
+                mk("fil-root-legacy", None, ItemType::File, "top.txt"),
+                mk("fil-a-1", Some("fld-a"), ItemType::File, "a/one.txt"),
+                mk("fil-a-legacy", None, ItemType::File, "a/legacy.txt"),
+                mk("fil-a-deep", Some("fld-a-sub"), ItemType::File, "a/sub/deep.txt"),
+                mk("fil-a-deep-legacy", None, ItemType::File, "a/sub/deep_legacy.txt"),
+            ])
+            .unwrap();
+
+        let folders = store.list_tracked_folders_for_root(root.id).unwrap();
+        let folder_ids: Vec<&str> = folders.iter().map(|f| f.box_id.as_str()).collect();
+        assert_eq!(folder_ids, vec!["fld-a", "fld-a-sub"]);
+
+        let root_children = store.list_direct_tracked_children(root.id, "0", "").unwrap();
+        let root_ids: Vec<&str> = root_children.iter().map(|f| f.box_id.as_str()).collect();
+        assert_eq!(root_ids, vec!["fld-a", "fil-root-legacy"]);
+
+        let a_children = store
+            .list_direct_tracked_children(root.id, "fld-a", "a")
+            .unwrap();
+        let a_ids: Vec<&str> = a_children.iter().map(|f| f.box_id.as_str()).collect();
+        assert_eq!(a_ids, vec!["fil-a-legacy", "fil-a-1", "fld-a-sub"]);
+
+        let prefix_sub = store.list_tracked_items_by_prefix(root.id, "a/sub").unwrap();
+        assert_eq!(prefix_sub.len(), 3);
     }
 }

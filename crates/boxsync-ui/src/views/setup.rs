@@ -177,6 +177,7 @@ fn render_step_auth(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridg
                     .clicked()
                 {
                     state.setup.auth_busy = true;
+                    state.setup.oauth_login_in_flight = true;
                     state.setup.auth_url_preview = None;
                     bridge.start_native_oauth_login(
                         state.setup.client_id.clone(),
@@ -193,12 +194,16 @@ fn render_step_auth(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridg
                     .clicked()
                 {
                     state.setup.auth_busy = true;
+                    state.setup.oauth_login_in_flight = false;
                     bridge.reload_auth();
                 }
 
                 if state.setup.auth_busy {
                     ui.spinner();
                     ui.label("Waiting for Box OAuth callback...");
+                    if state.setup.oauth_login_in_flight && ui.button("Cancel Login").clicked() {
+                        bridge.cancel_auth_login();
+                    }
                 }
             });
         }

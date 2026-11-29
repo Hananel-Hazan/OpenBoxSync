@@ -18,7 +18,7 @@ use std::fs;
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
@@ -127,6 +127,8 @@ pub struct DownloadRequest<'a> {
     pub expected_etag: Option<&'a str>,
     pub expected_sha1: Option<&'a str>,
     pub expected_size: Option<u64>,
+    /// Remote Box `content_modified_at` (fallback `modified_at`) RFC3339 timestamp to preserve on disk.
+    pub content_modified_at: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -796,6 +798,29 @@ pub async fn download_file_resumable(
         }
     }
 
+    if let Some(raw_ts) = req.content_modified_at {
+        if let Some(remote_mtime) = parse_rfc3339_to_system_time(raw_ts) {
+            if let Err(err) = fs::OpenOptions::new()
+                .write(true)
+                .open(&boxpart_path)
+                .and_then(|f| f.set_modified(remote_mtime))
+            {
+                tracing::warn!(
+                    path = %boxpart_path.display(),
+                    timestamp = raw_ts,
+                    error = %err,
+                    "failed to apply remote content_modified_at mtime before rename"
+                );
+            }
+        } else {
+            tracing::warn!(
+                rel_path = req.rel_path,
+                timestamp = raw_ts,
+                "failed to parse remote content_modified_at RFC3339 timestamp"
+            );
+        }
+    }
+
     tokio::fs::rename(&boxpart_path, req.target_path).await?;
     let _ = store.delete_transfer_session(&session_id);
 
@@ -814,6 +839,35 @@ pub async fn download_file_resumable(
         local_dev,
         local_ino,
     })
+}
+
+/// Parses an RFC3339 timestamp (e.g. Box `content_modified_at` or `modified_at`) into a `SystemTime`.
+pub fn parse_rfc3339_to_system_time(raw: &str) -> Option<SystemTime> {
+    let dt = DateTime::parse_from_rfc3339(raw.trim())
+        .ok()?
+        .with_timezone(&Utc);
+    let secs = dt.timestamp();
+    let nanos = dt.timestamp_subsec_nanos();
+    if secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
+    } else {
+        let abs_secs = secs.checked_neg()? as u64;
+        if nanos == 0 {
+            UNIX_EPOCH.checked_sub(Duration::from_secs(abs_secs))
+        } else {
+            UNIX_EPOCH.checked_sub(Duration::new(abs_secs - 1, 1_000_000_000 - nanos))
+        }
+    }
+}
+
+/// Formats a Unix nanosecond mtime into a whole-second RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
+/// suitable for Box `content_modified_at` (Box's upload API rejects fractional seconds with HTTP 400).
+pub fn format_mtime_ns_rfc3339(mtime_ns: i64) -> Option<String> {
+    if mtime_ns <= 0 {
+        return None;
+    }
+    let dt = DateTime::<Utc>::from_timestamp_nanos(mtime_ns);
+    Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
 async fn stream_response_to_file(
@@ -996,6 +1050,7 @@ mod tests {
                 expected_etag: Some("e1"),
                 expected_sha1: Some(&sha1),
                 expected_size: Some(payload.len() as u64),
+                content_modified_at: None,
             },
         )
         .await
@@ -1032,11 +1087,115 @@ mod tests {
                 expected_etag: Some("e1"),
                 expected_sha1: Some(&sha1),
                 expected_size: Some(payload.len() as u64),
+                content_modified_at: None,
             },
         )
         .await
         .unwrap();
         assert_eq!(dl_retry.resumed_from_bytes, 0);
         assert_eq!(fs::read(&target_retry).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_parse_rfc3339_to_system_time_edge_cases() {
+        let utc = parse_rfc3339_to_system_time("2024-06-15T12:34:56Z").unwrap();
+        assert_eq!(
+            utc.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            1_718_454_896
+        );
+
+        let with_offset = parse_rfc3339_to_system_time("2024-06-15T05:34:56-07:00").unwrap();
+        assert_eq!(with_offset, utc);
+
+        let with_nanos = parse_rfc3339_to_system_time("2024-06-15T12:34:56.125Z").unwrap();
+        assert_eq!(
+            with_nanos.duration_since(UNIX_EPOCH).unwrap().subsec_nanos(),
+            125_000_000
+        );
+
+        let pre_epoch = parse_rfc3339_to_system_time("1969-12-31T23:59:50Z").unwrap();
+        assert_eq!(UNIX_EPOCH.duration_since(pre_epoch).unwrap().as_secs(), 10);
+
+        assert!(parse_rfc3339_to_system_time("not-a-timestamp").is_none());
+        assert!(parse_rfc3339_to_system_time("").is_none());
+
+        // Box upload.box.com rejects fractional seconds in `content_modified_at` with HTTP 400;
+        // verify `format_mtime_ns_rfc3339` always emits whole-second `YYYY-MM-DDTHH:MM:SSZ`.
+        let formatted = format_mtime_ns_rfc3339(1_718_454_896_789_123_456).unwrap();
+        assert_eq!(formatted, "2024-06-15T12:34:56Z");
+        assert!(!formatted.contains('.'));
+        assert!(format_mtime_ns_rfc3339(0).is_none());
+        assert!(format_mtime_ns_rfc3339(-1).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_download_preserves_remote_content_modified_at_and_matches_disk_mtime() {
+        let server = wiremock::MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let sync_dir = tmp.path().join("Box");
+        let root = crate::startup::initialize_sync_root(
+            &store,
+            &crate::startup::MountTable::from_mount_points(["/"]),
+            "0",
+            "Box",
+            crate::db::SyncMode::LowFreqClone,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+
+        let payload = b"timestamp-preserved-content";
+        let sha1 = hex::encode(Sha1::digest(payload));
+        let remote_ts = "2023-03-14T15:09:26-04:00"; // 2023-03-14T19:09:26Z = 1678820966
+        let expected_secs = 1_678_820_966u64;
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/2.0/files/f-mtime/content"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(payload.as_slice()))
+            .mount(&server)
+            .await;
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticTransferAuth),
+            crate::box_api::BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 1,
+                base_retry_delay: Duration::from_millis(5),
+                request_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        let target = sync_dir.join("preserved.txt");
+        let dl = download_file_resumable(
+            &client,
+            &store,
+            &DownloadRequest {
+                sync_root_id: root.id,
+                box_file_id: "f-mtime",
+                rel_path: "preserved.txt",
+                target_path: &target,
+                expected_etag: Some("e1"),
+                expected_sha1: Some(&sha1),
+                expected_size: Some(payload.len() as u64),
+                content_modified_at: Some(remote_ts),
+            },
+        )
+        .await
+        .unwrap();
+
+        let disk_meta = fs::symlink_metadata(&target).unwrap();
+        let disk_mtime = disk_meta.modified().unwrap();
+        assert_eq!(
+            disk_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            expected_secs
+        );
+        assert_eq!(dl.local_mtime_ns, metadata_mtime_ns(&disk_meta));
+        assert_eq!(
+            dl.local_mtime_ns,
+            Some((expected_secs as i64) * 1_000_000_000)
+        );
     }
 }

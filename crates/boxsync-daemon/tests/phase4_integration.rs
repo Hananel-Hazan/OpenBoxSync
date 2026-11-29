@@ -559,3 +559,132 @@ async fn test_cli_binary_ipc_lifecycle_end_to_end() {
     assert!(exit_status.success());
     assert!(!sock.exists());
 }
+
+#[tokio::test]
+async fn test_inotify_subfolder_edit_uses_scoped_reconcile_without_listing_siblings() {
+    let server = MockServer::start().await;
+
+    // Root "100" and sibling "fld-b" MUST NOT be listed on a sub_a edit!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [],
+            "total_count": 0
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "entries": [{
+                "id": "file-scoped-1",
+                "type": "file",
+                "name": "local.txt",
+                "size": 11,
+                "sha1": "0000000000000000000000000000000000000000",
+                "etag": "1",
+                "parent": { "id": "fld-a", "type": "folder" },
+                "item_status": "active"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-scoped").unwrap();
+
+    let active_dir = tmp.path().join("ActiveScoped");
+    let mounts = MountTable::from_mount_points(["/"]);
+    let active_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "100",
+        "ActiveScoped",
+        SyncMode::ActiveTwoWay,
+        &active_dir,
+        None,
+    )
+    .unwrap();
+
+    let sub_a = active_dir.join("sub_a");
+    let sub_b = active_dir.join("sub_b");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+    for (box_id, name) in [("fld-a", "sub_a"), ("fld-b", "sub_b")] {
+        store
+            .upsert_tracked_item(&boxsync_core::db::TrackedItem {
+                box_id: box_id.to_string(),
+                sync_root_id: active_root.id,
+                parent_box_id: Some("100".to_string()),
+                item_type: boxsync_core::db::ItemType::Folder,
+                rel_path: name.to_string(),
+                name: name.to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("ef1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: boxsync_core::db::SyncState::Synced,
+                last_synced_at: None,
+                updated_at: boxsync_core::db::format_utc(Utc::now()),
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-scoped");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.settle_debounce = Duration::from_millis(120);
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+
+    fs::write(sub_a.join("local.txt"), b"scoped-edit").unwrap();
+
+    let sock = daemon.socket_path.clone();
+    let mut synced = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+            IpcClient::send(&sock, &IpcRequest::Status).await
+        {
+            let summary = st.roots.iter().find(|r| r.id == active_root.id).unwrap();
+            if summary.tracked_items == 3 {
+                synced = true;
+                break;
+            }
+        }
+    }
+    assert!(synced, "scoped inotify upload in sub_a did not complete");
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

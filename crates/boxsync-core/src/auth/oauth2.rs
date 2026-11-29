@@ -10,14 +10,16 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use url::Url;
 
 pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:53682/callback";
 pub const DEFAULT_AUTHORIZE_URL: &str = "https://account.box.com/api/oauth2/authorize";
 pub const DEFAULT_TOKEN_URL: &str = "https://api.box.com/oauth2/token";
+pub const DEFAULT_OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 
 const REFRESH_MARGIN_SECS: i64 = 120;
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
@@ -216,22 +218,68 @@ impl NativeOAuth2Provider {
                 .spawn();
         }
 
-        self.login_with_listener(listener, &state, &expected_path)
-            .await
+        self.login_with_listener(
+            listener,
+            &state,
+            &expected_path,
+            DEFAULT_OAUTH_LOGIN_TIMEOUT,
+            None,
+        )
+        .await
     }
 
     /// Accepts the loopback HTTP redirect on `listener`, validates `expected_state`,
     /// exchanges the authorization code for tokens, and saves them with `0600` permissions.
+    ///
+    /// Aborts and drops `listener` immediately (releasing the loopback port) if `timeout`
+    /// elapses or `cancel_rx` signals `true` / closes.
     pub async fn login_with_listener(
         &self,
         listener: TcpListener,
         expected_state: &str,
         expected_path: &str,
+        timeout: Duration,
+        mut cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<StoredOAuth2Tokens, AuthError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timeout_secs = timeout.as_secs().max(1);
+
         loop {
-            let (mut stream, _) = listener.accept().await?;
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                drop(listener);
+                return Err(AuthError::LoginCancelled);
+            }
+
+            let mut stream = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    drop(listener);
+                    return Err(AuthError::LoginCancelled);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    drop(listener);
+                    return Err(AuthError::LoginTimedOut(timeout_secs));
+                }
+                accept_res = listener.accept() => {
+                    let (stream, _) = accept_res?;
+                    stream
+                }
+            };
+
             let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES];
-            let n = stream.read(&mut buf).await?;
+            let read_res = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    drop(listener);
+                    return Err(AuthError::LoginCancelled);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    drop(listener);
+                    return Err(AuthError::LoginTimedOut(timeout_secs));
+                }
+                res = stream.read(&mut buf) => res,
+            };
+            let n = read_res?;
             if n == 0 {
                 continue;
             }
@@ -245,6 +293,9 @@ impl NativeOAuth2Provider {
                 send_http_html(&mut stream, "404 Not Found", "Not Found", "Unexpected path.").await;
                 continue;
             }
+
+            // Release the listening socket as soon as we have received the callback request.
+            drop(listener);
 
             let mut code: Option<String> = None;
             let mut state: Option<String> = None;
@@ -297,15 +348,20 @@ impl NativeOAuth2Provider {
                 return Err(AuthError::InvalidState);
             }
 
-            let tokens = self
-                .post_token_form(&[
-                    ("grant_type", "authorization_code"),
-                    ("code", auth_code.as_str()),
-                    ("client_id", self.config.client_id.as_str()),
-                    ("client_secret", self.config.client_secret.as_str()),
-                    ("redirect_uri", self.config.redirect_uri.as_str()),
-                ])
-                .await?;
+            let token_params = [
+                ("grant_type", "authorization_code"),
+                ("code", auth_code.as_str()),
+                ("client_id", self.config.client_id.as_str()),
+                ("client_secret", self.config.client_secret.as_str()),
+                ("redirect_uri", self.config.redirect_uri.as_str()),
+            ];
+            let tokens = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    return Err(AuthError::LoginCancelled);
+                }
+                res = self.post_token_form(&token_params) => res?,
+            };
 
             tokens.save(&self.tokens_path)?;
             {
@@ -421,6 +477,20 @@ impl AuthProvider for NativeOAuth2Provider {
             return true;
         }
         self.tokens_path.exists()
+    }
+}
+
+async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
+    match cancel_rx {
+        Some(rx) => loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        },
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -612,7 +682,13 @@ mod tests {
         let p_clone = provider.clone();
         let srv_task = tokio::spawn(async move {
             p_clone
-                .login_with_listener(listener, "expected-state", "/callback")
+                .login_with_listener(
+                    listener,
+                    "expected-state",
+                    "/callback",
+                    Duration::from_secs(5),
+                    None,
+                )
                 .await
         });
 
@@ -630,7 +706,13 @@ mod tests {
         let p_clone2 = provider.clone();
         let srv_task2 = tokio::spawn(async move {
             p_clone2
-                .login_with_listener(listener2, "expected-state", "/callback")
+                .login_with_listener(
+                    listener2,
+                    "expected-state",
+                    "/callback",
+                    Duration::from_secs(5),
+                    None,
+                )
                 .await
         });
         let resp2 = client
@@ -647,7 +729,13 @@ mod tests {
         let p_clone3 = provider.clone();
         let srv_task3 = tokio::spawn(async move {
             p_clone3
-                .login_with_listener(listener3, "expected-state", "/callback")
+                .login_with_listener(
+                    listener3,
+                    "expected-state",
+                    "/callback",
+                    Duration::from_secs(5),
+                    None,
+                )
                 .await
         });
         let resp3 = client
@@ -662,5 +750,66 @@ mod tests {
             srv_task3.await.unwrap(),
             Err(AuthError::CallbackError { ref error, .. }) if error == "access_denied"
         ));
+    }
+
+    #[tokio::test]
+    async fn test_oauth2_loopback_cancel_and_timeout_release_port_immediately() {
+        let server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
+        let provider = Arc::new(
+            NativeOAuth2Provider::new(test_config(&server), tokens_path).unwrap(),
+        );
+
+        // 1. Cancel via watch signal releases the TCP port immediately.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let p_clone = provider.clone();
+        let task = tokio::spawn(async move {
+            p_clone
+                .login_with_listener(
+                    listener,
+                    "state-1",
+                    "/callback",
+                    DEFAULT_OAUTH_LOGIN_TIMEOUT,
+                    Some(cancel_rx),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        cancel_tx.send(true).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel must return immediately")
+            .unwrap();
+        assert!(matches!(res, Err(AuthError::LoginCancelled)));
+
+        // Re-binding the exact same loopback port must succeed immediately.
+        let rebound = TcpListener::bind(addr)
+            .await
+            .expect("port must be released immediately after cancel");
+        drop(rebound);
+
+        // 2. Timeout aborts cleanly and releases the TCP port.
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let res2 = provider
+            .login_with_listener(
+                listener2,
+                "state-2",
+                "/callback",
+                Duration::from_millis(80),
+                None,
+            )
+            .await;
+        assert!(matches!(res2, Err(AuthError::LoginTimedOut(_))));
+
+        let rebound2 = TcpListener::bind(addr2)
+            .await
+            .expect("port must be released immediately after timeout");
+        drop(rebound2);
     }
 }

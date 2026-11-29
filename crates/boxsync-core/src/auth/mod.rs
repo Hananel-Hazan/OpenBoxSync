@@ -64,6 +64,12 @@ pub enum AuthError {
         description: Option<String>,
     },
 
+    #[error("OAuth login cancelled by user")]
+    LoginCancelled,
+
+    #[error("OAuth login timed out after {0}s waiting for browser callback")]
+    LoginTimedOut(u64),
+
     #[error("Box CLI binary not found at {0}")]
     CliNotFound(PathBuf),
 

@@ -490,6 +490,7 @@ async fn test_resumable_boxpart_download_range_if_range_and_sha1_mismatch() {
             expected_etag: Some("etag-dl-1"),
             expected_sha1: Some(&expected_sha1),
             expected_size: Some(256),
+            content_modified_at: Some("2025-01-02T03:04:05Z"),
         },
     )
     .await
@@ -499,6 +500,15 @@ async fn test_resumable_boxpart_download_range_if_range_and_sha1_mismatch() {
     assert_eq!(dl.size, 256);
     assert_eq!(fs::read(&target).unwrap(), full_bytes);
     assert!(!boxpart.exists());
+    let disk_mtime = fs::metadata(&target)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(disk_mtime, 1_735_787_045);
+    assert_eq!(dl.local_mtime_ns, Some(1_735_787_045_000_000_000));
 
     // Now test checksum mismatch rejects corrupted download safely
     let bad_target = sync_dir.join("corrupt.bin");
@@ -519,6 +529,7 @@ async fn test_resumable_boxpart_download_range_if_range_and_sha1_mismatch() {
             expected_etag: None,
             expected_sha1: Some("0000000000000000000000000000000000000000"),
             expected_size: Some(11),
+            content_modified_at: None,
         },
     )
     .await
@@ -1431,4 +1442,795 @@ async fn test_multipage_events_drain_and_circuit_breaker_preserves_cursor() {
     let rep2 = engine2.apply_remote_events(&root2).await.unwrap();
     assert!(matches!(rep2, SyncRunReport::CircuitBreakerTripped { .. }));
     assert_eq!(store2.event_stream_position().unwrap().as_deref(), Some("300"));
+}
+
+#[tokio::test]
+async fn test_download_preserves_content_modified_at_and_avoids_false_dirty_hash_on_rescan() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::LowFreqClone);
+
+    let payload = b"remote-dataset-with-historical-mtime";
+    let sha1 = hex::encode(Sha1::digest(payload));
+    // Prefer content_modified_at (2022-05-01T10:20:30Z = 1651400430) over modified_at
+    let content_ts = "2022-05-01T10:20:30Z";
+    let modified_ts = "2026-11-26T00:00:00Z";
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                {
+                    "id": "f-hist-1",
+                    "type": "file",
+                    "name": "historical.dat",
+                    "size": payload.len(),
+                    "sha1": sha1,
+                    "etag": "e1",
+                    "modified_at": modified_ts,
+                    "content_modified_at": content_ts
+                },
+                {
+                    "id": "f-fallback-1",
+                    "type": "file",
+                    "name": "fallback.dat",
+                    "size": payload.len(),
+                    "sha1": sha1,
+                    "etag": "e2",
+                    "modified_at": "2024-02-03T04:05:06Z"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-hist-1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.as_slice()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-fallback-1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.as_slice()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep = engine.reconcile_and_sync_root(&root, false).await.unwrap();
+    assert!(matches!(rep, SyncRunReport::Completed { downloads: 2, .. }));
+
+    let hist_meta = fs::metadata(sync_dir.join("historical.dat")).unwrap();
+    let hist_secs = hist_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(hist_secs, 1_651_400_430);
+
+    let fallback_meta = fs::metadata(sync_dir.join("fallback.dat")).unwrap();
+    let fallback_secs = fallback_meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(fallback_secs, 1_706_933_106);
+
+    // Verify TrackedItem.local_mtime_ns matches disk mtime_ns and a subsequent full local scan
+    // triggers 0 SHA-1 hash callbacks and 0 actions (preventing false dirty hashes on LowFreqClone 24h scans).
+    let baseline = store.list_tracked_items_for_root(root.id).unwrap();
+    let ignore = IgnoreFilter::load_from_root(&sync_dir, &[]);
+    let local = scan_local_tree(&sync_dir, &ignore).unwrap();
+    let remote = fetch_remote_tree(&engine.client, &root.box_folder_id, &ignore)
+        .await
+        .unwrap();
+
+    let hash_calls = AtomicUsize::new(0);
+    let outcome = boxsync_core::reconciler::reconcile_three_way(
+        root.id,
+        &baseline,
+        Some(&local),
+        &remote,
+        &test_policy(),
+        |_rel| {
+            hash_calls.fetch_add(1, Ordering::SeqCst);
+            None
+        },
+    );
+    assert!(matches!(
+        outcome,
+        boxsync_core::reconciler::ReconcileOutcome::Planned { ref actions } if actions.is_empty()
+    ));
+    assert_eq!(
+        hash_calls.load(Ordering::SeqCst),
+        0,
+        "matching disk mtime_ns must prevent SHA-1 re-hashing on subsequent local scan"
+    );
+}
+
+#[tokio::test]
+async fn test_reconcile_local_subtrees_single_subfolder_edit_never_lists_or_touches_siblings() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let dir_a = sync_dir.join("sub_a");
+    let dir_b = sync_dir.join("sub_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let file_a = dir_a.join("note.txt");
+    let file_b = dir_b.join("sibling_huge.bin");
+    fs::write(&file_a, b"v1-note").unwrap();
+    fs::write(&file_b, b"sibling-v1").unwrap();
+
+    for (box_id, rel, name, dir_path) in [
+        ("fld-a", "sub_a", "sub_a", &dir_a),
+        ("fld-b", "sub_b", "sub_b", &dir_b),
+    ] {
+        let m = fs::metadata(dir_path).unwrap();
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: box_id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: rel.to_string(),
+                name: name.to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("ef1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: Some(m.dev() as i64),
+                local_ino: Some(m.ino() as i64),
+                sync_state: SyncState::Synced,
+                last_synced_at: None,
+                updated_at: format_utc(Utc::now()),
+            })
+            .unwrap();
+    }
+
+    let mut base_a = tracked_from_local_file(&root, "f-a", "sub_a/note.txt", &file_a, b"v1-note", "ea1");
+    base_a.parent_box_id = Some("fld-a".to_string());
+    store.upsert_tracked_item(&base_a).unwrap();
+
+    let mut base_b =
+        tracked_from_local_file(&root, "f-b", "sub_b/sibling_huge.bin", &file_b, b"sibling-v1", "eb1");
+    base_b.parent_box_id = Some("fld-b".to_string());
+    store.upsert_tracked_item(&base_b).unwrap();
+
+    // Edit note.txt in sub_a AND also modify sibling_huge.bin in sub_b (if sub_b were scanned it would upload!).
+    let new_a = b"v2-updated-note";
+    fs::write(&file_a, new_a).unwrap();
+    fs::write(&file_b, b"sibling-dirty-should-not-be-scanned").unwrap();
+
+    // Root "0" and sibling "fld-b" MUST NOT be listed!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-b/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // ONLY fld-a is listed and f-a is uploaded!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-a",
+                "type": "file",
+                "name": "note.txt",
+                "size": 7,
+                "sha1": base_a.sha1,
+                "etag": "ea1",
+                "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-a/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-a",
+                "type": "file",
+                "name": "note.txt",
+                "size": new_a.len(),
+                "sha1": hex::encode(Sha1::digest(new_a)),
+                "etag": "ea2",
+                "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep = engine
+        .reconcile_local_subtrees(&root, &["sub_a".to_string()])
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep,
+        SyncRunReport::Completed {
+            uploads: 1,
+            downloads: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        store.get_tracked_item_by_box_id("f-a").unwrap().unwrap().etag.as_deref(),
+        Some("ea2")
+    );
+    assert_eq!(
+        store.get_tracked_item_by_box_id("f-b").unwrap().unwrap().etag.as_deref(),
+        Some("eb1")
+    );
+}
+
+#[tokio::test]
+async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let dir_a = sync_dir.join("sub_a");
+    let dir_b = sync_dir.join("sub_b");
+    let dir_c = sync_dir.join("sub_c");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_c).unwrap();
+
+    for (box_id, rel, dir_path) in [
+        ("fld-a", "sub_a", &dir_a),
+        ("fld-b", "sub_b", &dir_b),
+        ("fld-c", "sub_c", &dir_c),
+    ] {
+        let m = fs::metadata(dir_path).unwrap();
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: box_id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: rel.to_string(),
+                name: rel.to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("ef1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: Some(m.dev() as i64),
+                local_ino: Some(m.ino() as i64),
+                sync_state: SyncState::Synced,
+                last_synced_at: None,
+                updated_at: format_utc(Utc::now()),
+            })
+            .unwrap();
+    }
+
+    let payload = b"8gb-simulated-dataset-payload";
+    let path_a = dir_a.join("big.bin");
+    fs::write(&path_a, payload).unwrap();
+    let mut base_big = tracked_from_local_file(&root, "f-big", "sub_a/big.bin", &path_a, payload, "e1");
+    base_big.parent_box_id = Some("fld-a".to_string());
+    store.upsert_tracked_item(&base_big).unwrap();
+
+    // Part 1: Cross-subfolder `mv sub_a/big.bin sub_b/big.bin` with dirty_prefixes = ["sub_a", "sub_b"].
+    // Must execute ONE PUT without listing root "0" or untouched sibling "fld-c", and zero uploads/deletes!
+    let path_b = dir_b.join("big.bin");
+    fs::rename(&path_a, &path_b).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-c/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-big",
+                "type": "file",
+                "name": "big.bin",
+                "size": payload.len(),
+                "sha1": base_big.sha1,
+                "etag": "e1",
+                "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/f-big"))
+        .respond_with(|req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["parent"]["id"], "fld-b");
+            assert_eq!(body["name"], "big.bin");
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "f-big",
+                "type": "file",
+                "name": "big.bin",
+                "size": 29,
+                "sha1": hex::encode(Sha1::digest(b"8gb-simulated-dataset-payload")),
+                "etag": "e2",
+                "parent": { "id": "fld-b", "type": "folder" }
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/files/f-big"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep1 = engine
+        .reconcile_local_subtrees(&root, &["sub_a".to_string(), "sub_b".to_string()])
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep1,
+        SyncRunReport::Completed {
+            remote_moves: 1,
+            uploads: 0,
+            remote_deletes: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        store.get_tracked_item_by_box_id("f-big").unwrap().unwrap().rel_path,
+        "sub_b/big.bin"
+    );
+
+    // Part 2: Cross-folder move safety guard when ONLY source prefix ["sub_b"] is passed
+    // after `mv sub_b/big.bin sub_c/big.bin` (destination sub_c was NOT in dirty_prefixes!).
+    // Must detect moved inode, fall back to full root scan, and execute ONE PUT with ZERO DELETE!
+    server.reset().await;
+    let path_c = dir_c.join("big.bin");
+    fs::rename(&path_b, &path_c).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "id": "fld-a", "type": "folder", "name": "sub_a", "etag": "ef1" },
+                { "id": "fld-b", "type": "folder", "name": "sub_b", "etag": "ef1" },
+                { "id": "fld-c", "type": "folder", "name": "sub_c", "etag": "ef1" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-big",
+                "type": "file",
+                "name": "big.bin",
+                "size": payload.len(),
+                "sha1": base_big.sha1,
+                "etag": "e2",
+                "parent": { "id": "fld-b", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-c/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/f-big"))
+        .respond_with(|req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["parent"]["id"], "fld-c");
+            assert_eq!(body["name"], "big.bin");
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "f-big",
+                "type": "file",
+                "name": "big.bin",
+                "size": 29,
+                "sha1": hex::encode(Sha1::digest(b"8gb-simulated-dataset-payload")),
+                "etag": "e3",
+                "parent": { "id": "fld-c", "type": "folder" }
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/files/f-big"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let rep2 = engine
+        .reconcile_local_subtrees(&root, &["sub_b".to_string()])
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep2,
+        SyncRunReport::Completed {
+            remote_moves: 1,
+            uploads: 0,
+            remote_deletes: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        store.get_tracked_item_by_box_id("f-big").unwrap().unwrap().rel_path,
+        "sub_c/big.bin"
+    );
+
+    // Part 3: Genuine deletion (`rm sub_c/big.bin`) with ["sub_c"] deletes remotely without listing siblings!
+    server.reset().await;
+    fs::remove_file(&path_c).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-c/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-big",
+                "type": "file",
+                "name": "big.bin",
+                "size": payload.len(),
+                "sha1": base_big.sha1,
+                "etag": "e3",
+                "parent": { "id": "fld-c", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/files/f-big"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let rep3 = engine
+        .reconcile_local_subtrees(&root, &["sub_c".to_string()])
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep3,
+        SyncRunReport::Completed {
+            remote_deletes: 1,
+            ..
+        }
+    ));
+    assert!(store.get_tracked_item_by_box_id("f-big").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_apply_remote_events_skips_unselected_folders_and_scopes_affected_folder() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::LowFreqClone);
+
+    let dir_a = sync_dir.join("sub_a");
+    let dir_b = sync_dir.join("sub_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    for (box_id, rel, dir_path) in [("fld-a", "sub_a", &dir_a), ("fld-b", "sub_b", &dir_b)] {
+        let m = fs::metadata(dir_path).unwrap();
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: box_id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: rel.to_string(),
+                name: rel.to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("ef1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: Some(m.dev() as i64),
+                local_ino: Some(m.ino() as i64),
+                sync_state: SyncState::Synced,
+                last_synced_at: None,
+                updated_at: format_utc(Utc::now()),
+            })
+            .unwrap();
+    }
+    store.set_event_stream_position("500").unwrap();
+
+    // 1. Events strictly inside an unselected Box folder ("unselected-999") -> ZERO folder listings!
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "500"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "501",
+            "entries": [
+                {
+                    "event_id": "ev-unselected-1",
+                    "event_type": "ITEM_UPLOAD",
+                    "source": {
+                        "id": "f-unselected-1",
+                        "type": "file",
+                        "name": "other.pdf",
+                        "parent": { "id": "unselected-999", "type": "folder" }
+                    }
+                },
+                {
+                    "event_id": "ev-comment-1",
+                    "event_type": "COMMENT_CREATE",
+                    "source": { "id": "c-1", "type": "comment" }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "501"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "501",
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let reports1 = engine
+        .apply_remote_events_for_roots(std::slice::from_ref(&root))
+        .await
+        .unwrap();
+    assert!(reports1.is_empty(), "untouched roots must be skipped");
+    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("501"));
+
+    // 2. Event inside tracked subfolder `fld-a` -> ONLY `fld-a` is listed (0 calls to `0` or `fld-b`)!
+    server.reset().await;
+    let fresh_bytes = b"fresh-in-sub-a";
+    let fresh_sha1 = hex::encode(Sha1::digest(fresh_bytes));
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "501"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "502",
+            "entries": [{
+                "event_id": "ev-sub-a-1",
+                "event_type": "ITEM_CREATE",
+                "source": {
+                    "id": "f-fresh-a",
+                    "type": "file",
+                    "name": "fresh.txt",
+                    "parent": { "id": "fld-a", "type": "folder" }
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "502"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "502",
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-fresh-a",
+                "type": "file",
+                "name": "fresh.txt",
+                "size": fresh_bytes.len(),
+                "sha1": fresh_sha1,
+                "etag": "efresh1",
+                "content_modified_at": "2024-07-04T12:00:00Z",
+                "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-fresh-a/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(fresh_bytes.as_slice()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let reports2 = engine
+        .apply_remote_events_for_roots(std::slice::from_ref(&root))
+        .await
+        .unwrap();
+    assert_eq!(reports2.len(), 1);
+    assert!(matches!(
+        reports2[0].1,
+        SyncRunReport::Completed { downloads: 1, .. }
+    ));
+    assert_eq!(fs::read(dir_a.join("fresh.txt")).unwrap(), fresh_bytes);
+    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("502"));
+
+    // 3. Folder-tree rename (`ITEM_RENAME` on `fld-b`) falls back cleanly to full `fetch_remote_tree`!
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "502"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "503",
+            "entries": [{
+                "event_id": "ev-fld-rename",
+                "event_type": "ITEM_RENAME",
+                "source": {
+                    "id": "fld-b",
+                    "type": "folder",
+                    "name": "sub_b_renamed",
+                    "parent": { "id": "0", "type": "folder" }
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "503"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "503",
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "id": "fld-a", "type": "folder", "name": "sub_a", "etag": "ef1" },
+                { "id": "fld-b", "type": "folder", "name": "sub_b_renamed", "etag": "ef2" }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-fresh-a",
+                "type": "file",
+                "name": "fresh.txt",
+                "size": fresh_bytes.len(),
+                "sha1": fresh_sha1,
+                "etag": "efresh1",
+                "content_modified_at": "2024-07-04T12:00:00Z",
+                "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let reports3 = engine
+        .apply_remote_events_for_roots(std::slice::from_ref(&root))
+        .await
+        .unwrap();
+    assert_eq!(reports3.len(), 1);
+    assert!(matches!(
+        reports3[0].1,
+        SyncRunReport::Completed { local_moves: 1, .. }
+    ));
+    assert!(!dir_b.exists());
+    assert!(sync_dir.join("sub_b_renamed").is_dir());
+    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("503"));
 }

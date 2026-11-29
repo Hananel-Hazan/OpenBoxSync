@@ -1665,11 +1665,20 @@ impl DaemonController {
         tracing::info!(
             root_id = root.id,
             sample_count = trigger.sample_paths.len(),
+            dirty_prefixes = ?trigger.dirty_prefixes,
+            full_root_scan = trigger.full_root_scan,
             "debounced inotify change detected; reconciling ActiveTwoWay root"
         );
 
         self.set_syncing_phase(true).await;
-        match engine.reconcile_and_sync_root(&root, true).await {
+        let reconcile_res = if trigger.full_root_scan || trigger.dirty_prefixes.is_empty() {
+            engine.reconcile_and_sync_root(&root, true).await
+        } else {
+            engine
+                .reconcile_local_subtrees(&root, &trigger.dirty_prefixes)
+                .await
+        };
+        match reconcile_res {
             Ok(rep) => {
                 self.process_sync_report(root.id, rep).await;
                 self.finish_sync_cycle().await;

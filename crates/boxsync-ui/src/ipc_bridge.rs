@@ -1,7 +1,9 @@
 use boxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
-use boxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
+use boxsync_core::auth::oauth2::{
+    NativeOAuth2Provider, OAuth2ClientConfig, DEFAULT_OAUTH_LOGIN_TIMEOUT,
+};
 use boxsync_core::auth::probe::probe_box_api;
-use boxsync_core::auth::{AuthModeConfig, AuthProvider};
+use boxsync_core::auth::{AuthError, AuthModeConfig, AuthProvider};
 use boxsync_core::db::{ActivityEntry, SyncMode};
 use boxsync_core::ipc::{
     BoxFolderListing, ConflictResolutionDto, ConflictSummary, DaemonStatus, DeselectDirtyPolicyDto,
@@ -10,8 +12,11 @@ use boxsync_core::ipc::{
 };
 use boxsync_core::paths::AppPaths;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -46,6 +51,7 @@ pub enum UiEvent {
     ActivityUpdated(Result<Vec<ActivityEntry>, String>),
     AuthUrlGenerated(String),
     AuthFlowCompleted(Result<AuthReloadInfo, String>),
+    AuthFlowCancelled,
     FolderPageLoaded {
         folder_id: String,
         append: bool,
@@ -66,6 +72,8 @@ pub enum UiEvent {
     },
 }
 
+type AuthCancelSlot = Arc<StdMutex<Option<(u64, watch::Sender<bool>)>>>;
+
 pub struct IpcBridge {
     rt: tokio::runtime::Runtime,
     paths: AppPaths,
@@ -73,6 +81,14 @@ pub struct IpcBridge {
     tx: mpsc::Sender<UiEvent>,
     rx: mpsc::Receiver<UiEvent>,
     egui_ctx: Arc<OnceLock<egui::Context>>,
+    auth_cancel_tx: AuthCancelSlot,
+    auth_gen: AtomicU64,
+}
+
+impl Drop for IpcBridge {
+    fn drop(&mut self) {
+        self.cancel_auth_login();
+    }
 }
 
 impl IpcBridge {
@@ -89,7 +105,24 @@ impl IpcBridge {
             tx,
             rx,
             egui_ctx: Arc::new(OnceLock::new()),
+            auth_cancel_tx: Arc::new(StdMutex::new(None)),
+            auth_gen: AtomicU64::new(0),
         })
+    }
+
+    /// Signals any in-flight Native OAuth2 loopback login to abort and immediately release its port.
+    /// Returns `true` if an active login was signalled.
+    pub fn cancel_auth_login(&self) -> bool {
+        let mut guard = self
+            .auth_cancel_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tx)) = guard.take() {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn bind_egui_ctx(&self, ctx: &egui::Context) {
@@ -185,14 +218,43 @@ impl IpcBridge {
         client_secret: String,
         redirect_uri: String,
     ) {
+        self.start_native_oauth_login_with_options(
+            client_id,
+            client_secret,
+            redirect_uri,
+            DEFAULT_OAUTH_LOGIN_TIMEOUT,
+            true,
+        );
+    }
+
+    pub fn start_native_oauth_login_with_options(
+        &self,
+        client_id: String,
+        client_secret: String,
+        redirect_uri: String,
+        timeout: Duration,
+        open_browser: bool,
+    ) {
+        self.cancel_auth_login();
+        let gen = self.auth_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .auth_cancel_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some((gen, cancel_tx));
+        }
+
         let paths = self.paths.clone();
         let api_base = self.api_base_url.clone();
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
+        let cancel_slot = Arc::clone(&self.auth_cancel_tx);
 
         self.rt.spawn(async move {
-            let result: Result<AuthReloadInfo, String> = (async {
-                paths.ensure_dirs().map_err(|e| e.to_string())?;
+            let ev = match (async {
+                paths.ensure_dirs().map_err(AuthError::Io)?;
                 let redirect_opt = if redirect_uri.trim().is_empty() {
                     None
                 } else {
@@ -203,53 +265,75 @@ impl IpcBridge {
                     client_secret.trim().to_string(),
                     redirect_opt,
                 );
-                cfg.save(&paths.oauth_client_path())
-                    .map_err(|e| e.to_string())?;
+                cfg.save(&paths.oauth_client_path())?;
                 AuthModeConfig {
                     mode: "native".to_string(),
                     cli_bin: None,
                 }
-                .save(&paths.auth_mode_path())
-                .map_err(|e| e.to_string())?;
+                .save(&paths.auth_mode_path())?;
 
-                let provider =
-                    NativeOAuth2Provider::new(cfg.clone(), paths.oauth_tokens_path())
-                        .map_err(|e| e.to_string())?;
-                let redirect = Url::parse(&cfg.redirect_uri).map_err(|e| e.to_string())?;
+                let provider = NativeOAuth2Provider::new(cfg.clone(), paths.oauth_tokens_path())?;
+                let redirect = Url::parse(&cfg.redirect_uri)?;
                 let host = redirect.host_str().unwrap_or("127.0.0.1");
                 let port = redirect.port_or_known_default().unwrap_or(53682);
                 let expected_path = redirect.path().to_string();
 
-                let listener = TcpListener::bind((host, port))
-                    .await
-                    .map_err(|e| format!("failed to bind OAuth callback {host}:{port}: {e}"))?;
+                if *cancel_rx.borrow() {
+                    return Err(AuthError::LoginCancelled);
+                }
+
+                let listener = TcpListener::bind((host, port)).await.map_err(|e| {
+                    AuthError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("failed to bind OAuth callback {host}:{port}: {e}"),
+                    ))
+                })?;
                 let state = NativeOAuth2Provider::generate_state();
-                let auth_url = provider
-                    .build_authorize_url(&state)
-                    .map_err(|e| e.to_string())?;
+                let auth_url = provider.build_authorize_url(&state)?;
 
                 let _ = tx.send(UiEvent::AuthUrlGenerated(auth_url.to_string()));
                 if let Some(ctx) = ctx_cell.get() {
                     ctx.request_repaint();
                 }
 
-                let _ = tokio::process::Command::new("xdg-open")
-                    .arg(auth_url.as_str())
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
+                if open_browser {
+                    let _ = tokio::process::Command::new("xdg-open")
+                        .arg(auth_url.as_str())
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
 
                 provider
-                    .login_with_listener(listener, &state, &expected_path)
+                    .login_with_listener(
+                        listener,
+                        &state,
+                        &expected_path,
+                        timeout,
+                        Some(cancel_rx),
+                    )
+                    .await?;
+
+                reload_or_probe_daemon(&paths, &api_base, &provider)
                     .await
-                    .map_err(|e| e.to_string())?;
-
-                reload_or_probe_daemon(&paths, &api_base, &provider).await
+                    .map_err(AuthError::Http)
             })
-            .await;
+            .await
+            {
+                Ok(info) => UiEvent::AuthFlowCompleted(Ok(info)),
+                Err(AuthError::LoginCancelled) => UiEvent::AuthFlowCancelled,
+                Err(err) => UiEvent::AuthFlowCompleted(Err(err.to_string())),
+            };
 
-            let _ = tx.send(UiEvent::AuthFlowCompleted(result));
+            {
+                let mut guard = cancel_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|(id, _)| *id == gen) {
+                    *guard = None;
+                }
+            }
+
+            let _ = tx.send(ev);
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
             }
@@ -585,4 +669,69 @@ fn run_native_dir_picker(initial_dir: &Path) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener as StdTcpListener;
+
+    #[test]
+    fn test_ipc_bridge_cancel_auth_login_releases_loopback_port_immediately() {
+        let probe_sock = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let home_dir = std::env::temp_dir().join(format!(
+            "boxsync-ui-cancel-test-{}-{}",
+            std::process::id(),
+            port
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let paths = AppPaths::from_root(&home_dir);
+        let bridge = IpcBridge::new(paths, "http://127.0.0.1:1".to_string()).unwrap();
+
+        assert!(!bridge.cancel_auth_login());
+
+        bridge.start_native_oauth_login_with_options(
+            "cid-test".to_string(),
+            "csec-test".to_string(),
+            format!("http://127.0.0.1:{port}/callback"),
+            Duration::from_secs(60),
+            false,
+        );
+
+        let mut got_url = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Some(ev) = bridge.try_recv() {
+                if matches!(ev, UiEvent::AuthUrlGenerated(_)) {
+                    got_url = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_url, "expected AuthUrlGenerated once listener bound");
+
+        assert!(bridge.cancel_auth_login());
+
+        let mut got_cancelled = false;
+        let cancel_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < cancel_deadline {
+            if let Some(ev) = bridge.try_recv() {
+                if matches!(ev, UiEvent::AuthFlowCancelled) {
+                    got_cancelled = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_cancelled, "expected AuthFlowCancelled after cancel_auth_login");
+
+        let rebound = StdTcpListener::bind(("127.0.0.1", port))
+            .expect("loopback OAuth port must be released immediately after cancel");
+        drop(rebound);
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
 }

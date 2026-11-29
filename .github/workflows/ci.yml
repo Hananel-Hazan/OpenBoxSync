@@ -1,0 +1,69 @@
+name: Linux CI Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-clippy-appimage:
+    name: Test, Clippy & Portable AppImage Gate (Ubuntu)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build and AppImage packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            squashfs-tools \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Install Rust stable toolchain with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Run Clippy with -D warnings across all targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build BoxSync-x86_64.AppImage and verify zero-GUI/GPU daemon ldd gate
+        run: ./scripts/build-appimage.sh
+
+      - name: Smoke-test extracted AppImage health-check and --ui --smoke-check in isolated .home
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          TMP_HOME="$STAGE_DIR/ci-smoke.home"
+
+          # Extract AppImage without requiring FUSE inside the CI runner.
+          (cd "$STAGE_DIR" && "$GITHUB_WORKSPACE/dist/BoxSync-x86_64.AppImage" --appimage-extract >/dev/null)
+          APPRUN="$STAGE_DIR/squashfs-root/AppRun"
+
+          "$APPRUN" --home "$TMP_HOME" health-check
+          "$APPRUN" --home "$TMP_HOME" --ui --smoke-check
+
+          # Verify strict isolation: state DB and logs created strictly inside $TMP_HOME.
+          test -f "$TMP_HOME/state.sqlite"
+          test ! -e "$HOME/.local/share/boxsync"
