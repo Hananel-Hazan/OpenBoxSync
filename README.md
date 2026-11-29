@@ -3,74 +3,137 @@
 > **Disclaimer:** **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.  
 > **Warranty & License:** **Provided "AS IS" without warranty of any kind**, express or implied, under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [`LICENSE`](LICENSE), [`CONTRIBUTING.md`](CONTRIBUTING.md), and [`SECURITY.md`](SECURITY.md).
 
-A lightweight, portable **Rust** `.AppImage` sync client for **Box** (supporting Personal, Enterprise, and University SSO accounts), purpose-built for Linux desktops across Wayland and X11 (KDE Plasma, GNOME, XFCE, Cinnamon, Sway, COSMIC, and more).
+A lightweight, portable **Rust** `.AppImage` sync client for **Box** (supporting Personal, Business/Enterprise, University SSO, and Box GovCloud accounts), built for modern Linux desktops across Wayland and X11 (`x86_64` and `aarch64`, Ubuntu 22.04 LTS / `glibc >= 2.35` baseline).
 
-`OpenBoxSync` combines a ~13 MB idle-RAM headless sync daemon and native `StatusNotifierItem` system tray with an on-demand GUI helper that exits completely when closed—leaving **zero GUI/GPU driver memory** resident during background operation and **zero host footprint** outside its state directory and your chosen sync folders.
+`OpenBoxSync` pairs a ~13 MB idle-RAM headless sync daemon and pure-Rust `StatusNotifierItem` system tray with a short-lived GUI helper (`--ui`) that exits completely when closed—leaving **zero GUI/GPU driver memory** resident during background operation and **zero host footprint** outside its state directory and your chosen sync folders.
 
 ---
 
 ## Key Capabilities & Architectural Guarantees
 
 - **Portable `.AppImage.home/` & Standard `~/.local/share/openboxsync` Modes:**
-  - 100% of configuration, OAuth 2.0 / CLI credentials (`0600`), SQLite WAL database (`state.sqlite`), Unix domain IPC socket (`run.sock`, `0600`), temporary files, and rotating logs (`2 × 5 MB` max, `openboxsync.log` + `.1`) live inside `OpenBoxSync-x86_64.AppImage.home/` (`0700`) in portable mode, or `~/.local/share/openboxsync` in standard mode (`OPENBOXSYNC_HOME` and legacy `BOXSYNC_HOME` overrides supported).
-  - Real OS user home paths (`~/Box` default sync directory, strictly opt-in `~/.config/autostart/openboxsync.desktop` and `~/.local/share/applications/openboxsync.desktop`, and sanitized host subprocess spawns for `xdg-open`/`kdialog`/`zenity`) are resolved directly from `/etc/passwd` (`getpwuid_r`), never blindly `$HOME`—so synced multi-gigabyte datasets and browser profiles are never written inside `.AppImage.home/`.
+  - 100% of configuration, OAuth 2.0 / CLI credentials (`0600`), SQLite WAL database (`state.sqlite`), Unix domain IPC socket (`run.sock`, `0600`), temporary files, and rotating logs (`2 × 5 MB` max, `openboxsync.log` + `.1`) live inside `<AppImageName>.home/` (`0700`) in portable mode, or `~/.local/share/openboxsync` (`0700`) in standard mode (`--home`, `OPENBOXSYNC_HOME`, and legacy `BOXSYNC_HOME` overrides supported).
+  - Real OS user home paths (`~/Box` default sync directory, strictly opt-in `~/.config/autostart/openboxsync.desktop` and `~/.local/share/applications/openboxsync.desktop`, and sanitized host subprocess spawns for `xdg-open`, `kdialog`, and `zenity`) are resolved directly from `/etc/passwd` (`getpwuid_r`), never blindly `$HOME`—so synced multi-gigabyte datasets and browser profiles are never buried inside `.AppImage.home/`.
 - **Split-Process Zero-GUI-Bloat Memory Model:**
-  - **Always-on daemon (`openboxsync`):** Async `tokio` HTTP/2 engine + pure-Rust D-Bus `ksni` tray + `notify-rust` desktop notifications. Links strictly `libc`, `libm`, `libgcc_s`, `linux-vdso`, and `ld-linux` (enforced by an `ldd` build gate—zero Wayland/X11/OpenGL/Vulkan/GTK/Qt/`libdbus`/OpenSSL dependencies).
-  - **Short-lived GUI (`openboxsync --ui` -> `openboxsync-ui`):** `eframe`/`egui` helper connecting over `run.sock` for the Setup Wizard, Selective Sync folder tree, conflict resolver, recovery console, and pure-`egui` fallback directory picker. Closing the window terminates `openboxsync-ui` so Linux reclaims 100% of GUI/GPU RAM immediately.
-  - **Cross-Desktop Tray & Trayless GNOME Support:** Automatically probes D-Bus for `StatusNotifierWatcher`; on desktops without a system tray (such as vanilla GNOME without AppIndicator), offers a strictly opt-in `~/.local/share/applications/openboxsync.desktop` launcher shortcut (self-healed and removable identically to autostart).
+  - **Always-on daemon (`openboxsync`):** Async `tokio` HTTP/2 engine + pure-Rust D-Bus `ksni` tray + `notify-rust` desktop notifications. Links strictly `libc`, `libm`, `libgcc_s`, `linux-vdso`, and `ld-linux` (enforced in CI by `readelf -d` + `ldd` gates—zero Wayland/X11/OpenGL/Vulkan/GTK/Qt/`libdbus`/OpenSSL dependencies).
+  - **Short-lived GUI (`openboxsync --ui` -> `openboxsync-ui`):** `eframe`/`egui` helper connecting over `run.sock` for the guided Setup Wizard, Selective Sync folder tree, conflict resolver, recovery console, and pure-`egui` fallback directory picker. Closing the window terminates `openboxsync-ui` so Linux reclaims 100% of GUI/GPU RAM immediately.
 - **500K+ File Selective Sync & Two Sync Modes:**
-  - **Zero Unselected DB Bloat:** Unselected Box folders/files are never inserted into SQLite. Deselecting a folder verifies no dirty local edits are lost, unlinks clean local copies directly, leaves Box untouched, deletes tracking rows, and runs `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`.
+  - **Zero Unselected DB Bloat:** Unselected Box folders/files are never stored in SQLite. Deselecting a folder verifies no dirty local edits are lost, unlinks clean local copies directly, leaves Box untouched, removes tracking rows, and runs `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`.
   - **`ActiveTwoWay`:** Real-time subtree-scoped `inotify` local watches (1.5s settle debounce with cross-subfolder `(dev, ino)` move safety) + delta `BoxEvent` stream reconciliation (`GET /2.0/events`).
   - **`LowFreqClone` ("Clone"):** Full two-way sync **without** `inotify` watches; applies remote Box events live and scans local disk once every 24 hours or on manual `scan` / *Sync Now*.
-  - **Custom Folder Mapping & Instant Server-Side Moves:** Map individual folders (e.g., 8 GB datasets) to secondary drives via `local_override_path`. Tracks `(dev, ino)` + `(size, sha1)` so local `mv`/renames become instant Box `PUT /2.0/files/{id}` updates with zero re-upload.
+  - **Custom Folder Mapping & Instant Server-Side Moves:** Map individual folders (e.g., multi-gigabyte datasets) to secondary drives via `local_override_path`. Tracks `(dev, ino)` + `(size, sha1)` so local `mv`/renames become instant Box `PUT /2.0/files/{id}` updates without re-uploading.
 - **8 GB Chunked Delta Uploads & Two-Lane Priority Queue:**
-  - **Fast Lane (`< 20 MB`):** Concurrent multipart uploads (`If-Match: <etag>`) that never stall behind multi-gigabyte transfers.
+  - **Fast Lane (`< 20 MB`):** Concurrent multipart uploads (`If-Match: <etag>`) that never stall behind large transfers.
   - **Heavy Lane (`>= 20 MB`):** Streaming O(1)-RAM part hashing (`SHA-1` + `SHA-512`), `POST /files/{file_id}/upload_sessions`, `POST /files/upload_sessions/{id}/plan` server-side chunk reuse (uploading **only** modified parts via `PUT` `Content-Range`), and `/commit` with `202 Accepted` polling.
-  - **Resumable Downloads:** Streams to sibling `<name>.boxpart` with HTTP `Range` + `If-Range`, verifies whole-file `SHA-1`, restores remote `content_modified_at` mtime before atomic `rename()`.
-- **Deletion, Conflict & Hardware Safety Guardrails:**
-  - **Startup Health Validator & Legacy Marker Compatibility:** Verifies `/etc/machine-id`, `/proc/self/mountinfo` mount presence, and per-root `.openboxsync-root` UUID markers (seamlessly honoring existing legacy `.boxsync-root` markers) before enabling sync workers—entering `PausedNeedsRecovery` instead of propagating false mass deletions if a drive is unmounted or `.AppImage.home` is copied to a new PC.
-  - **Mass-Delete Circuit Breaker:** Auto-pauses and alerts if `> 50` local files are deleted in a single batch. Remote Box deletes `unlink` directly on Linux (never filling `.AppImage.home/.local/share/Trash`).
+  - **Resumable Downloads:** Streams to sibling `<name>.boxpart` with HTTP `Range` + `If-Range`, verifies whole-file `SHA-1`, and restores remote `content_modified_at` mtime before atomic `rename()`.
+- **Deletion, Shared-Folder, Plan-Cap & Filesystem Safety Guardrails:**
+  - **Startup Health Validator & Legacy Marker Compatibility:** Verifies `/etc/machine-id`, `/proc/self/mountinfo` mount presence, and per-root `.openboxsync-root` UUID markers (seamlessly honoring legacy `.boxsync-root` markers) before enabling sync workers—entering `PausedNeedsRecovery` instead of propagating false mass deletions if an external drive is unmounted or `.AppImage.home` is copied to a new PC.
+  - **Mass-Delete Circuit Breaker & Direct Unlink:** Auto-pauses and alerts if `> 50` local files are deleted in a single batch. Remote Box deletes `unlink` directly on Linux (never filling `.AppImage.home/.local/share/Trash`).
+  - **Non-Destructive `403` Read-Only & `413`/`507` Quota Handling:** Local edits in read-only (`403`) shared Box folders are preserved as `<stem> (read-only local copy YYYY-MM-DD <host>).<ext>` while Box's authoritative file is restored. Rejected uploads (`403`, `413` Personal 250 MB file cap, `507` quota full, `409` name conflict) fail fast with zero retry loops and surface clear warnings in the UI/CLI.
+  - **Case-Collision & Secondary Drive (`exFAT`/`NTFS`) Safety:** Pre-checks sibling case-only filename collisions on Linux case-sensitive filesystems before uploading, tolerates `EPERM`/`EOPNOTSUPP` `chmod` on non-POSIX drives outside `.AppImage.home`, and disables synthetic `(dev, ino)` move inference on `exFAT`/`NTFS`/`FUSE`/`CIFS` mounts.
   - **500 MB Conflict Split:** Files `< 500 MB` auto-save `<stem> (conflicted copy YYYY-MM-DD <host>).<ext>`; files `>= 500 MB` pause as `ConflictPendingUser` so you choose **Keep Local**, **Keep Box**, or **Keep Both** before transferring gigabytes.
 
 ---
 
-## Quick Start (Portable AppImage Deployment)
+## Compatibility Matrix
 
-1. **Place the AppImage and create its sibling `.AppImage.home` folder:**
-   ```bash
-   mkdir -p ~/Applications/OpenBoxSync
-   cp dist/OpenBoxSync-x86_64.AppImage ~/Applications/OpenBoxSync/
-   chmod 0755 ~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage
-   mkdir -m 0700 -p ~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage.home
-   ```
-   When `OpenBoxSync-x86_64.AppImage.home/` exists next to `OpenBoxSync-x86_64.AppImage`, the AppImage runtime isolates `$HOME` to that folder while `OpenBoxSync` resolves your real `/home/<user>/Box` sync path via `/etc/passwd` (and restores real `HOME` when opening your browser or desktop folder dialog). Without `.AppImage.home/`, state defaults to `~/.local/share/openboxsync`.
-
-2. **Launch `OpenBoxSync`:**
-   ```bash
-   ~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage
-   ```
-   On first run, the daemon registers the system tray icon (when `StatusNotifierWatcher` is available) and automatically opens the **Setup Wizard** (`--ui --setup`).
+| Category | Supported Environments & Behavior |
+| :--- | :--- |
+| **CPU Architectures** | `x86_64` (`amd64`) and `aarch64` (`arm64`) Type-2 `.AppImage` releases |
+| **Linux Baseline** | `glibc >= 2.35` (built on **Ubuntu 22.04 LTS**): Ubuntu 22.04 / 24.04 / 26.04+, Debian 12+, Linux Mint 21+, Pop!\_OS 22.04+, Fedora 36+, RHEL / AlmaLinux / Rocky 9+, openSUSE Leap 15.6+ / Tumbleweed, Arch Linux |
+| **Display Servers** | Wayland and X11 (`eframe`/`glow` on-demand `--ui`, headless daemon requires neither) |
+| **Desktop Environments** | KDE Plasma 5/6, XFCE, Cinnamon, MATE, Budgie, COSMIC (native `StatusNotifierItem` tray); vanilla GNOME Shell (via *AppIndicator* extension **or** built-in opt-in Application Menu `.desktop` shortcut); Sway / Hyprland / i3 (built-in pure-`egui` fallback folder picker) |
+| **Box Account Tiers** | Personal Free (non-retrying `413` 250 MB cap & `507` quota warnings; 2FA required for Developer Console), Personal Pro, Business / Enterprise, University / Institutional SSO (Shibboleth / Okta / Azure AD), and **Box GovCloud** (`*.box-gov.com`) |
+| **Shared Folder Roles** | Editor / Co-owner (full two-way sync) and Viewer / Uploader (`403` read-only protection preserves local edits as `(read-only local copy ...)` without data loss) |
+| **Local Sync Filesystems** | `ext4`, `btrfs`, `xfs`, `zfs` (full POSIX `(dev, ino)` instant move detection); `exFAT`, `NTFS` (`ntfs3` / `fuseblk`), `vfat`, `CIFS`/`SMB`, `FUSE` (`chmod`-tolerant + `(size, sha1)` move fallback) |
 
 ---
 
-## Box Authentication Setup (Custom OAuth 2.0 App or `@box/cli`)
+## Installation & Deployment Modes: Portable vs. Standard
 
-`OpenBoxSync` stores credentials strictly inside `<state_root>/auth/` (`0600`) and ships zero third-party server relays:
+Download `OpenBoxSync-x86_64.AppImage` (or `OpenBoxSync-aarch64.AppImage`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Hananel-Hazan/OpenBoxSync/releases), then verify the checksum:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+chmod 0755 OpenBoxSync-x86_64.AppImage
+```
+
+`OpenBoxSync` supports two state-storage modes out of the box:
+
+| Feature | Mode A: Portable `.AppImage.home/` Mode | Mode B: Standard `~/.local/share/openboxsync` Mode |
+| :--- | :--- | :--- |
+| **How to activate** | Create `<AppImageName>.home/` beside the `.AppImage` | Run the `.AppImage` directly (no `.home` folder) |
+| **Config, Auth, DB & Logs** | `<AppImageName>.home/` (`0700`) | `~/.local/share/openboxsync/` (`0700`) |
+| **Host `~/.local/share` footprint** | **Zero** (100% self-contained next to the binary) | Standard XDG user data directory |
+| **Default sync folder (`~/Box`)** | Real `/home/<user>/Box` via `/etc/passwd` | Real `/home/<user>/Box` via `/etc/passwd` |
+| **Browser / Dialog `$HOME`** | Sanitized back to real `/home/<user>` | Native `/home/<user>` |
+
+### Mode A: Portable `.AppImage.home/` Deployment (Zero Host Footprint)
+
+```bash
+mkdir -p ~/Applications/OpenBoxSync
+mv OpenBoxSync-x86_64.AppImage ~/Applications/OpenBoxSync/
+mkdir -m 0700 -p ~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage.home
+
+~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage
+```
+
+### Mode B: Standard Linux XDG Deployment (`~/.local/share/openboxsync`)
+
+```bash
+mkdir -p ~/.local/bin
+mv OpenBoxSync-x86_64.AppImage ~/.local/bin/openboxsync
+~/.local/bin/openboxsync
+```
+
+*(Custom state directories can also be selected explicitly via `--home <DIR>` or `OPENBOXSYNC_HOME=<DIR>`.)*
+
+### Upgrading from Legacy `BoxSync` (`v0.1.x`)
+
+`OpenBoxSync` (`v0.2.0+`) is seamlessly backward-compatible with existing `BoxSync` state directories and `.boxsync-root` sync folder markers (no re-download or re-upload required):
+
+1. Stop the running `BoxSync` daemon cleanly: `~/Applications/BoxSync/BoxSync-x86_64.AppImage quit`
+2. Place `OpenBoxSync-x86_64.AppImage` in `~/Applications/OpenBoxSync/` and copy/move `BoxSync-x86_64.AppImage.home` to `~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage.home` (`chmod 0700`).
+3. Remove any legacy `~/.config/autostart/boxsync.desktop` file if autostart was enabled (`OpenBoxSync` self-heals `~/.config/autostart/openboxsync.desktop` automatically on startup).
+4. Run `~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage health-check` and start `OpenBoxSync-x86_64.AppImage`.
+
+---
+
+## Linux Distro & Desktop Notes
+
+- **AppImage `libfuse2` Requirement (or Zero-FUSE Extraction):**
+  - Type-2 `.AppImage` runtimes `dlopen` `libfuse.so.2`, while newer distros install `fuse3` by default. If launching the `.AppImage` prints `dlopen(): error loading libfuse.so.2`, install the `fuse2` runtime library for your distro:
+    - **Ubuntu 24.04+ / Debian 13+:** `sudo apt install libfuse2t64`
+    - **Ubuntu 22.04 / Debian 12 / Mint 21:** `sudo apt install libfuse2`
+    - **Fedora / RHEL 9+:** `sudo dnf install fuse-libs`
+    - **Arch Linux:** `sudo pacman -S fuse2`
+  - **Zero-FUSE alternative:** Run with `APPIMAGE_EXTRACT_AND_RUN=1 ./OpenBoxSync-x86_64.AppImage` or unpack once via `./OpenBoxSync-x86_64.AppImage --appimage-extract` and run `./squashfs-root/AppRun`.
+- **GNOME Shell & Trayless Desktops:**
+  - Vanilla GNOME Shell does not display `StatusNotifierItem` tray icons unless the [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/) extension (`sudo apt install gnome-shell-extension-appindicator`) is enabled.
+  - `OpenBoxSync` automatically detects whether `StatusNotifierWatcher` is present on D-Bus (`health-check` / Step 1 of the Setup Wizard). On trayless desktops, enable **Show in Application Menu** in the UI to install a self-healing `~/.local/share/applications/openboxsync.desktop` launcher with quick desktop actions (*Open Folders*, *Setup Wizard*, *Resolve Conflicts*, *Safety Recovery*, *Quit Daemon*), or control the daemon via CLI subcommands.
+- **Native Folder Dialogs:** `OpenBoxSync` uses `kdialog` on KDE and `zenity` on GTK/GNOME desktops (with sanitized real `HOME`), and falls back automatically to a built-in pure-`egui` directory picker when neither utility is installed.
+
+---
+
+## Box Authentication Setup (Guided BYOA OAuth 2.0 or `@box/cli`)
+
+`OpenBoxSync` ships **zero maintainer-operated auth servers or shared OAuth secrets**. Your credentials and rotating tokens stay strictly inside `<state_root>/auth/` (`0600`):
 
 ### Option A: Native OAuth 2.0 Browser Login (Recommended — Zero External Dependencies)
 
-Works with Personal Box accounts and Enterprise / University SSO accounts that permit user OAuth 2.0 apps:
+Works with Personal Box accounts, Business/Enterprise & University SSO accounts that allow user OAuth 2.0 apps, and Box GovCloud (`*.box-gov.com`):
 
-1. Open the [Box Developer Console](https://app.box.com/developers/console) (sign in with your Box or SSO account; Personal Box accounts require 2FA enabled on the account to access the Developer Console) and click **Create Platform App** -> **Custom App**.
-2. Choose **User Authentication (OAuth 2.0)** and create the app.
+1. Open the [Box Developer Console](https://app.box.com/developers/console) (or [GovCloud Console](https://app.box-gov.com/developers/console)) and sign in.
+   - *Note for Personal Box accounts:* Box requires **2-Factor Authentication (2FA)** to be enabled in your Box Account Settings before opening the Developer Console.
+2. Click **Create Platform App** -> **Custom App**, select **User Authentication (OAuth 2.0)**, and create the app.
 3. Open the **Configuration** tab:
-   - **OAuth 2.0 Redirect URI:** set to `http://127.0.0.1:53682/callback`
+   - **OAuth 2.0 Redirect URI:** `http://127.0.0.1:53682/callback` *(use the 1-click **Copy Redirect URI** and **Check Port** buttons in Step 2 of the Setup Wizard)*
    - **Application Scopes:** check **Read all files and folders stored in Box** and **Write all files and folders stored in Box**
    - Leave *Make API calls using the as-user header* **unchecked** (avoids requiring enterprise admin approval).
    - Click **Save Changes**.
-4. Copy the **Client ID** and **Client Secret** into Step 2 of the `OpenBoxSync` Setup Wizard and click **Sign In with Box (Browser)** (or authenticate from the CLI):
+4. Paste the **Client ID** and **Client Secret** into Step 2 of the `OpenBoxSync` Setup Wizard and click **Sign In with Box (Browser)** (or authenticate via CLI):
    ```bash
-   ~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage auth-test \
+   ./OpenBoxSync-x86_64.AppImage auth-test \
      --login \
      --client-id "<YOUR_CLIENT_ID>" \
      --client-secret "<YOUR_CLIENT_SECRET>"
@@ -78,17 +141,17 @@ Works with Personal Box accounts and Enterprise / University SSO accounts that p
 
 ### Option B: Official `@box/cli` Bridge Fallback
 
-If an enterprise locks down custom OAuth2 apps completely, authenticate with Box's first-party CLI (`box login -d`) and select `@box/cli` in the Setup Wizard (or run `auth-test --provider cli`). All REST API calls, event polling, and delta transfers still execute natively in Rust.
+If your enterprise locks down custom OAuth 2.0 apps completely, install Box's official first-party CLI (`@box/cli`) and sign in directly from Step 2 of the Setup Wizard (which streams live `@box/cli` output, opens the browser in your real `$HOME`, and supports instant cancel) or via `auth-test --provider cli --login`. All REST v2.0 calls, `/2.0/events` long-polling, and 8 GB chunked delta transfers still run natively in Rust.
 
 ---
 
 ## CLI & On-Demand UI Reference
 
-Running `OpenBoxSync-x86_64.AppImage` with no arguments starts the background daemon + `StatusNotifierItem` tray. When the daemon is running, invoke the same `.AppImage` to control it over `<state_root>/run.sock` or open individual UI tabs on demand:
+Running `OpenBoxSync-<arch>.AppImage` with no arguments starts the background daemon + `StatusNotifierItem` tray. While running, invoke the same `.AppImage` to control the daemon over `<state_root>/run.sock` or open individual UI windows on demand:
 
 ```bash
-# On-demand GUI windows (process exits completely on window close)
-./OpenBoxSync-x86_64.AppImage --ui --setup       # First-Run / Auth Setup Wizard
+# On-demand GUI windows (helper process exits completely on window close)
+./OpenBoxSync-x86_64.AppImage --ui --setup       # Guided First-Run & Auth Setup Wizard
 ./OpenBoxSync-x86_64.AppImage --ui --folders     # Selective Sync Tree, Modes & Drive Mapping
 ./OpenBoxSync-x86_64.AppImage --ui --conflicts   # >= 500 MB Conflict Resolver
 ./OpenBoxSync-x86_64.AppImage --ui --recovery    # Mount / Machine-ID / Circuit-Breaker Recovery
@@ -103,7 +166,7 @@ Running `OpenBoxSync-x86_64.AppImage` with no arguments starts the background da
 
 # Standalone diagnostics (work without a running daemon; accept --home <DIR> or OPENBOXSYNC_HOME)
 ./OpenBoxSync-x86_64.AppImage health-check
-./OpenBoxSync-x86_64.AppImage auth-test [--refresh]
+./OpenBoxSync-x86_64.AppImage auth-test [--refresh] [--cloud-preset standard|govcloud]
 ```
 
 ---
@@ -118,14 +181,16 @@ Running `OpenBoxSync-x86_64.AppImage` with no arguments starts the background da
 
 ## Building & Verifying from Source
 
-### System Build Dependencies (Ubuntu / Debian)
+### System Build Dependencies (Ubuntu 22.04+ / Debian 12+)
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
-  pkg-config squashfs-tools curl \
+  binutils pkg-config squashfs-tools curl \
   libgl1-mesa-dev libwayland-dev libxkbcommon-dev \
   libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 ```
+
+*(Optional for cross-compiling `aarch64` on an `x86_64` host: `sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross && rustup target add aarch64-unknown-linux-gnu`.)*
 
 ### Build, Lint, Test & Package
 
@@ -136,8 +201,10 @@ cargo test --workspace
 # Enforce zero Clippy warnings across all targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Build release binaries, verify zero-GUI/GPU daemon ldd gate, and package dist/OpenBoxSync-x86_64.AppImage
-./scripts/build-appimage.sh
+# Build release binaries, enforce readelf -d + ldd zero-GUI/GPU daemon gates, and emit AppImage + .sha256
+./scripts/build-appimage.sh --arch x86_64
+# Optional cross-build for ARM64:
+./scripts/build-appimage.sh --arch aarch64
 ```
 
 ### Optional Live Box Sandbox Burn-In (`#[ignore]`)
@@ -148,19 +215,19 @@ To run the end-to-end live integration suite against a disposable non-root Box t
 ./dist/OpenBoxSync-x86_64.AppImage --home /tmp/openboxsync-live.home auth-test --login \
   --client-id "<CLIENT_ID>" --client-secret "<CLIENT_SECRET>"
 
-BOXSYNC_LIVE_HOME=/tmp/openboxsync-live.home \
-BOXSYNC_LIVE_TEST_FOLDER_ID="<NON_ZERO_SANDBOX_FOLDER_ID>" \
-  cargo test -p openboxsync-core --test phase6_live_box -- --ignored --nocapture
+OPENBOXSYNC_LIVE_HOME=/tmp/openboxsync-live.home \
+OPENBOXSYNC_LIVE_TEST_FOLDER_ID="<NON_ZERO_SANDBOX_FOLDER_ID>" \
+  cargo test -p openboxsync-core --test live_box_sandbox -- --ignored --nocapture
 ```
 
 ---
 
 ## Workspace Layout
 
-- `crates/openboxsync-core` — Portable/real-home path resolution & host subprocess env sanitizer, self-cleaning WAL SQLite store, startup health validator, dual auth providers, HTTP/2 Box API client, streaming `/plan` chunked delta uploader & resumable `.boxpart` downloader, 3-way reconciler, and two-lane priority queue.
+- `crates/openboxsync-core` — Portable/real-home path resolution & host subprocess env sanitizer, self-cleaning WAL SQLite store, startup health validator, dual auth providers (`Standard` / `GovCloud` / `Custom`), HTTP/2 Box API client, streaming `/plan` chunked delta uploader & resumable `.boxpart` downloader, 3-way reconciler (`403`/`413`/`507`/case-collision/`exFAT` hardened), and two-lane priority queue.
 - `crates/openboxsync-daemon` (`openboxsync`) — Headless `tokio` daemon, subtree-scoped `inotify` watcher, Unix socket IPC server/client, `ksni` `StatusNotifierItem` tray + watcher probe, FreeDesktop notifications, and CLI subcommands.
 - `crates/openboxsync-ui` (`openboxsync-ui`) — Short-lived `eframe`/`egui` `--ui` helper (`--setup`, `--folders`, `--conflicts`, `--recovery`, and pure-`egui` fallback directory picker).
-- `scripts/build-appimage.sh` — Reproducible Type-2 `.AppImage` builder with strict `ldd` zero-GUI/GPU link verification.
+- `scripts/build-appimage.sh` — Multi-arch (`x86_64` / `aarch64`) Type-2 `.AppImage` builder with strict `readelf -d` + native `ldd` zero-GUI/GPU/libdbus/OpenSSL link verification and `.sha256` generation.
 
 ---
 
@@ -169,4 +236,4 @@ BOXSYNC_LIVE_TEST_FOLDER_ID="<NON_ZERO_SANDBOX_FOLDER_ID>" \
 - **Contributing:** See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the branch, testing, and regression-gate protocol.
 - **Security:** See [`SECURITY.md`](SECURITY.md) for private vulnerability reporting.
 - **License:** Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [`LICENSE`](LICENSE).
-- **Disclaimer:** **Unofficial — not affiliated with Box, Inc. Provided "AS IS" without warranty of any kind.**
+- **Disclaimer:** **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc. Provided "AS IS" without warranty of any kind.**

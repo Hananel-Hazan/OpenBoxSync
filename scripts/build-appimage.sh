@@ -8,37 +8,210 @@ if [ -d "$HOME/.cargo/bin" ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-for cmd in cargo ldd mksquashfs curl sha256sum; do
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/build-appimage.sh [--arch x86_64|aarch64] [--target <RUST_TRIPLE>]
+
+Options:
+  --arch <ARCH>       Target AppImage architecture: x86_64 or aarch64 (default: host uname -m)
+  --target <TRIPLE>   Explicit Rust target triple (default: native for host arch, or <arch>-unknown-linux-gnu when cross-compiling)
+  -h, --help          Show this help message
+EOF
+}
+
+normalize_arch() {
+  case "$1" in
+    x86_64|amd64) echo "x86_64" ;;
+    aarch64|arm64) echo "aarch64" ;;
+    *)
+      echo "ERROR: unsupported architecture '$1' (expected x86_64 or aarch64)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+HOST_ARCH="$(normalize_arch "$(uname -m)")"
+ARCH=""
+TARGET=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --arch)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --arch requires a value (x86_64 or aarch64)" >&2
+        exit 1
+      fi
+      ARCH="$(normalize_arch "$2")"
+      shift 2
+      ;;
+    --arch=*)
+      ARCH="$(normalize_arch "${1#*=}")"
+      shift
+      ;;
+    --target)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --target requires a Rust target triple" >&2
+        exit 1
+      fi
+      TARGET="$2"
+      shift 2
+      ;;
+    --target=*)
+      TARGET="${1#*=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "$ARCH" ]; then
+  if [ -n "$TARGET" ]; then
+    case "$TARGET" in
+      x86_64-*) ARCH="x86_64" ;;
+      aarch64-*) ARCH="aarch64" ;;
+      *)
+        echo "ERROR: cannot infer --arch from --target '$TARGET'; pass --arch x86_64|aarch64 explicitly" >&2
+        exit 1
+        ;;
+    esac
+  else
+    ARCH="$HOST_ARCH"
+  fi
+fi
+
+if [ -z "$TARGET" ] && [ "$ARCH" != "$HOST_ARCH" ]; then
+  TARGET="${ARCH}-unknown-linux-gnu"
+fi
+
+REQUIRED_TOOLS=(cargo readelf mksquashfs curl sha256sum)
+if [ "$ARCH" = "$HOST_ARCH" ]; then
+  REQUIRED_TOOLS+=(ldd)
+fi
+for cmd in "${REQUIRED_TOOLS[@]}"; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: required tool '$cmd' not found on PATH" >&2
     exit 1
   fi
 done
 
-echo "==> Building release binaries (openboxsync + openboxsync-ui)..."
-cargo build --release --workspace
+case "$ARCH" in
+  x86_64)
+    EXPECTED_ELF_MACHINE="Advanced Micro Devices X86-64"
+    ;;
+  aarch64)
+    EXPECTED_ELF_MACHINE="AArch64"
+    ;;
+esac
 
-DAEMON_BIN="$ROOT_DIR/target/release/openboxsync"
-UI_BIN="$ROOT_DIR/target/release/openboxsync-ui"
+# Auto-configure standard GNU cross-toolchain env vars when cross-compiling.
+if [ "$ARCH" != "$HOST_ARCH" ]; then
+  export PKG_CONFIG_ALLOW_CROSS="${PKG_CONFIG_ALLOW_CROSS:-0}"
+  if [ "$ARCH" = "aarch64" ] && [ "${TARGET:-}" = "aarch64-unknown-linux-gnu" ]; then
+    if [ -z "${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-}" ]; then
+      if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+        echo "ERROR: cross-compiling for aarch64 requires 'aarch64-linux-gnu-gcc' (install gcc-aarch64-linux-gnu libc6-dev-arm64-cross)" >&2
+        exit 1
+      fi
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="aarch64-linux-gnu-gcc"
+    fi
+    export CC_aarch64_unknown_linux_gnu="${CC_aarch64_unknown_linux_gnu:-$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER}"
+  elif [ "$ARCH" = "x86_64" ] && [ "${TARGET:-}" = "x86_64-unknown-linux-gnu" ]; then
+    if [ -z "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-}" ]; then
+      if ! command -v x86_64-linux-gnu-gcc >/dev/null 2>&1; then
+        echo "ERROR: cross-compiling for x86_64 requires 'x86_64-linux-gnu-gcc'" >&2
+        exit 1
+      fi
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="x86_64-linux-gnu-gcc"
+    fi
+    export CC_x86_64_unknown_linux_gnu="${CC_x86_64_unknown_linux_gnu:-$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER}"
+  fi
+fi
+
+CARGO_BUILD_ARGS=(--release --workspace)
+if [ -n "$TARGET" ]; then
+  CARGO_BUILD_ARGS+=(--target "$TARGET")
+  BIN_DIR="$ROOT_DIR/target/$TARGET/release"
+  echo "==> Building release binaries for arch=$ARCH (target=$TARGET)..."
+else
+  BIN_DIR="$ROOT_DIR/target/release"
+  echo "==> Building native release binaries for arch=$ARCH..."
+fi
+
+cargo build "${CARGO_BUILD_ARGS[@]}"
+
+DAEMON_BIN="$BIN_DIR/openboxsync"
+UI_BIN="$BIN_DIR/openboxsync-ui"
 
 if [ ! -x "$DAEMON_BIN" ] || [ ! -x "$UI_BIN" ]; then
-  echo "ERROR: expected release binaries missing" >&2
+  echo "ERROR: expected release binaries missing under $BIN_DIR" >&2
   exit 1
 fi
 
-echo "==> Verifying headless daemon zero-GUI/GPU link invariant..."
-DAEMON_LDD="$(ldd "$DAEMON_BIN")"
-echo "$DAEMON_LDD"
-if echo "$DAEMON_LDD" | grep -Eqi '(wayland|X11|libGL|libEGL|vulkan|gtk|qt|xcb|xkb|libdbus|libssl|libcrypto)'; then
-  echo "ERROR: openboxsync daemon binary unexpectedly links GUI/GPU/libdbus/OpenSSL libraries!" >&2
+verify_elf_machine() {
+  local bin_path="$1"
+  local label="$2"
+  local hdr
+  hdr="$(LC_ALL=C readelf -h "$bin_path")"
+  if ! echo "$hdr" | grep -Fq "Machine:                           $EXPECTED_ELF_MACHINE"; then
+    echo "ERROR: $label ($bin_path) ELF machine does not match expected '$EXPECTED_ELF_MACHINE' for --arch $ARCH" >&2
+    echo "$hdr" | grep -E 'Class:|Machine:' >&2 || true
+    exit 1
+  fi
+}
+
+verify_elf_machine "$DAEMON_BIN" "openboxsync"
+verify_elf_machine "$UI_BIN" "openboxsync-ui"
+
+FORBIDDEN_LINK_REGEX='(wayland|X11|libGL|libEGL|vulkan|gtk|qt|xcb|xkb|libdbus|libssl|libcrypto|libfuse)'
+ALLOWED_NEEDED_REGEX='^(libc\.so\.[0-9]+|libm\.so\.[0-9]+|libgcc_s\.so\.[0-9]+|libpthread\.so\.[0-9]+|libdl\.so\.[0-9]+|librt\.so\.[0-9]+|ld-linux(-x86-64|-aarch64)?\.so\.[0-9]+)$'
+
+echo "==> Verifying headless daemon ELF DT_NEEDED link gate (readelf -d)..."
+DAEMON_NEEDED="$(LC_ALL=C readelf -d "$DAEMON_BIN" | grep '(NEEDED)' || true)"
+if [ -z "$DAEMON_NEEDED" ]; then
+  echo "ERROR: readelf -d found no DT_NEEDED entries on $DAEMON_BIN (unexpected binary format)" >&2
+  exit 1
+fi
+echo "$DAEMON_NEEDED"
+if echo "$DAEMON_NEEDED" | grep -Eqi "$FORBIDDEN_LINK_REGEX"; then
+  echo "ERROR: openboxsync daemon binary DT_NEEDED links forbidden GUI/GPU/libdbus/OpenSSL/libfuse libraries!" >&2
   exit 1
 fi
 
-APPDIR_STAGE="$ROOT_DIR/target/appimage/OpenBoxSync.AppDir"
+while IFS= read -r needed_so; do
+  [ -z "$needed_so" ] && continue
+  if ! echo "$needed_so" | grep -Eq "$ALLOWED_NEEDED_REGEX"; then
+    echo "ERROR: openboxsync daemon binary has unexpected DT_NEEDED library '$needed_so' outside minimal glibc runtime allowlist!" >&2
+    exit 1
+  fi
+done < <(echo "$DAEMON_NEEDED" | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p')
+
+if [ "$ARCH" = "$HOST_ARCH" ]; then
+  echo "==> Verifying headless daemon transitive link gate (native ldd)..."
+  DAEMON_LDD="$(LC_ALL=C ldd "$DAEMON_BIN")"
+  echo "$DAEMON_LDD"
+  if echo "$DAEMON_LDD" | grep -Eqi "$FORBIDDEN_LINK_REGEX"; then
+    echo "ERROR: openboxsync daemon binary transitively links forbidden GUI/GPU/libdbus/OpenSSL/libfuse libraries!" >&2
+    exit 1
+  fi
+else
+  echo "==> Cross-architecture build ($HOST_ARCH -> $ARCH): skipping host ldd (DT_NEEDED allowlist verified via readelf -d)."
+fi
+
+APPDIR_STAGE="$ROOT_DIR/target/appimage/OpenBoxSync-${ARCH}.AppDir"
 TOOLS_DIR="$ROOT_DIR/target/appimage/tools"
 DIST_DIR="$ROOT_DIR/dist"
-OUT_APPIMAGE="$DIST_DIR/OpenBoxSync-x86_64.AppImage"
-RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
+APPIMAGE_FILENAME="OpenBoxSync-${ARCH}.AppImage"
+OUT_APPIMAGE="$DIST_DIR/$APPIMAGE_FILENAME"
+OUT_SHA256="${OUT_APPIMAGE}.sha256"
+RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-${ARCH}"
 
 rm -rf "$APPDIR_STAGE"
 mkdir -p \
@@ -65,16 +238,17 @@ exec "$APPDIR/usr/bin/openboxsync" "$@"
 EOF
 chmod 0755 "$APPDIR_STAGE/AppRun"
 
-RUNTIME_BIN="${APPIMAGE_RUNTIME:-$TOOLS_DIR/runtime-x86_64}"
+RUNTIME_BIN="${APPIMAGE_RUNTIME:-$TOOLS_DIR/runtime-${ARCH}}"
 if [ ! -f "$RUNTIME_BIN" ]; then
-  echo "==> Downloading AppImage Type-2 runtime..."
+  echo "==> Downloading AppImage Type-2 runtime for $ARCH..."
   curl -fsSL -L -o "${RUNTIME_BIN}.tmp" "$RUNTIME_URL"
   mv -f "${RUNTIME_BIN}.tmp" "$RUNTIME_BIN"
 fi
 chmod 0755 "$RUNTIME_BIN"
+verify_elf_machine "$RUNTIME_BIN" "AppImage Type-2 runtime ($ARCH)"
 
-SQUASHFS_FILE="$ROOT_DIR/target/appimage/OpenBoxSync-x86_64.squashfs"
-rm -f "$SQUASHFS_FILE" "$OUT_APPIMAGE"
+SQUASHFS_FILE="$ROOT_DIR/target/appimage/OpenBoxSync-${ARCH}.squashfs"
+rm -f "$SQUASHFS_FILE" "$OUT_APPIMAGE" "$OUT_SHA256"
 
 COMP_ARGS=(-comp gzip)
 if mksquashfs -help 2>&1 | grep -q 'zstd'; then
@@ -87,6 +261,12 @@ mksquashfs "$APPDIR_STAGE" "$SQUASHFS_FILE" "${COMP_ARGS[@]}" -root-owned -noapp
 cat "$RUNTIME_BIN" "$SQUASHFS_FILE" > "$OUT_APPIMAGE"
 chmod 0755 "$OUT_APPIMAGE"
 
+(
+  cd "$DIST_DIR"
+  sha256sum "$APPIMAGE_FILENAME" > "${APPIMAGE_FILENAME}.sha256"
+  sha256sum -c "${APPIMAGE_FILENAME}.sha256" >/dev/null
+)
+
 echo "==> Built AppImage: $OUT_APPIMAGE"
-ls -lh "$OUT_APPIMAGE"
-sha256sum "$OUT_APPIMAGE"
+ls -lh "$OUT_APPIMAGE" "$OUT_SHA256"
+cat "$OUT_SHA256"

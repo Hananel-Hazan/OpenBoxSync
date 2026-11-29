@@ -27,7 +27,7 @@ On Ubuntu / Debian Linux, install the system headers and packaging tools require
 
 ```shell
 sudo apt-get update && sudo apt-get install -y \
-  pkg-config squashfs-tools curl \
+  binutils pkg-config squashfs-tools curl \
   libgl1-mesa-dev libwayland-dev libxkbcommon-dev \
   libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 ```
@@ -93,7 +93,7 @@ Every pull request is reviewed and gated against OpenBoxSync's core invariants (
    - Every bug fix or new feature must include deterministic unit tests or `wiremock` integration tests reproducing the scenario.
 2. **Zero GUI / GPU Bloat in the Daemon (`openboxsync`):**
    - Never link Wayland, X11, OpenGL, Vulkan, GTK, Qt, `libdbus`, or OpenSSL into `openboxsync`. All GUI code lives strictly inside the short-lived `openboxsync-ui` helper binary so closing the window releases 100% of GUI/GPU RAM.
-   - `./scripts/build-appimage.sh` enforces this invariant automatically via `ldd`.
+   - `./scripts/build-appimage.sh` enforces this invariant automatically via `readelf -d` (and native `ldd`).
 3. **Zero Unselected SQLite Bloat:**
    - Never store unselected remote Box folders or files in SQLite.
    - Preserve `journal_mode = WAL`, `auto_vacuum = INCREMENTAL`, the 1,000-row `activity_log` ring-buffer trigger, `PRAGMA incremental_vacuum` on deselect, and the `2 × 5 MB` rotating log cap.

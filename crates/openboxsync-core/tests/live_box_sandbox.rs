@@ -1,26 +1,32 @@
-//! Opt-in live `university.box.com` sandbox E2E test harness (`#[ignore]`).
+//! Opt-in live Box sandbox E2E test harness (`#[ignore]`).
 //!
-//! Run manually during Phase 6B against a disposable Box folder:
+//! Run manually against a disposable non-root Box folder (supports Personal, Enterprise/SSO,
+//! GovCloud, and Custom Box environments):
 //! ```bash
-//! BOXSYNC_LIVE_HOME=/tmp/boxsync-live.home \
-//! BOXSYNC_LIVE_TEST_FOLDER_ID=<disposable_folder_id> \
-//!   cargo test -p boxsync-core --test phase6_live_box -- --ignored --nocapture
+//! OPENBOXSYNC_LIVE_HOME=/tmp/openboxsync-live.home \
+//! OPENBOXSYNC_LIVE_TEST_FOLDER_ID=<disposable_folder_id> \
+//!   cargo test -p openboxsync-core --test live_box_sandbox -- --ignored --nocapture
 //! ```
+//! (Legacy `BOXSYNC_LIVE_HOME` and `BOXSYNC_LIVE_TEST_FOLDER_ID` environment variables are also
+//! accepted as fallbacks when `OPENBOXSYNC_LIVE_*` are unset.)
 //!
 //! Safety invariants:
-//! - Hard-refuses `BOXSYNC_LIVE_TEST_FOLDER_ID == "0"` so Box root is NEVER touched.
-//! - Creates a uniquely named disposable child folder inside `BOXSYNC_LIVE_TEST_FOLDER_ID`
+//! - Hard-refuses `folder_id == "0"` so Box root is NEVER touched.
+//! - Creates a uniquely named disposable child folder inside the target sandbox folder
 //!   and unconditionally deletes it in cleanup (even on assertion failure).
 //! - Keeps all test SQLite state and local sync data inside a `TempDir`; only persisted
-//!   rotating OAuth tokens inside `BOXSYNC_LIVE_HOME/auth/` are refreshed in place.
+//!   rotating OAuth tokens inside `<live_home>/auth/` are refreshed in place.
 
+use chrono::Utc;
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
     NativeOAuth2Provider, OAuth2ClientConfig, StoredOAuth2Tokens,
 };
 use openboxsync_core::auth::probe::probe_box_api;
-use openboxsync_core::auth::{AuthModeConfig, AuthProvider};
-use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL};
+use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthProvider};
+use openboxsync_core::box_api::{
+    BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
+};
 use openboxsync_core::db::{StateStore, SyncMode};
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
@@ -32,7 +38,6 @@ use openboxsync_core::transfers::{
     compute_file_sha1, download_file_resumable, parse_rfc3339_to_system_time, upload_file_smart,
     DownloadRequest, TransferConfig, UploadRequest,
 };
-use chrono::Utc;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -44,13 +49,22 @@ use uuid::Uuid;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-const ENV_LIVE_HOME: &str = "BOXSYNC_LIVE_HOME";
-const ENV_LIVE_FOLDER_ID: &str = "BOXSYNC_LIVE_TEST_FOLDER_ID";
+const ENV_LIVE_HOME: &str = "OPENBOXSYNC_LIVE_HOME";
+const LEGACY_ENV_LIVE_HOME: &str = "BOXSYNC_LIVE_HOME";
+const ENV_LIVE_FOLDER_ID: &str = "OPENBOXSYNC_LIVE_TEST_FOLDER_ID";
+const LEGACY_ENV_LIVE_FOLDER_ID: &str = "BOXSYNC_LIVE_TEST_FOLDER_ID";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LiveSandboxConfig {
     live_home: PathBuf,
     sandbox_folder_id: String,
+}
+
+fn pick_primary_or_legacy<'a>(primary: Option<&'a str>, legacy: Option<&'a str>) -> Option<&'a str> {
+    primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| legacy.map(str::trim).filter(|s| !s.is_empty()))
 }
 
 fn validate_live_sandbox_config(
@@ -60,11 +74,17 @@ fn validate_live_sandbox_config(
     let home_str = raw_home
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("missing required env var {ENV_LIVE_HOME}"))?;
+        .ok_or_else(|| {
+            format!("missing required env var {ENV_LIVE_HOME} (or legacy {LEGACY_ENV_LIVE_HOME})")
+        })?;
     let folder_id = raw_folder_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("missing required env var {ENV_LIVE_FOLDER_ID}"))?;
+        .ok_or_else(|| {
+            format!(
+                "missing required env var {ENV_LIVE_FOLDER_ID} (or legacy {LEGACY_ENV_LIVE_FOLDER_ID})"
+            )
+        })?;
 
     if folder_id == "0" {
         return Err(format!(
@@ -91,6 +111,18 @@ fn validate_live_sandbox_config(
     })
 }
 
+fn validate_live_sandbox_config_with_fallback(
+    primary_home: Option<&str>,
+    legacy_home: Option<&str>,
+    primary_folder_id: Option<&str>,
+    legacy_folder_id: Option<&str>,
+) -> Result<LiveSandboxConfig, String> {
+    validate_live_sandbox_config(
+        pick_primary_or_legacy(primary_home, legacy_home),
+        pick_primary_or_legacy(primary_folder_id, legacy_folder_id),
+    )
+}
+
 fn load_live_auth_provider(
     paths: &AppPaths,
 ) -> Result<(Arc<dyn AuthProvider>, bool), Box<dyn std::error::Error>> {
@@ -104,7 +136,7 @@ fn load_live_auth_provider(
         }
     }
 
-    let cfg = OAuth2ClientConfig::load(&paths.oauth_client_path())?;
+    let cfg = OAuth2ClientConfig::load_or_compile_time_default(&paths.oauth_client_path())?;
     let provider = NativeOAuth2Provider::new(cfg, paths.oauth_tokens_path())?;
     Ok((Arc::new(provider), true))
 }
@@ -130,15 +162,67 @@ fn test_live_harness_refuses_root_folder_zero_and_missing_env() {
     assert_eq!(ok.live_home, tmp.path());
 }
 
+#[test]
+fn test_live_harness_env_priority_and_legacy_fallback() {
+    let primary_tmp = TempDir::new().unwrap();
+    let legacy_tmp = TempDir::new().unwrap();
+    let primary_home = primary_tmp.path().to_str().unwrap();
+    let legacy_home = legacy_tmp.path().to_str().unwrap();
+
+    // Primary OPENBOXSYNC_LIVE_* wins when both are set.
+    let from_primary = validate_live_sandbox_config_with_fallback(
+        Some(primary_home),
+        Some(legacy_home),
+        Some("111222333"),
+        Some("999888777"),
+    )
+    .unwrap();
+    assert_eq!(from_primary.live_home, primary_tmp.path());
+    assert_eq!(from_primary.sandbox_folder_id, "111222333");
+
+    // Legacy BOXSYNC_LIVE_* falls back cleanly when primary is unset or blank.
+    let from_legacy = validate_live_sandbox_config_with_fallback(
+        Some("   "),
+        Some(legacy_home),
+        None,
+        Some("444555666"),
+    )
+    .unwrap();
+    assert_eq!(from_legacy.live_home, legacy_tmp.path());
+    assert_eq!(from_legacy.sandbox_folder_id, "444555666");
+
+    // Root folder "0" is still hard-refused even through legacy fallback.
+    let root_err = validate_live_sandbox_config_with_fallback(
+        None,
+        Some(legacy_home),
+        None,
+        Some("0"),
+    )
+    .unwrap_err();
+    assert!(root_err.contains("REFUSED"));
+}
+
 #[tokio::test]
-#[ignore = "live university.box.com E2E test; set BOXSYNC_LIVE_HOME and BOXSYNC_LIVE_TEST_FOLDER_ID"]
-async fn live_university_box_sandbox_e2e() {
-    let raw_home = std::env::var(ENV_LIVE_HOME).ok();
-    let raw_folder_id = std::env::var(ENV_LIVE_FOLDER_ID).ok();
-    let cfg = validate_live_sandbox_config(raw_home.as_deref(), raw_folder_id.as_deref())
-        .expect("live sandbox configuration invalid");
+#[ignore = "live Box sandbox E2E test; set OPENBOXSYNC_LIVE_HOME and OPENBOXSYNC_LIVE_TEST_FOLDER_ID (or legacy BOXSYNC_LIVE_*)"]
+async fn live_box_sandbox_e2e() {
+    let primary_home = std::env::var(ENV_LIVE_HOME).ok();
+    let legacy_home = std::env::var(LEGACY_ENV_LIVE_HOME).ok();
+    let primary_folder_id = std::env::var(ENV_LIVE_FOLDER_ID).ok();
+    let legacy_folder_id = std::env::var(LEGACY_ENV_LIVE_FOLDER_ID).ok();
+    let cfg = validate_live_sandbox_config_with_fallback(
+        primary_home.as_deref(),
+        legacy_home.as_deref(),
+        primary_folder_id.as_deref(),
+        legacy_folder_id.as_deref(),
+    )
+    .expect("live sandbox configuration invalid");
 
     let live_paths = AppPaths::from_root(&cfg.live_home);
+    let (api_base_url, upload_base_url) = resolve_configured_api_urls(
+        &live_paths,
+        DEFAULT_BOX_API_BASE_URL,
+        DEFAULT_BOX_UPLOAD_BASE_URL,
+    );
     let (auth, is_native_oauth) =
         load_live_auth_provider(&live_paths).expect("failed to load live Box auth provider");
 
@@ -156,12 +240,13 @@ async fn live_university_box_sandbox_e2e() {
         .force_refresh()
         .await
         .expect("force_refresh against live Box failed");
-    let probe = probe_box_api(DEFAULT_BOX_API_BASE_URL, &fresh_access)
+    let probe = probe_box_api(&api_base_url, &fresh_access)
         .await
         .expect("probe_box_api failed");
     println!(
-        "[live-e2e] Auth verified in {:?}: user={} <{}> enterprise={:?}",
+        "[live-e2e] Auth verified in {:?} (api={}): user={} <{}> enterprise={:?}",
         t_auth.elapsed(),
+        api_base_url,
         probe.user.name,
         probe.user.login,
         probe.user.enterprise.as_ref().map(|e| e.name.as_str())
@@ -188,8 +273,13 @@ async fn live_university_box_sandbox_e2e() {
         }
     }
 
-    let client = BoxApiClient::new(Arc::clone(&auth), BoxApiConfig::default())
-        .expect("create live BoxApiClient");
+    let api_cfg = BoxApiConfig {
+        api_base_url,
+        upload_base_url,
+        ..BoxApiConfig::default()
+    };
+    let client =
+        BoxApiClient::new(Arc::clone(&auth), api_cfg).expect("create live BoxApiClient");
 
     // Verify parent sandbox folder exists before creating disposable child folder.
     let parent_info = client
@@ -203,7 +293,7 @@ async fn live_university_box_sandbox_e2e() {
     );
 
     let run_folder_name = format!(
-        "boxsync-e2e-{}-{}",
+        "openboxsync-e2e-{}-{}",
         Utc::now().format("%Y%m%dT%H%M%SZ"),
         &Uuid::new_v4().to_string()[..8]
     );
@@ -266,7 +356,7 @@ async fn live_university_box_sandbox_e2e() {
         // 3. Small file upload + download + content_modified_at mtime preservation.
         let t_small = Instant::now();
         let small_path = sync_dir.join("small_note.txt");
-        let small_bytes = b"OpenBoxSync Phase 6 live E2E small file payload\n";
+        let small_bytes = b"OpenBoxSync live E2E small file payload\n";
         fs::write(&small_path, small_bytes).map_err(|e| e.to_string())?;
         let target_mtime_rfc = "2024-06-15T12:34:56Z";
         let target_mtime = parse_rfc3339_to_system_time(target_mtime_rfc).unwrap();
@@ -280,7 +370,10 @@ async fn live_university_box_sandbox_e2e() {
             .reconcile_and_sync_root(&root, true)
             .await
             .map_err(|e| format!("small upload sync failed: {e}"))?;
-        println!("[live-e2e] Small upload completed in {:?}: {rep_small:?}", t_small.elapsed());
+        println!(
+            "[live-e2e] Small upload completed in {:?}: {rep_small:?}",
+            t_small.elapsed()
+        );
         let small_tracked = store
             .get_tracked_item_by_rel_path(root.id, "small_note.txt")
             .map_err(|e| e.to_string())?
@@ -525,6 +618,6 @@ async fn live_university_box_sandbox_e2e() {
         ),
     }
 
-    run_result.expect("live university.box.com sandbox E2E test failed");
+    run_result.expect("live Box sandbox E2E test failed");
     cleanup_res.expect("disposable sandbox folder cleanup failed");
 }
