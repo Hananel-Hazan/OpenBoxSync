@@ -1,0 +1,690 @@
+use ab_glyph::{Font as _, FontRef, GlyphId};
+use egui::{FontData, FontDefinitions, FontFamily};
+use openboxsync_core::paths::RealUserHome;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Embedded Google Noto Sans Hebrew (`OFL-1.1`, 27 KB) so Hebrew renders crisply inside portable
+/// AppImage builds even on minimal Linux hosts without `fonts-noto-core` installed.
+const EMBEDDED_NOTO_SANS_HEBREW: &[u8] =
+    include_bytes!("../../../assets/fonts/NotoSansHebrew-Regular.ttf");
+
+const MAX_HOST_FONT_SCAN_DEPTH: usize = 4;
+const MAX_HOST_FONT_BYTES: u64 = 32 * 1024 * 1024;
+
+struct HostFallbackSpec {
+    slot_name: &'static str,
+    candidates: &'static [&'static str],
+    required_char: char,
+    proportional: bool,
+    monospace: bool,
+}
+
+const HOST_FALLBACK_SPECS: &[HostFallbackSpec] = &[
+    HostFallbackSpec {
+        slot_name: "host_pan_sans",
+        candidates: &[
+            "notosans-regular.ttf",
+            "dejavusans.ttf",
+            "freesans.ttf",
+            "liberationsans-regular.ttf",
+        ],
+        required_char: 'Ж',
+        proportional: true,
+        monospace: true,
+    },
+    HostFallbackSpec {
+        slot_name: "host_pan_mono",
+        candidates: &[
+            "dejavusansmono.ttf",
+            "notosansmono-regular.ttf",
+            "notomono-regular.ttf",
+            "ibmplexmono-regular.ttf",
+            "freemono.ttf",
+        ],
+        required_char: 'Ж',
+        proportional: false,
+        monospace: true,
+    },
+    HostFallbackSpec {
+        slot_name: "host_arabic",
+        candidates: &[
+            "notosansarabic-regular.ttf",
+            "ibmplexsansarabic-regular.ttf",
+            "notonaskharabic-regular.ttf",
+            "dejavusans.ttf",
+        ],
+        required_char: 'ع',
+        proportional: true,
+        monospace: true,
+    },
+    HostFallbackSpec {
+        slot_name: "host_devanagari",
+        candidates: &[
+            "notosansdevanagari-regular.ttf",
+            "ibmplexsansdevanagari-regular.ttf",
+            "freesans.ttf",
+        ],
+        required_char: 'अ',
+        proportional: true,
+        monospace: true,
+    },
+    HostFallbackSpec {
+        slot_name: "host_thai",
+        candidates: &[
+            "notoloopedthai-regular.ttf",
+            "notosansthai-regular.ttf",
+            "freesans.ttf",
+        ],
+        required_char: 'ก',
+        proportional: true,
+        monospace: true,
+    },
+    HostFallbackSpec {
+        slot_name: "host_cjk",
+        candidates: &[
+            "droidsansfallbackfull.ttf",
+            "notosanscjk-regular.ttc",
+            "notosansjp-regular.otf",
+            "notosanssc-regular.otf",
+            "notosanskr-regular.otf",
+            "notosansjp-regular.ttf",
+            "notosanssc-regular.ttf",
+            "notosanskr-regular.ttf",
+        ],
+        required_char: '中',
+        proportional: true,
+        monospace: true,
+    },
+];
+
+/// Installs embedded Hebrew (`NotoSansHebrew-Regular.ttf`) plus validated host Linux Unicode
+/// fallback fonts into `egui::Context`. Safe against malformed or bitmap-only host font files.
+pub fn configure_unicode_fonts(ctx: &egui::Context) {
+    let defs = build_unicode_font_definitions(&default_host_font_dirs());
+    ctx.set_fonts(defs);
+}
+
+pub fn build_unicode_font_definitions(search_dirs: &[PathBuf]) -> FontDefinitions {
+    let mut defs = FontDefinitions::default();
+
+    // 1. Always install embedded Noto Sans Hebrew right after primary Latin fonts (index 1),
+    //    ahead of `NotoEmoji-Regular` / `emoji-icon-font` so Hebrew glyphs and punctuation render cleanly.
+    if validate_outline_font(EMBEDDED_NOTO_SANS_HEBREW, 'א') {
+        let key = "openboxsync_noto_sans_hebrew".to_string();
+        defs.font_data.insert(
+            key.clone(),
+            Arc::new(FontData::from_static(EMBEDDED_NOTO_SANS_HEBREW)),
+        );
+        insert_after_primary(&mut defs, FontFamily::Proportional, &key);
+        insert_after_primary(&mut defs, FontFamily::Monospace, &key);
+    }
+
+    // 2. Discover host `.ttf`/`.otf`/`.ttc` files and attach validated Unicode script fallbacks.
+    let index = index_host_font_files(search_dirs);
+    let mut loaded_paths: HashMap<PathBuf, String> = HashMap::new();
+
+    for spec in HOST_FALLBACK_SPECS {
+        let mut chosen: Option<(PathBuf, Option<Vec<u8>>)> = None;
+        for &cand in spec.candidates {
+            let Some(path) = index.get(cand) else {
+                continue;
+            };
+            if loaded_paths.contains_key(path) {
+                chosen = Some((path.clone(), None));
+                break;
+            }
+            if let Some(bytes) = read_validated_font(path, spec.required_char) {
+                chosen = Some((path.clone(), Some(bytes)));
+                break;
+            }
+        }
+
+        let Some((path, maybe_bytes)) = chosen else {
+            continue;
+        };
+
+        let font_key = if let Some(existing_key) = loaded_paths.get(&path) {
+            existing_key.clone()
+        } else if let Some(bytes) = maybe_bytes {
+            let key = spec.slot_name.to_string();
+            defs.font_data
+                .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+            loaded_paths.insert(path, key.clone());
+            key
+        } else {
+            continue;
+        };
+
+        if spec.proportional {
+            push_unique_before_emoji(&mut defs, FontFamily::Proportional, &font_key);
+        }
+        if spec.monospace {
+            push_unique_before_emoji(&mut defs, FontFamily::Monospace, &font_key);
+        }
+    }
+
+    defs
+}
+
+fn default_host_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // Resolve real OS user home via `/etc/passwd` (`getpwuid_r`) rather than `$HOME` so portable
+    // `.AppImage.home` mode still discovers `~/.local/share/fonts` and `~/.fonts` cleanly.
+    if let Ok(real_home) = RealUserHome::resolve() {
+        dirs.push(real_home.path().join(".local/share/fonts"));
+        dirs.push(real_home.path().join(".fonts"));
+    }
+    dirs.push(PathBuf::from("/usr/local/share/fonts"));
+    dirs.push(PathBuf::from("/usr/share/fonts"));
+    dirs.push(PathBuf::from("/run/current-system/sw/share/X11/fonts"));
+    dirs
+}
+
+fn index_host_font_files(roots: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    for root in roots {
+        walk_font_dir(root, 0, &mut map);
+    }
+    map
+}
+
+fn walk_font_dir(dir: &Path, depth: usize, out: &mut HashMap<String, PathBuf>) {
+    if depth > MAX_HOST_FONT_SCAN_DEPTH {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            walk_font_dir(&path, depth + 1, out);
+        } else if ft.is_file() || ft.is_symlink() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if (lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc"))
+                && !out.contains_key(&lower)
+            {
+                out.insert(lower, path);
+            }
+        }
+    }
+}
+
+fn read_validated_font(path: &Path, required_char: char) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_HOST_FONT_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if validate_outline_font(&bytes, required_char) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Validates with `ab_glyph` (the exact parser used by `epaint` at `index: 0`) that `bytes` parses
+/// without panicking AND contains a rasterizable vector outline for `required_char`.
+pub fn validate_outline_font(bytes: &[u8], required_char: char) -> bool {
+    let Ok(font) = FontRef::try_from_slice_and_index(bytes, 0) else {
+        return false;
+    };
+    let gid = font.glyph_id(required_char);
+    gid != GlyphId(0) && font.outline(gid).is_some()
+}
+
+fn insert_after_primary(defs: &mut FontDefinitions, family: FontFamily, font_key: &str) {
+    let list = defs.families.entry(family).or_default();
+    if list.iter().any(|k| k == font_key) {
+        return;
+    }
+    let pos = list.len().min(1);
+    list.insert(pos, font_key.to_string());
+}
+
+fn push_unique_before_emoji(defs: &mut FontDefinitions, family: FontFamily, font_key: &str) {
+    let list = defs.families.entry(family).or_default();
+    if list.iter().any(|k| k == font_key) {
+        return;
+    }
+    let emoji_pos = list
+        .iter()
+        .position(|k| k.contains("Emoji") || k.contains("emoji"))
+        .unwrap_or(list.len());
+    list.insert(emoji_pos, font_key.to_string());
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust UAX #9 Visual BiDi Display Helper for `egui`
+// ---------------------------------------------------------------------------
+//
+// `epaint 0.31` lays out glyphs strictly left-to-right (`// TODO(emilk): heed bidi characters`).
+// Passing logical Hebrew strings directly to `ui.label(...)` renders words and letters reversed.
+// `bidi_display` converts read-only display strings containing RTL characters into visual LTR
+// glyph order (preserving combining marks/Niqqud, forward numbers inside Hebrew phrases, paired
+// bracket mirroring, and `/` path hierarchy) while returning pure-LTR strings as `Cow::Borrowed`
+// with zero allocations.
+
+pub fn contains_rtl(text: &str) -> bool {
+    text.chars().any(is_rtl_char)
+}
+
+/// Converts a logical UTF-8 string into visual left-to-right order for `egui` read-only labels.
+/// Never pass mutable `TextEdit` buffers or filesystem/API paths through this function.
+pub fn bidi_display(text: &str) -> Cow<'_, str> {
+    if !contains_rtl(text) {
+        return Cow::Borrowed(text);
+    }
+    if !text.contains('\n') {
+        return Cow::Owned(reorder_line_visual(text));
+    }
+    let reordered: Vec<String> = text.split('\n').map(reorder_line_visual).collect();
+    Cow::Owned(reordered.join("\n"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BidiClass {
+    L,
+    R,
+    EN,
+    ES,
+    CS,
+    ET,
+    WS,
+    ON,
+}
+
+#[derive(Clone, Debug)]
+struct Cluster {
+    text: String,
+    base: char,
+    class: BidiClass,
+    level: u8,
+}
+
+fn reorder_line_visual(line: &str) -> String {
+    if !contains_rtl(line) {
+        return line.to_string();
+    }
+
+    // 1. Group each base character with any trailing non-spacing combining marks (e.g. Hebrew Niqqud)
+    //    so reversing an RTL run never detaches vowels/dots from their consonant.
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for ch in line.chars() {
+        if is_combining_mark(ch) {
+            if let Some(last) = clusters.last_mut() {
+                last.text.push(ch);
+                continue;
+            }
+        }
+        clusters.push(Cluster {
+            text: ch.to_string(),
+            base: ch,
+            class: classify_bidi_char(ch),
+            level: 0,
+        });
+    }
+
+    let n = clusters.len();
+    if n <= 1 {
+        return line.to_string();
+    }
+
+    // 2. Weak types resolution (UAX #9 W4-W7, `sos = L`).
+    for i in 1..(n - 1) {
+        if matches!(clusters[i].class, BidiClass::ES | BidiClass::CS)
+            && clusters[i - 1].class == BidiClass::EN
+            && clusters[i + 1].class == BidiClass::EN
+        {
+            clusters[i].class = BidiClass::EN;
+        }
+    }
+
+    // W5: ET adjacent to EN -> EN (both before and after EN runs).
+    let mut i = 0;
+    while i < n {
+        if clusters[i].class == BidiClass::ET {
+            let start = i;
+            while i < n && clusters[i].class == BidiClass::ET {
+                i += 1;
+            }
+            let touches_en = (start > 0 && clusters[start - 1].class == BidiClass::EN)
+                || (i < n && clusters[i].class == BidiClass::EN);
+            if touches_en {
+                for c in &mut clusters[start..i] {
+                    c.class = BidiClass::EN;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // W6: Remaining ES, CS, ET -> ON.
+    for c in &mut clusters {
+        if matches!(c.class, BidiClass::ES | BidiClass::CS | BidiClass::ET) {
+            c.class = BidiClass::ON;
+        }
+    }
+
+    // W7: EN preceded by strong L (or `sos = L`) -> L.
+    let mut prev_strong = BidiClass::L;
+    for c in &mut clusters {
+        match c.class {
+            BidiClass::L => prev_strong = BidiClass::L,
+            BidiClass::R => prev_strong = BidiClass::R,
+            BidiClass::EN if prev_strong == BidiClass::L => c.class = BidiClass::L,
+            _ => {}
+        }
+    }
+
+    // 3. Paired bracket resolution (UAX #9 BD16 + N0, base embedding `e = L`, opposite `o = R`).
+    let mut bracket_stack: Vec<(usize, char)> = Vec::new();
+    let mut bracket_pairs: Vec<(usize, usize)> = Vec::new();
+    for (idx, c) in clusters.iter().enumerate() {
+        if c.class != BidiClass::ON {
+            continue;
+        }
+        if let Some(expected_close) = matching_close_bracket(c.base) {
+            if bracket_stack.len() < 63 {
+                bracket_stack.push((idx, expected_close));
+            }
+        } else if is_close_bracket(c.base) {
+            if let Some(pos) = bracket_stack.iter().rposition(|&(_, exp)| exp == c.base) {
+                let (open_idx, _) = bracket_stack[pos];
+                bracket_stack.truncate(pos);
+                bracket_pairs.push((open_idx, idx));
+            }
+        }
+    }
+    bracket_pairs.sort_by_key(|&(open_idx, _)| open_idx);
+
+    for (open_idx, close_idx) in bracket_pairs {
+        let mut has_l = false;
+        let mut has_r_or_en = false;
+        for inner in &clusters[(open_idx + 1)..close_idx] {
+            match inner.class {
+                BidiClass::L => has_l = true,
+                BidiClass::R | BidiClass::EN => has_r_or_en = true,
+                _ => {}
+            }
+        }
+        if has_l {
+            clusters[open_idx].class = BidiClass::L;
+            clusters[close_idx].class = BidiClass::L;
+        } else if has_r_or_en {
+            let preceding = clusters[..open_idx]
+                .iter()
+                .rev()
+                .find_map(|c| match c.class {
+                    BidiClass::L => Some(BidiClass::L),
+                    BidiClass::R | BidiClass::EN => Some(BidiClass::R),
+                    _ => None,
+                })
+                .unwrap_or(BidiClass::L);
+            clusters[open_idx].class = preceding;
+            clusters[close_idx].class = preceding;
+        }
+    }
+
+    // 4. Neutral types resolution (UAX #9 N1-N2, treating EN as R for adjacent neutrals).
+    let effective_dir = |cls: BidiClass| -> Option<BidiClass> {
+        match cls {
+            BidiClass::L => Some(BidiClass::L),
+            BidiClass::R | BidiClass::EN => Some(BidiClass::R),
+            _ => None,
+        }
+    };
+
+    let mut idx = 0;
+    while idx < n {
+        if matches!(clusters[idx].class, BidiClass::WS | BidiClass::ON) {
+            let start = idx;
+            while idx < n && matches!(clusters[idx].class, BidiClass::WS | BidiClass::ON) {
+                idx += 1;
+            }
+            let leading = clusters[..start]
+                .iter()
+                .rev()
+                .find_map(|c| effective_dir(c.class))
+                .unwrap_or(BidiClass::L);
+            let trailing = clusters[idx..]
+                .iter()
+                .find_map(|c| effective_dir(c.class))
+                .unwrap_or(BidiClass::L);
+            let resolved = if leading == trailing {
+                leading
+            } else {
+                BidiClass::L
+            };
+            for c in &mut clusters[start..idx] {
+                c.class = resolved;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+
+    // 5. Implicit levels (UAX #9 I1-I2) & symmetric bracket mirroring at odd levels (L4).
+    let mut max_level = 0u8;
+    for c in &mut clusters {
+        c.level = match c.class {
+            BidiClass::L => 0,
+            BidiClass::R => 1,
+            BidiClass::EN => 2,
+            _ => 0,
+        };
+        if c.level > max_level {
+            max_level = c.level;
+        }
+        if c.level % 2 == 1 && c.text.chars().count() == 1 {
+            if let Some(mirrored) = mirror_bracket_char(c.base) {
+                c.base = mirrored;
+                c.text.clear();
+                c.text.push(mirrored);
+            }
+        }
+    }
+
+    // 6. Reorder contiguous runs from `max_level` down to `1` (UAX #9 L2).
+    for lvl in (1..=max_level).rev() {
+        let mut run_start = 0;
+        while run_start < n {
+            if clusters[run_start].level >= lvl {
+                let mut run_end = run_start + 1;
+                while run_end < n && clusters[run_end].level >= lvl {
+                    run_end += 1;
+                }
+                clusters[run_start..run_end].reverse();
+                run_start = run_end;
+            } else {
+                run_start += 1;
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(line.len());
+    for c in clusters {
+        out.push_str(&c.text);
+    }
+    out
+}
+
+fn is_rtl_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0590}'..='\u{08FF}'
+            | '\u{200F}'
+            | '\u{202B}'
+            | '\u{202E}'
+            | '\u{2067}'
+            | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    )
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+    )
+}
+
+fn classify_bidi_char(ch: char) -> BidiClass {
+    // Keep `/` and `\` as strong LTR path boundaries so Linux paths (`/home/.../משפחה/טיול`)
+    // preserve parent-to-child directory hierarchy while each Hebrew segment reads naturally.
+    if ch == '/' || ch == '\\' || ch == '\u{200E}' {
+        return BidiClass::L;
+    }
+    if matches!(
+        ch,
+        '0'..='9' | '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}'
+    ) {
+        return BidiClass::EN;
+    }
+    if is_rtl_char(ch) {
+        return BidiClass::R;
+    }
+    if matches!(ch, '+' | '-') {
+        return BidiClass::ES;
+    }
+    if matches!(ch, ',' | '.' | ':') {
+        return BidiClass::CS;
+    }
+    if matches!(ch, '%' | '$' | '\u{20AA}' | '€' | '£' | '#') {
+        return BidiClass::ET;
+    }
+    if ch.is_whitespace() {
+        return BidiClass::WS;
+    }
+    if ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '•' | '–' | '—' | '«' | '»' | '“' | '”' | '‘' | '’' | '…'
+        )
+    {
+        return BidiClass::ON;
+    }
+    BidiClass::L
+}
+
+fn matching_close_bracket(ch: char) -> Option<char> {
+    match ch {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    }
+}
+
+fn is_close_bracket(ch: char) -> bool {
+    matches!(ch, ')' | ']' | '}')
+}
+
+fn mirror_bracket_char(ch: char) -> Option<char> {
+    match ch {
+        '(' => Some(')'),
+        ')' => Some('('),
+        '[' => Some(']'),
+        ']' => Some('['),
+        '{' => Some('}'),
+        '}' => Some('{'),
+        '<' => Some('>'),
+        '>' => Some('<'),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_embedded_hebrew_font_has_vector_outlines_even_without_host_fonts() {
+        let empty = TempDir::new().unwrap();
+        let defs = build_unicode_font_definitions(&[empty.path().to_path_buf()]);
+        let heb_data = defs
+            .font_data
+            .get("openboxsync_noto_sans_hebrew")
+            .expect("embedded NotoSansHebrew must be registered");
+        for sample in ['א', 'ב', 'ג', 'ם', 'ש', 'ת', '₪'] {
+            assert!(
+                validate_outline_font(&heb_data.font, sample),
+                "missing vector outline for {sample:?}"
+            );
+        }
+        assert!(defs.families[&FontFamily::Proportional]
+            .contains(&"openboxsync_noto_sans_hebrew".to_string()));
+        assert!(defs.families[&FontFamily::Monospace]
+            .contains(&"openboxsync_noto_sans_hebrew".to_string()));
+    }
+
+    #[test]
+    fn test_corrupted_host_font_is_rejected_without_panic() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("DejaVuSans.ttf"), b"not-a-valid-ttf-file").unwrap();
+        let defs = build_unicode_font_definitions(&[tmp.path().to_path_buf()]);
+        assert!(!defs.font_data.contains_key("host_pan_sans"));
+        assert!(defs.font_data.contains_key("openboxsync_noto_sans_hebrew"));
+    }
+
+    #[test]
+    fn test_bidi_display_fast_path_and_hebrew_phrases_numbers_brackets_and_paths() {
+        // 1. Pure ASCII / LTR returns borrowed slice with zero changes:
+        let ascii = "[dir] Family";
+        assert!(matches!(
+            bidi_display(ascii),
+            Cow::Borrowed(" [dir] Family") | Cow::Borrowed("[dir] Family")
+        ));
+        assert_eq!(bidi_display(ascii), "[dir] Family");
+
+        // 2. Date prefix + multi-word Hebrew folder (`10.11.22 טיול עם המשפחה`):
+        assert_eq!(
+            bidi_display("10.11.22 טיול עם המשפחה"),
+            "10.11.22 החפשמה םע לויט"
+        );
+
+        // 3. Numbers embedded inside Hebrew phrase (`טיול 10.11.22 צפון`) keep forward digits:
+        assert_eq!(bidi_display("טיול 10.11.22 צפון"), "ןופצ 10.11.22 לויט");
+
+        // 4. Trailing parenthesized year after Hebrew (`טיול (2022)`) mirrors brackets cleanly:
+        assert_eq!(bidi_display("טיול (2022)"), "(2022) לויט");
+
+        // 5. Hebrew acronym quotes (`דו"ח תשפ"ו`):
+        assert_eq!(bidi_display("דו\"ח תשפ\"ו"), "ו\"פשת ח\"וד");
+
+        // 6. Hebrew with Niqqud combining marks (`שָׁלוֹם`) keeps vowel/shin-dot attached to base letter:
+        assert_eq!(
+            bidi_display("ש\u{05B8}\u{05C1}לו\u{05B9}ם"),
+            "םו\u{05B9}לש\u{05B8}\u{05C1}"
+        );
+
+        // 7. Linux path hierarchy (`/home/user/Box/משפחה/טיול`) preserves `/` segment order:
+        assert_eq!(
+            bidi_display("/home/user/Box/משפחה/טיול"),
+            "/home/user/Box/החפשמ/לויט"
+        );
+    }
+}

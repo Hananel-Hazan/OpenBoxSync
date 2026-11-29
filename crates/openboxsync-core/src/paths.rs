@@ -382,9 +382,7 @@ fn write_file_atomic_in_existing_dir(
     rand::thread_rng().fill_bytes(&mut suffix);
     let tmp_name = format!(
         ".{}.tmp.{}.{:016x}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id(),
         u64::from_le_bytes(suffix)
     );
@@ -415,13 +413,7 @@ fn write_file_atomic_in_existing_dir(
     write_res
 }
 
-const APPIMAGE_STRIP_ENV_KEYS: &[&str] = &[
-    "APPDIR",
-    "APPIMAGE",
-    "OWD",
-    "ARGV0",
-    "LD_LIBRARY_PATH",
-];
+const APPIMAGE_STRIP_ENV_KEYS: &[&str] = &["APPDIR", "APPIMAGE", "OWD", "ARGV0", "LD_LIBRARY_PATH"];
 
 const APPDIR_DEPENDENT_ENV_KEYS: &[&str] = &[
     "QT_PLUGIN_PATH",
@@ -628,7 +620,10 @@ mod tests {
             paths.auth_mode_path(),
             paths.auth_dir().join("auth_mode.json")
         );
-        assert_eq!(paths.log_file_path(), paths.logs_dir().join("openboxsync.log"));
+        assert_eq!(
+            paths.log_file_path(),
+            paths.logs_dir().join("openboxsync.log")
+        );
         assert_eq!(
             paths.log_backup_path(),
             paths.logs_dir().join("openboxsync.log.1")
@@ -770,22 +765,34 @@ mod tests {
             .env("LD_LIBRARY_PATH", format!("{}/usr/lib", appdir.display()))
             .env("XDG_CONFIG_HOME", portable_home.join(".config"))
             .env("XDG_CACHE_HOME", portable_home.join(".cache"))
-            .env("XDG_DATA_HOME", "/opt/OpenBoxSync-x86_64.AppImage.config/data")
+            .env(
+                "XDG_DATA_HOME",
+                "/opt/OpenBoxSync-x86_64.AppImage.config/data",
+            )
             .env(
                 "XDG_DATA_DIRS",
                 format!("{}/usr/share:/usr/local/share:/usr/share", appdir.display()),
             )
-            .env("QT_PLUGIN_PATH", format!("{}/usr/plugins", appdir.display()))
+            .env(
+                "QT_PLUGIN_PATH",
+                format!("{}/usr/plugins", appdir.display()),
+            )
             .env("XDG_RUNTIME_DIR", "/run/user/1000")
             .env("XDG_CURRENT_DESKTOP", "KDE")
             .env("WAYLAND_DISPLAY", "wayland-0");
 
         let synthetic_env = vec![
             ("HOME".to_string(), portable_home.display().to_string()),
-            ("APPIMAGE".to_string(), "/opt/OpenBoxSync-x86_64.AppImage".to_string()),
+            (
+                "APPIMAGE".to_string(),
+                "/opt/OpenBoxSync-x86_64.AppImage".to_string(),
+            ),
             ("APPDIR".to_string(), appdir.display().to_string()),
             ("OWD".to_string(), "/tmp".to_string()),
-            ("ARGV0".to_string(), "./OpenBoxSync-x86_64.AppImage".to_string()),
+            (
+                "ARGV0".to_string(),
+                "./OpenBoxSync-x86_64.AppImage".to_string(),
+            ),
             (
                 "LD_LIBRARY_PATH".to_string(),
                 format!("{}/usr/lib", appdir.display()),
@@ -877,10 +884,7 @@ mod tests {
         sanitize_host_command_env_from_vars(
             &mut std_cmd,
             vec![
-                (
-                    "HOME".to_string(),
-                    real_home.path().display().to_string(),
-                ),
+                ("HOME".to_string(), real_home.path().display().to_string()),
                 (
                     "XDG_CONFIG_HOME".to_string(),
                     custom_xdg_cfg.display().to_string(),

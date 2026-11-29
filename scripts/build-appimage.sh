@@ -217,6 +217,7 @@ rm -rf "$APPDIR_STAGE"
 mkdir -p \
   "$APPDIR_STAGE/usr/bin" \
   "$APPDIR_STAGE/usr/share/icons/hicolor/scalable/apps" \
+  "$APPDIR_STAGE/usr/share/licenses/openboxsync" \
   "$TOOLS_DIR" \
   "$DIST_DIR"
 
@@ -227,6 +228,8 @@ chmod 0755 "$APPDIR_STAGE/usr/bin/openboxsync" "$APPDIR_STAGE/usr/bin/openboxsyn
 cp -f "$ROOT_DIR/assets/openboxsync.desktop" "$APPDIR_STAGE/openboxsync.desktop"
 cp -f "$ROOT_DIR/assets/openboxsync.svg" "$APPDIR_STAGE/openboxsync.svg"
 cp -f "$ROOT_DIR/assets/openboxsync.svg" "$APPDIR_STAGE/usr/share/icons/hicolor/scalable/apps/openboxsync.svg"
+cp -f "$ROOT_DIR/LICENSE" "$APPDIR_STAGE/usr/share/licenses/openboxsync/LICENSE"
+cp -f "$ROOT_DIR/assets/fonts/OFL-1.1.txt" "$APPDIR_STAGE/usr/share/licenses/openboxsync/OFL-1.1-NotoSansHebrew.txt"
 ln -sf "openboxsync.svg" "$APPDIR_STAGE/.DirIcon"
 
 cat > "$APPDIR_STAGE/AppRun" <<'EOF'

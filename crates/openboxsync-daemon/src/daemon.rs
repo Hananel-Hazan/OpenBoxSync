@@ -2,6 +2,7 @@ use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server, IpcServerError};
 use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier};
 use crate::tray::{spawn_tray, OpenBoxSyncTray, TrayCommand, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
+use chrono::Utc;
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
     resolve_compile_time_default_credentials, NativeOAuth2Provider, OAuth2ClientConfig,
@@ -12,7 +13,7 @@ use openboxsync_core::box_api::{
     BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
 };
 use openboxsync_core::db::{
-    format_utc, ActivityLevel, StateStore, SyncMode, SyncRoot, SyncState,
+    format_utc, ActivityLevel, ExclusionRuleType, StateStore, SyncMode, SyncRoot, SyncState,
 };
 use openboxsync_core::ipc::{
     BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, IpcPayload,
@@ -24,12 +25,12 @@ use openboxsync_core::reconciler::{
     is_low_freq_scan_due, ReconcileError, ReconcilePolicy, SyncEngine, SyncRunReport,
 };
 use openboxsync_core::startup::{
-    effective_sync_root_path, is_path_inside, move_sync_root_local_dir,
-    relink_or_recreate_root_marker, set_autostart_enabled, set_desktop_shortcut_enabled,
-    AuthHealth, MountTable, RecoveryIssue, StartupEnvironment, StartupMode, StartupValidator,
+    effective_sync_root_path, is_path_inside, move_sync_root_local_dir, paths_overlap,
+    refresh_healthy_roots_for_new_machine, relink_or_recreate_root_marker, set_autostart_enabled,
+    set_desktop_shortcut_enabled, AuthHealth, AutostartAction, MountTable, RecoveryIssue,
+    StartupEnvironment, StartupMode, StartupValidator,
 };
 use openboxsync_core::transfers::TransferConfig;
-use chrono::Utc;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -197,11 +198,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     };
 
     let executor = TwoLaneExecutor::new(QueueConfig::default());
-    let (effective_api_url, effective_upload_url) = resolve_configured_api_urls(
-        &config.paths,
-        &config.api_base_url,
-        &config.upload_base_url,
-    );
+    let (effective_api_url, effective_upload_url) =
+        resolve_configured_api_urls(&config.paths, &config.api_base_url, &config.upload_base_url);
     let engine = match auth.as_ref() {
         Some(provider) => {
             let api_cfg = BoxApiConfig {
@@ -230,7 +228,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         .map(|e| &e.client as &dyn openboxsync_core::startup::UploadSessionAborter);
     let auth_ref = auth.as_deref();
 
-    let report = StartupValidator::validate(&store, &config.startup_env, auth_ref, aborter_ref).await?;
+    let report =
+        StartupValidator::validate(&store, &config.startup_env, auth_ref, aborter_ref).await?;
 
     let notifier: Arc<dyn Notifier> = match config.notifier_override.clone() {
         Some(n) => n,
@@ -389,7 +388,9 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     // 4. LowFreqClone periodic scan scheduler (24h default, no inotify watches)
     let ctrl_for_lowfreq = Arc::clone(&controller);
     let mut lowfreq_shutdown = shutdown_rx.clone();
-    let lowfreq_tick = config.low_freq_check_interval.max(Duration::from_millis(200));
+    let lowfreq_tick = config
+        .low_freq_check_interval
+        .max(Duration::from_millis(200));
     tasks.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(lowfreq_tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -412,7 +413,9 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     // 5. Box Event Stream long-poll loop (live remote updates for both ActiveTwoWay & LowFreqClone)
     let ctrl_for_events = Arc::clone(&controller);
     let mut events_shutdown = shutdown_rx.clone();
-    let poll_fallback = config.event_poll_fallback_interval.max(Duration::from_secs(1));
+    let poll_fallback = config
+        .event_poll_fallback_interval
+        .max(Duration::from_secs(1));
     tasks.push(tokio::spawn(async move {
         ctrl_for_events
             .run_remote_event_loop(&mut events_shutdown, poll_fallback)
@@ -469,10 +472,7 @@ impl DaemonController {
             effective_path: effective_sync_root_path(r).display().to_string(),
             enabled: r.enabled,
             watched_by_inotify: watched_ids.contains(&r.id),
-            tracked_items: self
-                .store
-                .count_tracked_items_for_root(r.id)
-                .unwrap_or(0),
+            tracked_items: self.store.count_tracked_items_for_root(r.id).unwrap_or(0),
             last_full_scan_at: r.last_full_scan_at.clone(),
         }
     }
@@ -958,10 +958,24 @@ impl DaemonController {
                 "Cannot configure autostart without executable path".to_string(),
             ));
         };
-        let action = set_autostart_enabled(&self.store, &self.env.real_user_home, exec_path, enabled)
-            .map_err(|e| ("autostart_failed", e.to_string()))?;
+        let action =
+            set_autostart_enabled(&self.store, &self.env.real_user_home, exec_path, enabled)
+                .map_err(|e| ("autostart_failed", e.to_string()))?;
         self.refresh_tray().await;
-        Ok(format!("Autostart updated ({action:?})"))
+        Ok(match action {
+            AutostartAction::Created(p)
+            | AutostartAction::Updated { path: p, .. }
+            | AutostartAction::UpToDate(p) => {
+                format!("Enabled Start on Login ({})", p.display())
+            }
+            AutostartAction::Removed(p) => {
+                format!("Disabled Start on Login (removed {})", p.display())
+            }
+            AutostartAction::DisabledNoOp => "Start on Login is disabled".to_string(),
+            AutostartAction::SkippedNoExecPath => {
+                "Skipped Start on Login update (no executable path)".to_string()
+            }
+        })
     }
 
     async fn set_desktop_shortcut(&self, enabled: bool) -> Result<String, (&'static str, String)> {
@@ -975,7 +989,20 @@ impl DaemonController {
             set_desktop_shortcut_enabled(&self.store, &self.env.real_user_home, exec_path, enabled)
                 .map_err(|e| ("desktop_shortcut_failed", e.to_string()))?;
         self.refresh_tray().await;
-        Ok(format!("Desktop shortcut updated ({action:?})"))
+        Ok(match action {
+            AutostartAction::Created(p)
+            | AutostartAction::Updated { path: p, .. }
+            | AutostartAction::UpToDate(p) => {
+                format!("Added OpenBoxSync icon to Start Menu ({})", p.display())
+            }
+            AutostartAction::Removed(p) => {
+                format!("Removed OpenBoxSync from Start Menu ({})", p.display())
+            }
+            AutostartAction::DisabledNoOp => "OpenBoxSync Start Menu icon is removed".to_string(),
+            AutostartAction::SkippedNoExecPath => {
+                "Skipped Start Menu shortcut update (no executable path)".to_string()
+            }
+        })
     }
 
     async fn ensure_sync_allowed(&self) -> Result<Arc<SyncEngine>, (&'static str, String)> {
@@ -1034,8 +1061,10 @@ impl DaemonController {
 
     async fn reload_auth(
         &self,
-    ) -> Result<(Option<String>, Option<String>, Option<String>, DaemonStatus), (&'static str, String)>
-    {
+    ) -> Result<
+        (Option<String>, Option<String>, Option<String>, DaemonStatus),
+        (&'static str, String),
+    > {
         let auth_opt: Option<Arc<dyn AuthProvider>> = self
             .auth_override
             .clone()
@@ -1062,11 +1091,8 @@ impl DaemonController {
             ));
         };
 
-        let (effective_api_url, effective_upload_url) = resolve_configured_api_urls(
-            &self.paths,
-            &self.api_base_url,
-            &self.upload_base_url,
-        );
+        let (effective_api_url, effective_upload_url) =
+            resolve_configured_api_urls(&self.paths, &self.api_base_url, &self.upload_base_url);
         let api_cfg = BoxApiConfig {
             api_base_url: effective_api_url.clone(),
             upload_base_url: effective_upload_url,
@@ -1160,7 +1186,10 @@ impl DaemonController {
     ) -> Result<String, (&'static str, String)> {
         let trimmed = default_root_path.trim();
         if trimmed.is_empty() {
-            return Err(("invalid_path", "Default sync folder path cannot be empty".to_string()));
+            return Err((
+                "invalid_path",
+                "Default sync folder path cannot be empty".to_string(),
+            ));
         }
         let target = Path::new(trimmed);
         if is_path_inside(target, self.paths.root()) {
@@ -1205,8 +1234,13 @@ impl DaemonController {
 
         if enable_desktop_shortcut {
             if let Some(exec_path) = self.env.current_exec.as_deref() {
-                set_desktop_shortcut_enabled(&self.store, &self.env.real_user_home, exec_path, true)
-                    .map_err(|e| ("desktop_shortcut_failed", e.to_string()))?;
+                set_desktop_shortcut_enabled(
+                    &self.store,
+                    &self.env.real_user_home,
+                    exec_path,
+                    true,
+                )
+                .map_err(|e| ("desktop_shortcut_failed", e.to_string()))?;
             } else {
                 self.store
                     .set_desktop_shortcut_enabled_meta(true)
@@ -1287,6 +1321,7 @@ impl DaemonController {
         local_path: &str,
         local_override_path: Option<&str>,
     ) -> Result<RootStatusSummary, (&'static str, String)> {
+        let _sync_guard = self.sync_lock.lock().await;
         let local_p = Path::new(local_path.trim());
         if local_path.trim().is_empty() || is_path_inside(local_p, self.paths.root()) {
             return Err((
@@ -1320,15 +1355,18 @@ impl DaemonController {
             .store
             .list_sync_roots()
             .map_err(|e| ("db_error", e.to_string()))?;
-        if existing_roots.iter().any(|other| {
-            other.box_folder_id != box_folder_id && {
-                let other_eff = effective_sync_root_path(other);
-                is_path_inside(desired_eff, other_eff) && is_path_inside(other_eff, desired_eff)
-            }
+        if let Some(other) = existing_roots.iter().find(|other| {
+            other.box_folder_id != box_folder_id
+                && paths_overlap(desired_eff, effective_sync_root_path(other))
         }) {
             return Err((
                 "invalid_path",
-                "Another sync root already uses that local directory".to_string(),
+                format!(
+                    "Local sync directory {} overlaps existing sync root '{}' ({})",
+                    desired_eff.display(),
+                    other.name,
+                    effective_sync_root_path(other).display()
+                ),
             ));
         }
 
@@ -1377,6 +1415,66 @@ impl DaemonController {
             .map_err(|e| ("root_init_failed", e.to_string()))?
         };
 
+        // Keep multi-root Box subtrees mutually disjoint so an ancestor root (such as Box Root "0")
+        // and a separately mapped child root (e.g., on an external drive) never compete over `box_id`s:
+        if box_folder_id == "0" {
+            for other in &existing_roots {
+                if other.id != root.id && other.box_folder_id != "0" {
+                    let _ = self.store.add_exclusion_rule(
+                        root.id,
+                        ExclusionRuleType::BoxItemId,
+                        &other.box_folder_id,
+                    );
+                }
+            }
+        } else {
+            let tracked_in_ancestor = self
+                .store
+                .get_tracked_item_by_box_id(box_folder_id)
+                .ok()
+                .flatten();
+            for other in &existing_roots {
+                if other.id == root.id {
+                    continue;
+                }
+                let is_box_root = other.box_folder_id == "0";
+                let tracked_rel_in_other = tracked_in_ancestor
+                    .as_ref()
+                    .filter(|t| t.sync_root_id == other.id)
+                    .map(|t| t.rel_path.as_str());
+                if is_box_root || tracked_rel_in_other.is_some() {
+                    let _ = self.store.add_exclusion_rule(
+                        other.id,
+                        ExclusionRuleType::BoxItemId,
+                        box_folder_id,
+                    );
+                    if let Some(rel_pfx) = tracked_rel_in_other {
+                        let _ = self.store.add_exclusion_rule(
+                            other.id,
+                            ExclusionRuleType::RelPath,
+                            rel_pfx,
+                        );
+                        let _ = self.store.deselect_subtree(other.id, rel_pfx);
+                    }
+                }
+            }
+        }
+
+        // If the user already authenticated with Box and adds a sync folder directly from the
+        // `Folders` tab before clicking "Finish Setup", auto-complete initialization so syncing
+        // activates immediately instead of remaining stuck in `NeedsFirstRunSetup`.
+        if !self.store.is_initialized().unwrap_or(false) && self.current_auth().await.is_some() {
+            if self.store.machine_id().ok().flatten().is_none() {
+                let _ = self.store.set_machine_id(&self.env.machine_id);
+            }
+            if self.store.set_initialized(true).is_ok() {
+                let mut st = self.state.lock().await;
+                if st.recovery_issues.is_empty() && st.phase == DaemonPhase::NeedsFirstRunSetup {
+                    st.phase = compute_active_phase(&st.auth_health, true, st.paused);
+                }
+            }
+        }
+
         self.sync_watcher_from_store();
         self.refresh_tray().await;
         let watched_ids = self.watched_root_ids();
@@ -1393,7 +1491,10 @@ impl DaemonController {
         let _sync_guard = self.sync_lock.lock().await;
         let trimmed = new_path.trim();
         if trimmed.is_empty() {
-            return Err(("invalid_path", "Destination path cannot be empty".to_string()));
+            return Err((
+                "invalid_path",
+                "Destination path cannot be empty".to_string(),
+            ));
         }
 
         let mount_table = self.current_mount_table();
@@ -1543,7 +1644,10 @@ impl DaemonController {
         ))
     }
 
-    async fn apply_recovery(&self, action: RecoveryAction) -> Result<String, (&'static str, String)> {
+    async fn apply_recovery(
+        &self,
+        action: RecoveryAction,
+    ) -> Result<String, (&'static str, String)> {
         let _sync_guard = self.sync_lock.lock().await;
         let mount_table = self.current_mount_table();
 
@@ -1552,6 +1656,8 @@ impl DaemonController {
                 self.store
                     .set_machine_id(&self.env.machine_id)
                     .map_err(|e| ("db_error", e.to_string()))?;
+                refresh_healthy_roots_for_new_machine(&self.store, &mount_table)
+                    .map_err(|e| ("recovery_failed", e.to_string()))?;
             }
             RecoveryAction::RelinkRoot { root_id, new_path } => {
                 relink_or_recreate_root_marker(
@@ -1616,14 +1722,10 @@ impl DaemonController {
         let aborter_ref = engine_opt
             .as_ref()
             .map(|e| &e.client as &dyn openboxsync_core::startup::UploadSessionAborter);
-        let report = StartupValidator::validate(
-            &self.store,
-            &fresh_env,
-            auth_opt.as_deref(),
-            aborter_ref,
-        )
-        .await
-        .map_err(|e| ("validation_failed", e.to_string()))?;
+        let report =
+            StartupValidator::validate(&self.store, &fresh_env, auth_opt.as_deref(), aborter_ref)
+                .await
+                .map_err(|e| ("validation_failed", e.to_string()))?;
 
         let msg = match report.mode {
             StartupMode::Ready => {
@@ -1697,7 +1799,9 @@ impl DaemonController {
                         .filter(|r| r.sync_mode == SyncMode::ActiveTwoWay)
                     {
                         match engine.reconcile_and_sync_root(root, true).await {
-                            Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
+                            Ok(rep) => {
+                                total_actions += self.process_sync_report(root.id, rep).await
+                            }
                             Err(err) => {
                                 self.record_sync_error(err.to_string()).await;
                                 return Err(("sync_failed", err.to_string()));
@@ -2056,11 +2160,7 @@ impl DaemonController {
     }
 }
 
-fn compute_active_phase(
-    auth_health: &AuthHealth,
-    initialized: bool,
-    paused: bool,
-) -> DaemonPhase {
+fn compute_active_phase(auth_health: &AuthHealth, initialized: bool, paused: bool) -> DaemonPhase {
     if !initialized {
         DaemonPhase::NeedsFirstRunSetup
     } else if paused {

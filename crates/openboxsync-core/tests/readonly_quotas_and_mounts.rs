@@ -478,7 +478,9 @@ async fn test_403_readonly_local_delete_and_move_restore_files_and_folders_from_
         .await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-sub-locked/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .mount(&server)
         .await;
 
@@ -594,7 +596,8 @@ async fn test_403_readonly_local_delete_and_move_restore_files_and_folders_from_
 }
 
 #[tokio::test]
-async fn test_403_413_and_507_new_uploads_suppress_retries_until_file_changes_and_abort_chunked_507() {
+async fn test_403_413_and_507_new_uploads_suppress_retries_until_file_changes_and_abort_chunked_507(
+) {
     let server = MockServer::start().await;
     let tmp = TempDir::new().unwrap();
     let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
@@ -624,7 +627,9 @@ async fn test_403_413_and_507_new_uploads_suppress_retries_until_file_changes_an
 
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .mount(&server)
         .await;
 
@@ -716,7 +721,9 @@ async fn test_403_413_and_507_new_uploads_suppress_retries_until_file_changes_an
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -752,7 +759,9 @@ async fn test_403_413_and_507_new_uploads_suppress_retries_until_file_changes_an
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -999,7 +1008,9 @@ async fn test_409_item_name_in_use_rejects_remote_case_collision_without_retry_l
 
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -1055,7 +1066,9 @@ async fn test_409_item_name_in_use_rejects_remote_case_collision_without_retry_l
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -1092,9 +1105,16 @@ async fn test_exfat_mount_disables_synthetic_inode_moves_and_falls_back_safely_o
         (PathBuf::from("/"), Some("ext4".to_string())),
         (exfat_mount.clone(), Some("exfat".to_string())),
     ]);
-    let root =
-        initialize_sync_root(&store, &mounts, "0", "BoxData", SyncMode::ActiveTwoWay, &sync_dir, None)
-            .unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "BoxData",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
 
     let sub_a = sync_dir.join("sub_a");
     let sub_b = sync_dir.join("sub_b");
@@ -1167,7 +1187,9 @@ async fn test_exfat_mount_disables_synthetic_inode_moves_and_falls_back_safely_o
         .await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-b/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -1218,4 +1240,375 @@ async fn test_exfat_mount_disables_synthetic_inode_moves_and_falls_back_safely_o
     assert_eq!(updated.rel_path, "sub_b/slide_deck.pptx");
     assert_eq!(updated.local_dev, None);
     assert_eq!(updated.local_ino, None);
+}
+
+#[tokio::test]
+async fn test_deselect_strict_protects_case_colliding_siblings_and_respects_root_anchored_boxignore(
+) {
+    use openboxsync_core::reconciler::{DeselectDirtyPolicy, ReconcileError};
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    // Root-anchored `.boxignore` rule `/Projects/build/` ignores build artifacts inside `Projects/build`
+    fs::write(sync_dir.join(".boxignore"), "/Projects/build/\n").unwrap();
+
+    let proj_dir = sync_dir.join("Projects");
+    let build_dir = proj_dir.join("build");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::write(build_dir.join("temp_artifact.o"), b"ignored-build-output").unwrap();
+
+    let clean_bytes = b"synced-report-v1";
+    let clean_path = proj_dir.join("report.pdf");
+    fs::write(&clean_path, clean_bytes).unwrap();
+    store
+        .upsert_tracked_item(&tracked_folder_from_disk(
+            &root, "fld-proj", "0", "Projects", &proj_dir,
+        ))
+        .unwrap();
+    store
+        .upsert_tracked_item(&tracked_file_from_disk(
+            &root,
+            "f-rep",
+            "fld-proj",
+            "Projects/report.pdf",
+            &clean_path,
+            clean_bytes,
+            "er1",
+        ))
+        .unwrap();
+
+    // Create an unsynced local sibling case-collision file `Report.pdf` AND colliding folder `sub_notes` vs `Sub_Notes`:
+    let colliding_file = proj_dir.join("Report.pdf");
+    fs::write(&colliding_file, b"unsynced-local-case-collision-work!").unwrap();
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+
+    // 1. `deselect_subtree_strict(..., AbortIfDirty)` MUST block because `Projects/Report.pdf` is unsynced!
+    let sub_err = engine
+        .deselect_subtree_strict(&root, "Projects", DeselectDirtyPolicy::AbortIfDirty)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        sub_err,
+        ReconcileError::DirtyLocalEdits { ref dirty_paths, .. }
+            if dirty_paths.contains(&"Projects/Report.pdf".to_string())
+    ));
+    assert!(colliding_file.exists());
+
+    // 2. `deselect_root_strict(..., AbortIfDirty, true)` MUST also block on `Projects/Report.pdf`!
+    let root_err = engine
+        .deselect_root_strict(&root, DeselectDirtyPolicy::AbortIfDirty, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        root_err,
+        ReconcileError::DirtyLocalEdits { ref dirty_paths, .. }
+            if dirty_paths.contains(&"Projects/Report.pdf".to_string())
+    ));
+    assert!(colliding_file.exists());
+
+    // 3. Once the user moves `Report.pdf` away, root-anchored `/Projects/build/` does NOT falsely
+    //    block `deselect_subtree_strict("Projects", AbortIfDirty)`!
+    fs::remove_file(&colliding_file).unwrap();
+    let rep = engine
+        .deselect_subtree_strict(&root, "Projects", DeselectDirtyPolicy::AbortIfDirty)
+        .await
+        .unwrap();
+    assert_eq!(rep.deleted_items, 2);
+    assert!(!proj_dir.exists());
+}
+
+#[tokio::test]
+async fn test_repeated_same_day_small_conflicts_disambiguate_with_numeric_suffix_without_overwriting(
+) {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let note_path = sync_dir.join("notes.txt");
+    let base_bytes = b"base-v0";
+    fs::write(&note_path, base_bytes).unwrap();
+    store
+        .upsert_tracked_item(&tracked_file_from_disk(
+            &root,
+            "f-note",
+            "0",
+            "notes.txt",
+            &note_path,
+            base_bytes,
+            "en0",
+        ))
+        .unwrap();
+
+    // First conflict on 2026-11-29:
+    let local_v1 = b"local-conflict-edit-1";
+    let remote_v1 = b"box-remote-edit-1";
+    let remote_v1_sha1 = hex::encode(Sha1::digest(remote_v1));
+    fs::write(&note_path, local_v1).unwrap();
+
+    {
+        let _g1 = Mock::given(method("GET"))
+            .and(path("/2.0/folders/0/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{
+                    "id": "f-note",
+                    "type": "file",
+                    "name": "notes.txt",
+                    "size": remote_v1.len(),
+                    "sha1": remote_v1_sha1,
+                    "etag": "en1",
+                    "parent": { "id": "0", "type": "folder" }
+                }]
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let _g2 = Mock::given(method("GET"))
+            .and(path("/2.0/files/f-note/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_v1.as_slice()))
+            .mount_as_scoped(&server)
+            .await;
+        let _g3 = Mock::given(method("POST"))
+            .and(path("/api/2.0/files/content"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "entries": [{
+                    "id": "f-conflict-1",
+                    "type": "file",
+                    "name": "notes (conflicted copy 2026-11-29 testbox).txt",
+                    "size": local_v1.len(),
+                    "sha1": hex::encode(Sha1::digest(local_v1)),
+                    "etag": "ec1",
+                    "parent": { "id": "0", "type": "folder" }
+                }]
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+
+        let engine = make_engine(&server, store.clone(), test_policy());
+        let rep1 = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+        assert!(matches!(
+            rep1,
+            SyncRunReport::Completed {
+                small_conflicts_resolved: 1,
+                ..
+            }
+        ));
+    }
+
+    let copy1_rel = "notes (conflicted copy 2026-11-29 testbox).txt";
+    assert_eq!(fs::read(sync_dir.join(copy1_rel)).unwrap(), local_v1);
+    assert_eq!(fs::read(&note_path).unwrap(), remote_v1);
+
+    // Second conflict on the SAME day (`2026-11-29`): must create `... testbox 2).txt` and NEVER overwrite `copy1_rel`!
+    let local_v2 = b"local-conflict-edit-2-distinct";
+    let remote_v2 = b"box-remote-edit-2-distinct";
+    let remote_v2_sha1 = hex::encode(Sha1::digest(remote_v2));
+    fs::write(&note_path, local_v2).unwrap();
+
+    {
+        let _g1 = Mock::given(method("GET"))
+            .and(path("/2.0/folders/0/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [
+                    {
+                        "id": "f-note",
+                        "type": "file",
+                        "name": "notes.txt",
+                        "size": remote_v2.len(),
+                        "sha1": remote_v2_sha1,
+                        "etag": "en2",
+                        "parent": { "id": "0", "type": "folder" }
+                    },
+                    {
+                        "id": "f-conflict-1",
+                        "type": "file",
+                        "name": copy1_rel,
+                        "size": local_v1.len(),
+                        "sha1": hex::encode(Sha1::digest(local_v1)),
+                        "etag": "ec1",
+                        "parent": { "id": "0", "type": "folder" }
+                    }
+                ]
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let _g2 = Mock::given(method("GET"))
+            .and(path("/2.0/files/f-note/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_v2.as_slice()))
+            .mount_as_scoped(&server)
+            .await;
+        let _g3 = Mock::given(method("POST"))
+            .and(path("/api/2.0/files/content"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "entries": [{
+                    "id": "f-conflict-2",
+                    "type": "file",
+                    "name": "notes (conflicted copy 2026-11-29 testbox 2).txt",
+                    "size": local_v2.len(),
+                    "sha1": hex::encode(Sha1::digest(local_v2)),
+                    "etag": "ec2",
+                    "parent": { "id": "0", "type": "folder" }
+                }]
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+
+        let engine = make_engine(&server, store.clone(), test_policy());
+        let rep2 = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+        assert!(matches!(
+            rep2,
+            SyncRunReport::Completed {
+                small_conflicts_resolved: 1,
+                ..
+            }
+        ));
+    }
+
+    let copy2_rel = "notes (conflicted copy 2026-11-29 testbox 2).txt";
+    assert_eq!(fs::read(sync_dir.join(copy1_rel)).unwrap(), local_v1);
+    assert_eq!(fs::read(sync_dir.join(copy2_rel)).unwrap(), local_v2);
+    assert_eq!(fs::read(&note_path).unwrap(), remote_v2);
+}
+
+#[tokio::test]
+async fn test_move_sync_root_refreshes_stale_inodes_preventing_scoped_delete_remote_after_cross_drive_move(
+) {
+    use openboxsync_core::paths::AppPaths;
+    use openboxsync_core::startup::move_sync_root_local_dir;
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    app_paths.ensure_dirs().unwrap();
+    let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+    let mounts = MountTable::from_entries([(PathBuf::from("/"), Some("ext4".to_string()))]);
+    let old_dir = tmp.path().join("OldDriveBox");
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &old_dir,
+        None,
+    )
+    .unwrap();
+
+    let sub_a = old_dir.join("sub_a");
+    let sub_b = old_dir.join("sub_b");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+    let payload = b"moved-across-drives-then-moved-across-subfolders";
+    let payload_sha1 = hex::encode(Sha1::digest(payload));
+    let file_a = sub_a.join("important.bin");
+    fs::write(&file_a, payload).unwrap();
+
+    store
+        .upsert_tracked_item(&tracked_folder_from_disk(
+            &root, "fld-a", "0", "sub_a", &sub_a,
+        ))
+        .unwrap();
+    store
+        .upsert_tracked_item(&tracked_folder_from_disk(
+            &root, "fld-b", "0", "sub_b", &sub_b,
+        ))
+        .unwrap();
+    let mut item_stale = tracked_file_from_disk(
+        &root,
+        "f-imp",
+        "fld-a",
+        "sub_a/important.bin",
+        &file_a,
+        payload,
+        "eimp1",
+    );
+    // Simulate stale `(local_dev, local_ino)` from an earlier drive before `move_sync_root_local_dir`:
+    item_stale.local_dev = Some(888_777);
+    item_stale.local_ino = Some(666_555);
+    store.upsert_tracked_item(&item_stale).unwrap();
+
+    let new_dir = tmp.path().join("NewDriveBox");
+    let moved_root =
+        move_sync_root_local_dir(&store, &mounts, &app_paths, root.id, &new_dir, true, true)
+            .unwrap();
+
+    // Now move `sub_a/important.bin` -> `sub_b/important.bin` and trigger a scoped watch ONLY on `sub_a`:
+    fs::rename(
+        new_dir.join("sub_a/important.bin"),
+        new_dir.join("sub_b/important.bin"),
+    )
+    .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "id": "fld-a", "type": "folder", "name": "sub_a", "etag": "ef1", "parent": { "id": "0", "type": "folder" } },
+                { "id": "fld-b", "type": "folder", "name": "sub_b", "etag": "ef1", "parent": { "id": "0", "type": "folder" } }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-imp",
+                "type": "file",
+                "name": "important.bin",
+                "size": payload.len(),
+                "sha1": payload_sha1,
+                "etag": "eimp1",
+                "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/f-imp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "f-imp",
+            "type": "file",
+            "name": "important.bin",
+            "size": payload.len(),
+            "sha1": payload_sha1,
+            "etag": "eimp2",
+            "parent": { "id": "fld-b", "type": "folder" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/files/f-imp"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy()).with_mount_table(mounts);
+    let rep = engine
+        .reconcile_local_subtrees(&moved_root, &["sub_a".to_string()])
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep,
+        SyncRunReport::Completed {
+            remote_moves: 1,
+            remote_deletes: 0,
+            ..
+        }
+    ));
 }

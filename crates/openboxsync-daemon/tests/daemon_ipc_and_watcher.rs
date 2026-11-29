@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::db::{StateStore, SyncMode};
 use openboxsync_core::ipc::{DaemonPhase, IpcClient, IpcPayload, IpcRequest, IpcResponse};
@@ -10,7 +11,6 @@ use openboxsync_core::startup::{
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig, DaemonError};
 use openboxsync_daemon::ipc_server::IpcServerError;
 use openboxsync_daemon::notifications::{NotificationUrgency, Notifier};
-use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -136,14 +136,20 @@ async fn test_ipc_socket_permissions_pause_resume_duplicate_guard_and_quit() {
 
     // Pause -> Resume -> Quit
     let pause_resp = IpcClient::send(&sock, &IpcRequest::Pause).await.unwrap();
-    let IpcResponse::Ok(IpcPayload::Ack { status: paused_st, .. }) = pause_resp else {
+    let IpcResponse::Ok(IpcPayload::Ack {
+        status: paused_st, ..
+    }) = pause_resp
+    else {
         panic!("expected ack on pause");
     };
     assert!(paused_st.paused);
     assert_eq!(paused_st.phase, DaemonPhase::Paused);
 
     let resume_resp = IpcClient::send(&sock, &IpcRequest::Resume).await.unwrap();
-    let IpcResponse::Ok(IpcPayload::Ack { status: resumed_st, .. }) = resume_resp else {
+    let IpcResponse::Ok(IpcPayload::Ack {
+        status: resumed_st, ..
+    }) = resume_resp
+    else {
         panic!("expected ack on resume");
     };
     assert!(!resumed_st.paused);
@@ -153,7 +159,10 @@ async fn test_ipc_socket_permissions_pause_resume_duplicate_guard_and_quit() {
     assert!(matches!(quit_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
 
     daemon.wait().await;
-    assert!(!sock.exists(), "socket file should be removed on clean shutdown");
+    assert!(
+        !sock.exists(),
+        "socket file should be removed on clean shutdown"
+    );
 }
 
 #[tokio::test]
@@ -279,7 +288,10 @@ async fn test_inotify_watches_only_active_two_way_and_debounces_to_wiremock() {
             }
         }
     }
-    assert!(uploaded, "debounced inotify upload did not complete in time");
+    assert!(
+        uploaded,
+        "debounced inotify upload did not complete in time"
+    );
 
     // Verify only 1 POST /api/2.0/files/content occurred so far.
     let requests = server.received_requests().await.unwrap();
@@ -298,10 +310,17 @@ async fn test_inotify_watches_only_active_two_way_and_debounces_to_wiremock() {
     )
     .await
     .unwrap();
-    let IpcResponse::Ok(IpcPayload::Ack { status: post_scan, .. }) = scan_resp else {
+    let IpcResponse::Ok(IpcPayload::Ack {
+        status: post_scan, ..
+    }) = scan_resp
+    else {
         panic!("expected ack on scan");
     };
-    let clone_summary = post_scan.roots.iter().find(|r| r.id == clone_root.id).unwrap();
+    let clone_summary = post_scan
+        .roots
+        .iter()
+        .find(|r| r.id == clone_root.id)
+        .unwrap();
     assert_eq!(clone_summary.tracked_items, 1);
 
     daemon.shutdown();
@@ -392,7 +411,10 @@ async fn test_low_freq_clone_periodic_scheduler_scans_when_due() {
             }
         }
     }
-    assert!(synced, "LowFreqClone periodic scan should have uploaded scheduled.txt");
+    assert!(
+        synced,
+        "LowFreqClone periodic scan should have uploaded scheduled.txt"
+    );
 
     daemon.shutdown();
     daemon.wait().await;
@@ -465,9 +487,12 @@ async fn test_set_autostart_over_ipc_is_isolated_to_real_user_home() {
     let desktop_path = real_home.autostart_desktop_path();
     assert!(!desktop_path.exists());
 
-    let enable_resp = IpcClient::send(&daemon.socket_path, &IpcRequest::SetAutostart { enabled: true })
-        .await
-        .unwrap();
+    let enable_resp = IpcClient::send(
+        &daemon.socket_path,
+        &IpcRequest::SetAutostart { enabled: true },
+    )
+    .await
+    .unwrap();
     let IpcResponse::Ok(IpcPayload::Ack { status, .. }) = enable_resp else {
         panic!("expected ack");
     };
@@ -476,9 +501,12 @@ async fn test_set_autostart_over_ipc_is_isolated_to_real_user_home() {
     let contents = fs::read_to_string(&desktop_path).unwrap();
     assert!(contents.contains("Exec=/opt/BoxSync-x86_64.AppImage\n"));
 
-    let disable_resp = IpcClient::send(&daemon.socket_path, &IpcRequest::SetAutostart { enabled: false })
-        .await
-        .unwrap();
+    let disable_resp = IpcClient::send(
+        &daemon.socket_path,
+        &IpcRequest::SetAutostart { enabled: false },
+    )
+    .await
+    .unwrap();
     let IpcResponse::Ok(IpcPayload::Ack { status, .. }) = disable_resp else {
         panic!("expected ack");
     };
@@ -843,8 +871,14 @@ async fn test_daemon_status_surfaces_rejected_uploads_and_readonly_warnings_over
         .warnings
         .iter()
         .any(|w| w.contains("[413 File Size Limit]") && w.contains("movie.mp4")));
-    assert!(status.warnings.iter().any(|w| w.contains("[507 Quota Full]")));
-    assert!(status.warnings.iter().any(|w| w.contains("[Case Collision]")));
+    assert!(status
+        .warnings
+        .iter()
+        .any(|w| w.contains("[507 Quota Full]")));
+    assert!(status
+        .warnings
+        .iter()
+        .any(|w| w.contains("[Case Collision]")));
 
     daemon.shutdown();
     daemon.wait().await;

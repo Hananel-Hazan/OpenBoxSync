@@ -87,7 +87,7 @@ impl RotatingFileState {
     }
 }
 
-/// Thread-safe `2 × max_file_bytes` size-capped rotating log writer (`boxsync.log` + `boxsync.log.1`).
+/// Thread-safe `2 × max_file_bytes` size-capped rotating log writer (`openboxsync.log` + `openboxsync.log.1`).
 #[derive(Debug, Clone)]
 pub struct RotatingFileWriter {
     state: Arc<Mutex<RotatingFileState>>,
@@ -279,7 +279,10 @@ mod tests {
 
         #[cfg(unix)]
         {
-            assert_eq!(fs::metadata(&logs_dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(&logs_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
             assert_eq!(active_meta.permissions().mode() & 0o777, 0o600);
             assert_eq!(backup_meta.permissions().mode() & 0o777, 0o600);
         }

@@ -60,7 +60,10 @@ struct LiveSandboxConfig {
     sandbox_folder_id: String,
 }
 
-fn pick_primary_or_legacy<'a>(primary: Option<&'a str>, legacy: Option<&'a str>) -> Option<&'a str> {
+fn pick_primary_or_legacy<'a>(
+    primary: Option<&'a str>,
+    legacy: Option<&'a str>,
+) -> Option<&'a str> {
     primary
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -192,13 +195,9 @@ fn test_live_harness_env_priority_and_legacy_fallback() {
     assert_eq!(from_legacy.sandbox_folder_id, "444555666");
 
     // Root folder "0" is still hard-refused even through legacy fallback.
-    let root_err = validate_live_sandbox_config_with_fallback(
-        None,
-        Some(legacy_home),
-        None,
-        Some("0"),
-    )
-    .unwrap_err();
+    let root_err =
+        validate_live_sandbox_config_with_fallback(None, Some(legacy_home), None, Some("0"))
+            .unwrap_err();
     assert!(root_err.contains("REFUSED"));
 }
 
@@ -278,8 +277,7 @@ async fn live_box_sandbox_e2e() {
         upload_base_url,
         ..BoxApiConfig::default()
     };
-    let client =
-        BoxApiClient::new(Arc::clone(&auth), api_cfg).expect("create live BoxApiClient");
+    let client = BoxApiClient::new(Arc::clone(&auth), api_cfg).expect("create live BoxApiClient");
 
     // Verify parent sandbox folder exists before creating disposable child folder.
     let parent_info = client

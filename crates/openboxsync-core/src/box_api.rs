@@ -2,7 +2,10 @@ use crate::auth::{AuthError, AuthProvider};
 use crate::startup::UploadSessionAborter;
 use async_trait::async_trait;
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE,
+    RETRY_AFTER,
+};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, Response, StatusCode};
 use serde::de::{self, Deserializer};
@@ -444,7 +447,10 @@ impl BoxApiClient {
     }
 
     /// Paginates through all items inside a Box folder (`marker` preferred, `offset` fallback).
-    pub async fn list_all_folder_items(&self, folder_id: &str) -> Result<Vec<BoxEntry>, BoxApiError> {
+    pub async fn list_all_folder_items(
+        &self,
+        folder_id: &str,
+    ) -> Result<Vec<BoxEntry>, BoxApiError> {
         const PAGE_LIMIT: u64 = 1000;
         let mut all = Vec::new();
         let mut marker: Option<String> = None;
@@ -612,16 +618,18 @@ impl BoxApiClient {
 
     pub async fn get_long_poll_server(&self) -> Result<LongPollServer, BoxApiError> {
         let url = self.api_url("2.0/events");
-        let resp: OptionsEventsResponse = self
-            .request_json(Method::OPTIONS, &url, None, None)
-            .await?;
+        let resp: OptionsEventsResponse =
+            self.request_json(Method::OPTIONS, &url, None, None).await?;
         resp.entries
             .into_iter()
             .next()
             .ok_or_else(|| BoxApiError::Http("no long-poll server returned".to_string()))
     }
 
-    pub async fn poll_realtime_server(&self, server_url: &str) -> Result<LongPollResult, BoxApiError> {
+    pub async fn poll_realtime_server(
+        &self,
+        server_url: &str,
+    ) -> Result<LongPollResult, BoxApiError> {
         self.request_json(Method::GET, server_url, None, None).await
     }
 
@@ -646,12 +654,10 @@ impl BoxApiClient {
 
         let parsed: EntryOrEntries = self
             .execute_json_with_retry(|| {
-                let form = Form::new()
-                    .text("attributes", attrs_json.clone())
-                    .part(
-                        "file",
-                        Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
-                    );
+                let form = Form::new().text("attributes", attrs_json.clone()).part(
+                    "file",
+                    Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
+                );
                 Ok(self.http.post(&url).multipart(form))
             })
             .await?;
@@ -680,12 +686,10 @@ impl BoxApiClient {
 
         let parsed: EntryOrEntries = self
             .execute_json_with_retry(|| {
-                let form = Form::new()
-                    .text("attributes", attrs_json.clone())
-                    .part(
-                        "file",
-                        Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
-                    );
+                let form = Form::new().text("attributes", attrs_json.clone()).part(
+                    "file",
+                    Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
+                );
                 let mut req = self.http.post(&url).multipart(form);
                 if let Some(ref hdrs) = headers {
                     req = req.headers(hdrs.clone());
@@ -1541,7 +1545,10 @@ mod tests {
             .mount(&server)
             .await;
         let parts = client
-            .list_upload_session_parts(&format!("{}/api/2.0/files/upload_sessions/s1/parts", server.uri()))
+            .list_upload_session_parts(&format!(
+                "{}/api/2.0/files/upload_sessions/s1/parts",
+                server.uri()
+            ))
             .await
             .unwrap();
         assert_eq!(parts.len(), 2);

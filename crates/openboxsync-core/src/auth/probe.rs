@@ -52,7 +52,10 @@ struct RawItemCollection {
 }
 
 /// Calls `GET /2.0/users/me` and `GET /2.0/folders/0` over HTTP/2 + `rustls` to verify connectivity.
-pub async fn probe_box_api(api_base_url: &str, access_token: &str) -> Result<ProbeReport, AuthError> {
+pub async fn probe_box_api(
+    api_base_url: &str,
+    access_token: &str,
+) -> Result<ProbeReport, AuthError> {
     let base = api_base_url.trim_end_matches('/');
     let client = reqwest::Client::builder()
         .use_rustls_tls()
@@ -130,7 +133,7 @@ mod tests {
             .and(header("authorization", "Bearer live-tok-123"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "8947519464",
-                "name": "Hananel Hazan",
+                "name": "Alex Researcher",
                 "login": "alex.researcher@example.edu",
                 "enterprise": { "id": "123", "name": "Example University" }
             })))

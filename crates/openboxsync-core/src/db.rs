@@ -3,7 +3,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
@@ -478,6 +478,13 @@ impl StateStore {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Returns the parent directory of the opened SQLite file (`<state_root>`), if file-backed.
+    pub fn state_root_dir(&self) -> Option<PathBuf> {
+        self.lock_conn()
+            .path()
+            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+    }
+
     /// Reads active SQLite PRAGMA settings and page statistics.
     pub fn pragma_status(&self) -> Result<PragmaStatus, DbError> {
         let conn = self.lock_conn();
@@ -584,10 +591,7 @@ impl StateStore {
     }
 
     pub fn desktop_shortcut_enabled(&self) -> Result<bool, DbError> {
-        Ok(self
-            .get_meta("desktop_shortcut_enabled")?
-            .as_deref()
-            == Some("true"))
+        Ok(self.get_meta("desktop_shortcut_enabled")?.as_deref() == Some("true"))
     }
 
     pub fn set_desktop_shortcut_enabled_meta(&self, enabled: bool) -> Result<(), DbError> {
@@ -669,8 +673,7 @@ impl StateStore {
         if changed == 0 {
             return Err(DbError::NotFound(format!("sync_root {id}")));
         }
-        get_sync_root_conn(&conn, id)?
-            .ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+        get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
     }
 
     pub fn update_sync_root_paths(
@@ -703,8 +706,7 @@ impl StateStore {
         if changed == 0 {
             return Err(DbError::NotFound(format!("sync_root {id}")));
         }
-        get_sync_root_conn(&conn, id)?
-            .ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+        get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
     }
 
     pub fn update_sync_root_marker(
@@ -734,8 +736,7 @@ impl StateStore {
         if changed == 0 {
             return Err(DbError::NotFound(format!("sync_root {id}")));
         }
-        get_sync_root_conn(&conn, id)?
-            .ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+        get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
     }
 
     pub fn list_sync_roots(&self) -> Result<Vec<SyncRoot>, DbError> {
@@ -1409,12 +1410,8 @@ impl StateStore {
     ) -> Result<RejectedUpload, DbError> {
         let conn = self.lock_conn();
         let now = format_utc(Utc::now());
-        let signature = format_rejection_signature(
-            entry.item_type,
-            entry.size,
-            entry.mtime_ns,
-            entry.reason,
-        );
+        let signature =
+            format_rejection_signature(entry.item_type, entry.size, entry.mtime_ns, entry.reason);
         conn.execute(
             "INSERT INTO rejected_uploads (
                 sync_root_id, rel_path, item_type, size, mtime_ns, reason,
@@ -2085,7 +2082,10 @@ mod tests {
 
         let before_pragmas = store.pragma_status().unwrap();
         let before_bytes = combined_sqlite_bytes(&db_path);
-        assert!(before_bytes > 500_000, "expected >500 KB, got {before_bytes}");
+        assert!(
+            before_bytes > 500_000,
+            "expected >500 KB, got {before_bytes}"
+        );
 
         let report = store.deselect_sync_root(root.id).unwrap();
         assert_eq!(report.deleted_items, 10_000);
@@ -2266,7 +2266,10 @@ mod tests {
             updated_paths.local_override_path.as_deref(),
             Some(override_dir.to_string_lossy().as_ref())
         );
-        assert_eq!(updated_paths.expected_mount_point.as_deref(), Some("/mnt/drive"));
+        assert_eq!(
+            updated_paths.expected_mount_point.as_deref(),
+            Some("/mnt/drive")
+        );
         assert_eq!(updated_paths.expected_device_id, Some(42));
 
         let updated_marker = store
@@ -2279,14 +2282,26 @@ mod tests {
 
     #[test]
     fn test_enum_parse_errors_and_meta_exclusion_tracked_helpers() {
-        assert!(matches!(SyncMode::parse("invalid"), Err(DbError::InvalidEnum(_))));
-        assert!(matches!(ItemType::parse("web_link"), Err(DbError::InvalidEnum(_))));
-        assert!(matches!(SyncState::parse("unknown"), Err(DbError::InvalidEnum(_))));
+        assert!(matches!(
+            SyncMode::parse("invalid"),
+            Err(DbError::InvalidEnum(_))
+        ));
+        assert!(matches!(
+            ItemType::parse("web_link"),
+            Err(DbError::InvalidEnum(_))
+        ));
+        assert!(matches!(
+            SyncState::parse("unknown"),
+            Err(DbError::InvalidEnum(_))
+        ));
         assert!(matches!(
             TransferDirection::parse("sideways"),
             Err(DbError::InvalidEnum(_))
         ));
-        assert!(matches!(ActivityLevel::parse("trace"), Err(DbError::InvalidEnum(_))));
+        assert!(matches!(
+            ActivityLevel::parse("trace"),
+            Err(DbError::InvalidEnum(_))
+        ));
         assert!(matches!(
             ExclusionRuleType::parse("regex"),
             Err(DbError::InvalidEnum(_))
@@ -2297,7 +2312,10 @@ mod tests {
 
         // Meta delete & stream cursor
         store.set_event_stream_position("pos-42").unwrap();
-        assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("pos-42"));
+        assert_eq!(
+            store.event_stream_position().unwrap().as_deref(),
+            Some("pos-42")
+        );
         assert!(store.delete_meta("event_stream_position").unwrap());
         assert!(!store.delete_meta("event_stream_position").unwrap());
         assert!(store.event_stream_position().unwrap().is_none());
@@ -2479,8 +2497,18 @@ mod tests {
                 mk("fil-root-legacy", None, ItemType::File, "top.txt"),
                 mk("fil-a-1", Some("fld-a"), ItemType::File, "a/one.txt"),
                 mk("fil-a-legacy", None, ItemType::File, "a/legacy.txt"),
-                mk("fil-a-deep", Some("fld-a-sub"), ItemType::File, "a/sub/deep.txt"),
-                mk("fil-a-deep-legacy", None, ItemType::File, "a/sub/deep_legacy.txt"),
+                mk(
+                    "fil-a-deep",
+                    Some("fld-a-sub"),
+                    ItemType::File,
+                    "a/sub/deep.txt",
+                ),
+                mk(
+                    "fil-a-deep-legacy",
+                    None,
+                    ItemType::File,
+                    "a/sub/deep_legacy.txt",
+                ),
             ])
             .unwrap();
 
@@ -2488,7 +2516,9 @@ mod tests {
         let folder_ids: Vec<&str> = folders.iter().map(|f| f.box_id.as_str()).collect();
         assert_eq!(folder_ids, vec!["fld-a", "fld-a-sub"]);
 
-        let root_children = store.list_direct_tracked_children(root.id, "0", "").unwrap();
+        let root_children = store
+            .list_direct_tracked_children(root.id, "0", "")
+            .unwrap();
         let root_ids: Vec<&str> = root_children.iter().map(|f| f.box_id.as_str()).collect();
         assert_eq!(root_ids, vec!["fld-a", "fil-root-legacy"]);
 
@@ -2498,7 +2528,9 @@ mod tests {
         let a_ids: Vec<&str> = a_children.iter().map(|f| f.box_id.as_str()).collect();
         assert_eq!(a_ids, vec!["fil-a-legacy", "fil-a-1", "fld-a-sub"]);
 
-        let prefix_sub = store.list_tracked_items_by_prefix(root.id, "a/sub").unwrap();
+        let prefix_sub = store
+            .list_tracked_items_by_prefix(root.id, "a/sub")
+            .unwrap();
         assert_eq!(prefix_sub.len(), 3);
     }
 

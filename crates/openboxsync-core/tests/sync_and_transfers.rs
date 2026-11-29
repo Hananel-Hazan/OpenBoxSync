@@ -1,12 +1,14 @@
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig};
 use openboxsync_core::db::{
     format_utc, ItemType, StateStore, SyncMode, SyncRoot, SyncState, TrackedItem,
     TransferDirection, TransferSession,
 };
+use openboxsync_core::ignore::IgnoreFilter;
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
     fetch_remote_tree, scan_local_tree, ConflictResolutionChoice, DeselectDirtyPolicy,
@@ -17,8 +19,6 @@ use openboxsync_core::transfers::{
     boxpart_path_for, download_file_resumable, upload_file_smart, DownloadRequest, TransferConfig,
     TransferError, UploadRequest,
 };
-use openboxsync_core::ignore::IgnoreFilter;
-use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use sha1::{Digest as _, Sha1};
 use sha2::Sha512;
 use std::fs;
@@ -150,7 +150,9 @@ async fn test_delta_plan_uploads_only_single_modified_part_and_commits() {
 
     let part_size: usize = 512 * 1024;
     let total_size = part_size * 5;
-    let payload: Vec<u8> = (0..total_size).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    let payload: Vec<u8> = (0..total_size)
+        .map(|i| ((i * 17 + 3) % 251) as u8)
+        .collect();
     let file_path = sync_dir.join("dataset.bin");
     fs::write(&file_path, &payload).unwrap();
 
@@ -160,7 +162,10 @@ async fn test_delta_plan_uploads_only_single_modified_part_and_commits() {
     let part2_sha1_b64 = BASE64.encode(Sha1::digest(part2_slice));
     let part2_sha1_hex = hex::encode(Sha1::digest(part2_slice));
 
-    let session_url = format!("{}/api/2.0/files/upload_sessions/sess-delta-1", server.uri());
+    let session_url = format!(
+        "{}/api/2.0/files/upload_sessions/sess-delta-1",
+        server.uri()
+    );
     Mock::given(method("POST"))
         .and(path("/api/2.0/files/file-delta-1/upload_sessions"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
@@ -341,7 +346,10 @@ async fn test_interrupted_upload_session_resumes_from_sqlite_with_plan_404_fallb
 
     // Seed an active interrupted upload session where part 0 and part 1 were already uploaded.
     let session_id = "sess-resume-99";
-    let session_url = format!("{}/api/2.0/files/upload_sessions/{session_id}", server.uri());
+    let session_url = format!(
+        "{}/api/2.0/files/upload_sessions/{session_id}",
+        server.uri()
+    );
     let persisted = serde_json::json!({
         "endpoints": {
             "upload_part": session_url,
@@ -385,7 +393,9 @@ async fn test_interrupted_upload_session_resumes_from_sqlite_with_plan_404_fallb
 
     // /plan returns 404 -> falls back cleanly, uploading ONLY part 2 (skipping parts 0 and 1)!
     Mock::given(method("POST"))
-        .and(path(format!("/api/2.0/files/upload_sessions/{session_id}/plan")))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{session_id}/plan"
+        )))
         .respond_with(ResponseTemplate::new(404).set_body_string("not supported"))
         .mount(&server)
         .await;
@@ -410,7 +420,9 @@ async fn test_interrupted_upload_session_resumes_from_sqlite_with_plan_404_fallb
         .await;
 
     Mock::given(method("POST"))
-        .and(path(format!("/api/2.0/files/upload_sessions/{session_id}/commit")))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{session_id}/commit"
+        )))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "entries": [{
                 "id": "f-res",
@@ -573,7 +585,8 @@ async fn test_local_inode_move_and_remote_move_without_reupload() {
             updated_at: format_utc(Utc::now()),
         })
         .unwrap();
-    let base_file = tracked_from_local_file(&root, "file-mv-1", "alpha.txt", &src_file, content, "e1");
+    let base_file =
+        tracked_from_local_file(&root, "file-mv-1", "alpha.txt", &src_file, content, "e1");
     store.upsert_tracked_item(&base_file).unwrap();
 
     // Move locally via rename (preserves dev+ino)
@@ -593,7 +606,9 @@ async fn test_local_inode_move_and_remote_move_without_reupload() {
         .await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-sub/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .mount(&server)
         .await;
 
@@ -642,7 +657,10 @@ async fn test_local_inode_move_and_remote_move_without_reupload() {
             ..
         }
     ));
-    let updated = store.get_tracked_item_by_box_id("file-mv-1").unwrap().unwrap();
+    let updated = store
+        .get_tracked_item_by_box_id("file-mv-1")
+        .unwrap()
+        .unwrap();
     assert_eq!(updated.rel_path, "sub/beta.txt");
 
     // Part 2: Remote move (sub/beta.txt -> sub/gamma.txt) triggers local rename without download
@@ -706,7 +724,8 @@ async fn test_small_vs_large_conflict_and_resolution_end_to_end() {
     let large_path = sync_dir.join("archive.bin");
     let large_v1 = vec![1u8; 600];
     fs::write(&large_path, &large_v1).unwrap();
-    let large_base = tracked_from_local_file(&root, "f-lg", "archive.bin", &large_path, &large_v1, "el1");
+    let large_base =
+        tracked_from_local_file(&root, "f-lg", "archive.bin", &large_path, &large_v1, "el1");
     store.upsert_tracked_item(&large_base).unwrap();
     let large_local = vec![2u8; 700];
     fs::write(&large_path, &large_local).unwrap();
@@ -879,7 +898,10 @@ async fn test_circuit_breaker_missing_marker_and_direct_unlink_on_remote_delete(
 
     // Missing .boxsync-root marker also blocks sync
     fs::remove_file(sync_dir.join(ROOT_MARKER_FILENAME)).unwrap();
-    let err = engine.reconcile_and_sync_root(&root, true).await.unwrap_err();
+    let err = engine
+        .reconcile_and_sync_root(&root, true)
+        .await
+        .unwrap_err();
     assert!(matches!(err, ReconcileError::RootSafetyFailed { .. }));
 
     // Re-test remote delete -> direct Linux unlink (never Trash)
@@ -901,7 +923,9 @@ async fn test_circuit_breaker_missing_marker_and_direct_unlink_on_remote_delete(
     server.reset().await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .mount(&server)
         .await;
 
@@ -915,7 +939,10 @@ async fn test_circuit_breaker_missing_marker_and_direct_unlink_on_remote_delete(
         }
     ));
     assert!(!victim.exists());
-    assert!(!tmp2.path().join(".AppImage.home/.local/share/Trash").exists());
+    assert!(!tmp2
+        .path()
+        .join(".AppImage.home/.local/share/Trash")
+        .exists());
 }
 
 #[tokio::test]
@@ -1002,8 +1029,14 @@ async fn test_low_freq_clone_live_events_and_strict_deselect_with_vacuum() {
             ..
         }
     ));
-    assert_eq!(fs::read(sync_dir.join("remote_new.txt")).unwrap(), remote_bytes);
-    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("101"));
+    assert_eq!(
+        fs::read(sync_dir.join("remote_new.txt")).unwrap(),
+        remote_bytes
+    );
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("101")
+    );
     // Virtual items must never enter SQLite
     assert!(store.get_tracked_item_by_box_id("wl-1").unwrap().is_none());
     assert!(store.get_tracked_item_by_box_id("bn-1").unwrap().is_none());
@@ -1076,7 +1109,11 @@ async fn test_low_freq_clone_live_events_and_strict_deselect_with_vacuum() {
         .await;
 
     let deselect_rep = engine
-        .deselect_subtree_strict(&root, "Projects", DeselectDirtyPolicy::UploadDirtyThenRemove)
+        .deselect_subtree_strict(
+            &root,
+            "Projects",
+            DeselectDirtyPolicy::UploadDirtyThenRemove,
+        )
         .await
         .unwrap();
     assert_eq!(deselect_rep.deleted_items, 2);
@@ -1201,8 +1238,14 @@ async fn test_non_empty_folder_rename_local_and_remote_without_retransfer() {
             updated_at: format_utc(Utc::now()),
         })
         .unwrap();
-    let child_base =
-        tracked_from_local_file(&root, "fil-1", "OldFolder/nested.txt", &child_path, payload, "e1");
+    let child_base = tracked_from_local_file(
+        &root,
+        "fil-1",
+        "OldFolder/nested.txt",
+        &child_path,
+        payload,
+        "e1",
+    );
     store.upsert_tracked_item(&child_base).unwrap();
 
     // 1. Local non-empty folder rename (OldFolder -> NewFolder) must issue 1 folder PUT and 0 file PUTs
@@ -1267,7 +1310,11 @@ async fn test_non_empty_folder_rename_local_and_remote_without_retransfer() {
         }
     ));
     assert_eq!(
-        store.get_tracked_item_by_box_id("fil-1").unwrap().unwrap().rel_path,
+        store
+            .get_tracked_item_by_box_id("fil-1")
+            .unwrap()
+            .unwrap()
+            .rel_path,
         "NewFolder/nested.txt"
     );
 
@@ -1317,7 +1364,11 @@ async fn test_non_empty_folder_rename_local_and_remote_without_retransfer() {
         payload
     );
     assert_eq!(
-        store.get_tracked_item_by_box_id("fil-1").unwrap().unwrap().rel_path,
+        store
+            .get_tracked_item_by_box_id("fil-1")
+            .unwrap()
+            .unwrap()
+            .rel_path,
         "FinalFolder/nested.txt"
     );
 }
@@ -1387,7 +1438,10 @@ async fn test_multipage_events_drain_and_circuit_breaker_preserves_cursor() {
     let rep = engine.apply_remote_events(&root).await.unwrap();
     assert!(matches!(rep, SyncRunReport::Completed { downloads: 1, .. }));
     assert_eq!(fs::read(sync_dir.join("page2.txt")).unwrap(), remote_bytes);
-    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("202"));
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("202")
+    );
 
     // Now test circuit breaker preserves cursor when an ActiveTwoWay root trips >50 deletes
     let tmp2 = TempDir::new().unwrap();
@@ -1441,7 +1495,10 @@ async fn test_multipage_events_drain_and_circuit_breaker_preserves_cursor() {
     let engine2 = make_engine(&server, store2.clone(), test_policy());
     let rep2 = engine2.apply_remote_events(&root2).await.unwrap();
     assert!(matches!(rep2, SyncRunReport::CircuitBreakerTripped { .. }));
-    assert_eq!(store2.event_stream_position().unwrap().as_deref(), Some("300"));
+    assert_eq!(
+        store2.event_stream_position().unwrap().as_deref(),
+        Some("300")
+    );
 }
 
 #[tokio::test]
@@ -1594,12 +1651,19 @@ async fn test_reconcile_local_subtrees_single_subfolder_edit_never_lists_or_touc
             .unwrap();
     }
 
-    let mut base_a = tracked_from_local_file(&root, "f-a", "sub_a/note.txt", &file_a, b"v1-note", "ea1");
+    let mut base_a =
+        tracked_from_local_file(&root, "f-a", "sub_a/note.txt", &file_a, b"v1-note", "ea1");
     base_a.parent_box_id = Some("fld-a".to_string());
     store.upsert_tracked_item(&base_a).unwrap();
 
-    let mut base_b =
-        tracked_from_local_file(&root, "f-b", "sub_b/sibling_huge.bin", &file_b, b"sibling-v1", "eb1");
+    let mut base_b = tracked_from_local_file(
+        &root,
+        "f-b",
+        "sub_b/sibling_huge.bin",
+        &file_b,
+        b"sibling-v1",
+        "eb1",
+    );
     base_b.parent_box_id = Some("fld-b".to_string());
     store.upsert_tracked_item(&base_b).unwrap();
 
@@ -1676,11 +1740,21 @@ async fn test_reconcile_local_subtrees_single_subfolder_edit_never_lists_or_touc
         }
     ));
     assert_eq!(
-        store.get_tracked_item_by_box_id("f-a").unwrap().unwrap().etag.as_deref(),
+        store
+            .get_tracked_item_by_box_id("f-a")
+            .unwrap()
+            .unwrap()
+            .etag
+            .as_deref(),
         Some("ea2")
     );
     assert_eq!(
-        store.get_tracked_item_by_box_id("f-b").unwrap().unwrap().etag.as_deref(),
+        store
+            .get_tracked_item_by_box_id("f-b")
+            .unwrap()
+            .unwrap()
+            .etag
+            .as_deref(),
         Some("eb1")
     );
 }
@@ -1729,7 +1803,8 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
     let payload = b"8gb-simulated-dataset-payload";
     let path_a = dir_a.join("big.bin");
     fs::write(&path_a, payload).unwrap();
-    let mut base_big = tracked_from_local_file(&root, "f-big", "sub_a/big.bin", &path_a, payload, "e1");
+    let mut base_big =
+        tracked_from_local_file(&root, "f-big", "sub_a/big.bin", &path_a, payload, "e1");
     base_big.parent_box_id = Some("fld-a".to_string());
     store.upsert_tracked_item(&base_big).unwrap();
 
@@ -1768,7 +1843,9 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
         .await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-b/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -1819,7 +1896,11 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
         }
     ));
     assert_eq!(
-        store.get_tracked_item_by_box_id("f-big").unwrap().unwrap().rel_path,
+        store
+            .get_tracked_item_by_box_id("f-big")
+            .unwrap()
+            .unwrap()
+            .rel_path,
         "sub_b/big.bin"
     );
 
@@ -1843,7 +1924,9 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
         .await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-a/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -1863,7 +1946,9 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
         .await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-c/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .mount(&server)
         .await;
     Mock::given(method("PUT"))
@@ -1912,7 +1997,11 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
         }
     ));
     assert_eq!(
-        store.get_tracked_item_by_box_id("f-big").unwrap().unwrap().rel_path,
+        store
+            .get_tracked_item_by_box_id("f-big")
+            .unwrap()
+            .unwrap()
+            .rel_path,
         "sub_c/big.bin"
     );
 
@@ -2072,7 +2161,10 @@ async fn test_apply_remote_events_skips_unselected_folders_and_scopes_affected_f
         .await
         .unwrap();
     assert!(reports1.is_empty(), "untouched roots must be skipped");
-    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("501"));
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("501")
+    );
 
     // 2. Event inside tracked subfolder `fld-a` -> ONLY `fld-a` is listed (0 calls to `0` or `fld-b`)!
     server.reset().await;
@@ -2153,7 +2245,10 @@ async fn test_apply_remote_events_skips_unselected_folders_and_scopes_affected_f
         SyncRunReport::Completed { downloads: 1, .. }
     ));
     assert_eq!(fs::read(dir_a.join("fresh.txt")).unwrap(), fresh_bytes);
-    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("502"));
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("502")
+    );
 
     // 3. Folder-tree rename (`ITEM_RENAME` on `fld-b`) falls back cleanly to full `fetch_remote_tree`!
     server.reset().await;
@@ -2216,7 +2311,9 @@ async fn test_apply_remote_events_skips_unselected_folders_and_scopes_affected_f
         .await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-b/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -2232,7 +2329,10 @@ async fn test_apply_remote_events_skips_unselected_folders_and_scopes_affected_f
     ));
     assert!(!dir_b.exists());
     assert!(sync_dir.join("sub_b_renamed").is_dir());
-    assert_eq!(store.event_stream_position().unwrap().as_deref(), Some("503"));
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("503")
+    );
 }
 
 #[tokio::test]

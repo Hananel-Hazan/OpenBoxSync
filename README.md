@@ -16,7 +16,7 @@ A lightweight, portable **Rust** `.AppImage` sync client for **Box** (supporting
   - Real OS user home paths (`~/Box` default sync directory, strictly opt-in `~/.config/autostart/openboxsync.desktop` and `~/.local/share/applications/openboxsync.desktop`, and sanitized host subprocess spawns for `xdg-open`, `kdialog`, and `zenity`) are resolved directly from `/etc/passwd` (`getpwuid_r`), never blindly `$HOME`—so synced multi-gigabyte datasets and browser profiles are never buried inside `.AppImage.home/`.
 - **Split-Process Zero-GUI-Bloat Memory Model:**
   - **Always-on daemon (`openboxsync`):** Async `tokio` HTTP/2 engine + pure-Rust D-Bus `ksni` tray + `notify-rust` desktop notifications. Links strictly `libc`, `libm`, `libgcc_s`, `linux-vdso`, and `ld-linux` (enforced in CI by `readelf -d` + `ldd` gates—zero Wayland/X11/OpenGL/Vulkan/GTK/Qt/`libdbus`/OpenSSL dependencies).
-  - **Short-lived GUI (`openboxsync --ui` -> `openboxsync-ui`):** `eframe`/`egui` helper connecting over `run.sock` for the guided Setup Wizard, Selective Sync folder tree, conflict resolver, recovery console, and pure-`egui` fallback directory picker. Closing the window terminates `openboxsync-ui` so Linux reclaims 100% of GUI/GPU RAM immediately.
+  - **Short-lived GUI (`openboxsync --ui` -> `openboxsync-ui`):** `eframe`/`egui` helper connecting over `run.sock` for the guided Setup Wizard, Selective Sync folder tree, conflict resolver, recovery console, and pure-`egui` fallback directory picker, with embedded Hebrew/RTL BiDi layout and host Unicode font fallback. Closing the window terminates `openboxsync-ui` so Linux reclaims 100% of GUI/GPU RAM immediately.
 - **500K+ File Selective Sync & Two Sync Modes:**
   - **Zero Unselected DB Bloat:** Unselected Box folders/files are never stored in SQLite. Deselecting a folder verifies no dirty local edits are lost, unlinks clean local copies directly, leaves Box untouched, removes tracking rows, and runs `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`.
   - **`ActiveTwoWay`:** Real-time subtree-scoped `inotify` local watches (1.5s settle debounce with cross-subfolder `(dev, ino)` move safety) + delta `BoxEvent` stream reconciliation (`GET /2.0/events`).
@@ -231,9 +231,11 @@ OPENBOXSYNC_LIVE_TEST_FOLDER_ID="<NON_ZERO_SANDBOX_FOLDER_ID>" \
 
 ---
 
-## Contributing, Security & License
+## Architecture, Roadmap, Contributing & License
 
+- **Architecture & Safety Invariants:** See [`ARCHITECTURE.md`](ARCHITECTURE.md) for process topology, SQLite anti-bloat design, and reconciliation guardrails.
+- **Roadmap:** See [`ROADMAP.md`](ROADMAP.md) for upcoming milestones (`v0.3.0` Online-Only FUSE mode & file-manager badges).
 - **Contributing:** See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the branch, testing, and regression-gate protocol.
 - **Security:** See [`SECURITY.md`](SECURITY.md) for private vulnerability reporting.
-- **License:** Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [`LICENSE`](LICENSE).
+- **License:** Licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [`LICENSE`](LICENSE). `openboxsync-ui` embeds `NotoSansHebrew-Regular.ttf` (Copyright 2010–2020 Google LLC) under the **SIL Open Font License 1.1 (`OFL-1.1`)** — see [`assets/fonts/OFL-1.1.txt`](assets/fonts/OFL-1.1.txt).
 - **Disclaimer:** **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc. Provided "AS IS" without warranty of any kind.**

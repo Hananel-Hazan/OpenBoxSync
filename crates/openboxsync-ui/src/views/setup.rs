@@ -43,11 +43,17 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
             .num_columns(2)
             .spacing([14.0, 6.0])
             .show(ui, |ui| {
-                ui.strong("State Directory:");
-                ui.monospace(&sys.state_root);
+                ui.strong("State Directory:").on_hover_text(
+                    "Where OpenBoxSync stores your encrypted/0600 OAuth tokens, SQLite sync index, temp files, and rotating logs. Nothing is written outside this folder unless you opt into Start Menu or Start on Login below.",
+                );
+                ui.monospace(&sys.state_root).on_hover_text(
+                    "All internal OpenBoxSync state lives inside this folder.",
+                );
                 ui.end_row();
 
-                ui.strong("Portable .AppImage.home:");
+                ui.strong("Portable .AppImage.home:").on_hover_text(
+                    "Portable mode uses the <AppImageName>.AppImage.home folder right next to your AppImage so you can move the folder anywhere cleanly.",
+                );
                 ui.label(if sys.is_portable_appimage {
                     "Active (strictly isolated)"
                 } else {
@@ -55,19 +61,27 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                 });
                 ui.end_row();
 
-                ui.strong("Real OS User Home:");
+                ui.strong("Real OS User Home:").on_hover_text(
+                    "Resolved directly from /etc/passwd so your synced ~/Box folder and host browser/file dialogs always use your real Linux home rather than .AppImage.home.",
+                );
                 ui.monospace(&sys.real_user_home);
                 ui.end_row();
 
-                ui.strong("Default Sync Folder:");
+                ui.strong("Default Sync Folder:").on_hover_text(
+                    "Default Linux directory where selected Box folders will be synced unless mapped to another drive.",
+                );
                 ui.monospace(&sys.default_sync_root);
                 ui.end_row();
 
-                ui.strong("Host Machine ID:");
+                ui.strong("Host Machine ID:").on_hover_text(
+                    "Used to detect if your portable folder or drive was moved to a different computer before propagating file deletions.",
+                );
                 ui.monospace(&sys.machine_id);
                 ui.end_row();
 
-                ui.strong("System Tray Watcher:");
+                ui.strong("System Tray Watcher:").on_hover_text(
+                    "Checks whether your Linux desktop supports StatusNotifierItem tray icons (built-in on KDE Plasma, Cinnamon, MATE, XFCE; requires AppIndicator extension on GNOME).",
+                );
                 if sys.tray_watcher_available {
                     ui.colored_label(
                         egui::Color32::from_rgb(34, 197, 94),
@@ -76,12 +90,14 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                 } else {
                     ui.colored_label(
                         egui::Color32::from_rgb(245, 158, 11),
-                        "Not detected (e.g. GNOME without AppIndicator — enable optional Application Menu shortcut in Step 3 or run with --ui)",
+                        "Not detected (e.g. GNOME without AppIndicator — click 'Add OpenBoxSync Icon to Start Menu' below)",
                     );
                 }
                 ui.end_row();
 
-                ui.strong("inotify Watch Limit:");
+                ui.strong("inotify Watch Limit:").on_hover_text(
+                    "Maximum real-time Linux file watches (/proc/sys/fs/inotify/max_user_watches). Active Two-Way folders use inotify; Low-Freq Clone folders use 0 inotify watches.",
+                );
                 match sys.inotify_max_user_watches {
                     Some(w) if w >= 65_536 => {
                         ui.colored_label(egui::Color32::from_rgb(34, 197, 94), format!("{w} (healthy)"));
@@ -105,12 +121,104 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
         }
     }
 
+    ui.add_space(10.0);
+    ui.group(|ui| {
+        ui.strong("Desktop & Start Menu Integration (Optional)");
+        ui.label(
+            "Add OpenBoxSync's icon to your Linux Start / Application Menu or launch the background sync daemon automatically on login:",
+        );
+        ui.add_space(4.0);
+
+        let shortcut_on = state
+            .daemon_status
+            .as_ref()
+            .map(|s| s.desktop_shortcut_enabled)
+            .unwrap_or(state.setup.enable_desktop_shortcut);
+        let autostart_on = state
+            .daemon_status
+            .as_ref()
+            .map(|s| s.autostart_enabled)
+            .unwrap_or(state.setup.enable_autostart);
+
+        ui.horizontal_wrapped(|ui| {
+            if shortcut_on {
+                ui.colored_label(
+                    egui::Color32::from_rgb(34, 197, 94),
+                    "✓ Icon Added to Start Menu",
+                )
+                .on_hover_text(
+                    "~/.local/share/applications/openboxsync.desktop is active with OpenBoxSync's icon and right-click quick actions.",
+                );
+                if ui
+                    .button("Remove Icon from Start Menu")
+                    .on_hover_text(
+                        "Deletes ~/.local/share/applications/openboxsync.desktop cleanly from your Linux system.",
+                    )
+                    .clicked()
+                {
+                    state.setup.enable_desktop_shortcut = false;
+                    bridge.set_desktop_shortcut(false);
+                }
+            } else if ui
+                .button("Add OpenBoxSync Icon to Start Menu")
+                .on_hover_text(
+                    "Creates ~/.local/share/applications/openboxsync.desktop with the OpenBoxSync icon so you can launch OpenBoxSync (and right-click for Folders, Setup, Conflicts, Recovery, or Quit) directly from your desktop Start Menu / Application Launcher.",
+                )
+                .clicked()
+            {
+                state.setup.enable_desktop_shortcut = true;
+                bridge.set_desktop_shortcut(true);
+            }
+
+            ui.separator();
+
+            if autostart_on {
+                ui.colored_label(
+                    egui::Color32::from_rgb(34, 197, 94),
+                    "✓ Starts on Login",
+                )
+                .on_hover_text(
+                    "~/.config/autostart/openboxsync.desktop will start the lightweight background sync daemon (~13 MB RAM, 0 GUI RAM) when you log in.",
+                );
+                if ui
+                    .button("Disable Start on Login")
+                    .on_hover_text(
+                        "Removes ~/.config/autostart/openboxsync.desktop so OpenBoxSync only runs when you start it manually.",
+                    )
+                    .clicked()
+                {
+                    state.setup.enable_autostart = false;
+                    bridge.set_autostart(false);
+                }
+            } else if ui
+                .button("Enable Start on Login")
+                .on_hover_text(
+                    "Creates ~/.config/autostart/openboxsync.desktop so the headless OpenBoxSync background daemon & system tray start automatically whenever you log in.",
+                )
+                .clicked()
+            {
+                state.setup.enable_autostart = true;
+                bridge.set_autostart(true);
+            }
+        });
+    });
+
     ui.add_space(12.0);
     ui.horizontal(|ui| {
-        if ui.button("Refresh Checks").clicked() {
+        if ui
+            .button("Refresh Checks")
+            .on_hover_text(
+                "Re-queries system info, mount status, and tray availability from the daemon.",
+            )
+            .clicked()
+        {
             bridge.refresh_system_info();
         }
-        if ui.button("Next: Box Authentication ->").clicked() {
+        if ui
+            .button("Next: Box Authentication ->")
+            .on_hover_text("Proceed to Step 2 to connect your Box account.")
+            .clicked()
+        {
             state.setup.step = 1;
         }
     });
@@ -138,7 +246,11 @@ fn render_step_auth_inner(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ip
             .unwrap_or("Personal");
         ui.colored_label(
             egui::Color32::from_rgb(34, 197, 94),
-            format!("Authenticated: {user} ({ent})"),
+            format!(
+                "Authenticated: {} ({})",
+                crate::fonts::bidi_display(user),
+                crate::fonts::bidi_display(ent)
+            ),
         );
     } else if auth_ok {
         ui.colored_label(
@@ -230,8 +342,12 @@ fn render_step_auth_inner(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ip
     ui.separator();
 
     match state.setup.auth_tab {
-        AuthMethodTab::NativeOAuth2 => render_native_oauth_section(ui, state, bridge, custom_url_check.is_ok()),
-        AuthMethodTab::BoxCliBridge => render_box_cli_section(ui, state, bridge, custom_url_check.is_ok()),
+        AuthMethodTab::NativeOAuth2 => {
+            render_native_oauth_section(ui, state, bridge, custom_url_check.is_ok())
+        }
+        AuthMethodTab::BoxCliBridge => {
+            render_box_cli_section(ui, state, bridge, custom_url_check.is_ok())
+        }
     }
 
     if let Some(ref url) = state.setup.auth_url_preview.clone() {
@@ -297,7 +413,8 @@ fn render_native_oauth_section(
         ui.add_space(4.0);
     }
 
-    let default_open = state.setup.client_id.trim().is_empty() && state.setup.verified_user.is_none();
+    let default_open =
+        state.setup.client_id.trim().is_empty() && state.setup.verified_user.is_none();
     let console_url = state.setup.cloud_preset.developer_console_url();
     let clean_redirect = state.setup.sanitized_redirect_uri();
 
@@ -436,8 +553,20 @@ fn render_native_oauth_section(
     ui.horizontal_wrapped(|ui| {
         let can_login = !state.setup.auth_busy
             && custom_urls_ok
-            && !state.setup.client_id.trim().trim_matches(['"', '\'', '`']).trim().is_empty()
-            && !state.setup.client_secret.trim().trim_matches(['"', '\'', '`']).trim().is_empty();
+            && !state
+                .setup
+                .client_id
+                .trim()
+                .trim_matches(['"', '\'', '`'])
+                .trim()
+                .is_empty()
+            && !state
+                .setup
+                .client_secret
+                .trim()
+                .trim_matches(['"', '\'', '`'])
+                .trim()
+                .is_empty();
         if ui
             .add_enabled(can_login, egui::Button::new("Sign In with Box (Browser)"))
             .clicked()
@@ -577,9 +706,7 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
     ui.label("Choose where your synced Box folders will live on Linux:");
     ui.horizontal(|ui| {
         ui.label("Default Sync Root:");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.setup.default_root_path).desired_width(420.0),
-        );
+        ui.add(egui::TextEdit::singleline(&mut state.setup.default_root_path).desired_width(420.0));
         if ui.button("Browse...").clicked() {
             bridge.pick_directory(
                 DirPickTarget::SetupDefaultRoot,
@@ -594,14 +721,30 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
         ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
     }
 
-    ui.checkbox(
-        &mut state.setup.enable_autostart,
-        "Start OpenBoxSync automatically on login (~/.config/autostart/openboxsync.desktop)",
-    );
-    ui.checkbox(
-        &mut state.setup.enable_desktop_shortcut,
-        "Add OpenBoxSync to Application Menu (~/.local/share/applications/openboxsync.desktop)",
-    );
+    if ui
+        .checkbox(
+            &mut state.setup.enable_autostart,
+            "Start OpenBoxSync automatically on login (~/.config/autostart/openboxsync.desktop)",
+        )
+        .on_hover_text(
+            "Starts the lightweight headless OpenBoxSync daemon & system tray automatically when you log in (~13 MB RAM; zero GUI/GPU RAM until you open a window). Unchecking deletes the autostart .desktop file cleanly.",
+        )
+        .changed()
+    {
+        bridge.set_autostart(state.setup.enable_autostart);
+    }
+    if ui
+        .checkbox(
+            &mut state.setup.enable_desktop_shortcut,
+            "Show OpenBoxSync icon in Start / Application Menu (~/.local/share/applications/openboxsync.desktop)",
+        )
+        .on_hover_text(
+            "Adds an OpenBoxSync launcher icon (with right-click actions for Folders, Setup, Conflicts, Recovery, and Quit) to your desktop Start Menu / Application Launcher. Unchecking removes the .desktop file cleanly.",
+        )
+        .changed()
+    {
+        bridge.set_desktop_shortcut(state.setup.enable_desktop_shortcut);
+    }
     if state
         .system_info
         .as_ref()
@@ -650,7 +793,10 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
         }
         let can_finish = path_validation.is_ok() && !state.setup.finishing;
         if ui
-            .add_enabled(can_finish, egui::Button::new("Finish Setup & Start Syncing"))
+            .add_enabled(
+                can_finish,
+                egui::Button::new("Finish Setup & Start Syncing"),
+            )
             .clicked()
         {
             state.setup.finishing = true;

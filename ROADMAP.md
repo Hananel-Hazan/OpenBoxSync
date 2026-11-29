@@ -1,0 +1,37 @@
+# OpenBoxSync Roadmap
+
+> **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.  
+> **Provided "AS IS" without warranty** under `AGPL-3.0-or-later` (see [`LICENSE`](LICENSE)).
+
+---
+
+## Released / Current Baseline — `v0.2.0`
+
+- [x] **Portable & Standard Linux State Modes:** `.AppImage.home/` zero-host-footprint portable mode and `~/.local/share/openboxsync` XDG mode, with `/etc/passwd` real-home resolution and host subprocess environment sanitization.
+- [x] **Split-Process Zero-GUI-Bloat Architecture:** Headless `tokio` daemon + pure-Rust `ksni` `StatusNotifierItem` tray (~13 MB idle RSS, `readelf`/`ldd` link-gated) paired with an on-demand `eframe`/`egui` `--ui` helper (`--setup`, `--folders`, `--conflicts`, `--recovery`, and pure-`egui` directory picker).
+- [x] **Guided BYOA OAuth 2.0 & `@box/cli` Bridge:** Standard Box, GovCloud (`*.box-gov.com`), and Custom endpoint presets, loopback diagnostics, plain-English error guidance, and streamed `@box/cli` login with browser isolation.
+- [x] **500K-Scale Selective Sync & Delta Engine:** Self-cleaning WAL SQLite (`auto_vacuum = INCREMENTAL`), `ActiveTwoWay` (`inotify` + `/2.0/events`) and `LowFreqClone` (24h scan) modes, `< 20 MB` / `>= 20 MB` two-lane queue, `/upload_sessions/{id}/plan` server-side chunk reuse, and HTTP `Range` + `If-Range` resumable `.boxpart` downloads.
+- [x] **Safety, Shared-Folder & Multi-Filesystem Hardening:** `/etc/machine-id` + mount + `.openboxsync-root` UUID validation, `> 50` delete circuit breaker, `< 500 MB` / `>= 500 MB` conflict handling, non-destructive `403` read-only local copy preservation, fail-fast `413`/`507` quota handling, case-collision pre-checks, `exFAT`/`NTFS` secondary drive support, and pan-Unicode / RTL BiDi UI rendering.
+- [x] **Multi-Arch Packaging & CI:** Ubuntu 22.04 LTS (`glibc >= 2.35`) `x86_64` and `aarch64` Type-2 `.AppImage` builds with automated `QEMU` smoke verification and SHA-256 release checksums.
+
+---
+
+## Planned Next Milestone — `v0.3.0` (Online-Only Virtual Filesystem & File Manager Badges)
+
+### 1. Pure-Rust `/dev/fuse` `OnlineOnly` Sync Mode
+- Add `OnlineOnly` alongside `ActiveTwoWay` and `LowFreqClone` using native Rust `/dev/fuse` + `fusermount3` without dynamically linking `libfuse3.so` (preserving the strict zero-bloat daemon link gate).
+- Expose accurate cloud `st_size` with `st_blocks = 0` when unhydrated (`0 B` local disk usage at rest) and lazy `readdir`/`lookup` backed by a bounded in-memory TTL/LRU metadata cache invalidated live by `/2.0/events` (zero unpinned SQLite bloat).
+- Support per-file and per-subfolder **Always Keep Offline** (`PinnedOffline`) overrides and safe dirty-checked transitions between `ActiveTwoWay`/`LowFreqClone` and `OnlineOnly`.
+
+### 2. Configurable Zero-At-Rest Hydration Cache
+- Fixed-size (`4 MB`) HTTP `Range` + `If-Range` read-block LRU cache bounded by user-configurable **Max Cache Size** (`max_cache_bytes`), enabling seamless streaming of multi-gigabyte files larger than the cache cap.
+- Configurable **Idle Clean-Up Timeout** (`idle_evict_secs`) and **Cache Location** (defaulting to `<state_root>/hydration-cache/`, forbidden inside sync roots), sweeping closed, clean, unpinned blocks back to **`0 bytes` when idle** while strictly locking dirty (`PendingUpload`) edits against eviction until Box confirms upload.
+
+### 3. Linux Desktop, Editor & Anti-Storm Guardrails
+- Prevent accidental hydration storms from background desktop thumbnailers and search indexers via caller-PID checks and `.noindex` / `user.xdg.robots.index="false"` hints on unpinned files above a configurable size threshold.
+- Preserve editor atomic-save workflows (`rename(tmp, target)`) as in-place Box file version uploads (retaining `box_file_id`, version history, and shared links) while keeping temp/lock files strictly local.
+- Automatically clean up stale `ENOTCONN` FUSE mounts on startup and shutdown without triggering false missing-drive recovery locks.
+
+### 4. Opt-In Cross-Desktop File & Directory Badges
+- Recursive directory status roll-up (`Syncing` > `Error` > `PartialOffline` / `Offline` > `OnlineOnly`) surfaced inside `openboxsync --ui --folders` and over IPC / extended attributes.
+- Strictly opt-in, cleanly removable host file-manager integrations (`openboxsync badges install | uninstall | status`) for **KDE Plasma 6 Dolphin** (`KOverlayIconPlugin` + Service Menus) and **GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`)**.

@@ -149,6 +149,12 @@ impl BoxCliBridgeProvider {
         cmd.args(["login", "-d"])
             .env("BROWSER", &shim_bin)
             .env("PATH", combined_path)
+            // Force any bundled `vendor/xdg-open` inside `@box/cli` (npm `open`) into generic
+            // `$BROWSER` dispatch instead of `kde-open`/`gio open` or MIME x-scheme-handler,
+            // while `host_opener` still launches the user's real browser with the parent's env.
+            .env("XDG_CURRENT_DESKTOP", "X-Generic")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -329,7 +335,11 @@ impl AuthProvider for BoxCliBridgeProvider {
         let mut guard = self.cached.lock().await;
         let now = Utc::now().timestamp();
         if let Some(ref entry) = *guard {
-            if now < entry.obtained_at.saturating_add(self.config.refresh_interval_secs) {
+            if now
+                < entry
+                    .obtained_at
+                    .saturating_add(self.config.refresh_interval_secs)
+            {
                 return Ok(entry.token.clone());
             }
         }
@@ -361,19 +371,21 @@ impl AuthProvider for BoxCliBridgeProvider {
     }
 }
 
-/// Installs a `0700` `xdg-open` shim inside `<state_root>/tmp/cli-browser-shim/` so that when
-/// `@box/cli` (`box login -d`) attempts to launch a browser via `xdg-open` or `$BROWSER`,
-/// no host browser ever inherits `HOME=<state_root>` (preventing `.AppImage.home` profile bloat)
-/// and the authorization URL is reliably emitted back to `stream_login`.
+/// Installs `0700` `openboxsync-browser-shim` and `xdg-open` shims inside `<state_root>/tmp/cli-browser-shim/`
+/// so that when `@box/cli` (`box login -d`) attempts to launch a browser via `$BROWSER`, `PATH` `xdg-open`,
+/// or a bundled `vendor/xdg-open` script, no host browser ever inherits `HOME=<state_root>`
+/// (preventing `.AppImage.home` profile bloat) and the authorization URL is emitted back to `stream_login`.
 fn install_cli_browser_shim(state_root: &Path) -> Result<(PathBuf, PathBuf), AuthError> {
     let shim_dir = state_root.join("tmp").join("cli-browser-shim");
     ensure_dir_0700(&shim_dir)?;
-    let shim_bin = shim_dir.join("xdg-open");
     let script = format!(
         "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    https://*|http://*)\n      printf '{SHIM_URL_PREFIX} %s\\n' \"$arg\" >&2\n      ;;\n  esac\ndone\nexit 0\n"
     );
-    write_file_atomic_preserve_dir(&shim_bin, script.as_bytes(), 0o700)?;
-    Ok((shim_dir, shim_bin))
+    let browser_shim = shim_dir.join("openboxsync-browser-shim");
+    let xdg_shim = shim_dir.join("xdg-open");
+    write_file_atomic_preserve_dir(&browser_shim, script.as_bytes(), 0o700)?;
+    write_file_atomic_preserve_dir(&xdg_shim, script.as_bytes(), 0o700)?;
+    Ok((shim_dir, browser_shim))
 }
 
 async fn pump_pipe_lines<R>(mut reader: R, tx: mpsc::UnboundedSender<String>)
@@ -548,11 +560,17 @@ echo "cli-token-$count"
             refresh_interval_secs: 3000,
             exchange_scopes: Some("item_readwrite".to_string()),
         });
-        assert_eq!(exchange_provider.access_token().await.unwrap(), "cli-token-3");
+        assert_eq!(
+            exchange_provider.access_token().await.unwrap(),
+            "cli-token-3"
+        );
 
         let logged = fs::read_to_string(&args_log).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
-        assert_eq!(lines, vec!["tokens:get", "tokens:get", "tokens:exchange item_readwrite"]);
+        assert_eq!(
+            lines,
+            vec!["tokens:get", "tokens:get", "tokens:exchange item_readwrite"]
+        );
     }
 
     #[tokio::test]
@@ -569,7 +587,8 @@ echo "cli-token-$count"
     }
 
     #[tokio::test]
-    async fn test_stream_login_captures_live_url_intercepts_xdg_open_and_supports_cancel_and_timeout() {
+    async fn test_stream_login_captures_live_url_intercepts_xdg_open_and_supports_cancel_and_timeout(
+    ) {
         let tmp = TempDir::new().unwrap();
         let state_root = tmp.path().join("OpenBoxSync-x86_64.AppImage.home");
 
@@ -699,7 +718,7 @@ sleep 60
         fs::set_permissions(&mock_fail, fs::Permissions::from_mode(0o700)).unwrap();
         let fail_provider = BoxCliBridgeProvider::new(BoxCliConfig {
             bin_path: mock_fail,
-            state_root,
+            state_root: state_root.clone(),
             refresh_interval_secs: 3000,
             exchange_scopes: None,
         });
@@ -708,5 +727,63 @@ sleep 60
             .await
             .unwrap_err();
         assert!(fail_err.to_string().contains("Enterprise SSO denied"));
+
+        // 5. Bundled `vendor/xdg-open` invoked by absolute path (bypassing PATH, as in npm `open`)
+        //    must still route through `$BROWSER` (`openboxsync-browser-shim`) instead of `kde-open`/`gio`
+        //    or MIME scheme handlers because `XDG_CURRENT_DESKTOP=X-Generic` and `DISPLAY`/`WAYLAND_DISPLAY`
+        //    are cleared on the CLI child.
+        let vendor_xdg_open = tmp.path().join("vendor-xdg-open");
+        let vendor_script = r#"#!/usr/bin/env bash
+set -euo pipefail
+url="$1"
+if [[ "${XDG_CURRENT_DESKTOP:-}" != "X-Generic" ]]; then
+  mkdir -p "$HOME/.mozilla"
+  exit 11
+fi
+if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
+  mkdir -p "$HOME/.config/google-chrome"
+  exit 12
+fi
+if [[ -z "${BROWSER:-}" || "${BROWSER}" == "xdg-open" ]]; then
+  exit 13
+fi
+exec "$BROWSER" "$url"
+"#;
+        fs::write(&vendor_xdg_open, vendor_script).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&vendor_xdg_open, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mock_vendor = tmp.path().join("mock-box-vendor-open");
+        let mock_vendor_script = format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\n\"{}\" \"https://account.box.com/api/oauth2/authorize?client_id=vendor&state=v1\"\n",
+            vendor_xdg_open.display()
+        );
+        fs::write(&mock_vendor, mock_vendor_script).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&mock_vendor, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let vendor_provider = BoxCliBridgeProvider::new(BoxCliConfig {
+            bin_path: mock_vendor,
+            state_root: state_root.clone(),
+            refresh_interval_secs: 3000,
+            exchange_scopes: None,
+        });
+        let mut vendor_opened = Vec::new();
+        vendor_provider
+            .stream_login_with_opener(
+                Duration::from_secs(5),
+                true,
+                None,
+                |_| {},
+                |url, _| vendor_opened.push(url.to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            vendor_opened,
+            vec!["https://account.box.com/api/oauth2/authorize?client_id=vendor&state=v1"]
+        );
+        assert!(!state_root.join(".mozilla").exists());
+        assert!(!state_root.join(".config/google-chrome").exists());
     }
 }

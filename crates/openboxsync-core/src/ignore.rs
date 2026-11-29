@@ -57,13 +57,13 @@ impl IgnoreFilter {
                     raw_pattern: normalize_rel_path(&rule.pattern),
                     matcher: None,
                 }),
-                ExclusionRuleType::Glob => compile_glob_matcher(&rule.pattern).map(|matcher| {
-                    CompiledExclusion {
+                ExclusionRuleType::Glob => {
+                    compile_glob_matcher(&rule.pattern).map(|matcher| CompiledExclusion {
                         rule_type: ExclusionRuleType::Glob,
                         raw_pattern: rule.pattern.clone(),
                         matcher: Some(matcher),
-                    }
-                }),
+                    })
+                }
             })
             .collect();
 

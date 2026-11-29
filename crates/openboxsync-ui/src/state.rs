@@ -311,8 +311,7 @@ impl SetupWizardState {
             checks.push(("Token URL", eps.token_url.as_str()));
         }
         for (label, raw) in checks {
-            let parsed =
-                Url::parse(raw).map_err(|e| format!("Invalid {label} `{raw}`: {e}"))?;
+            let parsed = Url::parse(raw).map_err(|e| format!("Invalid {label} `{raw}`: {e}"))?;
             if parsed.scheme() != "https" && parsed.scheme() != "http" {
                 return Err(format!(
                     "{label} `{raw}` must start with `https://` (or `http://` for local test servers)."
@@ -591,7 +590,10 @@ mod tests {
     #[test]
     fn test_folder_node_cache_pagination_and_assignment_sync() {
         let mut cache = FolderNodeCache::default();
-        assert!(matches!(cache.state_for("0"), FolderChildrenState::NotLoaded));
+        assert!(matches!(
+            cache.state_for("0"),
+            FolderChildrenState::NotLoaded
+        ));
 
         cache.set_loading("0");
         assert!(matches!(cache.state_for("0"), FolderChildrenState::Loading));

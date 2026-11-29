@@ -31,6 +31,7 @@ jobs:
             gcc-aarch64-linux-gnu \
             libc6-dev-arm64-cross \
             pkg-config \
+            qemu-user-static \
             squashfs-tools \
             libgl1-mesa-dev \
             libwayland-dev \
@@ -69,23 +70,24 @@ jobs:
             sha256sum -c OpenBoxSync-x86_64.AppImage.sha256
             sha256sum -c OpenBoxSync-aarch64.AppImage.sha256
           )
-          if LC_ALL=C objdump -T target/release/openboxsync target/release/openboxsync-ui | grep -Eo 'GLIBC_2\.(3[6-9]|[4-9][0-9])'; then
+          if LC_ALL=C objdump -T target/release/openboxsync target/release/openboxsync-ui | grep -Eo 'GLIBC_(2\.(3[6-9]|[4-9][0-9]|[1-9][0-9]{2,})|[3-9]\.)'; then
             echo "ERROR: x86_64 binaries reference glibc symbols newer than 2.35!" >&2
             exit 1
           fi
-          if LC_ALL=C aarch64-linux-gnu-objdump -T target/aarch64-unknown-linux-gnu/release/openboxsync target/aarch64-unknown-linux-gnu/release/openboxsync-ui | grep -Eo 'GLIBC_2\.(3[6-9]|[4-9][0-9])'; then
+          if LC_ALL=C aarch64-linux-gnu-objdump -T target/aarch64-unknown-linux-gnu/release/openboxsync target/aarch64-unknown-linux-gnu/release/openboxsync-ui | grep -Eo 'GLIBC_(2\.(3[6-9]|[4-9][0-9]|[1-9][0-9]{2,})|[3-9]\.)'; then
             echo "ERROR: aarch64 binaries reference glibc symbols newer than 2.35!" >&2
             exit 1
           fi
 
-      - name: Smoke-test extracted x86_64 AppImage health-check and --ui --smoke-check in isolated .home
+      - name: Smoke-test extracted x86_64 and aarch64 AppImages in isolated .home
         run: |
           set -euo pipefail
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "$STAGE_DIR"' EXIT
-          TMP_HOME="$STAGE_DIR/ci-smoke.home"
+          TMP_HOME="$STAGE_DIR/ci-smoke-x86_64.home"
+          TMP_ARM_HOME="$STAGE_DIR/ci-smoke-aarch64.home"
 
-          # Extract AppImage without requiring FUSE inside the CI runner.
+          # Extract x86_64 AppImage without requiring FUSE inside the CI runner.
           (cd "$STAGE_DIR" && "$GITHUB_WORKSPACE/dist/OpenBoxSync-x86_64.AppImage" --appimage-extract >/dev/null)
           APPRUN="$STAGE_DIR/squashfs-root/AppRun"
 
@@ -93,7 +95,18 @@ jobs:
           "$APPRUN" --home "$TMP_HOME" health-check
           "$APPRUN" --home "$TMP_HOME" --ui --smoke-check
 
-          # Verify strict isolation: state DB created strictly inside $TMP_HOME.
+          # Extract and QEMU-smoke-test aarch64 AppImage as well.
+          OFFSET="$(stat -c '%s' "$GITHUB_WORKSPACE/target/appimage/tools/runtime-aarch64")"
+          unsquashfs -o "$OFFSET" -d "$STAGE_DIR/squashfs-arm64" "$GITHUB_WORKSPACE/dist/OpenBoxSync-aarch64.AppImage" >/dev/null
+          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+            "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --version
+          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+            "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --home "$TMP_ARM_HOME" health-check
+          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+            "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync-ui" --home "$TMP_ARM_HOME" --smoke-check
+
+          # Verify strict isolation: state DBs created strictly inside $TMP_HOME / $TMP_ARM_HOME.
           test -f "$TMP_HOME/state.sqlite"
+          test -f "$TMP_ARM_HOME/state.sqlite"
           test ! -e "$HOME/.local/share/openboxsync"
           test ! -e "$HOME/.local/share/boxsync"

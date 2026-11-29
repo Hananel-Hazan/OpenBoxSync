@@ -1,8 +1,8 @@
+use notify::event::ModifyKind;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use openboxsync_core::db::{SyncMode, SyncRoot};
 use openboxsync_core::ignore::{is_builtin_local_ignored_name, BOXIGNORE_FILENAME};
 use openboxsync_core::startup::effective_sync_root_path;
-use notify::event::ModifyKind;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ impl ActiveFolderWatcher {
                     continue;
                 };
 
-                // Ignore root-level `.boxsync-root` or self-echoes immediately following local sync writes.
+                // Ignore root-level `.openboxsync-root` / `.boxsync-root` or self-echoes immediately following local sync writes.
                 let suppressed = {
                     let guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
                     guard.get(&root_id).is_some_and(|until| now < *until)
@@ -206,7 +206,10 @@ impl ActiveFolderWatcher {
             self.watcher.watch(&watch_dir, RecursiveMode::Recursive)?;
             let mut guard = self.watched_roots.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(root_id, watch_dir);
-            tracing::info!(root_id, "registered inotify recursive watch for ActiveTwoWay root");
+            tracing::info!(
+                root_id,
+                "registered inotify recursive watch for ActiveTwoWay root"
+            );
         }
 
         Ok(())
@@ -228,7 +231,10 @@ impl ActiveFolderWatcher {
     /// sync engine itself do not trigger a redundant follow-up reconcile pass.
     pub fn suppress_root(&self, root_id: i64, duration: Duration) {
         let deadline = Instant::now() + duration;
-        let mut guard = self.suppress_until.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .suppress_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(root_id).or_insert(deadline);
         if deadline > *entry {
             *entry = deadline;

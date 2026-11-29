@@ -1,0 +1,102 @@
+# OpenBoxSync Architecture & Safety Invariants
+
+> **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.  
+> **Provided "AS IS" without warranty** under `AGPL-3.0-or-later` (see [`LICENSE`](LICENSE)).
+
+This document describes the process architecture, storage layout, reconciliation rules, and non-negotiable safety invariants enforced across the **OpenBoxSync** workspace.
+
+---
+
+## 1. Crate & Process Topology
+
+OpenBoxSync uses a strict split-process design so that background syncing never keeps GUI, windowing, or GPU driver libraries resident in memory:
+
+```text
++-------------------------------------------------------------------+
+| OpenBoxSync-<arch>.AppImage                                       |
+|                                                                   |
+|  Default / CLI Mode               On-Demand GUI Mode (--ui)       |
+|  +----------------------------+   +----------------------------+  |
+|  | openboxsync (daemon + CLI) |<->| openboxsync-ui (eframe)    |  |
+|  | - tokio HTTP/2 + rustls    |   | - Setup & BYOA OAuth       |  |
+|  | - ksni StatusNotifierItem  |   | - Selective Sync tree      |  |
+|  | - notify (inotify)         |   | - Conflict & Recovery UI   |  |
+|  | - SQLite WAL state store   |   | - Pure-egui dir picker     |  |
+|  +----------------------------+   +----------------------------+  |
+|        Unix IPC: <state_root>/run.sock (0600)                     |
++-------------------------------------------------------------------+
+```
+
+### Workspace Crates
+
+- **`crates/openboxsync-core`** — Path and real-home resolution, host subprocess environment sanitization, self-cleaning WAL SQLite state store, startup health validator, authentication providers (`NativeOAuth2Provider` and `BoxCliBridgeProvider`), HTTP/2 Box REST v2.0 client, streaming chunk-delta transfer engine, 3-way reconciler, and two-lane priority queue.
+- **`crates/openboxsync-daemon` (`openboxsync`)** — Always-on headless `tokio` daemon, subtree-scoped `inotify` watcher, Unix domain socket IPC server/client, pure-Rust D-Bus `ksni` tray + watcher probe, FreeDesktop notifications, and CLI subcommands.
+- **`crates/openboxsync-ui` (`openboxsync-ui`)** — Short-lived `eframe`/`egui` (`glow` on Wayland/X11) helper invoked on demand (`--setup`, `--folders`, `--conflicts`, `--recovery`), embedded pan-Unicode/RTL BiDi display support, and fallback directory picker. Terminates completely when the window closes.
+
+### Zero-Bloat Daemon Link Gate
+
+`scripts/build-appimage.sh` enforces via `readelf -d` (and native `ldd`) that `openboxsync` links strictly minimal `glibc` runtime libraries (`libc`, `libm`, `libgcc_s`, `ld-linux`). Linking Wayland, X11, OpenGL/EGL, Vulkan, GTK, Qt, `libdbus`, OpenSSL, or `libfuse` into `openboxsync` fails the build immediately.
+
+---
+
+## 2. State Isolation & Real-Home Resolution
+
+1. **State Directory (`<state_root>`, `0700`):**
+   - Resolved in priority order: `--home <DIR>` -> `OPENBOXSYNC_HOME` -> legacy `BOXSYNC_HOME` -> portable `<AppImageName>.home/` (when present beside the `.AppImage`, which AppImage's Type-2 runtime mounts as `$HOME`) -> standard XDG `~/.local/share/openboxsync/`.
+   - Stores 100% of configuration, OAuth/CLI credentials (`auth/`, `0700` dir / `0600` files), SQLite database (`state.sqlite`, `0600`), Unix IPC socket (`run.sock`, `0600`), temporary files (`tmp/`, `0700`), and rotating logs (`logs/openboxsync.log` + `.1`, capped at `2 × 5 MB`).
+2. **Real OS User Home (`/etc/passwd` `getpwuid_r`):**
+   - Because AppImage portable mode overrides `$HOME` to `<AppImageName>.home/`, `RealUserHome::resolve()` queries `/etc/passwd` directly via `libc::getpwuid_r` instead of reading `$HOME`.
+   - Used for suggesting default `~/Box` sync paths, managing strictly opt-in `~/.config/autostart/openboxsync.desktop` and `~/.local/share/applications/openboxsync.desktop` entries, discovering host user fonts, and sanitizing external desktop subprocess environments.
+3. **Host Subprocess Sanitization (`sanitize_host_command_env`):**
+   - Before spawning any external host desktop tool (`xdg-open`, `kdialog`, `zenity`, including browser opens triggered by `@box/cli`), OpenBoxSync restores `HOME` to `RealUserHome`, strips `APPDIR`, `APPIMAGE`, `OWD`, `ARGV0`, and `LD_LIBRARY_PATH`, and cleans `.AppImage.home`-pointed `XDG_*` variables so user browsers never open empty profiles or write caches inside `<state_root>`.
+
+---
+
+## 3. Authentication & Endpoint Architecture
+
+- **Zero Maintainer Auth Servers:** Credentials and single-use rotating Box `refresh_token` values are stored locally (`0600`) and guarded by a single-flight async refresh mutex. `Debug` formatters and error messages redact `client_secret`, `access_token`, `refresh_token`, and `Bearer` headers.
+- **Providers & Cloud Presets:**
+  - `NativeOAuth2Provider`: Loopback `127.0.0.1` Authorization Code + `client_secret` + cryptographic CSRF `state` verification with configurable timeout and instant cancellation.
+  - `BoxCliBridgeProvider`: Isolated `@box/cli` subprocess (`box login -d` / `box tokens:exchange`) using a sandboxed browser shim that routes login URLs through `open_url_on_host` under `RealUserHome`.
+  - Cloud presets support **Standard Box** (`api.box.com` / `upload.box.com`), **Box GovCloud** (`*.box-gov.com`), and validated custom enterprise endpoints.
+
+---
+
+## 4. SQLite Anti-Bloat Schema & Selective Sync
+
+1. **Zero Unselected Metadata in SQLite:**
+   - Unselected remote Box folders and files are never persisted in SQLite. The Folder Selector UI queries `GET /2.0/folders/{id}/items` lazily on expand and frees memory on exit.
+2. **Self-Cleaning WAL Configuration:**
+   - Every connection enforces `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, `auto_vacuum = INCREMENTAL`, and `wal_autocheckpoint = 1000`.
+   - `activity_log` is capped at 1,000 rows via an `AFTER INSERT` SQLite ring-buffer trigger (`trg_activity_log_cap`).
+   - Strict folder/root deselection checks for unsynced local edits first, unlinks clean local copies directly from disk, leaves Box untouched, deletes tracking rows, and runs `PRAGMA incremental_vacuum` followed by `PRAGMA wal_checkpoint(TRUNCATE)`.
+3. **Sync Modes & Incremental Reconciliation:**
+   - **`ActiveTwoWay`:** Subtree-scoped `inotify` local directory watches (with write-settle debouncing and cross-subfolder `(dev, ino)` move protection) paired with delta `/2.0/events` stream reconciliation.
+   - **`LowFreqClone`:** Live remote `/2.0/events` updates with zero `inotify` watches; local disk is scanned on a 24-hour schedule or manual `scan` / *Sync Now*.
+   - **Multi-Root & Overlap Safety:** Supports mapping individual Box folders to custom local paths (e.g., secondary drives) while preventing overlapping local sync paths and automatically excluding mapped child subtrees from ancestor roots.
+
+---
+
+## 5. Streaming Transfers & Two-Lane Queue
+
+- **Two-Lane Priority Executor:** Separates `< 20 MB` transfers (concurrent Fast Lane) from `>= 20 MB` chunked transfers (bounded Heavy Lane) so multi-gigabyte datasets never stall everyday document edits.
+- **Chunked Delta Uploads (`>= 20 MB`):** Streams fixed-size parts in O(1) RAM (`SHA-1` + `SHA-512`), calls `POST /files/upload_sessions/{id}/plan` to reuse unchanged parts already on Box, uploads only missed parts via `PUT` `Content-Range`, and commits with `Digest` + `If-Match: <etag>` (`202 Accepted` polling).
+- **Resumable Downloads:** Streams to sibling `<name>.boxpart` files with HTTP `Range` + `If-Range` resume, verifies full `SHA-1` and byte length, applies remote `content_modified_at` timestamps prior to atomic `rename()`, and sweeps stale `.boxpart` leftovers (`> 24h`) on startup.
+
+---
+
+## 6. Data, Deletion, Permission & Filesystem Guardrails
+
+1. **Startup & Pre-Delete Verification:**
+   - Before sync workers start (and before remote deletions execute), OpenBoxSync verifies `/etc/machine-id`, mount presence via `/proc/self/mountinfo`, and per-root `.openboxsync-root` (or legacy `.boxsync-root`) UUID markers. Missing mounts, missing/mismatched markers, or machine-ID changes lock the daemon into `PausedNeedsRecovery`.
+2. **Mass-Delete Circuit Breaker & Direct Unlink:**
+   - Deleting `> 50` local files in a single reconciliation batch trips a circuit breaker that pauses syncing and alerts the user.
+   - Remote Box deletions `unlink` clean synced files directly on Linux (never moving files into `.AppImage.home/.local/share/Trash`).
+3. **Conflicts (`< 500 MB` vs `>= 500 MB`):**
+   - Simultaneous edits on files `< 500 MB` preserve both versions automatically using collision-safe `<stem> (conflicted copy YYYY-MM-DD <host>[ N]).<ext>` naming; files `>= 500 MB` pause as `ConflictPendingUser` for explicit user choice (*Keep Local*, *Keep Box*, or *Keep Both*).
+4. **Read-Only (`403`), Plan/Quota (`413`/`507`) & Case-Collision Protection:**
+   - Permanent HTTP `403`, `409`, `412`, `413`, and `507` responses fail fast with zero retries.
+   - Local edits to tracked files in `403` read-only shared folders are preserved locally as `<stem> (read-only local copy YYYY-MM-DD <host>).<ext>` while Box's authoritative copy is restored; rejected uploads are signature-tracked (`size:mtime_ns:reason`) so subsequent scans do not loop until the file changes.
+   - Case-only sibling filename collisions on Linux case-sensitive filesystems are detected prior to upload, keeping tracked Box items authoritative and logging clear warnings.
+5. **Non-POSIX Secondary Drives (`exFAT`, `NTFS`, `FUSE`, `CIFS`):**
+   - `MountTable` inspects filesystem types in `/proc/self/mountinfo`, tolerating `EPERM`/`EOPNOTSUPP` on `chmod` outside `<state_root>` and disabling volatile synthetic `(dev, ino)` assumptions in favor of `(size, sha1)` move matching.

@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use openboxsync_core::auth::probe::probe_box_api;
@@ -13,7 +14,6 @@ use openboxsync_core::paths::AppPaths;
 use openboxsync_core::startup::{StartupEnvironment, StartupMode, StartupValidator};
 use openboxsync_core::UNOFFICIAL_NOTICE;
 use openboxsync_daemon::daemon::{resolve_ui_binary_path, start_daemon, DaemonConfig};
-use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -125,9 +125,10 @@ enum ProviderKind {
     Cli,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug)]
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum CloudPresetArg {
     Standard,
+    #[value(alias = "govcloud")]
     GovCloud,
 }
 
@@ -145,7 +146,7 @@ struct AuthTestArgs {
     #[arg(long, value_enum, default_value_t = ProviderKind::Native)]
     provider: ProviderKind,
 
-    /// Box cloud environment preset (`standard` or `gov-cloud`)
+    /// Box cloud environment preset (`standard` or `govcloud` / `gov-cloud`)
     #[arg(long, value_enum)]
     cloud_preset: Option<CloudPresetArg>,
 
@@ -201,20 +202,30 @@ async fn main() -> Result<()> {
             run_ipc_command(&paths, IpcRequest::Status, args.json).await
         }
         Some(Commands::Sync(args)) => {
-            run_ipc_command(&paths, IpcRequest::SyncNow { root_id: args.root_id }, args.json).await
+            run_ipc_command(
+                &paths,
+                IpcRequest::SyncNow {
+                    root_id: args.root_id,
+                },
+                args.json,
+            )
+            .await
         }
         Some(Commands::Scan(args)) => {
-            run_ipc_command(&paths, IpcRequest::Scan { root_id: args.root_id }, args.json).await
+            run_ipc_command(
+                &paths,
+                IpcRequest::Scan {
+                    root_id: args.root_id,
+                },
+                args.json,
+            )
+            .await
         }
-        Some(Commands::Pause(args)) => {
-            run_ipc_command(&paths, IpcRequest::Pause, args.json).await
-        }
+        Some(Commands::Pause(args)) => run_ipc_command(&paths, IpcRequest::Pause, args.json).await,
         Some(Commands::Resume(args)) => {
             run_ipc_command(&paths, IpcRequest::Resume, args.json).await
         }
-        Some(Commands::Quit(args)) => {
-            run_ipc_command(&paths, IpcRequest::Quit, args.json).await
-        }
+        Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
         None => run_daemon_entrypoint(paths, &cli).await,
     }
 }
@@ -230,8 +241,7 @@ async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
     cfg.use_live_mount_table = true;
     cfg.spawn_ui_on_startup = !cli.no_ui_on_startup
         && !cli.no_tray
-        && (std::env::var_os("WAYLAND_DISPLAY").is_some()
-            || std::env::var_os("DISPLAY").is_some());
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some());
     cfg.settle_debounce = Duration::from_millis(cli.debounce_ms.max(50));
     cfg.api_base_url = cli.api_base_url.clone();
     cfg.upload_base_url = cli.upload_base_url.clone();
@@ -449,7 +459,11 @@ async fn run_health_check(paths: &AppPaths) -> Result<()> {
     );
     println!(
         "DB Integrity:     {}",
-        if report.db_integrity_ok { "ok" } else { "FAILED" }
+        if report.db_integrity_ok {
+            "ok"
+        } else {
+            "FAILED"
+        }
     );
     println!("Startup Mode:     {:?}", report.mode);
     println!("Autostart:        {:?}", report.autostart);
@@ -483,7 +497,8 @@ async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
             let config = match (args.client_id, args.client_secret) {
                 (Some(id), Some(secret)) => {
                     let preset = explicit_preset.unwrap_or(BoxCloudPreset::Standard);
-                    let cfg = OAuth2ClientConfig::with_preset(id, secret, args.redirect_uri, preset);
+                    let cfg =
+                        OAuth2ClientConfig::with_preset(id, secret, args.redirect_uri, preset);
                     cfg.save(&client_path)?;
                     AuthModeConfig::native(preset, &cfg.endpoints())
                         .save(&paths.auth_mode_path())?;
@@ -579,4 +594,21 @@ async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_cloud_preset_accepts_both_govcloud_and_gov_cloud() {
+        for raw in ["govcloud", "gov-cloud"] {
+            let parsed =
+                Cli::try_parse_from(["openboxsync", "auth-test", "--cloud-preset", raw]).unwrap();
+            let Some(Commands::AuthTest(args)) = parsed.command else {
+                panic!("expected AuthTest subcommand");
+            };
+            assert_eq!(args.cloud_preset, Some(CloudPresetArg::GovCloud));
+        }
+    }
 }

@@ -1,3 +1,4 @@
+use crate::fonts::bidi_display;
 use crate::ipc_bridge::DirPickTarget;
 use crate::state::{validate_sync_path_not_in_state_root, UiAppState};
 use std::fs;
@@ -17,11 +18,7 @@ pub struct DirPickerModalState {
 }
 
 impl DirPickerModalState {
-    pub fn open(
-        target: DirPickTarget,
-        initial_dir: &Path,
-        fallback_home: Option<&Path>,
-    ) -> Self {
+    pub fn open(target: DirPickTarget, initial_dir: &Path, fallback_home: Option<&Path>) -> Self {
         let start = resolve_existing_directory(initial_dir, fallback_home);
         let mut state = Self {
             target,
@@ -117,14 +114,16 @@ impl DirPickerModalState {
             return Err(err);
         }
         if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
-            let err = "Folder name must be a single directory name without path separators."
-                .to_string();
+            let err =
+                "Folder name must be a single directory name without path separators.".to_string();
             self.last_error = Some(err.clone());
             return Err(err);
         }
 
         let target = self.current_dir.join(name);
-        if let Err(err) = validate_sync_path_not_in_state_root(&target.display().to_string(), state_root) {
+        if let Err(err) =
+            validate_sync_path_not_in_state_root(&target.display().to_string(), state_root)
+        {
             self.last_error = Some(err.clone());
             return Err(err);
         }
@@ -217,9 +216,8 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
 
             ui.horizontal(|ui| {
                 ui.label("Path:");
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut modal.path_input).desired_width(390.0),
-                );
+                let resp =
+                    ui.add(egui::TextEdit::singleline(&mut modal.path_input).desired_width(390.0));
                 let enter_pressed =
                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.button("Go").clicked() || enter_pressed {
@@ -238,12 +236,10 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                     } else {
                         let snapshot = modal.entries.clone();
                         for sub in snapshot {
-                            let label = sub
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or_default();
+                            let label =
+                                sub.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                             if ui
-                                .selectable_label(false, format!("[dir] {label}"))
+                                .selectable_label(false, format!("[dir] {}", bidi_display(label)))
                                 .clicked()
                             {
                                 let _ = modal.navigate_to(&sub);
@@ -255,9 +251,7 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("New subfolder:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut modal.new_folder_name).desired_width(240.0),
-                );
+                ui.add(egui::TextEdit::singleline(&mut modal.new_folder_name).desired_width(240.0));
                 if ui.button("Create Folder").clicked() {
                     let _ = modal.create_subfolder(&state_root);
                 }

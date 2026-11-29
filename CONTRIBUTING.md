@@ -86,7 +86,7 @@ All development must take place on a feature or bugfix branch separate from `mai
 
 ## 3. Non-Negotiable Architectural & Regression Invariants
 
-Every pull request is reviewed and gated against OpenBoxSync's core invariants (documented in [`PLAN.md`](PLAN.md) Section 2):
+Every pull request is reviewed and gated against OpenBoxSync's core invariants (documented in [`ARCHITECTURE.md`](ARCHITECTURE.md)):
 
 1. **Strict Regression Discipline (Never Weaken Existing Tests):**
    - **Never delete, disable, or weaken existing unit or integration tests** to make a change pass.

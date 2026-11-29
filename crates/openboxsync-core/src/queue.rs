@@ -282,7 +282,10 @@ mod tests {
                 .await
         });
         tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(!waiter.is_finished(), "paused executor must block new tasks");
+        assert!(
+            !waiter.is_finished(),
+            "paused executor must block new tasks"
+        );
 
         exec.resume();
         let res = tokio::time::timeout(Duration::from_secs(1), waiter)

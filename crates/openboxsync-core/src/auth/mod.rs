@@ -272,8 +272,7 @@ pub fn probe_loopback_redirect_uri(redirect_uri: &str) -> Result<(String, u16), 
         cleaned.as_str()
     };
 
-    let parsed = Url::parse(target)
-        .map_err(|e| format!("Invalid Redirect URI `{target}`: {e}"))?;
+    let parsed = Url::parse(target).map_err(|e| format!("Invalid Redirect URI `{target}`: {e}"))?;
 
     if parsed.scheme() != "http" {
         return Err(format!(
@@ -508,7 +507,10 @@ mod tests {
         );
 
         let gov_eps = BoxCloudPreset::GovCloud.endpoints();
-        assert_eq!(gov_eps.authorize_url, "https://account.box-gov.com/api/oauth2/authorize");
+        assert_eq!(
+            gov_eps.authorize_url,
+            "https://account.box-gov.com/api/oauth2/authorize"
+        );
         assert_eq!(gov_eps.token_url, "https://api.box-gov.com/oauth2/token");
         assert_eq!(gov_eps.api_base_url, "https://api.box-gov.com");
         assert_eq!(gov_eps.upload_base_url, "https://upload.box-gov.com");
@@ -521,7 +523,10 @@ mod tests {
         let mut custom_eps = std_eps;
         custom_eps.api_base_url = "https://api.ent.box.com/".to_string();
         assert_eq!(BoxCloudPreset::detect(&custom_eps), BoxCloudPreset::Custom);
-        assert_eq!(custom_eps.normalized().api_base_url, "https://api.ent.box.com");
+        assert_eq!(
+            custom_eps.normalized().api_base_url,
+            "https://api.ent.box.com"
+        );
     }
 
     #[test]
@@ -544,9 +549,12 @@ mod tests {
         );
 
         // 2. Saved GovCloud in auth_mode.json -> returns GovCloud URLs when CLI uses defaults
-        AuthModeConfig::native(BoxCloudPreset::GovCloud, &BoxCloudPreset::GovCloud.endpoints())
-            .save(&paths.auth_mode_path())
-            .unwrap();
+        AuthModeConfig::native(
+            BoxCloudPreset::GovCloud,
+            &BoxCloudPreset::GovCloud.endpoints(),
+        )
+        .save(&paths.auth_mode_path())
+        .unwrap();
         assert_eq!(
             resolve_configured_api_urls(
                 &paths,
@@ -592,7 +600,9 @@ mod tests {
         )
         .expect("expected invalid_client hint");
         assert!(h_client.title.contains("Invalid Client ID"));
-        assert!(h_client.guidance.contains("User Authentication (OAuth 2.0)"));
+        assert!(h_client
+            .guidance
+            .contains("User Authentication (OAuth 2.0)"));
 
         let h_admin = explain_auth_error(
             "OAuth callback error `unauthorized_client`: This app is disabled by your enterprise administrator",
@@ -636,8 +646,7 @@ mod tests {
         drop(held);
 
         // Available loopback port -> succeeds cleanly without ephemeral port race
-        let (host, ok_port) =
-            probe_loopback_redirect_uri("http://127.0.0.1:0/callback").unwrap();
+        let (host, ok_port) = probe_loopback_redirect_uri("http://127.0.0.1:0/callback").unwrap();
         assert_eq!(host, "127.0.0.1");
         assert!(ok_port > 0);
     }

@@ -1,7 +1,7 @@
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig, CliLoginEvent};
 use openboxsync_core::auth::oauth2::{
-    parse_loopback_callback_target, sanitize_oauth_input, NativeOAuth2Provider,
-    OAuth2ClientConfig, DEFAULT_OAUTH_LOGIN_TIMEOUT,
+    parse_loopback_callback_target, sanitize_oauth_input, NativeOAuth2Provider, OAuth2ClientConfig,
+    DEFAULT_OAUTH_LOGIN_TIMEOUT,
 };
 use openboxsync_core::auth::probe::probe_box_api;
 use openboxsync_core::auth::{
@@ -36,9 +36,7 @@ pub struct AuthReloadInfo {
 #[derive(Debug, Clone)]
 pub enum DeselectUiOutcome {
     Done(String, Box<DaemonStatus>),
-    DirtyBlocked {
-        dirty_paths: Vec<String>,
-    },
+    DirtyBlocked { dirty_paths: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +153,11 @@ impl IpcBridge {
         self.rx.try_recv().ok()
     }
 
-    fn spawn_ipc(&self, req: IpcRequest, map: impl FnOnce(Result<IpcPayload, String>) -> UiEvent + Send + 'static) {
+    fn spawn_ipc(
+        &self,
+        req: IpcRequest,
+        map: impl FnOnce(Result<IpcPayload, String>) -> UiEvent + Send + 'static,
+    ) {
         let sock = self.paths.socket_path();
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
@@ -349,13 +351,7 @@ impl IpcBridge {
                 }
 
                 provider
-                    .login_with_listener(
-                        listener,
-                        &state,
-                        &expected_path,
-                        timeout,
-                        Some(cancel_rx),
-                    )
+                    .login_with_listener(listener, &state, &expected_path, timeout, Some(cancel_rx))
                     .await?;
 
                 let (effective_api, _) =
@@ -906,7 +902,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(got_cancelled, "expected AuthFlowCancelled after cancel_auth_login");
+        assert!(
+            got_cancelled,
+            "expected AuthFlowCancelled after cancel_auth_login"
+        );
 
         let rebound = StdTcpListener::bind(("127.0.0.1", port))
             .expect("loopback OAuth port must be released immediately after cancel");
@@ -1074,7 +1073,10 @@ sleep 60
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_cancelled, "expected AuthFlowCancelled after cancelling CLI login");
+        assert!(
+            saw_cancelled,
+            "expected AuthFlowCancelled after cancelling CLI login"
+        );
 
         // Verify persisted auth_mode.json recorded GovCloud preset and trimmed binary path,
         // with zero browser profile directories inside .AppImage.home

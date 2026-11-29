@@ -1,16 +1,57 @@
+use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 use crate::state::{
     format_bytes, validate_sync_path_not_in_state_root, CustomSelectModal, FolderChildrenState,
     MoveRootModal, UiAppState,
 };
 use openboxsync_core::db::SyncMode;
-use openboxsync_core::ipc::{BoxFolderItemDto, DeselectDirtyPolicyDto};
+use openboxsync_core::ipc::{BoxFolderItemDto, DaemonPhase, DeselectDirtyPolicyDto};
+use openboxsync_core::startup::paths_overlap;
 use std::path::{Path, PathBuf};
 
 pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     ui.heading("Selective Sync & Folder Mapping");
     ui.label("Unselected Box folders are never stored in SQLite. Choose Active Two-Way (real-time inotify) or Low-Freq Clone (24h/manual local scan + live remote events).");
     ui.add_space(6.0);
+
+    if let Some((_needs_init, auth_ok, autostart_cur, shortcut_cur)) = state
+        .daemon_status
+        .as_ref()
+        .map(|s| {
+            (
+                s.phase == DaemonPhase::NeedsFirstRunSetup,
+                s.auth_configured,
+                s.autostart_enabled,
+                s.desktop_shortcut_enabled,
+            )
+        })
+        .filter(|(needs_init, _, _, _)| *needs_init)
+    {
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 158, 11),
+                    "Setup Not Finalized Yet:",
+                );
+                if auth_ok {
+                    ui.label("Your Box account is connected, but background syncing is waiting for setup activation.");
+                    if ui
+                        .button("Activate Syncing Now")
+                        .on_hover_text(
+                            "Marks first-run setup complete, records your host machine ID safety lock, and starts syncing your configured folders immediately.",
+                        )
+                        .clicked()
+                    {
+                        let default_root = state.effective_default_sync_root();
+                        bridge.complete_setup_and_sync(default_root, autostart_cur, shortcut_cur);
+                    }
+                } else {
+                    ui.label("Open the Setup Wizard tab to connect your Box account first.");
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
 
     if let Some(warnings) = state
         .daemon_status
@@ -21,13 +62,10 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
         ui.group(|ui| {
             ui.colored_label(
                 egui::Color32::from_rgb(245, 158, 11),
-                format!(
-                    "Sync Warnings & Skipped Uploads ({})",
-                    warnings.len()
-                ),
+                format!("Sync Warnings & Skipped Uploads ({})", warnings.len()),
             );
             for warn in warnings {
-                ui.label(format!("• {warn}"));
+                ui.label(format!("• {}", bidi_display(warn)));
             }
         });
         ui.add_space(6.0);
@@ -37,21 +75,42 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.strong("Configured Sync Folders");
-            if ui.button("Sync Now").clicked() {
+            if ui
+                .button("Sync Now")
+                .on_hover_text(
+                    "Checks Box immediately for remote cloud changes and reconciles all enabled sync folders.",
+                )
+                .clicked()
+            {
                 bridge.sync_now(None);
             }
-            if ui.button("Scan All Local").clicked() {
+            if ui
+                .button("Scan All Local")
+                .on_hover_text(
+                    "Forces a full local disk scan across every enabled folder (including Low-Freq Clone folders that normally scan local changes once every 24 hours).",
+                )
+                .clicked()
+            {
                 bridge.scan_now(None);
             }
             if let Some(ref st) = state.daemon_status {
                 ui.separator();
                 let mut autostart = st.autostart_enabled;
-                if ui.checkbox(&mut autostart, "Start on Login").changed() {
+                if ui
+                    .checkbox(&mut autostart, "Start on Login")
+                    .on_hover_text(
+                        "Automatically launches the lightweight OpenBoxSync background daemon & system tray when you log into Linux (~/.config/autostart/openboxsync.desktop).\n\nUses ~13 MB RAM with zero GUI/GPU overhead. Unchecking removes the autostart file cleanly.",
+                    )
+                    .changed()
+                {
                     bridge.set_autostart(autostart);
                 }
                 let mut shortcut = st.desktop_shortcut_enabled;
                 if ui
                     .checkbox(&mut shortcut, "Show in Application Menu")
+                    .on_hover_text(
+                        "Adds or removes the OpenBoxSync launcher icon in your Linux Start / Application Menu (~/.local/share/applications/openboxsync.desktop).\n\n• Checked: Shows OpenBoxSync in your Start Menu / App Launcher (with right-click actions for Folders, Setup, Conflicts, Recovery, and Quit).\n• Unchecked: Deletes the .desktop shortcut cleanly.",
+                    )
                     .changed()
                 {
                     bridge.set_desktop_shortcut(shortcut);
@@ -71,20 +130,26 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
         } else {
             for root in roots {
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(&root.name);
+                    ui.strong(bidi_display(&root.name).as_ref());
                     ui.monospace(format!("(Box ID: {})", root.box_folder_id));
                     ui.label("|");
-                    ui.monospace(&root.effective_path);
+                    ui.monospace(bidi_display(&root.effective_path).as_ref());
                     ui.label(format!(
                         "| tracked: {} | inotify: {}",
                         root.tracked_items,
                         if root.watched_by_inotify { "on" } else { "off" }
-                    ));
+                    ))
+                    .on_hover_text(
+                        "• tracked: Number of synced files & folders indexed in SQLite for this root (unselected Box folders take 0 rows).\n• inotify: Whether Linux real-time filesystem watching is active ('on' for Active Two-Way, 'off' for Low-Freq Clone).",
+                    );
                 });
                 ui.horizontal(|ui| {
                     let is_active = root.sync_mode == SyncMode::ActiveTwoWay;
                     if ui
                         .selectable_label(is_active, "Active Two-Way")
+                        .on_hover_text(
+                            "Real-time two-way sync: watches local edits/renames/moves continuously via Linux inotify and syncs Box cloud changes live.\nRecommended for active daily working folders.",
+                        )
                         .clicked()
                         && !is_active
                     {
@@ -98,6 +163,9 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                     }
                     if ui
                         .selectable_label(!is_active, "Low-Freq Clone (24h)")
+                        .on_hover_text(
+                            "Archive / secondary-drive mode: still downloads remote Box changes live, but scans local disk changes once every 24 hours (or when you click 'Scan Now') using zero inotify watches.\nRecommended for huge reference archives or external drives.",
+                        )
                         .clicked()
                         && is_active
                     {
@@ -109,10 +177,22 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                             None,
                         );
                     }
-                    if ui.button("Scan Now").clicked() {
+                    if ui
+                        .button("Scan Now")
+                        .on_hover_text(
+                            "Immediately scans this folder on local disk and reconciles any local or remote changes with Box.",
+                        )
+                        .clicked()
+                    {
                         bridge.scan_now(Some(root.id));
                     }
-                    if ui.button("Move / Remap Path...").clicked() {
+                    if ui
+                        .button("Move / Remap Path...")
+                        .on_hover_text(
+                            "Moves or re-maps this synced folder to another Linux directory or external drive while preserving its .openboxsync-root UUID safety marker (no re-upload).",
+                        )
+                        .clicked()
+                    {
                         state.move_modal = Some(MoveRootModal {
                             root_id: root.id,
                             root_name: root.name.clone(),
@@ -122,7 +202,13 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                             move_existing_files: true,
                         });
                     }
-                    if ui.button("Deselect (Strict)").clicked() {
+                    if ui
+                        .button("Deselect (Strict)")
+                        .on_hover_text(
+                            "Dropbox-style selective sync removal: stops syncing this folder, deletes clean local copies from your Linux disk, and reclaims SQLite space.\n\nNEVER deletes files from your Box cloud account, and warns first if unsynced local edits exist.",
+                        )
+                        .clicked()
+                    {
                         bridge.deselect_sync_root(
                             root.id,
                             root.name.clone(),
@@ -142,7 +228,13 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     ui.group(|ui| {
         ui.horizontal(|ui| {
             ui.strong("Box Cloud Folders (Lazy On-Demand Tree)");
-            if ui.button("Refresh Tree").clicked() {
+            if ui
+                .button("Refresh Tree")
+                .on_hover_text(
+                    "Clears the cached folder listing and re-fetches folders on demand from Box.",
+                )
+                .clicked()
+            {
                 state.folder_cache.clear();
                 state.folder_cache.set_loading("0");
                 bridge.load_box_folder("0".to_string(), None, false);
@@ -159,11 +251,13 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
 pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     let default_root = state.effective_default_sync_root();
-    if matches!(state.folder_cache.state_for("0"), FolderChildrenState::NotLoaded)
-        && state
-            .daemon_status
-            .as_ref()
-            .is_some_and(|s| s.auth_configured)
+    if matches!(
+        state.folder_cache.state_for("0"),
+        FolderChildrenState::NotLoaded
+    ) && state
+        .daemon_status
+        .as_ref()
+        .is_some_and(|s| s.auth_configured)
     {
         state.folder_cache.set_loading("0");
         bridge.load_box_folder("0".to_string(), None, false);
@@ -185,7 +279,9 @@ pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
                 "0",
                 "All Files (Box Root)",
                 &default_root,
-                box_root_ctx.as_ref().map(|(id, name, pfx)| (*id, name.as_str(), pfx.as_str())),
+                box_root_ctx
+                    .as_ref()
+                    .map(|(id, name, pfx)| (*id, name.as_str(), pfx.as_str())),
                 0,
             );
         });
@@ -220,7 +316,7 @@ fn render_folder_node(
                 }
             }
         }
-        ui.strong(label);
+        ui.strong(bidi_display(label).as_ref());
         ui.monospace(format!("#{folder_id}"));
     });
 
@@ -274,7 +370,7 @@ fn render_folder_node(
                     ui.horizontal(|ui| {
                         ui.add_space(((depth + 1) * 18 + 20) as f32);
                         let sz = entry.size.map(format_bytes).unwrap_or_default();
-                        ui.label(format!("[file] {}  ({sz})", entry.name));
+                        ui.label(format!("[file] {}  ({sz})", bidi_display(&entry.name)));
                     });
                 }
             }
@@ -335,15 +431,22 @@ fn render_child_folder_row(
             }
         }
 
-        ui.label(format!("[dir] {}", entry.name));
+        ui.label(format!("[dir] {}", bidi_display(&entry.name)));
 
         match (entry.selected_root_id, entry.sync_mode) {
             (Some(rid), Some(mode)) => {
                 ui.colored_label(
                     egui::Color32::from_rgb(34, 197, 94),
                     format!("[{mode:?}]"),
-                );
-                if ui.small_button("Deselect").clicked() {
+                )
+                .on_hover_text("This Box folder is currently selected and syncing locally.");
+                if ui
+                    .small_button("Deselect")
+                    .on_hover_text(
+                        "Stops syncing this folder and removes clean local copies from Linux disk (never deletes anything from Box).",
+                    )
+                    .clicked()
+                {
                     bridge.deselect_sync_root(
                         rid,
                         entry.name.clone(),
@@ -353,44 +456,92 @@ fn render_child_folder_row(
                 }
             }
             _ => {
-                if ui.small_button("+ Active").clicked() {
-                    bridge.upsert_sync_root(
-                        entry.id.clone(),
-                        entry.name.clone(),
-                        SyncMode::ActiveTwoWay,
-                        target_default.clone(),
-                        None,
+                if let Some((enc_id, enc_name, _)) = enclosing_root {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(148, 163, 184),
+                        format!("(in {})", bidi_display(enc_name)),
+                    )
+                    .on_hover_text(
+                        "Already included inside an active parent sync folder. Use 'Exclude Subfolder' to skip it locally, or 'Map Drive...' to redirect it to an external drive.",
                     );
-                }
-                if ui.small_button("+ Clone (24h)").clicked() {
-                    bridge.upsert_sync_root(
-                        entry.id.clone(),
-                        entry.name.clone(),
-                        SyncMode::LowFreqClone,
-                        target_default.clone(),
-                        None,
-                    );
-                }
-                if ui.small_button("Map Drive...").clicked() {
-                    state.custom_select_modal = Some(CustomSelectModal {
-                        box_folder_id: entry.id.clone(),
-                        name: entry.name.clone(),
-                        sync_mode: SyncMode::LowFreqClone,
-                        local_path: target_default.clone(),
-                        override_path: target_default,
-                        use_override: true,
-                    });
-                }
-                if let (Some((enc_id, enc_name, _)), Some(ref rel_pfx)) =
-                    (enclosing_root, &child_rel_prefix)
-                {
-                    if ui.small_button("Exclude Subfolder").clicked() {
-                        bridge.deselect_subtree(
-                            enc_id,
-                            enc_name.to_string(),
-                            rel_pfx.clone(),
-                            DeselectDirtyPolicyDto::AbortIfDirty,
+                    if ui
+                        .small_button("Map Drive...")
+                        .on_hover_text(
+                            "Sync this subfolder to a separate external drive or directory outside its parent sync folder (automatically excludes it from the parent folder).",
+                        )
+                        .clicked()
+                    {
+                        state.custom_select_modal = Some(CustomSelectModal {
+                            box_folder_id: entry.id.clone(),
+                            name: entry.name.clone(),
+                            sync_mode: SyncMode::LowFreqClone,
+                            local_path: target_default,
+                            override_path: String::new(),
+                            use_override: true,
+                        });
+                    }
+                    if let Some(ref rel_pfx) = child_rel_prefix {
+                        if ui
+                            .small_button("Exclude Subfolder")
+                            .on_hover_text(
+                                "Selective Sync exclude: stops syncing this subfolder inside its parent folder, removes clean local copies from Linux disk, and leaves Box untouched.",
+                            )
+                            .clicked()
+                        {
+                            bridge.deselect_subtree(
+                                enc_id,
+                                enc_name.to_string(),
+                                rel_pfx.clone(),
+                                DeselectDirtyPolicyDto::AbortIfDirty,
+                            );
+                        }
+                    }
+                } else {
+                    if ui
+                        .small_button("+ Active")
+                        .on_hover_text(
+                            "Sync this Box folder into your default ~/Box directory in Active Two-Way mode (real-time Linux inotify + live Box cloud sync).",
+                        )
+                        .clicked()
+                    {
+                        bridge.upsert_sync_root(
+                            entry.id.clone(),
+                            entry.name.clone(),
+                            SyncMode::ActiveTwoWay,
+                            target_default.clone(),
+                            None,
                         );
+                    }
+                    if ui
+                        .small_button("+ Clone (24h)")
+                        .on_hover_text(
+                            "Sync this Box folder into your default ~/Box directory in Low-Freq Clone mode (live Box downloads + 24h/manual local scan, zero inotify watches).",
+                        )
+                        .clicked()
+                    {
+                        bridge.upsert_sync_root(
+                            entry.id.clone(),
+                            entry.name.clone(),
+                            SyncMode::LowFreqClone,
+                            target_default.clone(),
+                            None,
+                        );
+                    }
+                    if ui
+                        .small_button("Map Drive...")
+                        .on_hover_text(
+                            "Choose a custom Linux folder or external drive (e.g. /mnt/ExternalSSD/...) for this Box folder and pick Active Two-Way or Low-Freq Clone.",
+                        )
+                        .clicked()
+                    {
+                        state.custom_select_modal = Some(CustomSelectModal {
+                            box_folder_id: entry.id.clone(),
+                            name: entry.name.clone(),
+                            sync_mode: SyncMode::LowFreqClone,
+                            local_path: target_default.clone(),
+                            override_path: target_default,
+                            use_override: true,
+                        });
                     }
                 }
             }
@@ -447,7 +598,7 @@ fn render_child_folder_row(
                         ui.horizontal(|ui| {
                             ui.add_space(((depth + 1) * 18 + 20) as f32);
                             let sz = sub.size.map(format_bytes).unwrap_or_default();
-                            ui.label(format!("[file] {}  ({sz})", sub.name));
+                            ui.label(format!("[file] {}  ({sz})", bidi_display(&sub.name)));
                         });
                     }
                 }
@@ -469,12 +620,15 @@ fn render_move_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBrid
         return;
     };
     let mut keep_open = true;
-    egui::Window::new(format!("Move / Remap `{}`", modal.root_name))
+    egui::Window::new(format!("Move / Remap `{}`", bidi_display(&modal.root_name)))
         .collapsible(false)
         .resizable(false)
         .open(&mut keep_open)
         .show(ui.ctx(), |ui| {
-            ui.label(format!("Current path: {}", modal.current_path));
+            ui.label(format!(
+                "Current path: {}",
+                bidi_display(&modal.current_path)
+            ));
             ui.horizontal(|ui| {
                 ui.label("New path:");
                 ui.add(egui::TextEdit::singleline(&mut modal.new_path).desired_width(340.0));
@@ -494,7 +648,15 @@ fn render_move_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBrid
                 "Move existing local files & .openboxsync-root marker to new location",
             );
 
-            let check = validate_sync_path_not_in_state_root(&modal.new_path, state.paths.root());
+            let check = validate_sync_path_not_in_state_root(&modal.new_path, state.paths.root())
+                .and_then(|_| {
+                    validate_sync_path_no_root_overlap(
+                        &modal.new_path,
+                        state,
+                        Some(modal.root_id),
+                        None,
+                    )
+                });
             if let Err(ref err) = check {
                 ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
             }
@@ -531,7 +693,7 @@ fn render_custom_select_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
         return;
     };
     let mut keep_open = true;
-    egui::Window::new(format!("Map Box Folder `{}`", modal.name))
+    egui::Window::new(format!("Map Box Folder `{}`", bidi_display(&modal.name)))
         .collapsible(false)
         .resizable(false)
         .open(&mut keep_open)
@@ -561,7 +723,15 @@ fn render_custom_select_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
             });
 
             let check =
-                validate_sync_path_not_in_state_root(&modal.override_path, state.paths.root());
+                validate_sync_path_not_in_state_root(&modal.override_path, state.paths.root())
+                    .and_then(|_| {
+                        validate_sync_path_no_root_overlap(
+                            &modal.override_path,
+                            state,
+                            None,
+                            Some(&modal.box_folder_id),
+                        )
+                    });
             if let Err(ref err) = check {
                 ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
             }
@@ -608,20 +778,18 @@ fn render_dirty_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
         .resizable(true)
         .open(&mut keep_open)
         .show(ui.ctx(), |ui| {
-            let scope = modal
-                .rel_path_prefix
-                .as_deref()
-                .unwrap_or(&modal.root_name);
+            let scope = modal.rel_path_prefix.as_deref().unwrap_or(&modal.root_name);
             ui.label(format!(
-                "`{scope}` has {} unsynced local file(s). Box will NOT be deleted, \
+                "`{}` has {} unsynced local file(s). Box will NOT be deleted, \
                  but removing clean local files requires deciding what to do with these edits:",
+                bidi_display(scope),
                 modal.dirty_paths.len()
             ));
             egui::ScrollArea::vertical()
                 .max_height(140.0)
                 .show(ui, |ui| {
                     for p in modal.dirty_paths.iter().take(50) {
-                        ui.monospace(p);
+                        ui.monospace(bidi_display(p).as_ref());
                     }
                 });
             ui.add_space(6.0);
@@ -673,4 +841,33 @@ fn render_dirty_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
     if !keep_open {
         state.dirty_modal = None;
     }
+}
+
+fn validate_sync_path_no_root_overlap(
+    candidate: &str,
+    state: &UiAppState,
+    self_root_id: Option<i64>,
+    self_box_folder_id: Option<&str>,
+) -> Result<(), String> {
+    let trimmed = candidate.trim();
+    let Some(status) = state.daemon_status.as_ref() else {
+        return Ok(());
+    };
+    let cand_path = Path::new(trimmed);
+    for root in &status.roots {
+        if self_root_id == Some(root.id) {
+            continue;
+        }
+        if self_box_folder_id.is_some_and(|fid| fid == root.box_folder_id) {
+            continue;
+        }
+        let other_path = Path::new(&root.effective_path);
+        if paths_overlap(cand_path, other_path) {
+            return Err(format!(
+                "Path overlaps existing sync root `{}` ({}). Choose a separate non-nested directory.",
+                root.name, root.effective_path
+            ));
+        }
+    }
+    Ok(())
 }

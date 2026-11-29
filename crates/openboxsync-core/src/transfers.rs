@@ -420,9 +420,7 @@ async fn upload_file_chunked_delta(
         while let Some(res) = futs.next().await {
             let uploaded = match res {
                 Ok(u) => u,
-                Err(TransferError::Api(api_err))
-                    if api_err.is_non_retried_transfer_rejection() =>
-                {
+                Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
                     let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
                     let _ = store.delete_transfer_session(&session_id);
                     return Err(TransferError::Api(api_err));
@@ -526,7 +524,9 @@ async fn resolve_or_create_upload_session(
         }
 
         // File changed locally or remotely since interrupted session; clean it up.
-        let _ = client.abort_upload_session_by_id(&existing.session_id).await;
+        let _ = client
+            .abort_upload_session_by_id(&existing.session_id)
+            .await;
         let _ = store.delete_transfer_session(&existing.session_id);
     }
 
@@ -661,8 +661,8 @@ fn collect_plan_hits_and_misses(
 
     // Defensive check: ensure any part missing from both hits and misses is still uploaded.
     for (offset, part) in part_index {
-        let already_covered = part_map.contains_key(offset)
-            || misses_to_upload.iter().any(|m| m.offset == *offset);
+        let already_covered =
+            part_map.contains_key(offset) || misses_to_upload.iter().any(|m| m.offset == *offset);
         if !already_covered {
             misses_to_upload.push((*part).clone());
         }
@@ -1079,7 +1079,11 @@ mod tests {
 
         // (2) Oversized stale .boxpart triggers 416 -> removes stale .boxpart and retries fresh GET
         let target_retry = sync_dir.join("retry.bin");
-        fs::write(boxpart_path_for(&target_retry), vec![9u8; payload.len() + 10]).unwrap();
+        fs::write(
+            boxpart_path_for(&target_retry),
+            vec![9u8; payload.len() + 10],
+        )
+        .unwrap();
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/2.0/files/f416-retry/content"))
             .and(wiremock::matchers::header(
@@ -1128,7 +1132,10 @@ mod tests {
 
         let with_nanos = parse_rfc3339_to_system_time("2024-06-15T12:34:56.125Z").unwrap();
         assert_eq!(
-            with_nanos.duration_since(UNIX_EPOCH).unwrap().subsec_nanos(),
+            with_nanos
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
             125_000_000
         );
 

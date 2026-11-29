@@ -1,8 +1,10 @@
 use crate::auth::AuthProvider;
 use crate::db::{
-    format_utc, DbError, NewSyncRoot, StateStore, SyncMode, SyncRoot, ACTIVITY_LOG_MAX_ROWS,
+    format_utc, DbError, ItemType, NewSyncRoot, StateStore, SyncMode, SyncRoot,
+    ACTIVITY_LOG_MAX_ROWS,
 };
 use crate::paths::{write_file_atomic_preserve_dir, AppPaths, RealUserHome};
+use crate::transfers::metadata_mtime_ns;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,8 @@ use std::os::unix::fs::MetadataExt;
 pub const ROOT_MARKER_FILENAME: &str = ".openboxsync-root";
 pub const LEGACY_ROOT_MARKER_FILENAME: &str = ".boxsync-root";
 pub const DEFAULT_STALE_BOXPART_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+pub const EMBEDDED_APP_ICON_SVG: &str = include_str!("../../../assets/openboxsync.svg");
+pub const STATE_ICON_FILENAME: &str = "openboxsync.svg";
 
 #[derive(Debug, Error)]
 pub enum StartupError {
@@ -81,7 +85,9 @@ pub fn read_root_marker(root_dir: &Path) -> Result<RootMarker, MarkerError> {
             let legacy_path = root_dir.join(LEGACY_ROOT_MARKER_FILENAME);
             match fs::read(&legacy_path) {
                 Ok(bytes) => bytes,
-                Err(le) if le.kind() == io::ErrorKind::NotFound => return Err(MarkerError::Missing),
+                Err(le) if le.kind() == io::ErrorKind::NotFound => {
+                    return Err(MarkerError::Missing)
+                }
                 Err(le) => return Err(MarkerError::Io(le)),
             }
         }
@@ -119,6 +125,11 @@ pub fn is_path_inside(candidate: &Path, container: &Path) -> bool {
     lex_candidate == lex_container || lex_candidate.starts_with(&lex_container)
 }
 
+/// Returns `true` when `a` and `b` are the same directory or either one is nested inside the other.
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    is_path_inside(a, b) || is_path_inside(b, a)
+}
+
 fn ensure_path_outside_state_root(candidate: &Path, app_paths: &AppPaths) -> io::Result<()> {
     if is_path_inside(candidate, app_paths.root()) {
         return Err(io::Error::new(
@@ -147,12 +158,21 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if meta.is_file() {
             fs::copy(&src_path, &dst_path)?;
+            if let Ok(mtime) = meta.modified() {
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&dst_path)
+                    .and_then(|f| f.set_modified(mtime));
+            }
         }
     }
     Ok(())
 }
 
-fn capture_mount_and_device(mount_table: &MountTable, dir: &Path) -> io::Result<(Option<String>, Option<i64>)> {
+fn capture_mount_and_device(
+    mount_table: &MountTable,
+    dir: &Path,
+) -> io::Result<(Option<String>, Option<i64>)> {
     let expected_mount_point = mount_table
         .mount_point_for(dir)
         .map(|p| p.to_string_lossy().into_owned());
@@ -167,8 +187,123 @@ fn capture_mount_and_device(mount_table: &MountTable, dir: &Path) -> io::Result<
     Ok((expected_mount_point, expected_device_id))
 }
 
+/// Refreshes `(local_dev, local_ino)` (or clears them to `(None, None)` on non-POSIX-inode mounts
+/// such as `exFAT`/`NTFS`/`FUSE`/`CIFS`) for all tracked items currently present on disk in `root_id`.
+/// When `refresh_matching_size_mtime` is `true` (e.g., after a cross-device copy whose destination
+/// filesystem has coarser timestamp precision), `local_mtime_ns` is also refreshed for files whose
+/// byte size still matches `item.size`.
+pub fn refresh_root_tracked_inodes(
+    store: &StateStore,
+    mount_table: &MountTable,
+    root_id: i64,
+    refresh_matching_size_mtime: bool,
+) -> Result<usize, StartupError> {
+    let Some(root) = store.get_sync_root(root_id)? else {
+        return Ok(0);
+    };
+    let root_dir = effective_sync_root_path(&root);
+    if !root_dir.is_dir() {
+        return Ok(0);
+    }
+    let trust_inodes = mount_table.supports_reliable_posix_inodes(root_dir);
+    let items = store.list_tracked_items_for_root(root_id)?;
+    let now = format_utc(Utc::now());
+    let mut updates = Vec::new();
+
+    for mut item in items {
+        let full_path = root_dir.join(&item.rel_path);
+        let Ok(meta) = fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        let (new_dev, new_ino) = if trust_inodes {
+            let ino = meta.ino() as i64;
+            if ino > 0 {
+                (Some(meta.dev() as i64), Some(ino))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(not(unix))]
+        let (new_dev, new_ino): (Option<i64>, Option<i64>) = (None, None);
+
+        let new_mtime_ns = if refresh_matching_size_mtime
+            && item.item_type == ItemType::File
+            && meta.is_file()
+            && meta.len() as i64 == item.size
+        {
+            metadata_mtime_ns(&meta).or(item.local_mtime_ns)
+        } else {
+            item.local_mtime_ns
+        };
+
+        if item.local_dev != new_dev
+            || item.local_ino != new_ino
+            || item.local_mtime_ns != new_mtime_ns
+        {
+            item.local_dev = new_dev;
+            item.local_ino = new_ino;
+            item.local_mtime_ns = new_mtime_ns;
+            item.updated_at = now.clone();
+            updates.push(item);
+        }
+    }
+
+    if !updates.is_empty() {
+        store.bulk_upsert_tracked_items(&updates)?;
+    }
+    Ok(updates.len())
+}
+
+/// Refreshes `expected_mount_point`, `expected_device_id`, and tracked `(local_dev, local_ino)`
+/// ONLY for enabled sync roots whose mount is present, directory exists, and `.openboxsync-root`
+/// (or legacy `.boxsync-root`) UUID matches SQLite — used during `AcceptNewMachineId` recovery so
+/// roots that genuinely exist with intact UUID markers on the new host do not trip stale `st_dev`
+/// mismatches while unmounted/missing/corrupted roots still fail validation safely.
+pub fn refresh_healthy_roots_for_new_machine(
+    store: &StateStore,
+    mount_table: &MountTable,
+) -> Result<usize, StartupError> {
+    let mut refreshed = 0usize;
+    for root in store.list_sync_roots()? {
+        if !root.enabled {
+            continue;
+        }
+        if let Some(ref mp) = root.expected_mount_point {
+            if !mount_table.is_mounted(Path::new(mp)) {
+                continue;
+            }
+        }
+        let root_dir = effective_sync_root_path(&root);
+        if !root_dir.is_dir() {
+            continue;
+        }
+        match read_root_marker(root_dir) {
+            Ok(marker) if marker.uuid == root.root_marker_uuid => {}
+            _ => continue,
+        }
+        let (expected_mount_point, expected_device_id) =
+            capture_mount_and_device(mount_table, root_dir)?;
+        store.update_sync_root_marker(
+            root.id,
+            &root.root_marker_uuid,
+            expected_mount_point.as_deref(),
+            expected_device_id,
+        )?;
+        refresh_root_tracked_inodes(store, mount_table, root.id, false)?;
+        refreshed += 1;
+    }
+    Ok(refreshed)
+}
+
 /// Moves or re-maps a sync root directory (e.g., to a secondary drive) while preserving its
-/// `.boxsync-root` UUID marker and updating mount/device expectations in SQLite.
+/// `.openboxsync-root` (or legacy `.boxsync-root`) UUID marker and updating mount/device/inode
+/// expectations in SQLite.
 pub fn move_sync_root_local_dir(
     store: &StateStore,
     mount_table: &MountTable,
@@ -183,21 +318,21 @@ pub fn move_sync_root_local_dir(
     let root = store
         .get_sync_root(root_id)?
         .ok_or_else(|| DbError::NotFound(format!("sync_root {root_id}")))?;
-    let conflict = store.list_sync_roots()?.into_iter().any(|other| {
-        other.id != root.id
-            && normalize_lexical_path(effective_sync_root_path(&other))
-                == normalize_lexical_path(new_dir)
-    });
-    if conflict {
+    if let Some(other) = store.list_sync_roots()?.into_iter().find(|other| {
+        other.id != root.id && paths_overlap(effective_sync_root_path(other), new_dir)
+    }) {
         return Err(StartupError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
-                "another sync root already uses local directory {}",
-                new_dir.display()
+                "sync root path {} overlaps existing sync root '{}' ({})",
+                new_dir.display(),
+                other.name,
+                effective_sync_root_path(&other).display()
             ),
         )));
     }
     let old_dir = effective_sync_root_path(&root).to_path_buf();
+    let mut crossed_devices = false;
 
     if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
         if is_path_inside(new_dir, &old_dir) {
@@ -235,6 +370,7 @@ pub fn move_sync_root_local_dir(
             match fs::rename(&old_dir, new_dir) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                    crossed_devices = true;
                     copy_dir_recursive(&old_dir, new_dir)?;
                     let copied_marker = read_root_marker(new_dir).map_err(|e| {
                         io::Error::other(format!("copied root marker verification failed: {e}"))
@@ -268,7 +404,8 @@ pub fn move_sync_root_local_dir(
         }
     }
 
-    let (expected_mount_point, expected_device_id) = capture_mount_and_device(mount_table, new_dir)?;
+    let (expected_mount_point, expected_device_id) =
+        capture_mount_and_device(mount_table, new_dir)?;
     let new_dir_str = new_dir.to_string_lossy().into_owned();
     let updated = if as_override {
         store.update_sync_root_paths(
@@ -287,10 +424,11 @@ pub fn move_sync_root_local_dir(
             expected_device_id,
         )?
     };
+    refresh_root_tracked_inodes(store, mount_table, updated.id, crossed_devices)?;
     Ok(updated)
 }
 
-/// Relinks a missing/moved sync root to `new_path` or recreates its `.boxsync-root` marker,
+/// Relinks a missing/moved sync root to `new_path` or recreates its `.openboxsync-root` marker,
 /// adopting an existing matching marker UUID if present on disk.
 pub fn relink_or_recreate_root_marker(
     store: &StateStore,
@@ -310,6 +448,19 @@ pub fn relink_or_recreate_root_marker(
     let target_dir = new_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| effective_sync_root_path(&root).to_path_buf());
+    if let Some(other) = store.list_sync_roots()?.into_iter().find(|other| {
+        other.id != root.id && paths_overlap(effective_sync_root_path(other), &target_dir)
+    }) {
+        return Err(StartupError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "sync root path {} overlaps existing sync root '{}' ({})",
+                target_dir.display(),
+                other.name,
+                effective_sync_root_path(&other).display()
+            ),
+        )));
+    }
     fs::create_dir_all(&target_dir)?;
 
     let marker_uuid = match read_root_marker(&target_dir) {
@@ -356,11 +507,12 @@ pub fn relink_or_recreate_root_marker(
         expected_mount_point.as_deref(),
         expected_device_id,
     )?;
+    refresh_root_tracked_inodes(store, mount_table, updated.id, false)?;
     Ok(updated)
 }
 
-/// Creates a sync root directory on disk, writes `.boxsync-root`, captures mount/device metadata,
-/// and registers it in SQLite.
+/// Creates a sync root directory on disk, writes `.openboxsync-root`, captures mount/device metadata,
+/// and registers it in SQLite (rejecting any path that overlaps an existing sync root).
 pub fn initialize_sync_root(
     store: &StateStore,
     mount_table: &MountTable,
@@ -371,6 +523,20 @@ pub fn initialize_sync_root(
     local_override_path: Option<PathBuf>,
 ) -> Result<SyncRoot, StartupError> {
     let effective_dir = local_override_path.as_deref().unwrap_or(local_path);
+    if let Some(other) = store.list_sync_roots()?.into_iter().find(|other| {
+        other.box_folder_id != box_folder_id
+            && paths_overlap(effective_sync_root_path(other), effective_dir)
+    }) {
+        return Err(StartupError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "sync root path {} overlaps existing sync root '{}' ({})",
+                effective_dir.display(),
+                other.name,
+                effective_sync_root_path(&other).display()
+            ),
+        )));
+    }
     fs::create_dir_all(effective_dir)?;
 
     let marker = RootMarker::new(box_folder_id);
@@ -507,7 +673,11 @@ impl MountTable {
                 .skip(6)
                 .position(|&tok| tok == "-")
                 .and_then(|rel_sep_idx| tokens.get(6 + rel_sep_idx + 1))
-                .map(|raw_fs| unescape_mountinfo_field(raw_fs).to_string_lossy().into_owned())
+                .map(|raw_fs| {
+                    unescape_mountinfo_field(raw_fs)
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .filter(|s| !s.trim().is_empty());
             raw_entries.push((mount_point, fstype));
         }
@@ -639,8 +809,9 @@ pub fn read_machine_id_from(path: &Path) -> io::Result<String> {
 pub fn read_host_machine_id() -> io::Result<String> {
     match read_machine_id_from(Path::new("/etc/machine-id")) {
         Ok(id) => Ok(id),
-        Err(first_err) => read_machine_id_from(Path::new("/var/lib/dbus/machine-id"))
-            .map_err(|_| first_err),
+        Err(first_err) => {
+            read_machine_id_from(Path::new("/var/lib/dbus/machine-id")).map_err(|_| first_err)
+        }
     }
 }
 
@@ -661,7 +832,11 @@ pub enum AutostartAction {
 fn format_desktop_exec_value(exec_path: &Path) -> String {
     let s = exec_path.to_string_lossy();
     let needs_quotes = s.chars().any(|c| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | '>' | '<' | '~' | '|' | '&' | ';' | '(' | ')')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '\\' | '$' | '`' | '>' | '<' | '~' | '|' | '&' | ';' | '(' | ')'
+            )
     });
     if !needs_quotes {
         return s.into_owned();
@@ -692,15 +867,34 @@ pub fn render_autostart_desktop(exec_path: &Path) -> String {
     )
 }
 
+/// Writes the embedded OpenBoxSync SVG icon inside `state_root/openboxsync.svg` (`0644`) so
+/// `~/.local/share/applications/openboxsync.desktop` displays the real OpenBoxSync icon in the
+/// Start / Application Menu without writing extra files outside `.AppImage.home`.
+pub fn ensure_state_icon_svg(state_root: &Path) -> io::Result<PathBuf> {
+    let icon_path = state_root.join(STATE_ICON_FILENAME);
+    if fs::read_to_string(&icon_path).ok().as_deref() != Some(EMBEDDED_APP_ICON_SVG) {
+        write_file_atomic_preserve_dir(&icon_path, EMBEDDED_APP_ICON_SVG.as_bytes(), 0o644)?;
+    }
+    Ok(icon_path)
+}
+
 pub fn render_application_desktop(exec_path: &Path) -> String {
+    render_application_desktop_with_icon(exec_path, None)
+}
+
+pub fn render_application_desktop_with_icon(exec_path: &Path, icon_path: Option<&Path>) -> String {
     let exec_val = format_desktop_exec_value(exec_path);
+    let icon_val = icon_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folder-cloud".to_string());
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=OpenBoxSync\n\
          Comment=Unofficial Portable Linux Sync Client for Box\n\
          Exec={exec_val} --ui --folders\n\
-         Icon=folder-cloud\n\
+         Icon={icon_val}\n\
+         StartupWMClass=openboxsync\n\
          Terminal=false\n\
          Categories=Network;FileTransfer;Utility;\n\
          StartupNotify=true\n\
@@ -735,9 +929,17 @@ fn extract_desktop_exec(contents: &str) -> Option<String> {
     })
 }
 
+fn extract_desktop_icon(contents: &str) -> Option<String> {
+    contents.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed.strip_prefix("Icon=").map(|v| v.trim().to_string())
+    })
+}
+
 fn heal_desktop_file(
     desktop_path: PathBuf,
     expected_exec: String,
+    expected_icon: Option<&str>,
     rendered: String,
 ) -> io::Result<AutostartAction> {
     if !desktop_path.exists() {
@@ -747,7 +949,9 @@ fn heal_desktop_file(
 
     let existing = fs::read_to_string(&desktop_path)?;
     let old_exec = extract_desktop_exec(&existing);
-    if old_exec.as_deref() == Some(expected_exec.as_str()) {
+    let icon_matches =
+        expected_icon.is_none_or(|exp| extract_desktop_icon(&existing).as_deref() == Some(exp));
+    if old_exec.as_deref() == Some(expected_exec.as_str()) && icon_matches {
         return Ok(AutostartAction::UpToDate(desktop_path));
     }
 
@@ -777,7 +981,7 @@ pub fn heal_autostart_entry(
     let desktop_path = real_home.autostart_desktop_path();
     let expected_exec = format_desktop_exec_value(exec_path);
     let rendered = render_autostart_desktop(exec_path);
-    heal_desktop_file(desktop_path, expected_exec, rendered)
+    heal_desktop_file(desktop_path, expected_exec, None, rendered)
 }
 
 /// Explicitly toggles "Start on Login" in SQLite and creates/updates or removes `openboxsync.desktop`.
@@ -808,6 +1012,15 @@ pub fn heal_desktop_shortcut_entry(
     enabled: bool,
     current_exec: Option<&Path>,
 ) -> io::Result<AutostartAction> {
+    heal_desktop_shortcut_entry_with_state_root(real_home, enabled, current_exec, None)
+}
+
+pub fn heal_desktop_shortcut_entry_with_state_root(
+    real_home: &RealUserHome,
+    enabled: bool,
+    current_exec: Option<&Path>,
+    state_root: Option<&Path>,
+) -> io::Result<AutostartAction> {
     if !enabled {
         return Ok(AutostartAction::DisabledNoOp);
     }
@@ -816,10 +1029,17 @@ pub fn heal_desktop_shortcut_entry(
         return Ok(AutostartAction::SkippedNoExecPath);
     };
 
+    let icon_path = state_root.and_then(|sr| ensure_state_icon_svg(sr).ok());
+    let expected_icon_str = icon_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     let desktop_path = real_home.application_desktop_path();
     let expected_exec = format!("{} --ui --folders", format_desktop_exec_value(exec_path));
-    let rendered = render_application_desktop(exec_path);
-    heal_desktop_file(desktop_path, expected_exec, rendered)
+    let rendered = render_application_desktop_with_icon(exec_path, icon_path.as_deref());
+    heal_desktop_file(
+        desktop_path,
+        expected_exec,
+        expected_icon_str.as_deref(),
+        rendered,
+    )
 }
 
 /// Explicitly toggles the opt-in `~/.local/share/applications/openboxsync.desktop` launcher shortcut
@@ -831,8 +1051,14 @@ pub fn set_desktop_shortcut_enabled(
     enabled: bool,
 ) -> Result<AutostartAction, StartupError> {
     store.set_desktop_shortcut_enabled_meta(enabled)?;
+    let state_root = store.state_root_dir();
     if enabled {
-        Ok(heal_desktop_shortcut_entry(real_home, true, Some(exec_path))?)
+        Ok(heal_desktop_shortcut_entry_with_state_root(
+            real_home,
+            true,
+            Some(exec_path),
+            state_root.as_deref(),
+        )?)
     } else {
         let desktop_path = real_home.application_desktop_path();
         if desktop_path.exists() {
@@ -889,7 +1115,9 @@ pub fn sweep_stale_boxparts(
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
-                    result.errors.push(format!("dir entry {}: {e}", dir.display()));
+                    result
+                        .errors
+                        .push(format!("dir entry {}: {e}", dir.display()));
                     continue;
                 }
             };
@@ -925,9 +1153,9 @@ pub fn sweep_stale_boxparts(
             let norm_path = normalize_lexical_path(&path);
             let canon_path = fs::canonicalize(&path).ok();
             if normalized_active.contains(&norm_path)
-                || canon_path
-                    .as_ref()
-                    .is_some_and(|cp| normalized_active.contains(cp) || active_temp_paths.contains(cp))
+                || canon_path.as_ref().is_some_and(|cp| {
+                    normalized_active.contains(cp) || active_temp_paths.contains(cp)
+                })
             {
                 result.skipped_active += 1;
                 continue;
@@ -936,9 +1164,7 @@ pub fn sweep_stale_boxparts(
             let modified = match meta.modified() {
                 Ok(m) => m,
                 Err(e) => {
-                    result
-                        .errors
-                        .push(format!("mtime {}: {e}", path.display()));
+                    result.errors.push(format!("mtime {}: {e}", path.display()));
                     continue;
                 }
             };
@@ -1145,7 +1371,10 @@ impl StartupValidator {
             }
 
             #[cfg(unix)]
-            if env.mount_table.supports_reliable_posix_inodes(&effective_path) {
+            if env
+                .mount_table
+                .supports_reliable_posix_inodes(&effective_path)
+            {
                 if let Some(expected_dev) = root.expected_device_id {
                     let actual_dev = fs::metadata(&effective_path)?.dev() as i64;
                     if actual_dev != expected_dev {
@@ -1203,10 +1432,11 @@ impl StartupValidator {
             store.autostart_enabled()?,
             env.current_exec.as_deref(),
         )?;
-        let desktop_shortcut = heal_desktop_shortcut_entry(
+        let desktop_shortcut = heal_desktop_shortcut_entry_with_state_root(
             &env.real_user_home,
             store.desktop_shortcut_enabled()?,
             env.current_exec.as_deref(),
+            Some(env.app_paths.root()),
         )?;
 
         // 4. Optional Box auth check
@@ -1306,7 +1536,7 @@ mod tests {
             Some(Path::new("/mnt/Box Drive"))
         );
         assert_eq!(
-            table.mount_point_for(Path::new("/home/alice/Box")),
+            table.mount_point_for(Path::new("/home/user/Box")),
             Some(Path::new("/"))
         );
     }
@@ -1345,10 +1575,18 @@ mod tests {
         assert!(content.contains("Exec=\"/home/user/My Apps/OpenBoxSync-x86_64.AppImage\"\n"));
         assert!(content.contains("Name=OpenBoxSync\n"));
 
-        let app_content =
-            render_application_desktop(Path::new("/home/user/My Apps/OpenBoxSync-x86_64.AppImage"));
+        let app_content = render_application_desktop_with_icon(
+            Path::new("/home/user/My Apps/OpenBoxSync-x86_64.AppImage"),
+            Some(Path::new(
+                "/home/user/My Apps/OpenBoxSync-x86_64.AppImage.home/openboxsync.svg",
+            )),
+        );
         assert!(app_content
             .contains("Exec=\"/home/user/My Apps/OpenBoxSync-x86_64.AppImage\" --ui --folders\n"));
+        assert!(app_content.contains(
+            "Icon=/home/user/My Apps/OpenBoxSync-x86_64.AppImage.home/openboxsync.svg\n"
+        ));
+        assert!(app_content.contains("StartupWMClass=openboxsync\n"));
     }
 
     #[test]
@@ -1392,17 +1630,14 @@ mod tests {
 
         let moved_dir = tmp.path().join("MovedLegacyBox");
         let moved = move_sync_root_local_dir(
-            &store,
-            &mounts,
-            &app_paths,
-            root.id,
-            &moved_dir,
-            false,
-            true,
+            &store, &mounts, &app_paths, root.id, &moved_dir, false, true,
         )
         .unwrap();
         assert_eq!(moved.root_marker_uuid, legacy_marker.uuid);
-        assert_eq!(read_root_marker(&moved_dir).unwrap().uuid, legacy_marker.uuid);
+        assert_eq!(
+            read_root_marker(&moved_dir).unwrap().uuid,
+            legacy_marker.uuid
+        );
 
         // Relink to another pre-existing `.boxsync-root` directory adopts its UUID
         let second_legacy = tmp.path().join("SecondLegacyBox");
@@ -1448,33 +1683,28 @@ mod tests {
         // Reject destination inside .AppImage.home
         let forbidden = app_paths.root().join("Box");
         let err = move_sync_root_local_dir(
-            &store,
-            &mounts,
-            &app_paths,
-            root.id,
-            &forbidden,
-            false,
-            true,
+            &store, &mounts, &app_paths, root.id, &forbidden, false, true,
         )
         .unwrap_err();
-        assert!(matches!(err, StartupError::Io(ref io_e) if io_e.kind() == io::ErrorKind::InvalidInput));
+        assert!(
+            matches!(err, StartupError::Io(ref io_e) if io_e.kind() == io::ErrorKind::InvalidInput)
+        );
 
         // Move to secondary path preserving files and marker
         let moved_dir = tmp.path().join("SecondaryDrive/BoxData");
-        let moved = move_sync_root_local_dir(
-            &store,
-            &mounts,
-            &app_paths,
-            root.id,
-            &moved_dir,
-            true,
-            true,
-        )
-        .unwrap();
-        assert_eq!(moved.local_override_path.as_deref(), Some(moved_dir.to_string_lossy().as_ref()));
+        let moved =
+            move_sync_root_local_dir(&store, &mounts, &app_paths, root.id, &moved_dir, true, true)
+                .unwrap();
+        assert_eq!(
+            moved.local_override_path.as_deref(),
+            Some(moved_dir.to_string_lossy().as_ref())
+        );
         assert!(!initial_dir.exists());
         assert_eq!(fs::read(moved_dir.join("hello.txt")).unwrap(), b"world");
-        assert_eq!(read_root_marker(&moved_dir).unwrap().uuid, root.root_marker_uuid);
+        assert_eq!(
+            read_root_marker(&moved_dir).unwrap().uuid,
+            root.root_marker_uuid
+        );
     }
 
     #[test]
@@ -1510,14 +1740,9 @@ mod tests {
         let existing_marker = RootMarker::new("123");
         write_root_marker(&relocated, &existing_marker).unwrap();
 
-        let relinked = relink_or_recreate_root_marker(
-            &store,
-            &mounts,
-            &app_paths,
-            root.id,
-            Some(&relocated),
-        )
-        .unwrap();
+        let relinked =
+            relink_or_recreate_root_marker(&store, &mounts, &app_paths, root.id, Some(&relocated))
+                .unwrap();
         assert_eq!(relinked.local_path, relocated.to_string_lossy());
         assert_eq!(relinked.root_marker_uuid, existing_marker.uuid);
     }
@@ -1570,30 +1795,19 @@ mod tests {
 
         // 1. Reject moving into own subdirectory
         let self_sub = orig.join("nested");
-        let err_sub = move_sync_root_local_dir(
-            &store,
-            &mounts,
-            &app_paths,
-            root.id,
-            &self_sub,
-            false,
-            true,
-        )
-        .unwrap_err();
-        assert!(matches!(err_sub, StartupError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput));
+        let err_sub =
+            move_sync_root_local_dir(&store, &mounts, &app_paths, root.id, &self_sub, false, true)
+                .unwrap_err();
+        assert!(
+            matches!(err_sub, StartupError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
 
         // 2. Reject moving into non-empty destination directory
         let non_empty = tmp.path().join("NonEmptyDest");
         fs::create_dir_all(&non_empty).unwrap();
         fs::write(non_empty.join("existing.txt"), b"keep").unwrap();
         let err_non_empty = move_sync_root_local_dir(
-            &store,
-            &mounts,
-            &app_paths,
-            root.id,
-            &non_empty,
-            false,
-            true,
+            &store, &mounts, &app_paths, root.id, &non_empty, false, true,
         )
         .unwrap_err();
         assert!(
@@ -1619,7 +1833,10 @@ mod tests {
             Some(empty_dest.to_string_lossy().as_ref())
         );
         assert!(!orig.exists());
-        assert_eq!(fs::read(empty_dest.join("data.bin")).unwrap(), b"important-data");
+        assert_eq!(
+            fs::read(empty_dest.join("data.bin")).unwrap(),
+            b"important-data"
+        );
         assert_eq!(
             read_root_marker(&empty_dest).unwrap().uuid,
             root.root_marker_uuid
@@ -1674,7 +1891,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_exfat_sync_root_skips_volatile_device_id_check_while_enforcing_mount_and_uuid_marker() {
+    async fn test_exfat_sync_root_skips_volatile_device_id_check_while_enforcing_mount_and_uuid_marker(
+    ) {
         let tmp = TempDir::new().unwrap();
         let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
         app_paths.ensure_dirs().unwrap();
@@ -1752,5 +1970,212 @@ mod tests {
             StartupMode::PausedNeedsRecovery(ref issues)
                 if matches!(issues.as_slice(), [RecoveryIssue::SyncRootUnmounted { root_id, .. }] if *root_id == root.id)
         ));
+    }
+
+    #[test]
+    fn test_paths_overlap_rejects_nested_and_enclosing_sync_roots() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+        app_paths.ensure_dirs().unwrap();
+        let mounts = MountTable::from_entries([(PathBuf::from("/"), Some("ext4".to_string()))]);
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+
+        let parent_dir = tmp.path().join("Box");
+        let nested_dir = parent_dir.join("Datasets");
+        let sibling_dir = tmp.path().join("ExternalDatasets");
+
+        let root_parent = initialize_sync_root(
+            &store,
+            &mounts,
+            "0",
+            "All Files",
+            SyncMode::ActiveTwoWay,
+            &parent_dir,
+            None,
+        )
+        .unwrap();
+
+        // Child nested inside parent must fail:
+        let nested_err = initialize_sync_root(
+            &store,
+            &mounts,
+            "555",
+            "Datasets",
+            SyncMode::LowFreqClone,
+            &nested_dir,
+            None,
+        )
+        .unwrap_err();
+        assert!(nested_err
+            .to_string()
+            .contains("overlaps existing sync root"));
+
+        // Non-overlapping sibling directory succeeds:
+        let root_sib = initialize_sync_root(
+            &store,
+            &mounts,
+            "555",
+            "Datasets",
+            SyncMode::LowFreqClone,
+            &sibling_dir,
+            None,
+        )
+        .unwrap();
+
+        // Moving or relinking sibling inside parent (or enclosing both) must also fail:
+        assert!(move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            root_sib.id,
+            &nested_dir,
+            false,
+            false,
+        )
+        .is_err());
+        assert!(move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            root_sib.id,
+            tmp.path(),
+            false,
+            false,
+        )
+        .is_err());
+        assert!(relink_or_recreate_root_marker(
+            &store,
+            &mounts,
+            &app_paths,
+            root_sib.id,
+            Some(&parent_dir.join("Sub")),
+        )
+        .is_err());
+        assert_eq!(root_parent.box_folder_id, "0");
+    }
+
+    #[tokio::test]
+    async fn test_refresh_healthy_roots_for_new_machine_and_tracked_inode_refresh() {
+        use crate::db::{SyncState, TrackedItem};
+
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+        app_paths.ensure_dirs().unwrap();
+        let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+        fs::create_dir_all(real_home.path()).unwrap();
+
+        let ext4_mounts =
+            MountTable::from_entries([(PathBuf::from("/"), Some("ext4".to_string()))]);
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+        store.set_initialized(true).unwrap();
+        store.set_machine_id("old-machine").unwrap();
+
+        let healthy_dir = tmp.path().join("HealthyRoot");
+        let missing_marker_dir = tmp.path().join("TamperedRoot");
+        let r_ok = initialize_sync_root(
+            &store,
+            &ext4_mounts,
+            "10",
+            "Healthy",
+            SyncMode::ActiveTwoWay,
+            &healthy_dir,
+            None,
+        )
+        .unwrap();
+        let r_bad = initialize_sync_root(
+            &store,
+            &ext4_mounts,
+            "20",
+            "Tampered",
+            SyncMode::ActiveTwoWay,
+            &missing_marker_dir,
+            None,
+        )
+        .unwrap();
+
+        fs::write(healthy_dir.join("doc.txt"), b"hello").unwrap();
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: "f-doc".to_string(),
+                sync_root_id: r_ok.id,
+                parent_box_id: Some("10".to_string()),
+                item_type: ItemType::File,
+                rel_path: "doc.txt".to_string(),
+                name: "doc.txt".to_string(),
+                size: 5,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(123),
+                local_dev: Some(999_888),
+                local_ino: Some(777_666),
+                sync_state: SyncState::Synced,
+                last_synced_at: None,
+                updated_at: format_utc(Utc::now()),
+            })
+            .unwrap();
+
+        // Simulate stale old-machine `expected_device_id` on `r_ok` AND deleted marker on `r_bad`:
+        store
+            .update_sync_root_marker(
+                r_ok.id,
+                &r_ok.root_marker_uuid,
+                r_ok.expected_mount_point.as_deref(),
+                Some(999_888),
+            )
+            .unwrap();
+        fs::remove_file(missing_marker_dir.join(ROOT_MARKER_FILENAME)).unwrap();
+
+        // Accept new machine: `r_ok` refreshes its device_id + tracked `(local_dev, local_ino)`,
+        // while `r_bad` stays untouched so StartupValidator still flags `RootMarkerMissingOrInvalid`.
+        store.set_machine_id("new-machine").unwrap();
+        let refreshed = refresh_healthy_roots_for_new_machine(&store, &ext4_mounts).unwrap();
+        assert_eq!(refreshed, 1);
+
+        let item_after = store.get_tracked_item_by_box_id("f-doc").unwrap().unwrap();
+        assert_ne!(item_after.local_dev, Some(999_888));
+        assert_ne!(item_after.local_ino, Some(777_666));
+        assert!(item_after.local_dev.is_some() && item_after.local_ino.is_some());
+
+        let env = StartupEnvironment {
+            app_paths: app_paths.clone(),
+            real_user_home: real_home,
+            machine_id: "new-machine".to_string(),
+            mount_table: ext4_mounts,
+            current_exec: None,
+            now: Utc::now(),
+            now_system: SystemTime::now(),
+            stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+        };
+        let report = StartupValidator::validate(&store, &env, None, None)
+            .await
+            .unwrap();
+        assert_eq!(report.healthy_roots, vec![r_ok.id]);
+        assert!(matches!(
+            report.mode,
+            StartupMode::PausedNeedsRecovery(ref issues)
+                if matches!(issues.as_slice(), [RecoveryIssue::RootMarkerMissing { root_id, .. }] if *root_id == r_bad.id)
+        ));
+
+        // Moving `r_ok` onto an exFAT mount clears `local_dev`/`local_ino` to `(None, None)`:
+        let exfat_mount = tmp.path().join("media/ExfatMove");
+        fs::create_dir_all(&exfat_mount).unwrap();
+        let mixed_mounts = MountTable::from_entries([
+            (PathBuf::from("/"), Some("ext4".to_string())),
+            (exfat_mount.clone(), Some("exfat".to_string())),
+        ]);
+        move_sync_root_local_dir(
+            &store,
+            &mixed_mounts,
+            &app_paths,
+            r_ok.id,
+            &exfat_mount.join("HealthyMoved"),
+            true,
+            true,
+        )
+        .unwrap();
+        let item_exfat = store.get_tracked_item_by_box_id("f-doc").unwrap().unwrap();
+        assert_eq!(item_exfat.local_dev, None);
+        assert_eq!(item_exfat.local_ino, None);
     }
 }

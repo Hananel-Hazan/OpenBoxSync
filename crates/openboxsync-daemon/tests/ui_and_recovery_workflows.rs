@@ -1,8 +1,7 @@
 use async_trait::async_trait;
+use chrono::{NaiveDate, Utc};
 use openboxsync_core::auth::{AuthError, AuthProvider};
-use openboxsync_core::db::{
-    format_utc, ItemType, StateStore, SyncMode, SyncState, TrackedItem,
-};
+use openboxsync_core::db::{format_utc, ItemType, StateStore, SyncMode, SyncState, TrackedItem};
 use openboxsync_core::ipc::{
     ConflictResolutionDto, DaemonPhase, DeselectDirtyPolicyDto, IpcClient, IpcPayload, IpcRequest,
     IpcResponse, RecoveryAction,
@@ -15,7 +14,6 @@ use openboxsync_core::startup::{
 };
 use openboxsync_core::transfers::hash_file_parts_streaming;
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
-use chrono::{NaiveDate, Utc};
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
@@ -159,7 +157,9 @@ async fn test_setup_upsert_move_and_strict_deselect_with_dirty_guard() {
     let sock = daemon.socket_path.clone();
 
     // 1. SystemInfo returns real user home and isolated state root
-    let sys_resp = IpcClient::send(&sock, &IpcRequest::SystemInfo).await.unwrap();
+    let sys_resp = IpcClient::send(&sock, &IpcRequest::SystemInfo)
+        .await
+        .unwrap();
     let IpcResponse::Ok(IpcPayload::SystemInfo(sys)) = sys_resp else {
         panic!("expected SystemInfo");
     };
@@ -202,25 +202,26 @@ async fn test_setup_upsert_move_and_strict_deselect_with_dirty_guard() {
     assert!(!real_home.application_desktop_path().exists());
 
     // Toggle opt-in desktop shortcut via IPC and verify lifecycle inside real_home
-    let enable_shortcut = IpcClient::send(
-        &sock,
-        &IpcRequest::SetDesktopShortcut { enabled: true },
-    )
-    .await
-    .unwrap();
-    let IpcResponse::Ok(IpcPayload::Ack { status: st_sc_on, .. }) = enable_shortcut else {
+    let enable_shortcut = IpcClient::send(&sock, &IpcRequest::SetDesktopShortcut { enabled: true })
+        .await
+        .unwrap();
+    let IpcResponse::Ok(IpcPayload::Ack {
+        status: st_sc_on, ..
+    }) = enable_shortcut
+    else {
         panic!("expected Ack on SetDesktopShortcut(true)");
     };
     assert!(st_sc_on.desktop_shortcut_enabled);
     assert!(real_home.application_desktop_path().is_file());
 
-    let disable_shortcut = IpcClient::send(
-        &sock,
-        &IpcRequest::SetDesktopShortcut { enabled: false },
-    )
-    .await
-    .unwrap();
-    let IpcResponse::Ok(IpcPayload::Ack { status: st_sc_off, .. }) = disable_shortcut else {
+    let disable_shortcut =
+        IpcClient::send(&sock, &IpcRequest::SetDesktopShortcut { enabled: false })
+            .await
+            .unwrap();
+    let IpcResponse::Ok(IpcPayload::Ack {
+        status: st_sc_off, ..
+    }) = disable_shortcut
+    else {
         panic!("expected Ack on SetDesktopShortcut(false)");
     };
     assert!(!st_sc_off.desktop_shortcut_enabled);
@@ -294,7 +295,10 @@ async fn test_setup_upsert_move_and_strict_deselect_with_dirty_guard() {
     else {
         panic!("expected RootUpdated on move, got {mv_resp:?}");
     };
-    assert_eq!(moved_summary.effective_path, moved_dir.display().to_string());
+    assert_eq!(
+        moved_summary.effective_path,
+        moved_dir.display().to_string()
+    );
     assert!(moved_dir.join("dataset.bin").exists());
     assert!(moved_dir.join(ROOT_MARKER_FILENAME).exists());
 
@@ -584,10 +588,18 @@ async fn test_circuit_breaker_clear_and_ui_smoke_dispatch() {
     let daemon = start_daemon(cfg).await.unwrap();
     let sock = daemon.socket_path.clone();
 
-    let scan_resp = IpcClient::send(&sock, &IpcRequest::Scan { root_id: Some(root.id) })
-        .await
-        .unwrap();
-    let IpcResponse::Ok(IpcPayload::Ack { status: tripped, .. }) = scan_resp else {
+    let scan_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::Scan {
+            root_id: Some(root.id),
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::Ack {
+        status: tripped, ..
+    }) = scan_resp
+    else {
         panic!("expected Ack, got {scan_resp:?}");
     };
     assert_eq!(tripped.phase, DaemonPhase::Error);
@@ -601,7 +613,10 @@ async fn test_circuit_breaker_clear_and_ui_smoke_dispatch() {
     )
     .await
     .unwrap();
-    let IpcResponse::Ok(IpcPayload::Ack { status: resumed, .. }) = cleared else {
+    let IpcResponse::Ok(IpcPayload::Ack {
+        status: resumed, ..
+    }) = cleared
+    else {
         panic!("expected Ack, got {cleared:?}");
     };
     assert_eq!(resumed.phase, DaemonPhase::Idle);
@@ -695,7 +710,10 @@ async fn test_paused_daemon_blocks_inotify_and_keeps_ipc_responsive() {
     let sock = daemon.socket_path.clone();
 
     let pause_resp = IpcClient::send(&sock, &IpcRequest::Pause).await.unwrap();
-    assert!(matches!(pause_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+    assert!(matches!(
+        pause_resp,
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
     tokio::time::sleep(Duration::from_millis(50)).await;
     let baseline_reqs = server.received_requests().await.unwrap().len();
 
@@ -756,7 +774,7 @@ async fn test_reload_auth_deselect_subtree_and_malformed_ipc_requests() {
         .and(path("/2.0/users/me"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": "u1",
-            "name": "Hananel Hazan",
+            "name": "Alex Researcher",
             "login": "alex@example.edu",
             "enterprise": { "id": "ent1", "name": "Example University" }
         })))
@@ -811,7 +829,9 @@ async fn test_reload_auth_deselect_subtree_and_malformed_ipc_requests() {
     let daemon = start_daemon(cfg).await.unwrap();
     let sock = daemon.socket_path.clone();
 
-    let missing_auth = IpcClient::send(&sock, &IpcRequest::ReloadAuth).await.unwrap();
+    let missing_auth = IpcClient::send(&sock, &IpcRequest::ReloadAuth)
+        .await
+        .unwrap();
     assert!(matches!(
         missing_auth,
         IpcResponse::Error { ref code, .. } if code == "auth_missing"
@@ -831,7 +851,9 @@ async fn test_reload_auth_deselect_subtree_and_malformed_ipc_requests() {
     .save(&paths.oauth_tokens_path())
     .unwrap();
 
-    let reloaded = IpcClient::send(&sock, &IpcRequest::ReloadAuth).await.unwrap();
+    let reloaded = IpcClient::send(&sock, &IpcRequest::ReloadAuth)
+        .await
+        .unwrap();
     let IpcResponse::Ok(IpcPayload::AuthReloaded {
         user_name,
         enterprise,
@@ -841,7 +863,7 @@ async fn test_reload_auth_deselect_subtree_and_malformed_ipc_requests() {
     else {
         panic!("expected AuthReloaded, got {reloaded:?}");
     };
-    assert_eq!(user_name.as_deref(), Some("Hananel Hazan"));
+    assert_eq!(user_name.as_deref(), Some("Alex Researcher"));
     assert_eq!(enterprise.as_deref(), Some("Example University"));
     assert!(status.auth_configured);
 
@@ -1005,7 +1027,9 @@ async fn test_daemon_honors_persisted_custom_cloud_endpoints_on_reload_and_folde
     .save(&paths.oauth_tokens_path())
     .unwrap();
 
-    let reloaded = IpcClient::send(&sock, &IpcRequest::ReloadAuth).await.unwrap();
+    let reloaded = IpcClient::send(&sock, &IpcRequest::ReloadAuth)
+        .await
+        .unwrap();
     let IpcResponse::Ok(IpcPayload::AuthReloaded {
         user_name,
         enterprise,
@@ -1034,6 +1058,129 @@ async fn test_daemon_honors_persisted_custom_cloud_endpoints_on_reload_and_folde
     };
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].name, "MissionData");
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[tokio::test]
+async fn test_nested_sync_root_rejected_child_auto_excluded_and_accept_new_machine_refreshes_device_id(
+) {
+    use openboxsync_core::db::ExclusionRuleType;
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("old-workstation-id").unwrap();
+
+    let mounts = MountTable::from_mount_points(["/"]);
+    let box_root_dir = real_home.default_sync_root();
+    let root0 = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "All Files",
+        SyncMode::ActiveTwoWay,
+        &box_root_dir,
+        None,
+    )
+    .unwrap();
+    // Simulate stale `expected_device_id` from the old workstation while `.openboxsync-root` UUID matches:
+    store
+        .update_sync_root_marker(
+            root0.id,
+            &root0.root_marker_uuid,
+            root0.expected_mount_point.as_deref(),
+            Some(987_654_321),
+        )
+        .unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home.clone(), "new-workstation-id");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // 1. Daemon boots paused due to machine-id mismatch; accepting new machine ID must ALSO refresh
+    //    `expected_device_id` on healthy roots so the daemon transitions straight to Idle (not SyncRootUnmounted)!
+    let st_paused = match IpcClient::send(&sock, &IpcRequest::Status).await.unwrap() {
+        IpcResponse::Ok(IpcPayload::Status(s)) => s,
+        other => panic!("unexpected status: {other:?}"),
+    };
+    assert_eq!(st_paused.phase, DaemonPhase::PausedNeedsRecovery);
+
+    let accepted = IpcClient::send(
+        &sock,
+        &IpcRequest::ApplyRecovery {
+            action: RecoveryAction::AcceptNewMachineId,
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::Ack {
+        status: st_ready, ..
+    }) = accepted
+    else {
+        panic!("expected Ack after AcceptNewMachineId, got {accepted:?}");
+    };
+    assert!(!st_ready.paused);
+    assert!(st_ready.recovery_issues.is_empty());
+
+    // 2. Attempting to map child folder `555` nested inside `~/Box/Datasets` MUST be rejected!
+    let nested_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::UpsertSyncRoot {
+            box_folder_id: "555".to_string(),
+            name: "Datasets".to_string(),
+            sync_mode: SyncMode::LowFreqClone,
+            local_path: box_root_dir.join("Datasets").to_string_lossy().into_owned(),
+            local_override_path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(nested_resp, IpcResponse::Error { ref code, .. } if code == "invalid_path"),
+        "expected nested sync root rejection, got {nested_resp:?}"
+    );
+
+    // 3. Mapping child folder `555` to a separate external path succeeds AND automatically adds
+    //    `BoxItemId("555")` exclusion to Root "0" so Root "0" never downloads or collides on `555`!
+    let ext_datasets = tmp.path().join("mnt/ExternalSSD/Datasets");
+    let mapped_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::UpsertSyncRoot {
+            box_folder_id: "555".to_string(),
+            name: "Datasets".to_string(),
+            sync_mode: SyncMode::LowFreqClone,
+            local_path: box_root_dir.join("Datasets").to_string_lossy().into_owned(),
+            local_override_path: Some(ext_datasets.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(mapped_resp, IpcResponse::Ok(IpcPayload::RootUpdated { .. })),
+        "expected RootUpdated for external mapping, got {mapped_resp:?}"
+    );
+
+    let check_store = StateStore::open_in_app_paths(&paths).unwrap();
+    let rules = check_store.list_exclusion_rules(root0.id).unwrap();
+    assert!(rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == "555"));
 
     daemon.shutdown();
     daemon.wait().await;

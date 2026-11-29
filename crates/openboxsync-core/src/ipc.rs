@@ -266,14 +266,24 @@ pub enum IpcRequest {
     ApplyRecovery {
         action: RecoveryAction,
     },
-    SyncNow { root_id: Option<i64> },
-    Scan { root_id: Option<i64> },
+    SyncNow {
+        root_id: Option<i64>,
+    },
+    Scan {
+        root_id: Option<i64>,
+    },
     Pause,
     Resume,
-    SetAutostart { enabled: bool },
-    SetDesktopShortcut { enabled: bool },
+    SetAutostart {
+        enabled: bool,
+    },
+    SetDesktopShortcut {
+        enabled: bool,
+    },
     ListConflicts,
-    RecentActivity { limit: usize },
+    RecentActivity {
+        limit: usize,
+    },
     Quit,
 }
 
@@ -289,9 +299,14 @@ pub enum IpcResponse {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum IpcPayload {
-    Pong { pid: u32 },
+    Pong {
+        pid: u32,
+    },
     Status(DaemonStatus),
-    Ack { message: String, status: DaemonStatus },
+    Ack {
+        message: String,
+        status: DaemonStatus,
+    },
     SystemInfo(SystemCheckInfo),
     AuthReloaded {
         user_name: Option<String>,
@@ -326,12 +341,13 @@ impl IpcClient {
         timeout: Duration,
     ) -> Result<IpcResponse, IpcError> {
         tokio::time::timeout(timeout, async {
-            let stream = UnixStream::connect(socket_path).await.map_err(|source| {
-                IpcError::Connect {
-                    path: socket_path.display().to_string(),
-                    source,
-                }
-            })?;
+            let stream =
+                UnixStream::connect(socket_path)
+                    .await
+                    .map_err(|source| IpcError::Connect {
+                        path: socket_path.display().to_string(),
+                        source,
+                    })?;
 
             let (reader, mut writer) = stream.into_split();
             let mut line = serde_json::to_vec(request)?;
@@ -341,7 +357,8 @@ impl IpcClient {
 
             let mut buf_reader = BufReader::new(reader);
             let mut resp_line = Vec::new();
-            let read = read_line_capped(&mut buf_reader, &mut resp_line, MAX_IPC_MESSAGE_BYTES).await?;
+            let read =
+                read_line_capped(&mut buf_reader, &mut resp_line, MAX_IPC_MESSAGE_BYTES).await?;
             if read == 0 {
                 return Err(IpcError::UnexpectedEof);
             }

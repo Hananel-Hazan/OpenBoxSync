@@ -125,9 +125,7 @@ impl TraySnapshot {
         if self.paused || self.phase == DaemonPhase::Paused {
             return TrayVisualState::Paused;
         }
-        if self.phase == DaemonPhase::Syncing
-            || self.fast_in_flight > 0
-            || self.heavy_in_flight > 0
+        if self.phase == DaemonPhase::Syncing || self.fast_in_flight > 0 || self.heavy_in_flight > 0
         {
             return TrayVisualState::Syncing;
         }
@@ -140,13 +138,21 @@ impl TraySnapshot {
                 let base = format!(
                     "Up to date ({} active folder{})",
                     self.watched_roots_count,
-                    if self.watched_roots_count == 1 { "" } else { "s" }
+                    if self.watched_roots_count == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
                 );
                 if self.rejected_uploads_count > 0 {
                     format!(
                         "{base} — {} skipped upload{}",
                         self.rejected_uploads_count,
-                        if self.rejected_uploads_count == 1 { "" } else { "s" }
+                        if self.rejected_uploads_count == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
                     )
                 } else {
                     base
@@ -170,7 +176,11 @@ impl TraySnapshot {
                     format!(
                         "Recovery required ({} issue{})",
                         self.recovery_issues_count,
-                        if self.recovery_issues_count == 1 { "" } else { "s" }
+                        if self.recovery_issues_count == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
                     )
                 } else if self.pending_conflicts > 0 {
                     format!(
@@ -329,10 +339,7 @@ impl Tray for OpenBoxSyncTray {
         if self.snapshot.pending_conflicts > 0 {
             items.push(
                 StandardItem {
-                    label: format!(
-                        "Resolve Conflicts ({})...",
-                        self.snapshot.pending_conflicts
-                    ),
+                    label: format!("Resolve Conflicts ({})...", self.snapshot.pending_conflicts),
                     icon_name: "dialog-warning".to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.send_cmd(TrayCommand::OpenUi("--conflicts"))
@@ -441,13 +448,13 @@ pub fn render_tray_icon(state: TrayVisualState) -> Vec<Icon> {
 
     let base_rgb: [u8; 3] = match state {
         TrayVisualState::Paused => [100, 116, 139], // Muted slate
-        _ => [0, 97, 213],                        // Box blue
+        _ => [0, 97, 213],                          // Box blue
     };
     let badge_rgb: [u8; 3] = match state {
-        TrayVisualState::Idle => [34, 197, 94],       // Green
-        TrayVisualState::Syncing => [56, 189, 248],   // Cyan
+        TrayVisualState::Idle => [34, 197, 94],     // Green
+        TrayVisualState::Syncing => [56, 189, 248], // Cyan
         TrayVisualState::Paused | TrayVisualState::NeedsSetup => [245, 158, 11], // Amber
-        TrayVisualState::Attention => [239, 68, 68],  // Red
+        TrayVisualState::Attention => [239, 68, 68], // Red
     };
 
     for y in 0..SIZE {
@@ -461,8 +468,7 @@ pub fn render_tray_icon(state: TrayVisualState) -> Vec<Icon> {
 
                 // Crisp white geometric cube/box emblem in center
                 let in_outer_box = (9..=22).contains(&x) && (9..=21).contains(&y);
-                let on_box_border =
-                    in_outer_box && (x <= 10 || x >= 21 || y <= 10 || y >= 20);
+                let on_box_border = in_outer_box && (x <= 10 || x >= 21 || y <= 10 || y >= 20);
                 let on_crossbar = (11..=20).contains(&x) && (14..=15).contains(&y);
                 if on_box_border || on_crossbar {
                     pixel = [255, 255, 255, 255];

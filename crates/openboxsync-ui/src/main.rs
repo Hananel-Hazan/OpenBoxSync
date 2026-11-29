@@ -1,6 +1,9 @@
+mod fonts;
 mod ipc_bridge;
 mod state;
 mod views;
+
+use crate::fonts::{bidi_display, configure_unicode_fonts};
 
 use crate::ipc_bridge::{DeselectUiOutcome, IpcBridge, NativeDirPickOutcome, UiEvent};
 use crate::state::{ActiveTab, DirtyDeselectModal, UiAppState};
@@ -73,7 +76,9 @@ fn main() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([920.0, 660.0])
             .with_min_inner_size([680.0, 500.0])
-            .with_title("OpenBoxSync"),
+            .with_title("OpenBoxSync")
+            .with_app_id("openboxsync")
+            .with_icon(std::sync::Arc::new(build_window_icon())),
         ..Default::default()
     };
 
@@ -81,6 +86,7 @@ fn main() -> Result<()> {
         "OpenBoxSync",
         native_options,
         Box::new(move |cc| {
+            configure_unicode_fonts(&cc.egui_ctx);
             bridge.bind_egui_ctx(&cc.egui_ctx);
             Ok(Box::new(OpenBoxSyncUiApp {
                 state: UiAppState::new(paths, initial_tab),
@@ -109,9 +115,9 @@ impl OpenBoxSyncUiApp {
         while let Some(ev) = self.bridge.try_recv() {
             match ev {
                 UiEvent::DaemonStatusUpdated(Ok(status)) => {
-                    self.state
-                        .folder_cache
-                        .sync_root_assignments(&status.roots);
+                    self.state.folder_cache.sync_root_assignments(&status.roots);
+                    self.state.setup.enable_autostart = status.autostart_enabled;
+                    self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
                     self.state.daemon_status = Some(status);
                     self.state.last_ipc_error = None;
                 }
@@ -152,9 +158,7 @@ impl OpenBoxSyncUiApp {
                     self.state.setup.verified_user = info.user_name.or(info.user_login);
                     self.state.setup.verified_enterprise = info.enterprise;
                     if let Some(status) = info.status {
-                        self.state
-                            .folder_cache
-                            .sync_root_assignments(&status.roots);
+                        self.state.folder_cache.sync_root_assignments(&status.roots);
                         self.state.daemon_status = Some(status);
                     }
                     self.state.banner = Some((false, "Box authentication verified.".to_string()));
@@ -180,9 +184,7 @@ impl OpenBoxSyncUiApp {
                     Err(err) => self.state.folder_cache.set_error(&folder_id, err),
                 },
                 UiEvent::RootUpdated(Ok((root, status))) => {
-                    self.state
-                        .folder_cache
-                        .sync_root_assignments(&status.roots);
+                    self.state.folder_cache.sync_root_assignments(&status.roots);
                     self.state.daemon_status = Some(status);
                     self.state.banner = Some((
                         false,
@@ -202,9 +204,7 @@ impl OpenBoxSyncUiApp {
                     result,
                 } => match result {
                     Ok(DeselectUiOutcome::Done(msg, status)) => {
-                        self.state
-                            .folder_cache
-                            .sync_root_assignments(&status.roots);
+                        self.state.folder_cache.sync_root_assignments(&status.roots);
                         self.state.daemon_status = Some(*status);
                         self.state.banner = Some((false, msg));
                     }
@@ -222,12 +222,14 @@ impl OpenBoxSyncUiApp {
                 },
                 UiEvent::SetupCompleted(Ok((msg, status))) => {
                     self.state.setup.finishing = false;
-                    self.state
-                        .folder_cache
-                        .sync_root_assignments(&status.roots);
+                    self.state.folder_cache.sync_root_assignments(&status.roots);
+                    self.state.setup.enable_autostart = status.autostart_enabled;
+                    self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
                     self.state.daemon_status = Some(status);
                     self.state.banner = Some((false, msg));
-                    self.close_requested = true;
+                    if self.state.active_tab == ActiveTab::Setup {
+                        self.close_requested = true;
+                    }
                 }
                 UiEvent::SetupCompleted(Err(err)) => {
                     self.state.setup.finishing = false;
@@ -235,9 +237,9 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::ActionFeedback(Ok((msg, status_opt))) => {
                     if let Some(status) = status_opt {
-                        self.state
-                            .folder_cache
-                            .sync_root_assignments(&status.roots);
+                        self.state.folder_cache.sync_root_assignments(&status.roots);
+                        self.state.setup.enable_autostart = status.autostart_enabled;
+                        self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
                         self.state.daemon_status = Some(status);
                     }
                     self.state.banner = Some((false, msg));
@@ -307,41 +309,95 @@ impl eframe::App for OpenBoxSyncUiApp {
                     .map(|s| s.recovery_issues.len())
                     .unwrap_or(0);
 
-                ui.selectable_value(&mut self.state.active_tab, ActiveTab::Setup, "Setup Wizard");
-                ui.selectable_value(&mut self.state.active_tab, ActiveTab::Folders, "Folders");
+                ui.selectable_value(&mut self.state.active_tab, ActiveTab::Setup, "Setup Wizard")
+                    .on_hover_text(
+                        "Configure system checks, Start Menu / login integration, Box sign-in, and default sync folder.",
+                    );
+                ui.selectable_value(&mut self.state.active_tab, ActiveTab::Folders, "Folders")
+                    .on_hover_text(
+                        "Browse your Box cloud folders lazily, pick which folders sync locally, or map folders to external drives.",
+                    );
                 ui.selectable_value(
                     &mut self.state.active_tab,
                     ActiveTab::Conflicts,
                     format!("Conflicts ({conflict_count})"),
+                )
+                .on_hover_text(
+                    "Review and resolve large (>= 500 MB) sync conflicts before gigabytes are transferred.",
                 );
                 ui.selectable_value(
                     &mut self.state.active_tab,
                     ActiveTab::Recovery,
                     format!("Recovery ({recovery_count})"),
+                )
+                .on_hover_text(
+                    "Inspect startup safety checks (unmounted drives, missing .openboxsync-root markers, mass-delete circuit breaker) and recent sync activity.",
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(ref st) = self.state.daemon_status {
-                        if ui.small_button("Quit Daemon").clicked() {
+                        if ui
+                            .small_button("Quit Daemon")
+                            .on_hover_text(
+                                "Cleanly stops the background OpenBoxSync daemon and closes its tray icon. Syncing stops until you launch OpenBoxSync again.",
+                            )
+                            .clicked()
+                        {
                             self.bridge.quit_daemon();
                         }
-                        let pause_lbl = if st.paused { "Resume" } else { "Pause" };
-                        if ui.small_button(pause_lbl).clicked() {
+                        let (pause_lbl, pause_tip) = if st.paused {
+                            (
+                                "Resume",
+                                "Resume background syncing and file watching.",
+                            )
+                        } else {
+                            (
+                                "Pause",
+                                "Temporarily pause all Box uploads, downloads, and local folder scans while keeping the tray icon running.",
+                            )
+                        };
+                        if ui.small_button(pause_lbl).on_hover_text(pause_tip).clicked() {
                             self.bridge.set_paused(!st.paused);
                         }
-                        let color = match st.phase {
-                            DaemonPhase::Idle => egui::Color32::from_rgb(34, 197, 94),
-                            DaemonPhase::Syncing => egui::Color32::from_rgb(56, 189, 248),
-                            DaemonPhase::Paused | DaemonPhase::NeedsFirstRunSetup => {
-                                egui::Color32::from_rgb(245, 158, 11)
-                            }
-                            _ => egui::Color32::from_rgb(239, 68, 68),
+                        let (color, phase_tip) = match st.phase {
+                            DaemonPhase::Idle => (
+                                egui::Color32::from_rgb(34, 197, 94),
+                                "Background sync daemon is healthy, up to date, and watching for Box/local changes.",
+                            ),
+                            DaemonPhase::Syncing => (
+                                egui::Color32::from_rgb(56, 189, 248),
+                                "Daemon is actively reconciling or transferring files with Box.",
+                            ),
+                            DaemonPhase::Paused => (
+                                egui::Color32::from_rgb(245, 158, 11),
+                                "Syncing is manually paused. Click 'Resume' to continue syncing.",
+                            ),
+                            DaemonPhase::NeedsFirstRunSetup => (
+                                egui::Color32::from_rgb(245, 158, 11),
+                                "Initial setup has not been finalized yet. Complete Setup Wizard Step 3 (or click 'Activate Syncing Now' in Folders) to start syncing.",
+                            ),
+                            DaemonPhase::PausedNeedsRecovery => (
+                                egui::Color32::from_rgb(239, 68, 68),
+                                "Syncing is paused by a safety guard (e.g. unmounted drive or changed machine ID). Open the Recovery tab to review.",
+                            ),
+                            DaemonPhase::AuthRequired => (
+                                egui::Color32::from_rgb(239, 68, 68),
+                                "Box sign-in is required or expired. Open Setup Wizard -> Step 2 to sign in.",
+                            ),
+                            _ => (
+                                egui::Color32::from_rgb(239, 68, 68),
+                                "Daemon encountered an error or circuit breaker lock. Check the Recovery tab for details.",
+                            ),
                         };
-                        ui.colored_label(color, format!("Daemon: {}", st.phase.label()));
+                        ui.colored_label(color, format!("Daemon: {}", st.phase.label()))
+                            .on_hover_text(phase_tip);
                     } else {
                         ui.colored_label(
                             egui::Color32::from_rgb(245, 158, 11),
                             "Daemon Offline",
+                        )
+                        .on_hover_text(
+                            "The background OpenBoxSync daemon is not running yet. Run the AppImage without --ui (or click 'Start Background Sync Daemon' in your Start Menu) to launch it.",
                         );
                     }
                 });
@@ -376,7 +432,7 @@ impl eframe::App for OpenBoxSyncUiApp {
                     } else {
                         egui::Color32::from_rgb(34, 197, 94)
                     };
-                    ui.colored_label(color, msg);
+                    ui.colored_label(color, bidi_display(msg).as_ref());
                     if ui.small_button("Dismiss").clicked() {
                         clear_banner = true;
                     }
@@ -390,13 +446,76 @@ impl eframe::App for OpenBoxSyncUiApp {
             match self.state.active_tab {
                 ActiveTab::Setup => views::setup::render(ui, &mut self.state, &self.bridge),
                 ActiveTab::Folders => views::folders::render(ui, &mut self.state, &self.bridge),
-                ActiveTab::Conflicts => {
-                    views::conflicts::render(ui, &mut self.state, &self.bridge)
-                }
+                ActiveTab::Conflicts => views::conflicts::render(ui, &mut self.state, &self.bridge),
                 ActiveTab::Recovery => views::recovery::render(ui, &mut self.state, &self.bridge),
             }
         });
 
         views::dir_picker::render(ctx, &mut self.state);
+    }
+}
+
+/// Renders a crisp 64x64 RGBA window/taskbar icon matching `assets/openboxsync.svg`.
+fn build_window_icon() -> egui::IconData {
+    const SIZE: usize = 64;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
+        let idx = (y * SIZE + x) * 4;
+        buf[idx] = r;
+        buf[idx + 1] = g;
+        buf[idx + 2] = b;
+        buf[idx + 3] = a;
+    };
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            // Rounded blue square [4..60, 4..60] with corner radius 12
+            if (4..60).contains(&x) && (4..60).contains(&y) {
+                let cx = if x < 16 {
+                    16isize - x as isize
+                } else if x > 47 {
+                    x as isize - 47
+                } else {
+                    0
+                };
+                let cy = if y < 16 {
+                    16isize - y as isize
+                } else if y > 47 {
+                    y as isize - 47
+                } else {
+                    0
+                };
+                if cx * cx + cy * cy <= 144 {
+                    set_px(&mut rgba, x, y, 0x00, 0x61, 0xD5, 0xFF);
+                }
+            }
+
+            // White folder/box outline [17..47, 17..44] + crossbar at y in 28..31
+            let on_box_border = ((17..=47).contains(&x) && (17..=44).contains(&y))
+                && ((17..=20).contains(&x)
+                    || (44..=47).contains(&x)
+                    || (17..=20).contains(&y)
+                    || (41..=44).contains(&y)
+                    || (28..=31).contains(&y));
+            if on_box_border {
+                set_px(&mut rgba, x, y, 0xFF, 0xFF, 0xFF, 0xFF);
+            }
+
+            // Green sync badge circle centered at (48, 48)
+            let dx = x as isize - 48;
+            let dy = y as isize - 48;
+            let dist2 = dx * dx + dy * dy;
+            if dist2 <= 64 {
+                set_px(&mut rgba, x, y, 0x22, 0xC5, 0x5E, 0xFF);
+            } else if dist2 <= 100 {
+                set_px(&mut rgba, x, y, 0x0F, 0x17, 0x2A, 0xFF);
+            }
+        }
+    }
+
+    egui::IconData {
+        rgba,
+        width: SIZE as u32,
+        height: SIZE as u32,
     }
 }

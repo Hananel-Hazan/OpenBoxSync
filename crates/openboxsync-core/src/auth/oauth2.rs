@@ -375,7 +375,10 @@ impl NativeOAuth2Provider {
         let state = Self::generate_state();
         let auth_url = self.build_authorize_url(&state)?;
 
-        eprintln!("\nOpen this URL in your browser to authorize Box:\n{}\n", auth_url);
+        eprintln!(
+            "\nOpen this URL in your browser to authorize Box:\n{}\n",
+            auth_url
+        );
         if open_browser {
             let state_root = self.tokens_path.parent().and_then(Path::parent);
             let _ = crate::paths::open_url_on_host(auth_url.as_str(), state_root);
@@ -453,7 +456,13 @@ impl NativeOAuth2Provider {
             let parsed = Url::parse(&format!("http://localhost{raw_target}"))?;
 
             if parsed.path() != expected_path {
-                send_http_html(&mut stream, "404 Not Found", "Not Found", "Unexpected path.").await;
+                send_http_html(
+                    &mut stream,
+                    "404 Not Found",
+                    "Not Found",
+                    "Unexpected path.",
+                )
+                .await;
                 continue;
             }
 
@@ -544,7 +553,10 @@ impl NativeOAuth2Provider {
         }
     }
 
-    async fn post_token_form(&self, params: &[(&str, &str)]) -> Result<StoredOAuth2Tokens, AuthError> {
+    async fn post_token_form(
+        &self,
+        params: &[(&str, &str)],
+    ) -> Result<StoredOAuth2Tokens, AuthError> {
         let resp = self
             .http
             .post(&self.config.token_url)
@@ -644,7 +656,9 @@ impl AuthProvider for NativeOAuth2Provider {
 }
 
 /// Parses and validates the loopback `(host, port, path)` from a Box OAuth 2.0 Redirect URI.
-pub fn parse_loopback_callback_target(redirect_uri: &str) -> Result<(String, u16, String), AuthError> {
+pub fn parse_loopback_callback_target(
+    redirect_uri: &str,
+) -> Result<(String, u16, String), AuthError> {
     let cleaned = sanitize_oauth_input(redirect_uri);
     let target = if cleaned.is_empty() {
         DEFAULT_REDIRECT_URI
@@ -705,12 +719,7 @@ async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
-async fn send_http_html(
-    stream: &mut tokio::net::TcpStream,
-    status: &str,
-    title: &str,
-    body: &str,
-) {
+async fn send_http_html(stream: &mut tokio::net::TcpStream, status: &str, title: &str, body: &str) {
     let html = format!(
         "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head>\
          <body style='font-family:sans-serif;max-width:640px;margin:48px auto;padding:16px'>\
@@ -794,7 +803,8 @@ mod tests {
         };
         expired.save(&tokens_path).unwrap();
 
-        let provider = NativeOAuth2Provider::new(test_config(&server), tokens_path.clone()).unwrap();
+        let provider =
+            NativeOAuth2Provider::new(test_config(&server), tokens_path.clone()).unwrap();
         let tok1 = provider.access_token().await.unwrap();
         assert_eq!(tok1, "new-access-1");
 
@@ -848,9 +858,8 @@ mod tests {
         .save(&tokens_path)
         .unwrap();
 
-        let provider = Arc::new(
-            NativeOAuth2Provider::new(test_config(&server), tokens_path).unwrap(),
-        );
+        let provider =
+            Arc::new(NativeOAuth2Provider::new(test_config(&server), tokens_path).unwrap());
 
         let mut handles = Vec::new();
         for _ in 0..5 {
@@ -886,9 +895,8 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
-        let provider = Arc::new(
-            NativeOAuth2Provider::new(test_config(&server), tokens_path.clone()).unwrap(),
-        );
+        let provider =
+            Arc::new(NativeOAuth2Provider::new(test_config(&server), tokens_path.clone()).unwrap());
 
         // 1. Happy path
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -935,7 +943,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp2.status(), 400);
-        assert!(matches!(srv_task2.await.unwrap(), Err(AuthError::InvalidState)));
+        assert!(matches!(
+            srv_task2.await.unwrap(),
+            Err(AuthError::InvalidState)
+        ));
 
         // 3. OAuth error callback
         let listener3 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -971,9 +982,8 @@ mod tests {
         let server = MockServer::start().await;
         let tmp = TempDir::new().unwrap();
         let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
-        let provider = Arc::new(
-            NativeOAuth2Provider::new(test_config(&server), tokens_path).unwrap(),
-        );
+        let provider =
+            Arc::new(NativeOAuth2Provider::new(test_config(&server), tokens_path).unwrap());
 
         // 1. Cancel via watch signal releases the TCP port immediately.
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1031,7 +1041,10 @@ mod tests {
     fn test_sanitize_oauth_input_and_compile_time_default_hooks() {
         assert_eq!(sanitize_oauth_input("  \"abc-123\" \n"), "abc-123");
         assert_eq!(sanitize_oauth_input(" '  sec-xyz  ' "), "sec-xyz");
-        assert_eq!(sanitize_oauth_input("`http://127.0.0.1:53682/callback`"), "http://127.0.0.1:53682/callback");
+        assert_eq!(
+            sanitize_oauth_input("`http://127.0.0.1:53682/callback`"),
+            "http://127.0.0.1:53682/callback"
+        );
         assert_eq!(sanitize_oauth_input("   \"\"   "), "");
 
         // Default open-source build ships zero embedded client credentials unless explicitly set at compile time
@@ -1097,12 +1110,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_govcloud_authorize_url_and_token_error_envelope_hints() {
-        let gov_cfg = OAuth2ClientConfig::with_preset(
-            "gov-cid",
-            "gov-csec",
-            None,
-            BoxCloudPreset::GovCloud,
-        );
+        let gov_cfg =
+            OAuth2ClientConfig::with_preset("gov-cid", "gov-csec", None, BoxCloudPreset::GovCloud);
         let tmp = TempDir::new().unwrap();
         let gov_provider =
             NativeOAuth2Provider::new(gov_cfg, tmp.path().join("tokens.json")).unwrap();

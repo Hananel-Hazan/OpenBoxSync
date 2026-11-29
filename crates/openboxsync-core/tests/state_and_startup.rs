@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{Duration as ChronoDuration, Utc};
 use openboxsync_core::db::{
     format_utc, ActivityLevel, ItemType, NewActivityEntry, StateStore, SyncMode, SyncState,
     TrackedItem, TransferDirection, TransferSession,
@@ -8,10 +9,9 @@ use openboxsync_core::paths::{AppPaths, RealUserHome};
 use openboxsync_core::startup::{
     initialize_sync_root, set_autostart_enabled, set_desktop_shortcut_enabled, write_root_marker,
     AutostartAction, MountTable, RecoveryIssue, RootMarker, StartupEnvironment, StartupMode,
-    StartupValidator, UploadSessionAborter, DEFAULT_STALE_BOXPART_AGE,
-    LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
+    StartupValidator, UploadSessionAborter, DEFAULT_STALE_BOXPART_AGE, LEGACY_ROOT_MARKER_FILENAME,
+    ROOT_MARKER_FILENAME,
 };
-use chrono::{Duration as ChronoDuration, Utc};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -515,7 +515,8 @@ async fn test_zero_files_written_outside_temp_home_and_sync_root() {
 }
 
 #[tokio::test]
-async fn test_legacy_boxsync_root_marker_passes_startup_validator_and_opt_in_desktop_shortcut_lifecycle() {
+async fn test_legacy_boxsync_root_marker_passes_startup_validator_and_opt_in_desktop_shortcut_lifecycle(
+) {
     let tmp = TempDir::new().unwrap();
     let paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
     let real_home = RealUserHome::from_path(tmp.path().join("real_home"));
@@ -592,7 +593,10 @@ async fn test_legacy_boxsync_root_marker_passes_startup_validator_and_opt_in_des
     let r2 = StartupValidator::validate(&store, &env_v2, None, None)
         .await
         .unwrap();
-    assert!(matches!(r2.desktop_shortcut, AutostartAction::Updated { .. }));
+    assert!(matches!(
+        r2.desktop_shortcut,
+        AutostartAction::Updated { .. }
+    ));
     let shortcut_v2 = fs::read_to_string(real_home.application_desktop_path()).unwrap();
     assert!(shortcut_v2.contains(&app_v2.display().to_string()));
     assert!(!shortcut_v2.contains("Apps v1"));
