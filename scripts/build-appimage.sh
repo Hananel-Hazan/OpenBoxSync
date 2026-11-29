@@ -15,11 +15,11 @@ for cmd in cargo ldd mksquashfs curl sha256sum; do
   fi
 done
 
-echo "==> Building release binaries (boxsync + boxsync-ui)..."
+echo "==> Building release binaries (openboxsync + openboxsync-ui)..."
 cargo build --release --workspace
 
-DAEMON_BIN="$ROOT_DIR/target/release/boxsync"
-UI_BIN="$ROOT_DIR/target/release/boxsync-ui"
+DAEMON_BIN="$ROOT_DIR/target/release/openboxsync"
+UI_BIN="$ROOT_DIR/target/release/openboxsync-ui"
 
 if [ ! -x "$DAEMON_BIN" ] || [ ! -x "$UI_BIN" ]; then
   echo "ERROR: expected release binaries missing" >&2
@@ -30,14 +30,14 @@ echo "==> Verifying headless daemon zero-GUI/GPU link invariant..."
 DAEMON_LDD="$(ldd "$DAEMON_BIN")"
 echo "$DAEMON_LDD"
 if echo "$DAEMON_LDD" | grep -Eqi '(wayland|X11|libGL|libEGL|vulkan|gtk|qt|xcb|xkb|libdbus|libssl|libcrypto)'; then
-  echo "ERROR: boxsync daemon binary unexpectedly links GUI/GPU/libdbus/OpenSSL libraries!" >&2
+  echo "ERROR: openboxsync daemon binary unexpectedly links GUI/GPU/libdbus/OpenSSL libraries!" >&2
   exit 1
 fi
 
-APPDIR_STAGE="$ROOT_DIR/target/appimage/BoxSync.AppDir"
+APPDIR_STAGE="$ROOT_DIR/target/appimage/OpenBoxSync.AppDir"
 TOOLS_DIR="$ROOT_DIR/target/appimage/tools"
 DIST_DIR="$ROOT_DIR/dist"
-OUT_APPIMAGE="$DIST_DIR/BoxSync-x86_64.AppImage"
+OUT_APPIMAGE="$DIST_DIR/OpenBoxSync-x86_64.AppImage"
 RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
 
 rm -rf "$APPDIR_STAGE"
@@ -47,21 +47,21 @@ mkdir -p \
   "$TOOLS_DIR" \
   "$DIST_DIR"
 
-cp -f "$DAEMON_BIN" "$APPDIR_STAGE/usr/bin/boxsync"
-cp -f "$UI_BIN" "$APPDIR_STAGE/usr/bin/boxsync-ui"
-chmod 0755 "$APPDIR_STAGE/usr/bin/boxsync" "$APPDIR_STAGE/usr/bin/boxsync-ui"
+cp -f "$DAEMON_BIN" "$APPDIR_STAGE/usr/bin/openboxsync"
+cp -f "$UI_BIN" "$APPDIR_STAGE/usr/bin/openboxsync-ui"
+chmod 0755 "$APPDIR_STAGE/usr/bin/openboxsync" "$APPDIR_STAGE/usr/bin/openboxsync-ui"
 
-cp -f "$ROOT_DIR/assets/boxsync.desktop" "$APPDIR_STAGE/boxsync.desktop"
-cp -f "$ROOT_DIR/assets/boxsync.svg" "$APPDIR_STAGE/boxsync.svg"
-cp -f "$ROOT_DIR/assets/boxsync.svg" "$APPDIR_STAGE/usr/share/icons/hicolor/scalable/apps/boxsync.svg"
-ln -sf "boxsync.svg" "$APPDIR_STAGE/.DirIcon"
+cp -f "$ROOT_DIR/assets/openboxsync.desktop" "$APPDIR_STAGE/openboxsync.desktop"
+cp -f "$ROOT_DIR/assets/openboxsync.svg" "$APPDIR_STAGE/openboxsync.svg"
+cp -f "$ROOT_DIR/assets/openboxsync.svg" "$APPDIR_STAGE/usr/share/icons/hicolor/scalable/apps/openboxsync.svg"
+ln -sf "openboxsync.svg" "$APPDIR_STAGE/.DirIcon"
 
 cat > "$APPDIR_STAGE/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export APPDIR="${APPDIR:-$HERE}"
-exec "$APPDIR/usr/bin/boxsync" "$@"
+exec "$APPDIR/usr/bin/openboxsync" "$@"
 EOF
 chmod 0755 "$APPDIR_STAGE/AppRun"
 
@@ -73,7 +73,7 @@ if [ ! -f "$RUNTIME_BIN" ]; then
 fi
 chmod 0755 "$RUNTIME_BIN"
 
-SQUASHFS_FILE="$ROOT_DIR/target/appimage/BoxSync-x86_64.squashfs"
+SQUASHFS_FILE="$ROOT_DIR/target/appimage/OpenBoxSync-x86_64.squashfs"
 rm -f "$SQUASHFS_FILE" "$OUT_APPIMAGE"
 
 COMP_ARGS=(-comp gzip)

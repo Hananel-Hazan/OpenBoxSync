@@ -47,7 +47,7 @@ jobs:
       - name: Run Clippy with -D warnings across all targets
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Build BoxSync-x86_64.AppImage and verify zero-GUI/GPU daemon ldd gate
+      - name: Build OpenBoxSync-x86_64.AppImage and verify zero-GUI/GPU daemon ldd gate
         run: ./scripts/build-appimage.sh
 
       - name: Smoke-test extracted AppImage health-check and --ui --smoke-check in isolated .home
@@ -58,7 +58,7 @@ jobs:
           TMP_HOME="$STAGE_DIR/ci-smoke.home"
 
           # Extract AppImage without requiring FUSE inside the CI runner.
-          (cd "$STAGE_DIR" && "$GITHUB_WORKSPACE/dist/BoxSync-x86_64.AppImage" --appimage-extract >/dev/null)
+          (cd "$STAGE_DIR" && "$GITHUB_WORKSPACE/dist/OpenBoxSync-x86_64.AppImage" --appimage-extract >/dev/null)
           APPRUN="$STAGE_DIR/squashfs-root/AppRun"
 
           "$APPRUN" --home "$TMP_HOME" health-check
@@ -66,4 +66,5 @@ jobs:
 
           # Verify strict isolation: state DB and logs created strictly inside $TMP_HOME.
           test -f "$TMP_HOME/state.sqlite"
+          test ! -e "$HOME/.local/share/openboxsync"
           test ! -e "$HOME/.local/share/boxsync"

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OpenBoxSync
+Comment=Unofficial Portable Linux Sync Client for Box (Headless Daemon, System Tray & On-Demand UI)
+Exec=openboxsync
+Icon=openboxsync
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupNotify=false

@@ -1,0 +1,35 @@
+[package]
+name = "openboxsync-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "openboxsync_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openboxsync"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ksni.workspace = true
+notify.workspace = true
+notify-rust.workspace = true
+openboxsync-core = { path = "../openboxsync-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

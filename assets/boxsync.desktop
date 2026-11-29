@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=BoxSync
-Comment=Headless Box Linux Sync Engine, KDE Wayland Tray & On-Demand UI
-Exec=boxsync
-Icon=boxsync
-Terminal=false
-Categories=Network;FileTransfer;Utility;
-StartupNotify=false
