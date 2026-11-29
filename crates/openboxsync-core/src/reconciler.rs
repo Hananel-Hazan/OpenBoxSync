@@ -1485,6 +1485,15 @@ fn remote_changed(b: &TrackedItem, r: &RemoteSnapshotEntry) -> bool {
     false
 }
 
+/// Result of polling `/2.0/events` across both disk-synced roots (`ActiveTwoWay`/`LowFreqClone`)
+/// and virtual `OnlineOnly` mounts.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteEventsCycleOutcome {
+    pub reports: Vec<(i64, SyncRunReport)>,
+    pub events: Vec<BoxEvent>,
+    pub full_invalidation: bool,
+}
+
 /// Orchestrates 3-way reconciliation, two-lane transfer execution, event-stream updates,
 /// conflict resolution, and strict Dropbox-style deselect cleanup.
 pub struct SyncEngine {
@@ -2029,20 +2038,38 @@ impl SyncEngine {
         &self,
         roots: &[SyncRoot],
     ) -> Result<Vec<(i64, SyncRunReport)>, ReconcileError> {
-        let roots_owned: Vec<SyncRoot> = roots
+        let disk_only: Vec<SyncRoot> = roots
             .iter()
             .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
             .cloned()
             .collect();
-        let roots = roots_owned.as_slice();
-        if roots.is_empty() {
+        if disk_only.is_empty() {
             return Ok(Vec::new());
         }
+        Ok(self.consume_remote_events(&disk_only).await?.reports)
+    }
+
+    /// Consumes Box User Event Stream updates across both disk-synced roots (`ActiveTwoWay` /
+    /// `LowFreqClone`) and virtual `OnlineOnly` roots, advancing `event_stream_position` once and
+    /// returning the raw `BoxEvent` batch + `full_invalidation` flag so mounted `OnlineOnly` FUSE
+    /// filesystems invalidate stale directory and block caches live.
+    pub async fn consume_remote_events(
+        &self,
+        roots: &[SyncRoot],
+    ) -> Result<RemoteEventsCycleOutcome, ReconcileError> {
+        if roots.is_empty() {
+            return Ok(RemoteEventsCycleOutcome::default());
+        }
+        let disk_roots: Vec<SyncRoot> = roots
+            .iter()
+            .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
+            .cloned()
+            .collect();
 
         let Some(initial_pos) = self.store.event_stream_position()? else {
             let now_pos = self.client.get_current_stream_position().await?;
-            let mut reports = Vec::with_capacity(roots.len());
-            for root in roots {
+            let mut reports = Vec::with_capacity(disk_roots.len());
+            for root in &disk_roots {
                 let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
                 let report = self.reconcile_and_sync_root(root, scan_local).await?;
                 reports.push((root.id, report));
@@ -2053,7 +2080,11 @@ impl SyncEngine {
             {
                 self.store.set_event_stream_position(&now_pos)?;
             }
-            return Ok(reports);
+            return Ok(RemoteEventsCycleOutcome {
+                reports,
+                events: Vec::new(),
+                full_invalidation: true,
+            });
         };
 
         const MAX_EVENT_PAGES: usize = 20;
@@ -2076,28 +2107,30 @@ impl SyncEngine {
             }
         }
 
-        let scopes = if all_events.is_empty() {
-            vec![RootEventScope::Untouched; roots.len()]
-        } else if hit_page_cap {
-            vec![RootEventScope::FullRoot; roots.len()]
-        } else {
-            self.classify_events_for_roots(roots, &all_events)?
-        };
-
         let mut reports = Vec::new();
-        for (root, scope) in roots.iter().zip(scopes) {
-            let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
-            match scope {
-                RootEventScope::Untouched => {}
-                RootEventScope::FullRoot => {
-                    let report = self.reconcile_and_sync_root(root, scan_local).await?;
-                    reports.push((root.id, report));
-                }
-                RootEventScope::Folders(affected_folders) => {
-                    let report = self
-                        .reconcile_remote_folders(root, &affected_folders, scan_local)
-                        .await?;
-                    reports.push((root.id, report));
+        if !disk_roots.is_empty() {
+            let scopes = if all_events.is_empty() {
+                vec![RootEventScope::Untouched; disk_roots.len()]
+            } else if hit_page_cap {
+                vec![RootEventScope::FullRoot; disk_roots.len()]
+            } else {
+                self.classify_events_for_roots(&disk_roots, &all_events)?
+            };
+
+            for (root, scope) in disk_roots.iter().zip(scopes) {
+                let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
+                match scope {
+                    RootEventScope::Untouched => {}
+                    RootEventScope::FullRoot => {
+                        let report = self.reconcile_and_sync_root(root, scan_local).await?;
+                        reports.push((root.id, report));
+                    }
+                    RootEventScope::Folders(affected_folders) => {
+                        let report = self
+                            .reconcile_remote_folders(root, &affected_folders, scan_local)
+                            .await?;
+                        reports.push((root.id, report));
+                    }
                 }
             }
         }
@@ -2109,7 +2142,12 @@ impl SyncEngine {
         {
             self.store.set_event_stream_position(&cursor)?;
         }
-        Ok(reports)
+
+        Ok(RemoteEventsCycleOutcome {
+            reports,
+            events: all_events,
+            full_invalidation: hit_page_cap,
+        })
     }
 
     fn classify_events_for_roots(
@@ -4202,6 +4240,107 @@ impl SyncEngine {
         }
 
         Ok(self.store.deselect_sync_root(root.id)?)
+    }
+
+    /// Scans a disk-synced (`ActiveTwoWay` or `LowFreqClone`) root and returns any unsynced local
+    /// file paths (modified tracked files, untracked non-ignored files, case-colliding files, or
+    /// `ConflictPendingUser` items). Returns an empty `Vec` when 100% clean.
+    pub fn find_dirty_local_paths_for_root(
+        &self,
+        root: &SyncRoot,
+    ) -> Result<Vec<String>, ReconcileError> {
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        if !root_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+
+        let tracked = self.store.list_tracked_items_for_root(root.id)?;
+        let tracked_by_rel: HashMap<&str, &TrackedItem> =
+            tracked.iter().map(|t| (t.rel_path.as_str(), t)).collect();
+        let known_tracked_rels: HashSet<String> =
+            tracked.iter().map(|t| t.rel_path.clone()).collect();
+
+        let mut dirty_paths: Vec<String> = Vec::new();
+        let mut seen_dirty: HashSet<String> = HashSet::new();
+
+        for t in &tracked {
+            if t.sync_state == SyncState::ConflictPendingUser
+                && seen_dirty.insert(t.rel_path.clone())
+            {
+                dirty_paths.push(t.rel_path.clone());
+            }
+        }
+
+        let exclusions = self.store.list_exclusion_rules(root.id)?;
+        let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let scan_out =
+            scan_local_tree_checked(&root_dir, &ignore, Some(&known_tracked_rels), true)?;
+        for l in scan_out.entries {
+            if l.item_type != ItemType::File {
+                continue;
+            }
+            let full_path = root_dir.join(&l.rel_path);
+            let meta = fs::symlink_metadata(&full_path)?;
+            let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
+            if is_path_dirty_for_deselect(&full_path, &meta, base_opt)
+                && seen_dirty.insert(l.rel_path.clone())
+            {
+                dirty_paths.push(l.rel_path);
+            }
+        }
+        for col_rel in
+            collect_case_collision_dirty_files(&root_dir, &ignore, &scan_out.case_collisions)?
+        {
+            if seen_dirty.insert(col_rel.clone()) {
+                dirty_paths.push(col_rel);
+            }
+        }
+
+        dirty_paths.sort();
+        Ok(dirty_paths)
+    }
+
+    /// Dehydrates a clean `ActiveTwoWay` or `LowFreqClone` sync root prior to mounting it as
+    /// `OnlineOnly`: verifies `.openboxsync-root` and zero dirty local files, unlinks clean local
+    /// files/folders directly from disk (preserving `.openboxsync-root`, `.boxsync-root`, and root
+    /// `.boxignore`), and clears `tracked_items` + `transfer_sessions` with `PRAGMA incremental_vacuum`.
+    pub fn dehydrate_clean_root_for_online_only(
+        &self,
+        root: &SyncRoot,
+    ) -> Result<DeselectReport, ReconcileError> {
+        let dirty_paths = self.find_dirty_local_paths_for_root(root)?;
+        if !dirty_paths.is_empty() {
+            return Err(ReconcileError::DirtyLocalEdits {
+                rel_path_prefix: root.name.clone(),
+                dirty_paths,
+            });
+        }
+
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        if root_dir.is_dir() {
+            verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+            for entry in fs::read_dir(&root_dir)? {
+                let entry = entry?;
+                let fname = entry.file_name();
+                let fname_str = fname.to_string_lossy();
+                if fname_str == crate::startup::ROOT_MARKER_FILENAME
+                    || fname_str == crate::startup::LEGACY_ROOT_MARKER_FILENAME
+                    || fname_str == BOXIGNORE_FILENAME
+                {
+                    continue;
+                }
+                let child_path = entry.path();
+                let meta = fs::symlink_metadata(&child_path)?;
+                if meta.file_type().is_symlink() || meta.is_file() {
+                    fs::remove_file(&child_path)?;
+                } else if meta.is_dir() {
+                    fs::remove_dir_all(&child_path)?;
+                }
+            }
+        }
+
+        Ok(self.store.clear_tracked_and_sessions_for_root(root.id)?)
     }
 
     async fn upload_dirty_files_before_deselect(

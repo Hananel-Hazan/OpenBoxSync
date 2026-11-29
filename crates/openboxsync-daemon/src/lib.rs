@@ -1,4 +1,5 @@
 pub mod daemon;
+pub mod fuse_mount;
 pub mod ipc_server;
 pub mod notifications;
 pub mod tray;

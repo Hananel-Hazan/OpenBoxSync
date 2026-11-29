@@ -176,6 +176,9 @@ pub fn is_builtin_local_ignored_name(name: &str) -> bool {
         || name.starts_with("..openboxsync-root.tmp.")
         || name == ".boxsync-root"
         || name.starts_with("..boxsync-root.tmp.")
+        || name == ".noindex"
+        || name.starts_with(".goutputstream-")
+        || name.ends_with(".kate-swp")
         || name.ends_with(".swp")
         || name.ends_with('~')
         || name.starts_with(".~lock.")
@@ -263,6 +266,10 @@ mod tests {
         assert!(filter.should_ignore_local("..openboxsync-root.tmp.123.abcdef", false));
         assert!(filter.should_ignore_local(".boxsync-root", false));
         assert!(filter.should_ignore_local("..boxsync-root.tmp.123.abcdef", false));
+        assert!(filter.should_ignore_local(".noindex", false));
+        assert!(filter.should_ignore_local(".goutputstream-9XYZ12", false));
+        assert!(filter.should_ignore_local("sub/.goutputstream-ABCDEF", false));
+        assert!(filter.should_ignore_local(".notes.txt.kate-swp", false));
 
         // .git must be synced by default
         assert!(!filter.should_ignore_local(".git", true));

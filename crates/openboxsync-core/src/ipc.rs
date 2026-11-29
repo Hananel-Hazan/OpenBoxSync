@@ -216,6 +216,8 @@ pub struct SystemCheckInfo {
     pub appimage_path: Option<String>,
     #[serde(default)]
     pub tray_watcher_available: bool,
+    #[serde(default)]
+    pub fuse_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,6 +539,7 @@ mod tests {
                 is_portable_appimage: true,
                 appimage_path: Some("/opt/OpenBoxSync.AppImage".to_string()),
                 tray_watcher_available: true,
+                fuse_available: true,
             }),
             IpcPayload::FolderListing(BoxFolderListing {
                 folder_id: "0".to_string(),

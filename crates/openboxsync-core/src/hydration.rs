@@ -515,6 +515,19 @@ impl HydrationCacheManager {
             }
         }
 
+        // 3b. Move any local scratch files preserving their `<root>_<uuid>.scr` basenames.
+        let old_scr_dir = scratch_subdir(&old_cache_dir);
+        if old_scr_dir.is_dir() {
+            for entry in fs::read_dir(&old_scr_dir)? {
+                let entry = entry?;
+                let src_p = entry.path();
+                if src_p.is_file() {
+                    let dst_p = scratch_subdir(new_cache_dir).join(entry.file_name());
+                    let _ = move_file_with_fallback(&src_p, &dst_p, strict_new);
+                }
+            }
+        }
+
         // 4. Persist updated settings in SQLite and memory.
         let mut next_settings = current_settings;
         next_settings.cache_dir = new_cache_dir.to_path_buf();
@@ -527,6 +540,7 @@ impl HydrationCacheManager {
             blocks_subdir(&old_cache_dir),
             pinned_subdir(&old_cache_dir),
             staging_subdir(&old_cache_dir),
+            scratch_subdir(&old_cache_dir),
         ] {
             let _ = fs::remove_dir(&sub);
         }
@@ -1305,6 +1319,155 @@ impl HydrationCacheManager {
             file: Mutex::new(file),
             closed: false,
         })
+    }
+
+    /// Allocates and creates an empty `0600` local scratch file inside `<cache_dir>/scratch/`
+    /// for `IgnoreFilter`-ignored editor temporary/lock files (`.swp`, `.~lock.*`, `.goutputstream-*`, `*~`),
+    /// writing zero rows to SQLite and making zero Box API calls.
+    pub async fn create_scratch_file(&self, sync_root_id: i64) -> Result<PathBuf, HydrationError> {
+        let _mig_guard = self.migration_lock.read().await;
+        let settings = self.settings.read().await.clone();
+        let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+        ensure_cache_subdirs(&settings.cache_dir, strict_perms)?;
+
+        let scr_dir = scratch_subdir(&settings.cache_dir);
+        let scr_path = scr_dir.join(format!("{sync_root_id}_{}.scr", Uuid::new_v4()));
+        write_cache_file_atomic(&scr_dir, &scr_path, &[], strict_perms)?;
+        Ok(scr_path)
+    }
+
+    /// Promotes a local-only editor scratch file (`scratch_path`) into `<cache_dir>/staging/` and
+    /// locks it in SQLite (`PendingUpload`) at `dst_rel_path`. When `target_spec` is `Some`, binds
+    /// the staged file to the existing `target_spec.box_file_id` (and `etag`/`sha1`) so editor
+    /// `rename(tmp, existing_file)` atomic saves upload as an in-place Box file version rather
+    /// than `DELETE` + new file `POST`.
+    pub async fn adopt_scratch_into_dirty_staging(
+        &self,
+        sync_root_id: i64,
+        parent_box_id: &str,
+        dst_rel_path: &str,
+        scratch_path: &Path,
+        target_spec: Option<&RemoteFileSpec>,
+    ) -> Result<DirtyStagingFile, HydrationError> {
+        let _mig_guard = self.migration_lock.read().await;
+        let _stg_guard = self.write_staging_lock.lock().await;
+
+        let settings = self.settings.read().await.clone();
+        let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+        ensure_cache_subdirs(&settings.cache_dir, strict_perms)?;
+
+        let norm_dst = normalize_rel(dst_rel_path);
+        let stg_dir = staging_subdir(&settings.cache_dir);
+        let new_stg_path = stg_dir.join(format!("{sync_root_id}_{}.stg", Uuid::new_v4()));
+        move_file_with_fallback(scratch_path, &new_stg_path, strict_perms)?;
+
+        if let Some(prev) = self
+            .store
+            .get_dirty_staging_by_rel_path(sync_root_id, &norm_dst)?
+        {
+            let prev_path = Path::new(&prev.staging_path);
+            if prev_path != new_stg_path && prev_path.exists() {
+                let _ = fs::remove_file(prev_path);
+            }
+        }
+
+        let meta = fs::metadata(&new_stg_path)?;
+        let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
+        let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
+        let row = self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
+            sync_root_id,
+            rel_path: norm_dst,
+            parent_box_id: parent_box_id.to_string(),
+            box_file_id: target_spec.map(|s| s.box_file_id.clone()),
+            base_etag: target_spec.and_then(|s| s.etag.clone()),
+            base_sha1: target_spec.and_then(|s| s.sha1.clone()),
+            content_modified_at: mtime_rfc,
+            staging_path: new_stg_path.to_string_lossy().into_owned(),
+            size: meta.len(),
+            local_mtime_ns: mtime_ns,
+            dirty_state: DirtyStagingState::PendingUpload,
+            rejection_reason: None,
+            last_error: None,
+        })?;
+        Ok(row)
+    }
+
+    /// Atomically rebinds an existing `DirtyStagingFile` at `from_rel_path` onto `to_rel_path`
+    /// (and optional `target_spec`), returning `(updated_dirty_row, superseded_src_box_file_id)`.
+    /// Used when an application writes a non-ignored temp file and `rename()`s it onto an existing
+    /// cloud file so `target_spec.box_file_id` is preserved as a version upload.
+    pub async fn rebind_dirty_staging_target(
+        &self,
+        sync_root_id: i64,
+        from_rel_path: &str,
+        to_rel_path: &str,
+        to_parent_box_id: &str,
+        target_spec: Option<&RemoteFileSpec>,
+    ) -> Result<(DirtyStagingFile, Option<String>), HydrationError> {
+        let _mig_guard = self.migration_lock.read().await;
+        let _stg_guard = self.write_staging_lock.lock().await;
+
+        let norm_from = normalize_rel(from_rel_path);
+        let norm_to = normalize_rel(to_rel_path);
+
+        let src_dirty = self
+            .store
+            .get_dirty_staging_by_rel_path(sync_root_id, &norm_from)?
+            .ok_or_else(|| {
+                HydrationError::Db(DbError::NotFound(format!(
+                    "dirty_staging_file root={sync_root_id} rel_path={norm_from}"
+                )))
+            })?;
+
+        let (new_box_id, new_etag, new_sha1, superseded_remote_id) = match target_spec {
+            Some(spec) => {
+                let superseded = src_dirty
+                    .box_file_id
+                    .clone()
+                    .filter(|id| id != &spec.box_file_id);
+                (
+                    Some(spec.box_file_id.clone()),
+                    spec.etag.clone(),
+                    spec.sha1.clone(),
+                    superseded,
+                )
+            }
+            None => (
+                src_dirty.box_file_id.clone(),
+                src_dirty.base_etag.clone(),
+                src_dirty.base_sha1.clone(),
+                None,
+            ),
+        };
+
+        let (updated, superseded_stg_path) = self.store.rebind_dirty_staging_row(
+            src_dirty.id,
+            &norm_to,
+            to_parent_box_id,
+            new_box_id.as_deref(),
+            new_etag.as_deref(),
+            new_sha1.as_deref(),
+            DirtyStagingState::PendingUpload,
+        )?;
+
+        if let Some(old_stg) = superseded_stg_path {
+            let p = Path::new(&old_stg);
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
+
+        Ok((updated, superseded_remote_id))
+    }
+
+    pub fn writer_count_for_path(&self, sync_root_id: i64, rel_path: &str) -> usize {
+        self.writer_count(sync_root_id, &normalize_rel(rel_path))
+    }
+
+    pub fn has_open_writers_for_root(&self, sync_root_id: i64) -> bool {
+        let map = self.open_writers.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .any(|((rid, _), &cnt)| *rid == sync_root_id && cnt > 0)
     }
 
     /// Uploads a closed dirty staging file to Box (`< 20 MiB` multipart or `>= 20 MiB` `/plan`
@@ -2093,6 +2256,17 @@ impl HydrationCacheManager {
             }
         }
 
+        let scr_dir = scratch_subdir(&settings.cache_dir);
+        if scr_dir.is_dir() {
+            for entry in fs::read_dir(&scr_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -2292,12 +2466,32 @@ pub struct WritableStagingHandle {
 }
 
 impl WritableStagingHandle {
+    pub fn dirty_id(&self) -> i64 {
+        self.dirty_id
+    }
+
     pub fn staging_path(&self) -> &Path {
         &self.staging_path
     }
 
     pub fn rel_path(&self) -> &str {
         &self.rel_path
+    }
+
+    pub fn update_rel_path(&mut self, new_rel_path: &str) {
+        let norm_new = normalize_rel(new_rel_path);
+        if norm_new != self.rel_path && !self.closed {
+            self.manager.increment_writer(self.sync_root_id, &norm_new);
+            self.manager
+                .decrement_writer(self.sync_root_id, &self.rel_path);
+        }
+        self.rel_path = norm_new;
+    }
+
+    pub fn sync_data(&self) -> Result<(), HydrationError> {
+        let f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        f.sync_all()?;
+        Ok(())
     }
 
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, HydrationError> {
@@ -2396,11 +2590,16 @@ fn staging_subdir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("staging")
 }
 
+fn scratch_subdir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("scratch")
+}
+
 fn ensure_cache_subdirs(cache_dir: &Path, strict_perms: bool) -> io::Result<()> {
     ensure_dir_0700_with_policy(cache_dir, strict_perms)?;
     ensure_dir_0700_with_policy(&blocks_subdir(cache_dir), strict_perms)?;
     ensure_dir_0700_with_policy(&pinned_subdir(cache_dir), strict_perms)?;
     ensure_dir_0700_with_policy(&staging_subdir(cache_dir), strict_perms)?;
+    ensure_dir_0700_with_policy(&scratch_subdir(cache_dir), strict_perms)?;
     Ok(())
 }
 

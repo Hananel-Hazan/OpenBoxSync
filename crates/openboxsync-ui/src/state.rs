@@ -700,6 +700,7 @@ mod tests {
             is_portable_appimage: true,
             appimage_path: None,
             tray_watcher_available: true,
+            fuse_available: true,
         });
         assert_eq!(app.effective_default_sync_root(), "/home/alice/Box");
 

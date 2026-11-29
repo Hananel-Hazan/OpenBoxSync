@@ -1,3 +1,4 @@
+use crate::fuse_mount::{FuseMountError, OnlineOnlyMountConfig, OnlineOnlyMountManager};
 use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server, IpcServerError};
 use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier};
 use crate::tray::{spawn_tray, OpenBoxSyncTray, TrayCommand, TraySnapshot};
@@ -13,8 +14,10 @@ use openboxsync_core::box_api::{
     BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
 };
 use openboxsync_core::db::{
-    format_utc, ActivityLevel, ExclusionRuleType, StateStore, SyncMode, SyncRoot, SyncState,
+    format_utc, ActivityLevel, DirtyStagingState, ExclusionRuleType, StateStore, SyncMode,
+    SyncRoot, SyncState,
 };
+use openboxsync_core::hydration::{HydrationCacheManager, HydrationConfig, HydrationError};
 use openboxsync_core::ipc::{
     BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, IpcPayload,
     IpcRequest, IpcResponse, QueueMetricsDto, RecoveryAction, RootStatusSummary, SystemCheckInfo,
@@ -22,13 +25,14 @@ use openboxsync_core::ipc::{
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
-    is_low_freq_scan_due, ReconcileError, ReconcilePolicy, SyncEngine, SyncRunReport,
+    is_low_freq_scan_due, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy, SyncEngine,
+    SyncRunReport,
 };
 use openboxsync_core::startup::{
     effective_sync_root_path, is_path_inside, move_sync_root_local_dir, paths_overlap,
-    refresh_healthy_roots_for_new_machine, relink_or_recreate_root_marker, set_autostart_enabled,
-    set_desktop_shortcut_enabled, AuthHealth, AutostartAction, MountTable, RecoveryIssue,
-    StartupEnvironment, StartupMode, StartupValidator,
+    probe_fuse_available, refresh_healthy_roots_for_new_machine, relink_or_recreate_root_marker,
+    set_autostart_enabled, set_desktop_shortcut_enabled, sweep_orphaned_fuse_mounts, AuthHealth,
+    AutostartAction, MountTable, RecoveryIssue, StartupEnvironment, StartupMode, StartupValidator,
 };
 use openboxsync_core::transfers::TransferConfig;
 use std::path::{Path, PathBuf};
@@ -56,6 +60,12 @@ pub enum DaemonError {
     #[error("filesystem watcher error: {0}")]
     Watcher(#[from] notify::Error),
 
+    #[error("hydration cache error: {0}")]
+    Hydration(#[from] HydrationError),
+
+    #[error("FUSE mount error: {0}")]
+    FuseMount(#[from] FuseMountError),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -70,11 +80,14 @@ pub struct DaemonConfig {
     pub settle_debounce: Duration,
     pub low_freq_check_interval: Duration,
     pub event_poll_fallback_interval: Duration,
+    pub hydration_sweep_interval: Duration,
     pub api_base_url: String,
     pub upload_base_url: String,
     pub auth_override: Option<Arc<dyn AuthProvider>>,
     pub notifier_override: Option<Arc<dyn Notifier>>,
     pub reconcile_policy: ReconcilePolicy,
+    pub hydration_config: HydrationConfig,
+    pub mount_config: OnlineOnlyMountConfig,
     pub use_live_mount_table: bool,
 }
 
@@ -89,11 +102,14 @@ impl DaemonConfig {
             settle_debounce: DEFAULT_SETTLE_DEBOUNCE,
             low_freq_check_interval: Duration::from_secs(60),
             event_poll_fallback_interval: Duration::from_secs(30),
+            hydration_sweep_interval: Duration::from_secs(5),
             api_base_url: DEFAULT_BOX_API_BASE_URL.to_string(),
             upload_base_url: DEFAULT_BOX_UPLOAD_BASE_URL.to_string(),
             auth_override: None,
             notifier_override: None,
             reconcile_policy: ReconcilePolicy::default(),
+            hydration_config: HydrationConfig::default(),
+            mount_config: OnlineOnlyMountConfig::default(),
             use_live_mount_table: false,
         }
     }
@@ -135,6 +151,8 @@ pub struct DaemonController {
     store: Arc<StateStore>,
     auth: Arc<Mutex<Option<Arc<dyn AuthProvider>>>>,
     engine: Arc<Mutex<Option<Arc<SyncEngine>>>>,
+    hydration: Arc<Mutex<Option<Arc<HydrationCacheManager>>>>,
+    mount_manager: Arc<OnlineOnlyMountManager>,
     auth_override: Option<Arc<dyn AuthProvider>>,
     api_base_url: String,
     upload_base_url: String,
@@ -148,6 +166,7 @@ pub struct DaemonController {
     shutdown_tx: watch::Sender<bool>,
     started_at: Instant,
     reconcile_policy: ReconcilePolicy,
+    hydration_config: HydrationConfig,
 }
 
 pub struct DaemonHandle {
@@ -160,6 +179,10 @@ pub struct DaemonHandle {
 impl DaemonHandle {
     pub fn watched_root_ids(&self) -> Vec<i64> {
         self.controller.watched_root_ids()
+    }
+
+    pub async fn mounted_fuse_root_ids(&self) -> Vec<i64> {
+        self.controller.mounted_fuse_root_ids().await
     }
 
     pub async fn status(&self) -> DaemonStatus {
@@ -178,6 +201,7 @@ impl DaemonHandle {
         for task in self.tasks {
             let _ = task.await;
         }
+        self.controller.mount_manager.unmount_all().await;
         let tray = {
             let mut guard = self.controller.tray_handle.lock().await;
             guard.take()
@@ -188,9 +212,31 @@ impl DaemonHandle {
     }
 }
 
-pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     config.paths.ensure_dirs()?;
+
+    // Bind exclusive `run.sock` FIRST so duplicate invocations never disturb a live daemon's FUSE mounts.
+    let socket_path = config.paths.socket_path();
+    let listener = bind_ipc_listener(&socket_path).await?;
+
     let store = Arc::new(StateStore::open_in_app_paths(&config.paths)?);
+
+    // Cleanly recover any orphaned/leftover `fuse.openboxsync` mounts from an earlier crash before
+    // `StartupValidator` inspects sync root directories and `.openboxsync-root` markers.
+    if let Ok(existing_roots) = store.list_sync_roots() {
+        let swept = sweep_orphaned_fuse_mounts(&existing_roots, true);
+        if !swept.is_empty() {
+            tracing::info!(
+                count = swept.len(),
+                "recovered leftover fuse.openboxsync mount(s) prior to startup validation"
+            );
+            if config.use_live_mount_table {
+                if let Ok(fresh_mt) = MountTable::from_proc_mountinfo() {
+                    config.startup_env.mount_table = fresh_mt;
+                }
+            }
+        }
+    }
 
     let auth: Option<Arc<dyn AuthProvider>> = match config.auth_override.clone() {
         Some(a) => Some(a),
@@ -200,7 +246,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     let executor = TwoLaneExecutor::new(QueueConfig::default());
     let (effective_api_url, effective_upload_url) =
         resolve_configured_api_urls(&config.paths, &config.api_base_url, &config.upload_base_url);
-    let engine = match auth.as_ref() {
+    let (engine, hydration) = match auth.as_ref() {
         Some(provider) => {
             let api_cfg = BoxApiConfig {
                 api_base_url: effective_api_url,
@@ -208,6 +254,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
                 ..BoxApiConfig::default()
             };
             let client = BoxApiClient::new(Arc::clone(provider), api_cfg)?;
+            let hyd = HydrationCacheManager::open(
+                config.paths.clone(),
+                Arc::clone(&store),
+                Arc::new(client.clone()),
+                config.hydration_config.clone(),
+            )?;
             let mut eng = SyncEngine::new(
                 client,
                 Arc::clone(&store),
@@ -218,9 +270,9 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             if !config.use_live_mount_table {
                 eng = eng.with_mount_table(config.startup_env.mount_table.clone());
             }
-            Some(Arc::new(eng))
+            (Some(Arc::new(eng)), Some(hyd))
         }
-        None => None,
+        None => (None, None),
     };
 
     let aborter_ref: Option<&dyn openboxsync_core::startup::UploadSessionAborter> = engine
@@ -261,8 +313,13 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         }
     }
 
-    let socket_path = config.paths.socket_path();
-    let listener = bind_ipc_listener(&socket_path).await?;
+    let mount_manager = Arc::new(OnlineOnlyMountManager::new(
+        config.paths.clone(),
+        Arc::clone(&store),
+        Arc::clone(&notifier),
+        config.mount_config.clone(),
+    ));
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let controller = Arc::new(DaemonController {
@@ -271,6 +328,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         store,
         auth: Arc::new(Mutex::new(auth.clone())),
         engine: Arc::new(Mutex::new(engine)),
+        hydration: Arc::new(Mutex::new(hydration)),
+        mount_manager: Arc::clone(&mount_manager),
         auth_override: config.auth_override.clone(),
         api_base_url: config.api_base_url.clone(),
         upload_base_url: config.upload_base_url.clone(),
@@ -292,7 +351,16 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         shutdown_tx: shutdown_tx.clone(),
         started_at: Instant::now(),
         reconcile_policy: config.reconcile_policy.clone(),
+        hydration_config: config.hydration_config.clone(),
     });
+
+    if initial_phase != DaemonPhase::PausedNeedsRecovery
+        && initial_phase != DaemonPhase::NeedsFirstRunSetup
+    {
+        if let Err(err) = controller.sync_online_only_mounts().await {
+            tracing::error!(error = %err, "failed to mount OnlineOnly FUSE root(s) at startup");
+        }
+    }
 
     if initial_phase == DaemonPhase::PausedNeedsRecovery {
         notifier
@@ -410,7 +478,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         }
     }));
 
-    // 5. Box Event Stream long-poll loop (live remote updates for both ActiveTwoWay & LowFreqClone)
+    // 5. Box Event Stream long-poll loop (live remote updates across ActiveTwoWay, LowFreqClone & OnlineOnly)
     let ctrl_for_events = Arc::clone(&controller);
     let mut events_shutdown = shutdown_rx.clone();
     let poll_fallback = config
@@ -420,6 +488,32 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         ctrl_for_events
             .run_remote_event_loop(&mut events_shutdown, poll_fallback)
             .await;
+    }));
+
+    // 6. Hydration cache idle eviction sweeper (returns clean unpinned blocks to 0 bytes) &
+    //    background retry of deferred dirty OnlineOnly uploads + clean FUSE unmount on shutdown.
+    let ctrl_for_hydration = Arc::clone(&controller);
+    let mut hyd_shutdown = shutdown_rx.clone();
+    let hyd_tick = config
+        .hydration_sweep_interval
+        .max(Duration::from_millis(25));
+    tasks.push(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(hyd_tick);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = hyd_shutdown.changed() => {
+                    if *hyd_shutdown.borrow() {
+                        ctrl_for_hydration.mount_manager.unmount_all().await;
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    ctrl_for_hydration.run_hydration_maintenance_tick().await;
+                }
+            }
+        }
     }));
 
     tracing::info!(
@@ -440,6 +534,58 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 impl DaemonController {
     async fn current_engine(&self) -> Option<Arc<SyncEngine>> {
         self.engine.lock().await.clone()
+    }
+
+    async fn current_hydration(&self) -> Option<Arc<HydrationCacheManager>> {
+        self.hydration.lock().await.clone()
+    }
+
+    pub async fn hydration_manager(&self) -> Option<Arc<HydrationCacheManager>> {
+        self.current_hydration().await
+    }
+
+    pub async fn mounted_fuse_root_ids(&self) -> Vec<i64> {
+        self.mount_manager.mounted_root_ids().await
+    }
+
+    pub async fn cancel_hydration(&self, root_id: i64, box_file_id: &str) -> bool {
+        self.mount_manager
+            .cancel_hydration(root_id, box_file_id)
+            .await
+    }
+
+    async fn sync_online_only_mounts(&self) -> Result<(), FuseMountError> {
+        let allow_mounts = {
+            let st = self.state.lock().await;
+            st.recovery_issues.is_empty() && st.phase != DaemonPhase::NeedsFirstRunSetup
+        };
+        let roots = self.store.list_sync_roots()?;
+        let deps = match (self.current_engine().await, self.current_hydration().await) {
+            (Some(eng), Some(hyd)) => Some((Arc::new(eng.client.clone()), hyd)),
+            _ => None,
+        };
+        self.mount_manager
+            .sync_mounts(&roots, allow_mounts, deps)
+            .await
+    }
+
+    async fn run_hydration_maintenance_tick(&self) {
+        let Some(hyd) = self.current_hydration().await else {
+            return;
+        };
+        if let Err(err) = hyd.evict_expired_clean_blocks().await {
+            tracing::warn!(error = %err, "hydration idle sweeper tick failed");
+        }
+        if self.ensure_sync_allowed().await.is_ok() {
+            if let Ok(results) = hyd.flush_all_dirty_files().await {
+                if !results.is_empty() {
+                    let roots = self.store.list_sync_roots().unwrap_or_default();
+                    for r in roots.iter().filter(|r| r.sync_mode == SyncMode::OnlineOnly) {
+                        self.mount_manager.invalidate_root(r.id).await;
+                    }
+                }
+            }
+        }
     }
 
     async fn current_auth(&self) -> Option<Arc<dyn AuthProvider>> {
@@ -1041,6 +1187,7 @@ impl DaemonController {
         let non_portable = self.env.real_user_home.default_non_portable_state_root();
         let is_portable_appimage = appimage_path.is_some() && self.paths.root() != non_portable;
         let tray_watcher_available = crate::tray::probe_tray_watcher_available().await;
+        let fuse_available = probe_fuse_available();
 
         SystemCheckInfo {
             state_root: self.paths.root().display().to_string(),
@@ -1056,6 +1203,7 @@ impl DaemonController {
             is_portable_appimage,
             appimage_path,
             tray_watcher_available,
+            fuse_available,
         }
     }
 
@@ -1080,6 +1228,11 @@ impl DaemonController {
                 *e_guard = None;
             }
             {
+                let mut h_guard = self.hydration.lock().await;
+                *h_guard = None;
+            }
+            self.mount_manager.unmount_all().await;
+            {
                 let mut st = self.state.lock().await;
                 st.auth_configured = false;
                 st.auth_health = AuthHealth::NotChecked;
@@ -1100,6 +1253,13 @@ impl DaemonController {
         };
         let client = BoxApiClient::new(Arc::clone(&provider), api_cfg)
             .map_err(|e| ("http_client_error", e.to_string()))?;
+        let new_hydration = HydrationCacheManager::open(
+            self.paths.clone(),
+            Arc::clone(&self.store),
+            Arc::new(client.clone()),
+            self.hydration_config.clone(),
+        )
+        .map_err(|e| ("hydration_init_failed", e.to_string()))?;
         let mut eng = SyncEngine::new(
             client,
             Arc::clone(&self.store),
@@ -1119,6 +1279,10 @@ impl DaemonController {
         {
             let mut e_guard = self.engine.lock().await;
             *e_guard = Some(new_engine);
+        }
+        {
+            let mut h_guard = self.hydration.lock().await;
+            *h_guard = Some(new_hydration);
         }
 
         let token = match provider.access_token().await {
@@ -1167,6 +1331,9 @@ impl DaemonController {
                     _ => {}
                 }
             }
+        }
+        if let Err(err) = self.sync_online_only_mounts().await {
+            tracing::warn!(error = %err, "failed syncing OnlineOnly mounts after auth reload");
         }
         self.refresh_tray().await;
         let status = self.build_status().await;
@@ -1262,6 +1429,9 @@ impl DaemonController {
             st.phase = compute_active_phase(&st.auth_health, true, st.paused);
         }
         self.sync_watcher_from_store();
+        if let Err(err) = self.sync_online_only_mounts().await {
+            tracing::warn!(error = %err, "failed syncing OnlineOnly mounts after setup");
+        }
         self.refresh_tray().await;
         Ok("Setup completed".to_string())
     }
@@ -1370,12 +1540,116 @@ impl DaemonController {
             ));
         }
 
+        if sync_mode == SyncMode::OnlineOnly && !probe_fuse_available() {
+            return Err((
+                "fuse_unavailable",
+                "Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)".to_string(),
+            ));
+        }
+
         let mount_table = self.current_mount_table();
+        let mut hydrate_after_switch_to_disk = false;
+
         let root = if let Some(existing) = self
             .store
             .get_sync_root_by_box_folder_id(box_folder_id)
             .map_err(|e| ("db_error", e.to_string()))?
         {
+            let new_eff = local_override_path
+                .map(str::trim)
+                .unwrap_or_else(|| local_path.trim());
+            let old_mode = existing.sync_mode;
+
+            // Transition A: `ActiveTwoWay` / `LowFreqClone` -> `OnlineOnly` (verify 0 dirty files, dehydrate, clear DB)
+            if old_mode != SyncMode::OnlineOnly && sync_mode == SyncMode::OnlineOnly {
+                let engine = self.current_engine().await.ok_or((
+                    "auth_missing",
+                    "Box authentication is required before switching to Online-Only mode"
+                        .to_string(),
+                ))?;
+                // Pre-check zero dirty local files BEFORE detaching watches or modifying disk.
+                let dirty_paths = engine
+                    .find_dirty_local_paths_for_root(&existing)
+                    .map_err(|e| ("mode_switch_failed", e.to_string()))?;
+                if !dirty_paths.is_empty() {
+                    return Err((
+                        "dirty_local_edits",
+                        format!(
+                            "Cannot switch '{}' to Online-Only while {} unsynced local file(s) exist: {}",
+                            existing.name,
+                            dirty_paths.len(),
+                            dirty_paths.join(", ")
+                        ),
+                    ));
+                }
+
+                // Detach `inotify` watch on this root before dehydrating local disk.
+                if let Ok(all_roots) = self.store.list_sync_roots() {
+                    let filtered: Vec<SyncRoot> = all_roots
+                        .into_iter()
+                        .filter(|r| r.id != existing.id)
+                        .collect();
+                    let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = w_guard.sync_roots(&filtered);
+                }
+
+                engine
+                    .dehydrate_clean_root_for_online_only(&existing)
+                    .map_err(|e| ("mode_switch_failed", e.to_string()))?;
+            }
+
+            // Transition B: `OnlineOnly` -> `ActiveTwoWay` / `LowFreqClone` (verify 0 dirty staging files, unmount FUSE, hydrate)
+            if old_mode == SyncMode::OnlineOnly && sync_mode != SyncMode::OnlineOnly {
+                if let Some(hyd) = self.current_hydration().await {
+                    if hyd.has_open_writers_for_root(existing.id) {
+                        return Err((
+                            "dirty_local_edits",
+                            format!(
+                                "Cannot switch '{}' from Online-Only while files are open for writing",
+                                existing.name
+                            ),
+                        ));
+                    }
+                }
+                let dirty_rows = self
+                    .store
+                    .list_dirty_staging_for_root(existing.id)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+                if !dirty_rows.is_empty() {
+                    let dirty_paths: Vec<String> =
+                        dirty_rows.into_iter().map(|r| r.rel_path).collect();
+                    return Err((
+                        "dirty_local_edits",
+                        format!(
+                            "Cannot switch '{}' from Online-Only while {} unsynced staged file(s) exist: {}",
+                            existing.name,
+                            dirty_paths.len(),
+                            dirty_paths.join(", ")
+                        ),
+                    ));
+                }
+
+                let _ = self.mount_manager.unmount_root(existing.id).await;
+                self.cleanup_pinned_disk_files_for_root(existing.id, None);
+                let _ = self.store.delete_pinned_items_by_prefix(existing.id, "");
+                let _ = self.store.reclaim_space();
+                hydrate_after_switch_to_disk = true;
+            } else if old_mode == SyncMode::OnlineOnly
+                && sync_mode == SyncMode::OnlineOnly
+                && effective_sync_root_path(&existing) != Path::new(new_eff)
+            {
+                if let Some(hyd) = self.current_hydration().await {
+                    if hyd.has_open_writers_for_root(existing.id) {
+                        return Err((
+                            "busy",
+                            "Cannot move Online-Only folder while files are open for writing"
+                                .to_string(),
+                        ));
+                    }
+                }
+                let _ = self.mount_manager.unmount_root(existing.id).await;
+            }
+
             if !existing.enabled {
                 self.store
                     .set_sync_root_enabled(existing.id, true)
@@ -1385,9 +1659,6 @@ impl DaemonController {
                 .store
                 .update_sync_root_mode(existing.id, sync_mode)
                 .map_err(|e| ("db_error", e.to_string()))?;
-            let new_eff = local_override_path
-                .map(str::trim)
-                .unwrap_or_else(|| local_path.trim());
             if effective_sync_root_path(&updated_mode) != Path::new(new_eff) {
                 move_sync_root_local_dir(
                     &self.store,
@@ -1396,7 +1667,7 @@ impl DaemonController {
                     updated_mode.id,
                     Path::new(new_eff),
                     local_override_path.is_some(),
-                    false,
+                    old_mode != SyncMode::OnlineOnly,
                 )
                 .map_err(|e| ("root_update_failed", e.to_string()))?
             } else {
@@ -1475,10 +1746,29 @@ impl DaemonController {
             }
         }
 
+        if hydrate_after_switch_to_disk {
+            if let Ok(engine) = self.ensure_sync_allowed().await {
+                let rep = engine
+                    .reconcile_and_sync_root(&root, false)
+                    .await
+                    .map_err(|e| ("hydrate_failed", e.to_string()))?;
+                self.process_sync_report(root.id, rep).await;
+            }
+        }
+
         self.sync_watcher_from_store();
+        self.sync_online_only_mounts()
+            .await
+            .map_err(|e| ("fuse_mount_failed", e.to_string()))?;
         self.refresh_tray().await;
+        let current_root = self
+            .store
+            .get_sync_root(root.id)
+            .ok()
+            .flatten()
+            .unwrap_or(root);
         let watched_ids = self.watched_root_ids();
-        Ok(self.root_summary_for(&root, &watched_ids))
+        Ok(self.root_summary_for(&current_root, &watched_ids))
     }
 
     async fn move_sync_root(
@@ -1497,6 +1787,26 @@ impl DaemonController {
             ));
         }
 
+        let existing = self
+            .store
+            .get_sync_root(root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Sync root {root_id} not found")))?;
+
+        let is_online_only = existing.sync_mode == SyncMode::OnlineOnly;
+        if is_online_only {
+            if let Some(hyd) = self.current_hydration().await {
+                if hyd.has_open_writers_for_root(root_id) {
+                    return Err((
+                        "busy",
+                        "Cannot move Online-Only folder while files are open for writing"
+                            .to_string(),
+                    ));
+                }
+            }
+            let _ = self.mount_manager.unmount_root(root_id).await;
+        }
+
         let mount_table = self.current_mount_table();
         let updated = move_sync_root_local_dir(
             &self.store,
@@ -1510,6 +1820,9 @@ impl DaemonController {
         .map_err(|e| ("move_root_failed", e.to_string()))?;
 
         self.sync_watcher_from_store();
+        if let Err(err) = self.sync_online_only_mounts().await {
+            return Err(("fuse_mount_failed", err.to_string()));
+        }
         self.refresh_tray().await;
         let watched_ids = self.watched_root_ids();
         Ok(self.root_summary_for(&updated, &watched_ids))
@@ -1518,7 +1831,7 @@ impl DaemonController {
     async fn deselect_sync_root(
         &self,
         root_id: i64,
-        dirty_policy: openboxsync_core::reconciler::DeselectDirtyPolicy,
+        dirty_policy: DeselectDirtyPolicy,
         delete_local_files: bool,
     ) -> Result<DeselectIpcOutcome, (&'static str, String)> {
         let _sync_guard = self.sync_lock.lock().await;
@@ -1527,6 +1840,40 @@ impl DaemonController {
             .get_sync_root(root_id)
             .map_err(|e| ("db_error", e.to_string()))?
             .ok_or(("not_found", format!("Sync root {root_id} not found")))?;
+
+        if root.sync_mode == SyncMode::OnlineOnly {
+            if let Some(outcome) = self
+                .handle_online_only_dirty_before_deselect(root.id, &root.name, "", dirty_policy)
+                .await?
+            {
+                return Ok(outcome);
+            }
+            let _ = self.mount_manager.unmount_root(root_id).await;
+            self.cleanup_pinned_disk_files_for_root(root_id, None);
+            self.cleanup_staging_disk_files_for_root(root_id, None);
+
+            if delete_local_files {
+                let root_dir = effective_sync_root_path(&root);
+                if root_dir.is_dir() {
+                    if let Ok(meta) = std::fs::symlink_metadata(root_dir) {
+                        if !meta.file_type().is_symlink() {
+                            std::fs::remove_dir_all(root_dir)
+                                .map_err(|e| ("io_error", e.to_string()))?;
+                        }
+                    }
+                }
+            }
+            let report = self
+                .store
+                .deselect_sync_root(root_id)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            self.sync_watcher_from_store();
+            self.refresh_tray().await;
+            return Ok(DeselectIpcOutcome::Done(format!(
+                "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
+                root.name, report.deleted_items, report.reclaimed_pages
+            )));
+        }
 
         let report = if let Some(engine) = self.current_engine().await {
             match engine
@@ -1574,7 +1921,7 @@ impl DaemonController {
         &self,
         root_id: i64,
         rel_path_prefix: &str,
-        dirty_policy: openboxsync_core::reconciler::DeselectDirtyPolicy,
+        dirty_policy: DeselectDirtyPolicy,
     ) -> Result<DeselectIpcOutcome, (&'static str, String)> {
         let _sync_guard = self.sync_lock.lock().await;
         let engine = self.current_engine().await.ok_or((
@@ -1586,6 +1933,37 @@ impl DaemonController {
             .get_sync_root(root_id)
             .map_err(|e| ("db_error", e.to_string()))?
             .ok_or(("not_found", format!("Sync root {root_id} not found")))?;
+
+        if root.sync_mode == SyncMode::OnlineOnly {
+            let trimmed = rel_path_prefix.trim_matches('/');
+            if trimmed.is_empty() {
+                return Err((
+                    "invalid_prefix",
+                    "Subtree prefix cannot be empty".to_string(),
+                ));
+            }
+            if let Some(outcome) = self
+                .handle_online_only_dirty_before_deselect(root.id, trimmed, trimmed, dirty_policy)
+                .await?
+            {
+                return Ok(outcome);
+            }
+            self.cleanup_pinned_disk_files_for_root(root.id, Some(trimmed));
+            self.cleanup_staging_disk_files_for_root(root.id, Some(trimmed));
+            self.store
+                .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, trimmed)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            let rep = self
+                .store
+                .deselect_subtree(root.id, trimmed)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            self.mount_manager.invalidate_root(root.id).await;
+            self.refresh_tray().await;
+            return Ok(DeselectIpcOutcome::Done(format!(
+                "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
+                trimmed, rep.deleted_items, rep.reclaimed_pages
+            )));
+        }
 
         match engine
             .deselect_subtree_strict(&root, rel_path_prefix, dirty_policy)
@@ -1606,6 +1984,88 @@ impl DaemonController {
                 dirty_paths,
             }),
             Err(err) => Err(("deselect_failed", err.to_string())),
+        }
+    }
+
+    async fn handle_online_only_dirty_before_deselect(
+        &self,
+        root_id: i64,
+        label: &str,
+        prefix: &str,
+        dirty_policy: DeselectDirtyPolicy,
+    ) -> Result<Option<DeselectIpcOutcome>, (&'static str, String)> {
+        let dirty_rows = self
+            .store
+            .list_dirty_staging_by_prefix(root_id, prefix)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        if dirty_rows.is_empty() {
+            return Ok(None);
+        }
+
+        match dirty_policy {
+            DeselectDirtyPolicy::AbortIfDirty => Ok(Some(DeselectIpcOutcome::DirtyBlocked {
+                rel_path_prefix: label.to_string(),
+                dirty_paths: dirty_rows.into_iter().map(|r| r.rel_path).collect(),
+            })),
+            DeselectDirtyPolicy::UploadDirtyThenRemove => {
+                let hyd = self.current_hydration().await.ok_or((
+                    "auth_missing",
+                    "Box authentication is required to upload dirty edits before deselect"
+                        .to_string(),
+                ))?;
+                for d in &dirty_rows {
+                    hyd.flush_dirty_file(root_id, &d.rel_path)
+                        .await
+                        .map_err(|e| ("deselect_upload_failed", e.to_string()))?;
+                }
+                let remaining = self
+                    .store
+                    .list_dirty_staging_by_prefix(root_id, prefix)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+                if !remaining.is_empty() {
+                    return Ok(Some(DeselectIpcOutcome::DirtyBlocked {
+                        rel_path_prefix: label.to_string(),
+                        dirty_paths: remaining.into_iter().map(|r| r.rel_path).collect(),
+                    }));
+                }
+                Ok(None)
+            }
+            DeselectDirtyPolicy::DiscardLocalEdits => Ok(None),
+        }
+    }
+
+    fn cleanup_pinned_disk_files_for_root(&self, root_id: i64, prefix: Option<&str>) {
+        let Ok(pins) = self.store.list_pinned_items_for_root(root_id) else {
+            return;
+        };
+        for pin in pins {
+            let matches = match prefix {
+                None => true,
+                Some(pfx) => {
+                    pin.rel_path == pfx
+                        || pin
+                            .rel_path
+                            .strip_prefix(pfx)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                }
+            };
+            if matches {
+                if let Some(ref p_str) = pin.pinned_path {
+                    let _ = std::fs::remove_file(p_str);
+                }
+            }
+        }
+    }
+
+    fn cleanup_staging_disk_files_for_root(&self, root_id: i64, prefix: Option<&str>) {
+        let rows = match prefix {
+            Some(pfx) => self.store.list_dirty_staging_by_prefix(root_id, pfx),
+            None => self.store.list_dirty_staging_for_root(root_id),
+        };
+        if let Ok(list) = rows {
+            for r in list {
+                let _ = std::fs::remove_file(&r.staging_path);
+            }
         }
     }
 
@@ -1680,6 +2140,7 @@ impl DaemonController {
                 .map_err(|e| ("recreate_marker_failed", e.to_string()))?;
             }
             RecoveryAction::DisableRoot { root_id } => {
+                let _ = self.mount_manager.unmount_root(root_id).await;
                 self.store
                     .set_sync_root_enabled(root_id, false)
                     .map_err(|e| ("db_error", e.to_string()))?;
@@ -1707,6 +2168,7 @@ impl DaemonController {
                 }
                 self.executor.resume();
                 self.sync_watcher_from_store();
+                let _ = self.sync_online_only_mounts().await;
                 self.refresh_tray().await;
                 return Ok("Cleared circuit breaker and resumed syncing".to_string());
             }
@@ -1739,6 +2201,7 @@ impl DaemonController {
                 }
                 self.executor.resume();
                 self.sync_watcher_from_store();
+                let _ = self.sync_online_only_mounts().await;
                 "All recovery checks passed; syncing resumed".to_string()
             }
             StartupMode::PausedNeedsRecovery(issues) => {
@@ -1749,6 +2212,7 @@ impl DaemonController {
                     st.paused = true;
                     st.phase = DaemonPhase::PausedNeedsRecovery;
                 }
+                self.mount_manager.unmount_all().await;
                 format!("Recovery action applied; {count} issue(s) still require attention")
             }
             StartupMode::NeedsFirstRunSetup => {
@@ -1786,25 +2250,51 @@ impl DaemonController {
         self.set_syncing_phase(true).await;
         let mut total_actions = 0usize;
 
-        if root_id.is_none() {
-            match engine.apply_remote_events_for_roots(&targets).await {
-                Ok(reports) if !reports.is_empty() => {
-                    for (rid, rep) in reports {
-                        total_actions += self.process_sync_report(rid, rep).await;
+        // Flush any pending dirty OnlineOnly staged files across target OnlineOnly roots.
+        if let Some(hyd) = self.current_hydration().await {
+            for root in targets
+                .iter()
+                .filter(|r| r.sync_mode == SyncMode::OnlineOnly)
+            {
+                if let Ok(dirty_rows) = self.store.list_dirty_staging_for_root(root.id) {
+                    for d in dirty_rows
+                        .into_iter()
+                        .filter(|d| d.dirty_state == DirtyStagingState::PendingUpload)
+                    {
+                        if hyd.flush_dirty_file(root.id, &d.rel_path).await.is_ok() {
+                            total_actions += 1;
+                        }
                     }
                 }
-                Ok(_) => {
-                    for root in targets
-                        .iter()
-                        .filter(|r| r.sync_mode == SyncMode::ActiveTwoWay)
-                    {
-                        match engine.reconcile_and_sync_root(root, true).await {
-                            Ok(rep) => {
-                                total_actions += self.process_sync_report(root.id, rep).await
-                            }
-                            Err(err) => {
-                                self.record_sync_error(err.to_string()).await;
-                                return Err(("sync_failed", err.to_string()));
+                self.mount_manager.invalidate_root(root.id).await;
+            }
+        }
+
+        if root_id.is_none() {
+            match engine.consume_remote_events(&targets).await {
+                Ok(outcome) => {
+                    if !outcome.events.is_empty() || outcome.full_invalidation {
+                        self.mount_manager
+                            .apply_remote_events(&outcome.events, outcome.full_invalidation)
+                            .await;
+                    }
+                    if !outcome.reports.is_empty() {
+                        for (rid, rep) in outcome.reports {
+                            total_actions += self.process_sync_report(rid, rep).await;
+                        }
+                    } else {
+                        for root in targets
+                            .iter()
+                            .filter(|r| r.sync_mode == SyncMode::ActiveTwoWay)
+                        {
+                            match engine.reconcile_and_sync_root(root, true).await {
+                                Ok(rep) => {
+                                    total_actions += self.process_sync_report(root.id, rep).await
+                                }
+                                Err(err) => {
+                                    self.record_sync_error(err.to_string()).await;
+                                    return Err(("sync_failed", err.to_string()));
+                                }
                             }
                         }
                     }
@@ -2020,9 +2510,14 @@ impl DaemonController {
         }
 
         self.set_syncing_phase(true).await;
-        match engine.apply_remote_events_for_roots(&enabled).await {
-            Ok(reports) => {
-                for (rid, rep) in reports {
+        match engine.consume_remote_events(&enabled).await {
+            Ok(outcome) => {
+                if !outcome.events.is_empty() || outcome.full_invalidation {
+                    self.mount_manager
+                        .apply_remote_events(&outcome.events, outcome.full_invalidation)
+                        .await;
+                }
+                for (rid, rep) in outcome.reports {
                     self.process_sync_report(rid, rep).await;
                 }
                 self.finish_sync_cycle().await;

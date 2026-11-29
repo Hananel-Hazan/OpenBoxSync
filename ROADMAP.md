@@ -19,19 +19,19 @@
 ## Planned Next Milestone — `v0.3.0` (Online-Only Virtual Filesystem & File Manager Badges)
 
 ### 1. Pure-Rust `/dev/fuse` `OnlineOnly` Sync Mode
-- Add `OnlineOnly` alongside `ActiveTwoWay` and `LowFreqClone` using native Rust `/dev/fuse` + `fusermount3` without dynamically linking `libfuse3.so` (preserving the strict zero-bloat daemon link gate).
-- Expose accurate cloud `st_size` with `st_blocks = 0` when unhydrated (`0 B` local disk usage at rest) and lazy `readdir`/`lookup` backed by a bounded in-memory TTL/LRU metadata cache invalidated live by `/2.0/events` (zero unpinned SQLite bloat).
-- Support per-file and per-subfolder **Always Keep Offline** (`PinnedOffline`) overrides and safe dirty-checked transitions between `ActiveTwoWay`/`LowFreqClone` and `OnlineOnly`.
+- [x] Add `OnlineOnly` alongside `ActiveTwoWay` and `LowFreqClone` using native Rust `/dev/fuse` + `fusermount3` without dynamically linking `libfuse3.so` (preserving the strict zero-bloat daemon link gate).
+- [x] Expose accurate cloud `st_size` with `st_blocks = 0` when unhydrated (`0 B` local disk usage at rest), cache-budget `statfs`, and lazy `readdir`/`lookup` backed by a bounded in-memory TTL/LRU metadata cache (`<= 50,000` entries) invalidated live by `/2.0/events` (zero unpinned SQLite bloat).
+- [x] Safe dirty-checked transitions between `ActiveTwoWay`/`LowFreqClone` and `OnlineOnly` plus core `PinnedOffline` file/subtree overrides (with `--ui` and CLI pin controls in progress below).
 
 ### 2. Configurable Zero-At-Rest Hydration Cache
 - [x] Fixed-size (`4 MB`) HTTP `Range` + `If-Range` read-block LRU cache (`HydrationCacheManager`) bounded by **Max Cache Size** (`max_cache_bytes`), enabling seamless streaming of multi-gigabyte files larger than the cache cap with zero unpinned SQLite bloat.
 - [x] Configurable **Idle Clean-Up Timeout** (`idle_evict_secs`) and **Cache Location** (defaulting to `<state_root>/hydration-cache/`, forbidden inside sync roots), sweeping closed, clean, unpinned blocks back to **`0 bytes` when idle** while strictly locking dirty (`PendingUpload`) edits and `PinnedOffline` overrides against eviction until Box confirms upload.
-- [ ] Interactive `--ui` and CLI hydration cache controls (*Max Cache Size*, *Idle Clean-Up Timeout*, *Cache Location* picker, live usage meter, and *Empty Cache Now*).
+- [ ] Interactive `--ui` and CLI hydration cache & pin controls (*Max Cache Size*, *Idle Clean-Up Timeout*, *Cache Location* picker, *Keep Offline* / *Make Online-Only*, live usage meter, and *Empty Cache Now*).
 
 ### 3. Linux Desktop, Editor & Anti-Storm Guardrails
-- Prevent accidental hydration storms from background desktop thumbnailers and search indexers via caller-PID checks and `.noindex` / `user.xdg.robots.index="false"` hints on unpinned files above a configurable size threshold.
-- Preserve editor atomic-save workflows (`rename(tmp, target)`) as in-place Box file version uploads (retaining `box_file_id`, version history, and shared links) while keeping temp/lock files strictly local.
-- Automatically clean up stale `ENOTCONN` FUSE mounts on startup and shutdown without triggering false missing-drive recovery locks.
+- [x] Prevent accidental hydration storms from background desktop thumbnailers and search indexers via caller-PID checks (`/proc/<pid>/comm`) and virtual `.noindex` / `user.xdg.robots.index="false"` hints on unpinned files above a configurable size threshold.
+- [x] Preserve editor atomic-save workflows (`rename(tmp, target)`) as in-place Box file version uploads (retaining `box_file_id`, version history, and shared links) while keeping temp/lock files strictly in local scratch storage.
+- [x] Automatically clean up stale `ENOTCONN` `fuse.openboxsync` mounts on startup and shutdown without triggering false missing-drive recovery locks.
 
 ### 4. Opt-In Cross-Desktop File & Directory Badges
 - Recursive directory status roll-up (`Syncing` > `Error` > `PartialOffline` / `Offline` > `OnlineOnly`) surfaced inside `openboxsync --ui --folders` and over IPC / extended attributes.

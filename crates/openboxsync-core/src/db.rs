@@ -1814,6 +1814,44 @@ impl StateStore {
         })
     }
 
+    /// Clears all `tracked_items`, `transfer_sessions`, and `rejected_uploads` for `sync_root_id`
+    /// while keeping the `sync_roots` row and `exclusion_rules` intact, then runs
+    /// `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`.
+    pub fn clear_tracked_and_sessions_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<DeselectReport, DbError> {
+        let mut conn = self.lock_conn();
+        let (deleted_items, deleted_sessions) = {
+            let tx = conn.transaction()?;
+            let deleted_items = tx.execute(
+                "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
+                [sync_root_id],
+            )?;
+            let deleted_sessions = tx.execute(
+                "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
+                [sync_root_id],
+            )?;
+            tx.execute(
+                "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
+                [sync_root_id],
+            )?;
+            tx.commit()?;
+            (deleted_items, deleted_sessions)
+        };
+
+        let freed_pages_before_vacuum: i64 =
+            conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+        let reclaimed_pages = reclaim_space_conn(&conn)?;
+
+        Ok(DeselectReport {
+            deleted_items,
+            deleted_sessions,
+            freed_pages_before_vacuum,
+            reclaimed_pages,
+        })
+    }
+
     // --- hydration settings (meta) ---
 
     /// Returns an explicitly configured custom hydration cache directory, or `None` when using
@@ -2517,6 +2555,116 @@ impl StateStore {
             params![sync_root_id, norm_rel],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn list_dirty_staging_by_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+    ) -> Result<Vec<DirtyStagingFile>, DbError> {
+        let trimmed = rel_path_prefix.trim_matches('/');
+        if trimmed.is_empty() {
+            return self.list_dirty_staging_for_root(sync_root_id);
+        }
+        let like_pattern = format!("{}/%", escape_like(trimmed));
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
+             ORDER BY rel_path ASC, id ASC;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_dirty_staging_file(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically rebinds an existing `dirty_staging_files` row (`id`) to `new_rel_path`,
+    /// `new_parent_box_id`, and optional target `(box_file_id, base_etag, base_sha1)`.
+    /// Returns `(updated_row, superseded_staging_path_at_target)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebind_dirty_staging_row(
+        &self,
+        id: i64,
+        new_rel_path: &str,
+        new_parent_box_id: &str,
+        new_box_file_id: Option<&str>,
+        new_base_etag: Option<&str>,
+        new_base_sha1: Option<&str>,
+        dirty_state: DirtyStagingState,
+    ) -> Result<(DirtyStagingFile, Option<String>), DbError> {
+        let norm_rel = new_rel_path.trim_matches('/');
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = format_utc(Utc::now());
+
+        let (sync_root_id, own_staging_path): (i64, String) = tx
+            .query_row(
+                "SELECT sync_root_id, staging_path FROM dirty_staging_files WHERE id = ?1;",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::NotFound(format!("dirty_staging_file {id}")))?;
+
+        let existing_at_dst: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, staging_path FROM dirty_staging_files
+                 WHERE sync_root_id = ?1 AND rel_path = ?2 AND id != ?3;",
+                params![sync_root_id, norm_rel, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let mut superseded_staging_path = None;
+        if let Some((other_id, other_stg)) = existing_at_dst {
+            tx.execute("DELETE FROM dirty_staging_files WHERE id = ?1;", [other_id])?;
+            if other_stg != own_staging_path {
+                superseded_staging_path = Some(other_stg);
+            }
+        }
+
+        tx.execute(
+            "UPDATE dirty_staging_files
+             SET rel_path = ?1,
+                 parent_box_id = ?2,
+                 box_file_id = ?3,
+                 base_etag = ?4,
+                 base_sha1 = ?5,
+                 dirty_state = ?6,
+                 rejection_reason = NULL,
+                 last_error = NULL,
+                 updated_at = ?7
+             WHERE id = ?8;",
+            params![
+                norm_rel,
+                new_parent_box_id,
+                new_box_file_id,
+                new_base_etag,
+                new_base_sha1,
+                dirty_state.as_str(),
+                now,
+                id,
+            ],
+        )?;
+
+        let updated = tx.query_row(
+            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+             FROM dirty_staging_files
+             WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_dirty_staging_file(row)),
+        )??;
+
+        tx.commit()?;
+        Ok((updated, superseded_staging_path))
     }
 }
 

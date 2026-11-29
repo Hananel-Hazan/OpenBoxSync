@@ -2,7 +2,7 @@ use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use openboxsync_core::db::{SyncMode, SyncRoot};
 use openboxsync_core::ignore::{is_builtin_local_ignored_name, BOXIGNORE_FILENAME};
-use openboxsync_core::startup::effective_sync_root_path;
+use openboxsync_core::startup::{effective_sync_root_path, MountTable};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -150,9 +150,11 @@ impl ActiveFolderWatcher {
         })
     }
 
-    /// Synchronizes `inotify` watches so ONLY enabled `ActiveTwoWay` roots with existing directories
-    /// are watched. `LowFreqClone` roots are explicitly excluded and unwatched if previously active.
+    /// Synchronizes `inotify` watches so ONLY enabled `ActiveTwoWay` roots with existing non-FUSE
+    /// directories are watched. `LowFreqClone` and `OnlineOnly` roots (and any `fuse*` virtual mount)
+    /// are explicitly excluded and unwatched if previously active.
     pub fn sync_roots(&mut self, roots: &[SyncRoot]) -> Result<(), notify::Error> {
+        let live_mounts = MountTable::from_proc_mountinfo().ok();
         let mut desired: HashMap<i64, PathBuf> = HashMap::new();
         for root in roots {
             if !root.enabled || root.sync_mode != SyncMode::ActiveTwoWay {
@@ -160,6 +162,21 @@ impl ActiveFolderWatcher {
             }
             let raw_dir = effective_sync_root_path(root);
             if !raw_dir.is_dir() {
+                continue;
+            }
+            if live_mounts
+                .as_ref()
+                .and_then(|mt| mt.fstype_for(raw_dir))
+                .is_some_and(|fs| {
+                    let lc = fs.to_ascii_lowercase();
+                    lc == "fuse" || lc == "fuseblk" || lc.starts_with("fuse.")
+                })
+            {
+                tracing::warn!(
+                    root_id = root.id,
+                    path = %raw_dir.display(),
+                    "skipping inotify watch on FUSE mount"
+                );
                 continue;
             }
             let watch_dir = fs::canonicalize(raw_dir).unwrap_or_else(|_| raw_dir.to_path_buf());

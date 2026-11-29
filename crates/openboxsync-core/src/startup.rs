@@ -3,7 +3,9 @@ use crate::db::{
     format_utc, DbError, ItemType, NewSyncRoot, StateStore, SyncMode, SyncRoot,
     ACTIVITY_LOG_MAX_ROWS,
 };
-use crate::paths::{write_file_atomic_preserve_dir, AppPaths, RealUserHome};
+use crate::paths::{
+    sanitize_host_command_env, write_file_atomic_preserve_dir, AppPaths, RealUserHome,
+};
 use crate::transfers::metadata_mtime_ns;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -18,10 +20,11 @@ use thiserror::Error;
 use uuid::Uuid;
 
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 pub const ROOT_MARKER_FILENAME: &str = ".openboxsync-root";
 pub const LEGACY_ROOT_MARKER_FILENAME: &str = ".boxsync-root";
+pub const FUSE_OPENBOXSYNC_FSTYPE: &str = "fuse.openboxsync";
 pub const DEFAULT_STALE_BOXPART_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub const EMBEDDED_APP_ICON_SVG: &str = include_str!("../../../assets/openboxsync.svg");
 pub const STATE_ICON_FILENAME: &str = "openboxsync.svg";
@@ -278,10 +281,12 @@ fn capture_mount_and_device(
     dir: &Path,
 ) -> io::Result<(Option<String>, Option<i64>)> {
     let expected_mount_point = mount_table
-        .mount_point_for(dir)
+        .underlying_mount_point_for(dir)
         .map(|p| p.to_string_lossy().into_owned());
     #[cfg(unix)]
-    let expected_device_id = if mount_table.supports_reliable_posix_inodes(dir) {
+    let expected_device_id = if !mount_table.has_openboxsync_fuse_mount_at(dir)
+        && mount_table.supports_reliable_posix_inodes(dir)
+    {
         Some(fs::metadata(dir)?.dev() as i64)
     } else {
         None
@@ -289,6 +294,152 @@ fn capture_mount_and_device(
     #[cfg(not(unix))]
     let expected_device_id = None;
     Ok((expected_mount_point, expected_device_id))
+}
+
+/// Returns `true` when `err` is Linux `ENOTCONN` (`os error 107`, orphaned FUSE endpoint).
+pub fn is_enotconn_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ENOTCONN)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Resolves `(binary_path, is_fuse3)` for `fusermount3` (preferred) or legacy `fusermount` on the host.
+pub fn find_fusermount_binary() -> Option<(PathBuf, bool)> {
+    let candidates = [("fusermount3", true), ("fusermount", false)];
+    let mut search_dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for std_dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
+        let pb = PathBuf::from(std_dir);
+        if !search_dirs.contains(&pb) {
+            search_dirs.push(pb);
+        }
+    }
+
+    for (bin_name, is_fuse3) in candidates {
+        for dir in &search_dirs {
+            let full = dir.join(bin_name);
+            if let Ok(meta) = fs::metadata(&full) {
+                if meta.is_file() {
+                    return Some((full, is_fuse3));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probes whether rootless Linux `/dev/fuse` + `fusermount3` (or `fusermount`) is available on this host.
+pub fn probe_fuse_available() -> bool {
+    #[cfg(unix)]
+    {
+        let dev_ok = fs::metadata("/dev/fuse")
+            .map(|m| m.file_type().is_char_device())
+            .unwrap_or(false);
+        dev_ok && find_fusermount_binary().is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Unmounts a FUSE mountpoint lazily (`fusermount3 -uz` / `fusermount -uz`, with `umount2(MNT_DETACH)`
+/// fallback) using a sanitized host environment so AppImage `LD_LIBRARY_PATH` or portable `HOME`
+/// never interferes with setuid `fusermount3`.
+pub fn unmount_fuse_mountpoint(mountpoint: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let real_home = RealUserHome::resolve().ok();
+        let mut last_err: Option<io::Error> = None;
+
+        for bin_name in ["fusermount3", "fusermount"] {
+            let mut cmd = std::process::Command::new(bin_name);
+            if let Some(ref rh) = real_home {
+                sanitize_host_command_env(&mut cmd, rh, None);
+            }
+            cmd.arg("-uz").arg(mountpoint);
+            match cmd.output() {
+                Ok(out) if out.status.success() => return Ok(()),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    // "not found in /etc/mtab" / "Invalid argument" means already unmounted.
+                    let lc = stderr.to_ascii_lowercase();
+                    if (lc.contains("not mounted")
+                        || lc.contains("not found in")
+                        || lc.contains("invalid argument"))
+                        && fs::symlink_metadata(mountpoint)
+                            .err()
+                            .is_none_or(|e| !is_enotconn_error(&e))
+                    {
+                        return Ok(());
+                    }
+                    last_err = Some(io::Error::other(format!("{bin_name} -uz failed: {stderr}")));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_mp) = CString::new(mountpoint.as_os_str().as_bytes()) {
+            let rc = unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                return Ok(());
+            }
+            if last_err.is_none() {
+                last_err = Some(err);
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| io::Error::other("unable to unmount FUSE mountpoint")))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mountpoint;
+        Ok(())
+    }
+}
+
+/// Sweeps orphaned (`ENOTCONN`) or leftover `fuse.openboxsync` mounts across `roots`, returning
+/// the paths that were unmounted. When `force_unmount_openboxsync_fuse` is `true` (used at daemon
+/// startup after acquiring the exclusive `run.sock` lock, or on daemon shutdown), any active or
+/// stale `fuse.openboxsync` mount at a configured root is cleanly detached.
+pub fn sweep_orphaned_fuse_mounts(
+    roots: &[SyncRoot],
+    force_unmount_openboxsync_fuse: bool,
+) -> Vec<PathBuf> {
+    let live_mt = MountTable::from_proc_mountinfo().ok();
+    let mut unmounted = Vec::new();
+
+    for root in roots {
+        let eff = effective_sync_root_path(root);
+        let stat_enotconn = fs::symlink_metadata(eff)
+            .err()
+            .is_some_and(|e| is_enotconn_error(&e));
+        let listed_as_our_fuse = live_mt
+            .as_ref()
+            .is_some_and(|mt| mt.has_openboxsync_fuse_mount_at(eff));
+
+        if (stat_enotconn || (force_unmount_openboxsync_fuse && listed_as_our_fuse))
+            && unmount_fuse_mountpoint(eff).is_ok()
+        {
+            unmounted.push(eff.to_path_buf());
+        }
+    }
+
+    unmounted
 }
 
 /// Refreshes `(local_dev, local_ino)` (or clears them to `(None, None)` on non-POSIX-inode mounts
@@ -812,6 +963,39 @@ impl MountTable {
     /// Finds the deepest mounted ancestor matching `path`.
     pub fn mount_point_for(&self, path: &Path) -> Option<&Path> {
         self.deepest_entry_for(path)
+            .map(|e| e.mount_point.as_path())
+    }
+
+    /// Returns `true` if `mount_point` itself is mounted as `fuse.openboxsync`.
+    pub fn has_openboxsync_fuse_mount_at(&self, mount_point: &Path) -> bool {
+        let norm = normalize_lexical_path(mount_point);
+        self.entries.iter().any(|e| {
+            normalize_lexical_path(&e.mount_point) == norm
+                && e.fstype
+                    .as_deref()
+                    .is_some_and(|fs| fs.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE))
+        })
+    }
+
+    /// Finds the deepest underlying host mount point for `path`, ignoring any transient
+    /// `fuse.openboxsync` virtual mount stacked on `path` so unmounting `OnlineOnly` folders
+    /// never triggers a false missing-physical-drive recovery lock.
+    pub fn underlying_mount_point_for(&self, path: &Path) -> Option<&Path> {
+        let resolved = resolve_existing_prefix(path);
+        self.entries
+            .iter()
+            .filter(|e| {
+                let is_our_fuse = e
+                    .fstype
+                    .as_deref()
+                    .is_some_and(|fs| fs.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE));
+                if is_our_fuse {
+                    return false;
+                }
+                let norm_mp = normalize_lexical_path(&e.mount_point);
+                resolved == norm_mp || resolved.starts_with(&norm_mp)
+            })
+            .max_by_key(|e| e.mount_point.as_os_str().len())
             .map(|e| e.mount_point.as_path())
     }
 
@@ -1389,6 +1573,8 @@ pub struct SweepReport {
     pub aborted_upload_sessions: Vec<String>,
     pub abort_errors: Vec<String>,
     pub file_sweep_errors: Vec<String>,
+    #[serde(default)]
+    pub unmounted_stale_fuse_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1451,14 +1637,39 @@ impl StartupValidator {
         let roots = store.list_sync_roots()?;
         let mut healthy_roots = Vec::new();
         let mut healthy_root_dirs = Vec::new();
+        let mut unmounted_stale_fuse_roots = Vec::new();
 
         for root in roots.into_iter().filter(|r| r.enabled) {
             let effective_path = effective_sync_root_path(&root).to_path_buf();
 
-            let mount_missing = root
-                .expected_mount_point
-                .as_deref()
-                .is_some_and(|mp| !env.mount_table.is_mounted(Path::new(mp)));
+            // Auto-recover orphaned FUSE `ENOTCONN` endpoints left behind by an earlier crash
+            // before inspecting the underlying sync root directory and marker.
+            if fs::symlink_metadata(&effective_path)
+                .err()
+                .is_some_and(|e| is_enotconn_error(&e))
+                && unmount_fuse_mountpoint(&effective_path).is_ok()
+            {
+                unmounted_stale_fuse_roots.push(effective_path.clone());
+            }
+
+            let mount_missing = root.expected_mount_point.as_deref().is_some_and(|mp| {
+                let mp_path = Path::new(mp);
+                if env.mount_table.is_mounted(mp_path) {
+                    return false;
+                }
+                // Never mistake an unmounted OnlineOnly virtual FUSE root directory itself for a
+                // missing physical drive when its enclosing host mount point is present.
+                if root.sync_mode == SyncMode::OnlineOnly
+                    && normalize_lexical_path(mp_path) == normalize_lexical_path(&effective_path)
+                {
+                    if let Some(parent_dir) = effective_path.parent() {
+                        if env.mount_table.mount_point_for(parent_dir).is_some() {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
 
             if mount_missing {
                 issues.push(RecoveryIssue::SyncRootUnmounted {
@@ -1478,9 +1689,12 @@ impl StartupValidator {
             }
 
             #[cfg(unix)]
-            if env
+            if !env
                 .mount_table
-                .supports_reliable_posix_inodes(&effective_path)
+                .has_openboxsync_fuse_mount_at(&effective_path)
+                && env
+                    .mount_table
+                    .supports_reliable_posix_inodes(&effective_path)
             {
                 if let Some(expected_dev) = root.expected_device_id {
                     let actual_dev = fs::metadata(&effective_path)?.dev() as i64;
@@ -1498,7 +1712,9 @@ impl StartupValidator {
             match read_root_marker(&effective_path) {
                 Ok(marker) if marker.uuid == root.root_marker_uuid => {
                     healthy_roots.push(root.id);
-                    healthy_root_dirs.push(effective_path);
+                    if root.sync_mode != SyncMode::OnlineOnly {
+                        healthy_root_dirs.push(effective_path);
+                    }
                 }
                 Ok(marker) => {
                     issues.push(RecoveryIssue::RootMarkerMismatch {
@@ -1611,6 +1827,7 @@ impl StartupValidator {
                 aborted_upload_sessions,
                 abort_errors,
                 file_sweep_errors: boxpart_sweep.errors,
+                unmounted_stale_fuse_roots,
             },
         })
     }
@@ -2284,5 +2501,46 @@ mod tests {
         let item_exfat = store.get_tracked_item_by_box_id("f-doc").unwrap().unwrap();
         assert_eq!(item_exfat.local_dev, None);
         assert_eq!(item_exfat.local_ino, None);
+    }
+
+    #[test]
+    fn mount_table_underlying_mount_point_ignores_stacked_openboxsync_fuse() {
+        let tmp = TempDir::new().unwrap();
+        let ssd_mount = tmp.path().join("mnt/ssd");
+        let fuse_root = ssd_mount.join("BoxOnline");
+        let other_fuse = ssd_mount.join("RcloneMount");
+        fs::create_dir_all(&fuse_root).unwrap();
+        fs::create_dir_all(&other_fuse).unwrap();
+
+        let mt = MountTable::from_entries([
+            (PathBuf::from("/"), Some("ext4".to_string())),
+            (ssd_mount.clone(), Some("ext4".to_string())),
+            (fuse_root.clone(), Some(FUSE_OPENBOXSYNC_FSTYPE.to_string())),
+            (other_fuse.clone(), Some("fuse.rclone".to_string())),
+        ]);
+
+        assert!(mt.has_openboxsync_fuse_mount_at(&fuse_root));
+        assert!(!mt.has_openboxsync_fuse_mount_at(&ssd_mount));
+        assert!(!mt.has_openboxsync_fuse_mount_at(&other_fuse));
+
+        // `mount_point_for` returns the deepest entry (`fuse_root`), whereas
+        // `underlying_mount_point_for` skips stacked `fuse.openboxsync` and resolves `/mnt/ssd`
+        // so unmounting `OnlineOnly` folders on shutdown never triggers a false missing-drive lock.
+        assert_eq!(mt.mount_point_for(&fuse_root), Some(fuse_root.as_path()));
+        assert_eq!(
+            mt.underlying_mount_point_for(&fuse_root),
+            Some(ssd_mount.as_path())
+        );
+        assert_eq!(
+            mt.underlying_mount_point_for(&fuse_root.join("nested/file.txt")),
+            Some(ssd_mount.as_path())
+        );
+
+        // Non-OpenBoxSync FUSE mounts (e.g. an external user mount) are still treated as real mounts.
+        assert_eq!(
+            mt.underlying_mount_point_for(&other_fuse),
+            Some(other_fuse.as_path())
+        );
+        assert!(!mt.supports_reliable_posix_inodes(&fuse_root));
     }
 }

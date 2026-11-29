@@ -113,6 +113,22 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                     }
                 }
                 ui.end_row();
+
+                ui.strong("Online-Only FUSE (/dev/fuse):").on_hover_text(
+                    "Checks whether rootless Linux FUSE (/dev/fuse + fusermount3) is available for Online-Only on-demand virtual folders.",
+                );
+                if sys.fuse_available {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(34, 197, 94),
+                        "Available (/dev/fuse + fusermount3)",
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 158, 11),
+                        "Not detected (install fuse3 for Online-Only virtual folders; Active & Clone still work)",
+                    );
+                }
+                ui.end_row();
             });
     } else {
         ui.label("Waiting for daemon system info...");
