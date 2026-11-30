@@ -28,7 +28,7 @@ assignees: ""
 
 ## Environment
 
-- **OpenBoxSync Version / Commit:** (e.g., `openboxsync --version` / `v0.3.0`)
+- **OpenBoxSync Version / Commit:** (e.g., `openboxsync --version` / `v0.3.1`)
 - **Packaging Mode:** Portable `.AppImage` + `.AppImage.home/` / Standard `.AppImage` (`~/.local/share/openboxsync`) / Built from source
 - **Linux Distribution & Kernel:** (e.g., Ubuntu 24.04 / 26.04 LTS, Fedora 41, Arch Linux)
 - **Desktop Environment & Session:** (e.g., KDE Plasma 6 Wayland, GNOME Wayland, Cinnamon, MATE, XFCE, Sway)

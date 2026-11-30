@@ -5,7 +5,14 @@
 
 ---
 
-## Released / Current Baseline — `v0.3.0` (Online-Only Virtual Filesystem & File Manager Badges)
+## Released / Current Baseline — `v0.3.1` (Passive System Tray Auto-Tuck & 3D HiDPI Icons)
+
+- [x] **Passive `StatusNotifierItem` Auto-Tuck & Panel Pin Override:** Reports `ksni::Status::Passive` during normal `Idle`, `Syncing`, and `Paused` states so the tray icon tucks cleanly inside the desktop's *Status and Notifications* overflow popup without taskbar jitter on background `/2.0/events` polls, while escalating to `Active` for first-run setup, `NeedsAttention` for conflicts/errors/recovery, or `Active` when **Pin Icon to Panel** is toggled in the tray menu.
+- [x] **HiDPI 3D Kraft-Cardboard Open-Box Icons:** Pure-Rust `4×4`-supersampled `32×32` and `64×64` `ARGB32` 3D isometric open-box icons in a warm kraft-cardboard brown palette (distinct from blue/white cloud icons) with state-specific vector badges (`✓`, `⇄`, `‖`, `+`, `!`), unified across the system tray, `openboxsync-ui` window icon, and embedded `openboxsync.svg` launcher icon.
+
+---
+
+## Previous Milestone — `v0.3.0` (Online-Only Virtual Filesystem & File Manager Badges)
 
 ### 1. Pure-Rust `/dev/fuse` `OnlineOnly` Sync Mode
 - [x] `OnlineOnly` sync mode alongside `ActiveTwoWay` and `LowFreqClone` using native Rust `/dev/fuse` + `fusermount3` without dynamically linking `libfuse3.so` (preserving the strict zero-bloat daemon link gate).
