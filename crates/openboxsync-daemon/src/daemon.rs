@@ -404,7 +404,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     // 1. StatusNotifierItem system tray
     let (tray_cmd_tx, mut tray_cmd_rx) = mpsc::unbounded_channel::<TrayCommand>();
     if config.enable_tray {
-        let initial_snap = TraySnapshot::from(&controller.build_status().await);
+        let initial_snap = controller.build_tray_snapshot().await;
         if let Some(handle) = spawn_tray(initial_snap, tray_cmd_tx).await {
             let mut guard = controller.tray_handle.lock().await;
             *guard = Some(handle);
@@ -714,6 +714,13 @@ impl DaemonController {
         }
     }
 
+    async fn build_tray_snapshot(&self) -> TraySnapshot {
+        let status = self.build_status().await;
+        let mut snap = TraySnapshot::from(&status);
+        snap.pin_tray_icon = self.store.pin_tray_icon().unwrap_or(false);
+        snap
+    }
+
     async fn refresh_tray(&self) {
         let tray_opt = {
             let guard = self.tray_handle.lock().await;
@@ -722,8 +729,7 @@ impl DaemonController {
         let Some(handle) = tray_opt else {
             return;
         };
-        let status = self.build_status().await;
-        let next_snap = TraySnapshot::from(&status);
+        let next_snap = self.build_tray_snapshot().await;
         let _ = handle
             .update(move |tray| {
                 tray.snapshot = next_snap;
@@ -1139,6 +1145,12 @@ impl DaemonController {
                 if let Err((_code, msg)) = self.set_desktop_shortcut(enabled).await {
                     tracing::warn!(error = %msg, "tray SetDesktopShortcut failed");
                 }
+            }
+            TrayCommand::SetPinTrayIcon(enabled) => {
+                if let Err(err) = self.store.set_pin_tray_icon_meta(enabled) {
+                    tracing::warn!(error = %err, "tray SetPinTrayIcon failed");
+                }
+                self.refresh_tray().await;
             }
             TrayCommand::OpenUi(flag) => {
                 self.spawn_ui_helper(flag);

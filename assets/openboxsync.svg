@@ -1,6 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <rect x="8" y="8" width="112" height="112" rx="24" fill="#0061D5"/>
-  <rect x="34" y="34" width="60" height="54" rx="8" fill="none" stroke="#FFFFFF" stroke-width="8"/>
-  <line x1="38" y1="58" x2="90" y2="58" stroke="#FFFFFF" stroke-width="8"/>
-  <circle cx="96" cy="96" r="16" fill="#22C55E" stroke="#0F172A" stroke-width="5"/>
+  <!-- Back open flaps + hollow interior -->
+  <polygon points="59,31 22,50 9,32 46,13" fill="#38A8FF" stroke="#FFFFFF" stroke-width="5.5" stroke-linejoin="round"/>
+  <polygon points="59,31 72,13 109,32 96,50" fill="#38A8FF" stroke="#FFFFFF" stroke-width="5.5" stroke-linejoin="round"/>
+  <polygon points="59,31 96,50 59,69 22,50" fill="#0A2544" stroke="#FFFFFF" stroke-width="5" stroke-linejoin="round"/>
+  <!-- 3D Box walls -->
+  <polygon points="22,50 59,69 59,113 22,93" fill="#0E74E4" stroke="#FFFFFF" stroke-width="5.5" stroke-linejoin="round"/>
+  <polygon points="59,69 96,50 96,93 59,113" fill="#0052B8" stroke="#FFFFFF" stroke-width="5.5" stroke-linejoin="round"/>
+  <!-- Front open flaps -->
+  <polygon points="22,50 59,69 46,86 9,67" fill="#208AF2" stroke="#FFFFFF" stroke-width="5.5" stroke-linejoin="round"/>
+  <polygon points="59,69 96,50 109,67 72,86" fill="#208AF2" stroke="#FFFFFF" stroke-width="5.5" stroke-linejoin="round"/>
+  <!-- Status checkmark badge -->
+  <circle cx="97" cy="97" r="28" fill="#0F172A"/>
+  <circle cx="97" cy="97" r="24" fill="#22C55E"/>
+  <polyline points="88,98 95,105 108,90" fill="none" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

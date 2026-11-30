@@ -741,6 +741,14 @@ impl StateStore {
         )
     }
 
+    pub fn pin_tray_icon(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("pin_tray_icon")?.as_deref() == Some("true"))
+    }
+
+    pub fn set_pin_tray_icon_meta(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_meta("pin_tray_icon", if enabled { "true" } else { "false" })
+    }
+
     pub fn event_stream_position(&self) -> Result<Option<String>, DbError> {
         self.get_meta("event_stream_position")
     }

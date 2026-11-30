@@ -536,60 +536,42 @@ impl eframe::App for OpenBoxSyncUiApp {
     }
 }
 
-/// Renders a crisp 64x64 RGBA window/taskbar icon matching `assets/openboxsync.svg`.
+/// Renders a crisp 4x4-supersampled 64x64 RGBA 3D open-box window/taskbar icon matching `assets/openboxsync.svg`.
 fn build_window_icon() -> egui::IconData {
     const SIZE: usize = 64;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
-        let idx = (y * SIZE + x) * 4;
-        buf[idx] = r;
-        buf[idx + 1] = g;
-        buf[idx + 2] = b;
-        buf[idx + 3] = a;
-    };
+    let inv_size = 1.0 / (SIZE as f32);
 
     for y in 0..SIZE {
         for x in 0..SIZE {
-            // Rounded blue square [4..60, 4..60] with corner radius 12
-            if (4..60).contains(&x) && (4..60).contains(&y) {
-                let cx = if x < 16 {
-                    16isize - x as isize
-                } else if x > 47 {
-                    x as isize - 47
-                } else {
-                    0
-                };
-                let cy = if y < 16 {
-                    16isize - y as isize
-                } else if y > 47 {
-                    y as isize - 47
-                } else {
-                    0
-                };
-                if cx * cx + cy * cy <= 144 {
-                    set_px(&mut rgba, x, y, 0x00, 0x61, 0xD5, 0xFF);
+            let mut r_acc: u32 = 0;
+            let mut g_acc: u32 = 0;
+            let mut b_acc: u32 = 0;
+            let mut hits: u32 = 0;
+
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let u = ((x as f32) + ((sx as f32) + 0.5) * 0.25) * inv_size;
+                    let v = ((y as f32) + ((sy as f32) + 0.5) * 0.25) * inv_size;
+                    if let Some([r, g, b]) = sample_window_open_box_icon(u, v) {
+                        r_acc += r as u32;
+                        g_acc += g as u32;
+                        b_acc += b as u32;
+                        hits += 1;
+                    }
                 }
             }
 
-            // White folder/box outline [17..47, 17..44] + crossbar at y in 28..31
-            let on_box_border = ((17..=47).contains(&x) && (17..=44).contains(&y))
-                && ((17..=20).contains(&x)
-                    || (44..=47).contains(&x)
-                    || (17..=20).contains(&y)
-                    || (41..=44).contains(&y)
-                    || (28..=31).contains(&y));
-            if on_box_border {
-                set_px(&mut rgba, x, y, 0xFF, 0xFF, 0xFF, 0xFF);
-            }
-
-            // Green sync badge circle centered at (48, 48)
-            let dx = x as isize - 48;
-            let dy = y as isize - 48;
-            let dist2 = dx * dx + dy * dy;
-            if dist2 <= 64 {
-                set_px(&mut rgba, x, y, 0x22, 0xC5, 0x5E, 0xFF);
-            } else if dist2 <= 100 {
-                set_px(&mut rgba, x, y, 0x0F, 0x17, 0x2A, 0xFF);
+            if let (Some(r), Some(g), Some(b)) = (
+                r_acc.checked_div(hits),
+                g_acc.checked_div(hits),
+                b_acc.checked_div(hits),
+            ) {
+                let idx = (y * SIZE + x) * 4;
+                rgba[idx] = r as u8;
+                rgba[idx + 1] = g as u8;
+                rgba[idx + 2] = b as u8;
+                rgba[idx + 3] = ((hits * 255 + 8) / 16) as u8;
             }
         }
     }
@@ -599,4 +581,121 @@ fn build_window_icon() -> egui::IconData {
         width: SIZE as u32,
         height: SIZE as u32,
     }
+}
+
+fn sample_window_open_box_icon(u: f32, v: f32) -> Option<[u8; 3]> {
+    const T: (f32, f32) = (0.46, 0.24);
+    const L: (f32, f32) = (0.17, 0.39);
+    const R: (f32, f32) = (0.75, 0.39);
+    const F: (f32, f32) = (0.46, 0.54);
+    const BL: (f32, f32) = (0.17, 0.73);
+    const BC: (f32, f32) = (0.46, 0.88);
+    const BR: (f32, f32) = (0.75, 0.73);
+
+    const BACK_LEFT_FLAP: [(f32, f32); 4] = [T, L, (0.07, 0.25), (0.36, 0.10)];
+    const BACK_RIGHT_FLAP: [(f32, f32); 4] = [T, (0.56, 0.10), (0.85, 0.25), R];
+    const FRONT_LEFT_FLAP: [(f32, f32); 4] = [L, F, (0.36, 0.67), (0.07, 0.52)];
+    const FRONT_RIGHT_FLAP: [(f32, f32); 4] = [F, R, (0.85, 0.52), (0.56, 0.67)];
+    const CAVITY: [(f32, f32); 4] = [T, R, F, L];
+    const LEFT_WALL: [(f32, f32); 4] = [L, F, BC, BL];
+    const RIGHT_WALL: [(f32, f32); 4] = [F, R, BR, BC];
+    const WIRE_HALF_WIDTH: f32 = 0.024;
+    const WHITE: [u8; 3] = [255, 255, 255];
+
+    let point_in_quad = |x: f32, y: f32, poly: &[(f32, f32); 4]| -> bool {
+        let mut inside = false;
+        let mut j = poly.len() - 1;
+        for i in 0..poly.len() {
+            let (xi, yi) = poly[i];
+            let (xj, yj) = poly[j];
+            if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    };
+    let dist_seg = |px: f32, py: f32, a: (f32, f32), b: (f32, f32)| -> f32 {
+        let vx = b.0 - a.0;
+        let vy = b.1 - a.1;
+        let wx = px - a.0;
+        let wy = py - a.1;
+        let c1 = vx * wx + vy * wy;
+        if c1 <= 0.0 {
+            return ((px - a.0).powi(2) + (py - a.1).powi(2)).sqrt();
+        }
+        let c2 = vx * vx + vy * vy;
+        if c2 <= c1 {
+            return ((px - b.0).powi(2) + (py - b.1).powi(2)).sqrt();
+        }
+        let t = c1 / c2;
+        ((px - (a.0 + t * vx)).powi(2) + (py - (a.1 + t * vy)).powi(2)).sqrt()
+    };
+
+    let mut color: Option<[u8; 3]> = None;
+    if point_in_quad(u, v, &BACK_LEFT_FLAP) || point_in_quad(u, v, &BACK_RIGHT_FLAP) {
+        color = Some([56, 168, 255]);
+    }
+    if point_in_quad(u, v, &CAVITY) {
+        color = Some([10, 37, 68]);
+    }
+    for &(a, b) in &[
+        ((0.07, 0.25), (0.36, 0.10)),
+        ((0.36, 0.10), T),
+        (T, (0.56, 0.10)),
+        ((0.56, 0.10), (0.85, 0.25)),
+        (L, (0.07, 0.25)),
+        (R, (0.85, 0.25)),
+        (T, L),
+        (T, R),
+    ] {
+        if dist_seg(u, v, a, b) <= WIRE_HALF_WIDTH {
+            color = Some(WHITE);
+        }
+    }
+    if point_in_quad(u, v, &LEFT_WALL) {
+        color = Some([14, 116, 228]);
+    }
+    if point_in_quad(u, v, &RIGHT_WALL) {
+        color = Some([0, 82, 184]);
+    }
+    for &(a, b) in &[(L, BL), (BL, BC), (BC, BR), (BR, R), (F, BC)] {
+        if dist_seg(u, v, a, b) <= WIRE_HALF_WIDTH {
+            color = Some(WHITE);
+        }
+    }
+    if point_in_quad(u, v, &FRONT_LEFT_FLAP) || point_in_quad(u, v, &FRONT_RIGHT_FLAP) {
+        color = Some([32, 138, 242]);
+    }
+    for &(a, b) in &[
+        (L, F),
+        (F, (0.36, 0.67)),
+        ((0.36, 0.67), (0.07, 0.52)),
+        ((0.07, 0.52), L),
+        (F, R),
+        (R, (0.85, 0.52)),
+        ((0.85, 0.52), (0.56, 0.67)),
+        ((0.56, 0.67), F),
+    ] {
+        if dist_seg(u, v, a, b) <= WIRE_HALF_WIDTH {
+            color = Some(WHITE);
+        }
+    }
+
+    let bx = u - 0.76;
+    let by = v - 0.76;
+    let badge_dist = (bx * bx + by * by).sqrt();
+    if badge_dist <= 0.225 {
+        color = Some([15, 23, 42]);
+    }
+    if badge_dist <= 0.190 {
+        color = Some([34, 197, 94]);
+        if dist_seg(u, v, (0.685, 0.765), (0.740, 0.820)) <= 0.026
+            || dist_seg(u, v, (0.740, 0.820), (0.845, 0.705)) <= 0.026
+        {
+            color = Some(WHITE);
+        }
+    }
+
+    color
 }

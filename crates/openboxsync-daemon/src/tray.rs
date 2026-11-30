@@ -63,6 +63,7 @@ pub struct TraySnapshot {
     pub paused: bool,
     pub autostart_enabled: bool,
     pub desktop_shortcut_enabled: bool,
+    pub pin_tray_icon: bool,
     pub watched_roots_count: usize,
     pub fast_in_flight: usize,
     pub heavy_in_flight: usize,
@@ -79,6 +80,7 @@ impl Default for TraySnapshot {
             paused: false,
             autostart_enabled: false,
             desktop_shortcut_enabled: false,
+            pin_tray_icon: false,
             watched_roots_count: 0,
             fast_in_flight: 0,
             heavy_in_flight: 0,
@@ -97,6 +99,7 @@ impl From<&DaemonStatus> for TraySnapshot {
             paused: s.paused,
             autostart_enabled: s.autostart_enabled,
             desktop_shortcut_enabled: s.desktop_shortcut_enabled,
+            pin_tray_icon: false,
             watched_roots_count: s.watched_roots_count,
             fast_in_flight: s.queue.fast_in_flight,
             heavy_in_flight: s.queue.heavy_in_flight,
@@ -206,6 +209,7 @@ pub enum TrayCommand {
     TogglePause,
     SetAutostart(bool),
     SetDesktopShortcut(bool),
+    SetPinTrayIcon(bool),
     OpenUi(&'static str),
     Quit,
 }
@@ -243,7 +247,9 @@ impl Tray for OpenBoxSyncTray {
     fn status(&self) -> Status {
         match self.snapshot.visual_state() {
             TrayVisualState::Attention => Status::NeedsAttention,
-            _ => Status::Active,
+            TrayVisualState::NeedsSetup => Status::Active,
+            _ if self.snapshot.pin_tray_icon => Status::Active,
+            _ => Status::Passive,
         }
     }
 
@@ -408,6 +414,20 @@ impl Tray for OpenBoxSyncTray {
             .into(),
         );
 
+        items.push(
+            CheckmarkItem {
+                label: "Pin Icon to Panel".to_string(),
+                checked: self.snapshot.pin_tray_icon,
+                activate: Box::new(|this: &mut Self| {
+                    let next = !this.snapshot.pin_tray_icon;
+                    this.snapshot.pin_tray_icon = next;
+                    this.send_cmd(TrayCommand::SetPinTrayIcon(next));
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
         items.push(MenuItem::Separator);
 
         items.push(
@@ -441,88 +461,238 @@ pub async fn spawn_tray(
     }
 }
 
-/// Renders a crisp 32x32 ARGB32 (network byte order) OpenBoxSync icon with a status badge dot.
+/// Renders crisp 4x4-supersampled 32x32 and 64x64 ARGB32 (network byte order) 3D open-box icons
+/// with state-specific status symbol badges (`✓`, `⇄`, `‖`, `+`, `!`).
 pub fn render_tray_icon(state: TrayVisualState) -> Vec<Icon> {
-    const SIZE: i32 = 32;
-    let mut data = vec![0u8; (SIZE * SIZE * 4) as usize];
+    vec![
+        render_tray_icon_at_size(state, 32),
+        render_tray_icon_at_size(state, 64),
+    ]
+}
 
-    let base_rgb: [u8; 3] = match state {
-        TrayVisualState::Paused => [100, 116, 139], // Muted slate
-        _ => [0, 97, 213],                          // Box blue
-    };
-    let badge_rgb: [u8; 3] = match state {
-        TrayVisualState::Idle => [34, 197, 94],     // Green
-        TrayVisualState::Syncing => [56, 189, 248], // Cyan
-        TrayVisualState::Paused | TrayVisualState::NeedsSetup => [245, 158, 11], // Amber
-        TrayVisualState::Attention => [239, 68, 68], // Red
-    };
+fn render_tray_icon_at_size(state: TrayVisualState, size: i32) -> Icon {
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    let inv_size = 1.0 / (size as f32);
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            let mut pixel = [0u8, 0, 0, 0]; // ARGB
+    for y in 0..size {
+        for x in 0..size {
+            let mut r_acc: u32 = 0;
+            let mut g_acc: u32 = 0;
+            let mut b_acc: u32 = 0;
+            let mut hits: u32 = 0;
 
-            // Rounded tile body: [2..30) with corner radius 6
-            if in_rounded_rect(x, y, 2, 2, 28, 28, 6) {
-                pixel = [255, base_rgb[0], base_rgb[1], base_rgb[2]];
-
-                // Crisp white geometric cube/box emblem in center
-                let in_outer_box = (9..=22).contains(&x) && (9..=21).contains(&y);
-                let on_box_border = in_outer_box && (x <= 10 || x >= 21 || y <= 10 || y >= 20);
-                let on_crossbar = (11..=20).contains(&x) && (14..=15).contains(&y);
-                if on_box_border || on_crossbar {
-                    pixel = [255, 255, 255, 255];
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let u = ((x as f32) + ((sx as f32) + 0.5) * 0.25) * inv_size;
+                    let v = ((y as f32) + ((sy as f32) + 0.5) * 0.25) * inv_size;
+                    if let Some([r, g, b]) = sample_open_box_icon(u, v, state) {
+                        r_acc += r as u32;
+                        g_acc += g as u32;
+                        b_acc += b as u32;
+                        hits += 1;
+                    }
                 }
             }
 
-            // Bottom-right status badge dot centered at (24, 24), radius 5 + 1px dark ring
-            let dx = x - 24;
-            let dy = y - 24;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq <= 20 {
-                pixel = [255, badge_rgb[0], badge_rgb[1], badge_rgb[2]];
-            } else if dist_sq <= 30 {
-                pixel = [255, 15, 23, 42];
+            if let (Some(r), Some(g), Some(b)) = (
+                r_acc.checked_div(hits),
+                g_acc.checked_div(hits),
+                b_acc.checked_div(hits),
+            ) {
+                let idx = ((y * size + x) * 4) as usize;
+                let alpha = ((hits * 255 + 8) / 16) as u8;
+                data[idx..idx + 4].copy_from_slice(&[alpha, r as u8, g as u8, b as u8]);
             }
-
-            data[idx..idx + 4].copy_from_slice(&pixel);
         }
     }
 
-    vec![Icon {
-        width: SIZE,
-        height: SIZE,
+    Icon {
+        width: size,
+        height: size,
         data,
-    }]
+    }
 }
 
-fn in_rounded_rect(x: i32, y: i32, rx: i32, ry: i32, rw: i32, rh: i32, radius: i32) -> bool {
-    if x < rx || y < ry || x >= rx + rw || y >= ry + rh {
-        return false;
+fn sample_open_box_icon(u: f32, v: f32, state: TrayVisualState) -> Option<[u8; 3]> {
+    // 3D isometric open-box vertices shifted slightly up-left so the bottom-right status badge sits cleanly
+    const T: (f32, f32) = (0.46, 0.24);
+    const L: (f32, f32) = (0.17, 0.39);
+    const R: (f32, f32) = (0.75, 0.39);
+    const F: (f32, f32) = (0.46, 0.54);
+    const BL: (f32, f32) = (0.17, 0.73);
+    const BC: (f32, f32) = (0.46, 0.88);
+    const BR: (f32, f32) = (0.75, 0.73);
+
+    const BACK_LEFT_FLAP: [(f32, f32); 4] = [T, L, (0.07, 0.25), (0.36, 0.10)];
+    const BACK_RIGHT_FLAP: [(f32, f32); 4] = [T, (0.56, 0.10), (0.85, 0.25), R];
+    const FRONT_LEFT_FLAP: [(f32, f32); 4] = [L, F, (0.36, 0.67), (0.07, 0.52)];
+    const FRONT_RIGHT_FLAP: [(f32, f32); 4] = [F, R, (0.85, 0.52), (0.56, 0.67)];
+    const CAVITY: [(f32, f32); 4] = [T, R, F, L];
+    const LEFT_WALL: [(f32, f32); 4] = [L, F, BC, BL];
+    const RIGHT_WALL: [(f32, f32); 4] = [F, R, BR, BC];
+
+    let (c_left_wall, c_right_wall, c_flap_top, c_flap_front, c_cavity) = match state {
+        TrayVisualState::Paused => (
+            [100, 116, 139],
+            [71, 85, 105],
+            [148, 163, 184],
+            [120, 136, 158],
+            [30, 41, 59],
+        ),
+        _ => (
+            [14, 116, 228],
+            [0, 82, 184],
+            [56, 168, 255],
+            [32, 138, 242],
+            [10, 37, 68],
+        ),
+    };
+
+    const WIRE_HALF_WIDTH: f32 = 0.024;
+    const WHITE: [u8; 3] = [255, 255, 255];
+
+    let mut color: Option<[u8; 3]> = None;
+
+    // 1. Back open flaps + hollow interior cavity
+    if point_in_quad(u, v, &BACK_LEFT_FLAP) || point_in_quad(u, v, &BACK_RIGHT_FLAP) {
+        color = Some(c_flap_top);
     }
-    let left = rx + radius;
-    let right = rx + rw - 1 - radius;
-    let top = ry + radius;
-    let bottom = ry + rh - 1 - radius;
+    if point_in_quad(u, v, &CAVITY) {
+        color = Some(c_cavity);
+    }
+    for &(a, b) in &[
+        ((0.07, 0.25), (0.36, 0.10)),
+        ((0.36, 0.10), T),
+        (T, (0.56, 0.10)),
+        ((0.56, 0.10), (0.85, 0.25)),
+        (L, (0.07, 0.25)),
+        (R, (0.85, 0.25)),
+        (T, L),
+        (T, R),
+    ] {
+        if dist_to_segment(u, v, a, b) <= WIRE_HALF_WIDTH {
+            color = Some(WHITE);
+        }
+    }
 
-    let cx = if x < left {
-        left
-    } else if x > right {
-        right
-    } else {
-        return true;
-    };
-    let cy = if y < top {
-        top
-    } else if y > bottom {
-        bottom
-    } else {
-        return true;
-    };
+    // 2. Lower 3D cube walls + vertical/bottom isometric wireframe edges
+    if point_in_quad(u, v, &LEFT_WALL) {
+        color = Some(c_left_wall);
+    }
+    if point_in_quad(u, v, &RIGHT_WALL) {
+        color = Some(c_right_wall);
+    }
+    for &(a, b) in &[(L, BL), (BL, BC), (BC, BR), (BR, R), (F, BC)] {
+        if dist_to_segment(u, v, a, b) <= WIRE_HALF_WIDTH {
+            color = Some(WHITE);
+        }
+    }
 
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy <= radius * radius
+    // 3. Front open flaps + crisp front wireframe strokes
+    if point_in_quad(u, v, &FRONT_LEFT_FLAP) || point_in_quad(u, v, &FRONT_RIGHT_FLAP) {
+        color = Some(c_flap_front);
+    }
+    for &(a, b) in &[
+        (L, F),
+        (F, (0.36, 0.67)),
+        ((0.36, 0.67), (0.07, 0.52)),
+        ((0.07, 0.52), L),
+        (F, R),
+        (R, (0.85, 0.52)),
+        ((0.85, 0.52), (0.56, 0.67)),
+        ((0.56, 0.67), F),
+    ] {
+        if dist_to_segment(u, v, a, b) <= WIRE_HALF_WIDTH {
+            color = Some(WHITE);
+        }
+    }
+
+    // 4. Bottom-right status symbol badge centered at (0.76, 0.76)
+    let bx = u - 0.76;
+    let by = v - 0.76;
+    let badge_dist = (bx * bx + by * by).sqrt();
+    if badge_dist <= 0.225 {
+        color = Some([15, 23, 42]);
+    }
+    if badge_dist <= 0.190 {
+        let badge_rgb = match state {
+            TrayVisualState::Idle => [34, 197, 94],
+            TrayVisualState::Syncing => [14, 165, 233],
+            TrayVisualState::Paused | TrayVisualState::NeedsSetup => [245, 158, 11],
+            TrayVisualState::Attention => [239, 68, 68],
+        };
+        color = Some(badge_rgb);
+
+        let on_glyph = match state {
+            TrayVisualState::Idle => {
+                // Checkmark (✓)
+                dist_to_segment(u, v, (0.685, 0.765), (0.740, 0.820)) <= 0.026
+                    || dist_to_segment(u, v, (0.740, 0.820), (0.845, 0.705)) <= 0.026
+            }
+            TrayVisualState::Syncing => {
+                // Twin sync arrows (⇄)
+                dist_to_segment(u, v, (0.685, 0.725), (0.835, 0.725)) <= 0.022
+                    || dist_to_segment(u, v, (0.795, 0.690), (0.835, 0.725)) <= 0.022
+                    || dist_to_segment(u, v, (0.685, 0.795), (0.835, 0.795)) <= 0.022
+                    || dist_to_segment(u, v, (0.725, 0.830), (0.685, 0.795)) <= 0.022
+            }
+            TrayVisualState::Paused => {
+                // Pause bars (‖)
+                ((0.710..=0.742).contains(&u) && (0.695..=0.825).contains(&v))
+                    || ((0.778..=0.810).contains(&u) && (0.695..=0.825).contains(&v))
+            }
+            TrayVisualState::NeedsSetup => {
+                // Plus (+)
+                dist_to_segment(u, v, (0.76, 0.69), (0.76, 0.83)) <= 0.024
+                    || dist_to_segment(u, v, (0.69, 0.76), (0.83, 0.76)) <= 0.024
+            }
+            TrayVisualState::Attention => {
+                // Exclamation (!)
+                let dot_dx = u - 0.76;
+                let dot_dy = v - 0.830;
+                dist_to_segment(u, v, (0.76, 0.685), (0.76, 0.775)) <= 0.026
+                    || (dot_dx * dot_dx + dot_dy * dot_dy).sqrt() <= 0.028
+            }
+        };
+        if on_glyph {
+            color = Some(WHITE);
+        }
+    }
+
+    color
+}
+
+fn point_in_quad(x: f32, y: f32, poly: &[(f32, f32); 4]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let wx = px - a.0;
+    let wy = py - a.1;
+    let c1 = vx * wx + vy * wy;
+    if c1 <= 0.0 {
+        return ((px - a.0).powi(2) + (py - a.1).powi(2)).sqrt();
+    }
+    let c2 = vx * vx + vy * vy;
+    if c2 <= c1 {
+        return ((px - b.0).powi(2) + (py - b.1).powi(2)).sqrt();
+    }
+    let t = c1 / c2;
+    let proj_x = a.0 + t * vx;
+    let proj_y = a.1 + t * vy;
+    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
 }
 
 #[cfg(test)]
@@ -534,29 +704,101 @@ mod tests {
         let idle = render_tray_icon(TrayVisualState::Idle);
         let syncing = render_tray_icon(TrayVisualState::Syncing);
         let paused = render_tray_icon(TrayVisualState::Paused);
+        let needs_setup = render_tray_icon(TrayVisualState::NeedsSetup);
         let attention = render_tray_icon(TrayVisualState::Attention);
 
-        for icons in [&idle, &syncing, &paused, &attention] {
-            assert_eq!(icons.len(), 1);
+        for icons in [&idle, &syncing, &paused, &needs_setup, &attention] {
+            assert_eq!(icons.len(), 2);
             assert_eq!(icons[0].width, 32);
             assert_eq!(icons[0].height, 32);
             assert_eq!(icons[0].data.len(), 32 * 32 * 4);
+            assert_eq!(icons[1].width, 64);
+            assert_eq!(icons[1].height, 64);
+            assert_eq!(icons[1].data.len(), 64 * 64 * 4);
+
+            // Top-left corner (0, 0) is transparent (no boxy square tile background)
+            assert_eq!(&icons[0].data[0..4], &[0, 0, 0, 0]);
+            assert_eq!(&icons[1].data[0..4], &[0, 0, 0, 0]);
+
+            // Center-interior pixels of the 3D open box are opaque
+            let center_idx_32 = ((16 * 32 + 15) * 4) as usize;
+            assert_eq!(icons[0].data[center_idx_32], 255);
         }
 
         assert_ne!(idle[0].data, syncing[0].data);
         assert_ne!(idle[0].data, paused[0].data);
+        assert_ne!(idle[0].data, needs_setup[0].data);
         assert_ne!(idle[0].data, attention[0].data);
+        assert_ne!(paused[0].data, needs_setup[0].data);
+    }
+
+    #[test]
+    fn test_tray_passive_auto_tuck_and_pin_override() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Default (`pin_tray_icon == false`): Idle, Syncing, and Paused report Passive
+        // so KDE Plasma tucks OpenBoxSync into "Status and Notifications" like Dropbox.
+        let idle_tray = OpenBoxSyncTray::new(
+            TraySnapshot {
+                phase: DaemonPhase::Idle,
+                ..TraySnapshot::default()
+            },
+            tx.clone(),
+        );
+        assert_eq!(idle_tray.status(), Status::Passive);
+
+        let syncing_tray = OpenBoxSyncTray::new(
+            TraySnapshot {
+                phase: DaemonPhase::Syncing,
+                fast_in_flight: 1,
+                ..TraySnapshot::default()
+            },
+            tx.clone(),
+        );
+        assert_eq!(syncing_tray.status(), Status::Passive);
+
+        let paused_tray = OpenBoxSyncTray::new(
+            TraySnapshot {
+                phase: DaemonPhase::Paused,
+                paused: true,
+                ..TraySnapshot::default()
+            },
+            tx.clone(),
+        );
+        assert_eq!(paused_tray.status(), Status::Passive);
+
+        // First-run setup stays visible (`Active`), and errors/conflicts promote to `NeedsAttention`.
+        let setup_tray = OpenBoxSyncTray::new(
+            TraySnapshot {
+                phase: DaemonPhase::NeedsFirstRunSetup,
+                ..TraySnapshot::default()
+            },
+            tx.clone(),
+        );
+        assert_eq!(setup_tray.status(), Status::Active);
+
+        // Pinning to panel promotes normal states to `Active` while keeping `NeedsAttention` on issues.
+        let pinned_idle_tray = OpenBoxSyncTray::new(
+            TraySnapshot {
+                phase: DaemonPhase::Idle,
+                pin_tray_icon: true,
+                ..TraySnapshot::default()
+            },
+            tx,
+        );
+        assert_eq!(pinned_idle_tray.status(), Status::Active);
     }
 
     #[test]
     fn test_tray_menu_reflects_attention_and_pause_states() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let tray = OpenBoxSyncTray::new(
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tray = OpenBoxSyncTray::new(
             TraySnapshot {
                 phase: DaemonPhase::PausedNeedsRecovery,
                 paused: true,
                 autostart_enabled: true,
                 desktop_shortcut_enabled: false,
+                pin_tray_icon: false,
                 watched_roots_count: 0,
                 fast_in_flight: 0,
                 heavy_in_flight: 0,
@@ -569,7 +811,7 @@ mod tests {
         );
 
         assert_eq!(tray.status(), Status::NeedsAttention);
-        let menu = tray.menu();
+        let mut menu = tray.menu();
         let labels: Vec<String> = menu
             .iter()
             .filter_map(|item| match item {
@@ -584,8 +826,22 @@ mod tests {
         assert!(labels.iter().any(|l| l == "Open Recovery..."));
         assert!(labels.iter().any(|l| l == "Start on Login"));
         assert!(labels.iter().any(|l| l == "Show in Application Menu"));
+        assert!(labels.iter().any(|l| l == "Pin Icon to Panel"));
         assert!(labels.iter().any(|l| l == "Quit OpenBoxSync"));
         assert!(!labels.iter().any(|l| l.contains("KDE")));
+
+        // Verify clicking "Pin Icon to Panel" toggles state and emits SetPinTrayIcon(true)
+        let pin_item = menu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Checkmark(c) if c.label == "Pin Icon to Panel" => Some(c),
+                _ => None,
+            })
+            .expect("Pin Icon to Panel checkmark item");
+        assert!(!pin_item.checked);
+        (pin_item.activate)(&mut tray);
+        assert!(tray.snapshot.pin_tray_icon);
+        assert_eq!(rx.try_recv().ok(), Some(TrayCommand::SetPinTrayIcon(true)));
     }
 
     #[test]
