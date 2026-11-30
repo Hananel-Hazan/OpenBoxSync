@@ -27,10 +27,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             binutils \
+            cmake \
             curl \
+            fuse3 \
             gcc-aarch64-linux-gnu \
             libc6-dev-arm64-cross \
             pkg-config \
+            python3 \
             qemu-user-static \
             squashfs-tools \
             libgl1-mesa-dev \
@@ -86,22 +89,38 @@ jobs:
           trap 'rm -rf "$STAGE_DIR"' EXIT
           TMP_HOME="$STAGE_DIR/ci-smoke-x86_64.home"
           TMP_ARM_HOME="$STAGE_DIR/ci-smoke-aarch64.home"
+          TMP_BADGE_HOME="$STAGE_DIR/ci-badges-real-home"
+          mkdir -p "$TMP_BADGE_HOME"
 
           # Extract x86_64 AppImage without requiring FUSE inside the CI runner.
           (cd "$STAGE_DIR" && "$GITHUB_WORKSPACE/dist/OpenBoxSync-x86_64.AppImage" --appimage-extract >/dev/null)
           APPRUN="$STAGE_DIR/squashfs-root/AppRun"
 
+          test -f "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/dolphin-badges/CMakeLists.txt"
+          test -f "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/dolphin-badges/openboxsync_dolphin_badges.cpp"
+          test -x "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
+          python3 -m py_compile "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
+
           "$APPRUN" --version
           "$APPRUN" --home "$TMP_HOME" health-check
+          "$APPRUN" --home "$TMP_HOME" cache status
+          "$APPRUN" --home "$TMP_HOME" badges install --no-refresh-caches --real-home-override "$TMP_BADGE_HOME"
+          "$APPRUN" --home "$TMP_HOME" badges status --real-home-override "$TMP_BADGE_HOME"
+          "$APPRUN" --home "$TMP_HOME" badges uninstall --no-refresh-caches --real-home-override "$TMP_BADGE_HOME"
+          test -z "$(ls -A "$TMP_BADGE_HOME")"
           "$APPRUN" --home "$TMP_HOME" --ui --smoke-check
 
           # Extract and QEMU-smoke-test aarch64 AppImage as well.
           OFFSET="$(stat -c '%s' "$GITHUB_WORKSPACE/target/appimage/tools/runtime-aarch64")"
           unsquashfs -o "$OFFSET" -d "$STAGE_DIR/squashfs-arm64" "$GITHUB_WORKSPACE/dist/OpenBoxSync-aarch64.AppImage" >/dev/null
+          test -f "$STAGE_DIR/squashfs-arm64/usr/share/openboxsync/integrations/dolphin-badges/CMakeLists.txt"
+          test -x "$STAGE_DIR/squashfs-arm64/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
           QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
             "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --version
           QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
             "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --home "$TMP_ARM_HOME" health-check
+          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+            "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --home "$TMP_ARM_HOME" cache status
           QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
             "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync-ui" --home "$TMP_ARM_HOME" --smoke-check
 
@@ -110,3 +129,39 @@ jobs:
           test -f "$TMP_ARM_HOME/state.sqlite"
           test ! -e "$HOME/.local/share/openboxsync"
           test ! -e "$HOME/.local/share/boxsync"
+
+  dolphin-kf6-plugin:
+    name: KDE Frameworks 6 Dolphin Overlay Plugin CMake Gate
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:41
+
+    steps:
+      - name: Install KF6 KIO, Qt6 Core, CMake, and C++ toolchain
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            binutils \
+            cmake \
+            extra-cmake-modules \
+            gcc-c++ \
+            git \
+            kf6-kcoreaddons-devel \
+            kf6-kio-devel \
+            make \
+            qt6-qtbase-devel
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build openboxsync-dolphin-badges.so with -Werror and verify Qt6 plugin symbols
+        run: |
+          set -euo pipefail
+          BUILD_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$BUILD_STAGE"' EXIT
+          cp -r integrations/dolphin-badges "$BUILD_STAGE/src"
+          cmake -S "$BUILD_STAGE/src" -B "$BUILD_STAGE/build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$BUILD_STAGE/build" --parallel
+          SO_PATH="$BUILD_STAGE/build/bin/kf6/overlayicon/openboxsync-dolphin-badges.so"
+          test -f "$SO_PATH"
+          nm -D "$SO_PATH" | grep -Fq "qt_plugin_instance"
+          nm -D "$SO_PATH" | grep -Fq "qt_plugin_query_metadata_v2"

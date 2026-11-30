@@ -23,6 +23,7 @@ import urllib.parse
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 MAX_IPC_BYTES = 1024 * 1024
+MAX_BADGE_QUERY_PATHS = 512
 XATTR_STATUS = "user.openboxsync.status"
 EMBLEM_PREFIX = "emblem-openboxsync-"
 
@@ -176,26 +177,36 @@ def query_path_badges(
     if not clean_paths:
         return {}
 
-    resp = send_ipc_request(
-        socket_path,
-        {"op": "query_path_badges", "paths": clean_paths},
-        timeout=timeout,
-    )
     out: Dict[str, Dict[str, object]] = {}
-    if (
-        resp
-        and resp.get("status") == "ok"
-        and resp.get("kind") == "path_badges"
-        and isinstance(resp.get("data"), list)
-    ):
-        for item in resp["data"]:
-            if isinstance(item, dict) and isinstance(item.get("path"), str):
-                norm = os.path.normpath(item["path"])
-                out[norm] = item
-                out[item["path"]] = item
+    all_ok = True
+    for start in range(0, len(clean_paths), MAX_BADGE_QUERY_PATHS):
+        chunk = clean_paths[start : start + MAX_BADGE_QUERY_PATHS]
+        resp = send_ipc_request(
+            socket_path,
+            {"op": "query_path_badges", "paths": chunk},
+            timeout=timeout,
+        )
+        if (
+            resp
+            and resp.get("status") == "ok"
+            and resp.get("kind") == "path_badges"
+            and isinstance(resp.get("data"), list)
+        ):
+            for item in resp["data"]:
+                if isinstance(item, dict) and isinstance(item.get("path"), str):
+                    norm = os.path.normpath(item["path"])
+                    out[norm] = item
+                    out[item["path"]] = item
+        else:
+            all_ok = False
+            break
+
+    if all_ok and out:
         return out
 
     for path in clean_paths:
+        if path in out:
+            continue
         fb = _read_xattr_fallback(path)
         if fb is not None:
             out[path] = fb

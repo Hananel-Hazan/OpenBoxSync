@@ -2956,7 +2956,10 @@ impl DaemonController {
                 &self.paths,
                 &self.env.real_user_home,
                 exec_path,
-                &BadgesInstallOptions::default(),
+                &BadgesInstallOptions {
+                    refresh_desktop_caches: true,
+                    dolphin_plugin_so_override: None,
+                },
             )
             .map_err(|e| ("badges_install_failed", e.to_string()))?
             .status

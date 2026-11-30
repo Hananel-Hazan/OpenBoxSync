@@ -49,8 +49,11 @@ jobs:
           fi
           sudo apt-get install -y --no-install-recommends \
             binutils \
+            cmake \
             curl \
+            fuse3 \
             pkg-config \
+            python3 \
             squashfs-tools \
             libgl1-mesa-dev \
             libwayland-dev \
@@ -101,21 +104,34 @@ jobs:
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "$STAGE_DIR"' EXIT
           TMP_HOME="$STAGE_DIR/release-smoke.home"
+          TMP_BADGE_HOME="$STAGE_DIR/release-badges-real-home"
+          mkdir -p "$TMP_BADGE_HOME"
           APPIMAGE_PATH="$GITHUB_WORKSPACE/dist/OpenBoxSync-${{ matrix.arch }}.AppImage"
 
           if [ "${{ matrix.arch }}" = "x86_64" ]; then
             (cd "$STAGE_DIR" && "$APPIMAGE_PATH" --appimage-extract >/dev/null)
             APPRUN="$STAGE_DIR/squashfs-root/AppRun"
+            test -f "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/dolphin-badges/CMakeLists.txt"
+            test -x "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
+            python3 -m py_compile "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
             "$APPRUN" --version
             "$APPRUN" --home "$TMP_HOME" health-check
+            "$APPRUN" --home "$TMP_HOME" cache status
+            "$APPRUN" --home "$TMP_HOME" badges install --no-refresh-caches --real-home-override "$TMP_BADGE_HOME"
+            "$APPRUN" --home "$TMP_HOME" badges uninstall --no-refresh-caches --real-home-override "$TMP_BADGE_HOME"
+            test -z "$(ls -A "$TMP_BADGE_HOME")"
             "$APPRUN" --home "$TMP_HOME" --ui --smoke-check
           else
             OFFSET="$(stat -c '%s' "$GITHUB_WORKSPACE/target/appimage/tools/runtime-aarch64")"
             unsquashfs -o "$OFFSET" -d "$STAGE_DIR/squashfs-root" "$APPIMAGE_PATH" >/dev/null
+            test -f "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/dolphin-badges/CMakeLists.txt"
+            test -x "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
             QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
               "$STAGE_DIR/squashfs-root/usr/bin/openboxsync" --version
             QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
               "$STAGE_DIR/squashfs-root/usr/bin/openboxsync" --home "$TMP_HOME" health-check
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+              "$STAGE_DIR/squashfs-root/usr/bin/openboxsync" --home "$TMP_HOME" cache status
             QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
               "$STAGE_DIR/squashfs-root/usr/bin/openboxsync-ui" --home "$TMP_HOME" --smoke-check
           fi

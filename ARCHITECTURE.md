@@ -19,11 +19,16 @@ OpenBoxSync uses a strict split-process design so that background syncing never 
 |  +----------------------------+   +----------------------------+  |
 |  | openboxsync (daemon + CLI) |<->| openboxsync-ui (eframe)    |  |
 |  | - tokio HTTP/2 + rustls    |   | - Setup & BYOA OAuth       |  |
-|  | - ksni StatusNotifierItem  |   | - Selective Sync tree      |  |
-|  | - notify (inotify)         |   | - Conflict & Recovery UI   |  |
-|  | - SQLite WAL state store   |   | - Pure-egui dir picker     |  |
-|  +----------------------------+   +----------------------------+  |
+|  | - pure-Rust /dev/fuse      |   | - Selective Sync & Pin UI  |  |
+|  | - chunked hydration cache  |   | - Cache & Badges settings  |  |
+|  | - ksni StatusNotifierItem  |   | - Conflict & Recovery UI   |  |
+|  | - notify (inotify)         |   | - Pure-egui dir picker     |  |
+|  | - SQLite WAL state store   |   +----------------------------+  |
+|  +----------------------------+                                   |
 |        Unix IPC: <state_root>/run.sock (0600)                     |
+|            ^                                                      |
+|            | (strictly opt-in host badge plugins)                 |
+|  [Dolphin KF6 .so / Nautilus-Nemo-Caja Python / Thunar GIO]       |
 +-------------------------------------------------------------------+
 ```
 
@@ -106,3 +111,15 @@ OpenBoxSync uses a strict split-process design so that background syncing never 
    - Caller-PID `/proc/<pid>/comm` checks (plus virtual `.noindex` and `user.xdg.robots.index="false"` hints) block background desktop thumbnailers and search indexers (`kioworker`, `kio_thumbnail`, `baloo_file_extractor`, `tumblerd`, `tracker-extract-3`, `localsearch-extractor`, `ffmpegthumbnailer`, `updatedb`, `plocate`) from hydrating unpinned files above `thumbnailer_guard_bytes`.
    - Editor temp/lock files live strictly in `<cache_dir>/scratch/`, and `rename(tmp, existing_file)` maps to an in-place version upload on the target's `box_file_id` (preserving Box file ID, version history, and shared links).
    - Startup and shutdown run sanitized `fusermount3 -uz` cleanup on orphaned `ENOTCONN` `fuse.openboxsync` mounts while resolving underlying physical mounts so unmounting FUSE never triggers false missing-drive recovery locks.
+
+---
+
+## 7. Opt-In Cross-Desktop File & Directory Badges
+
+1. **Recursive Status Roll-Up Precedence:**
+   - File and folder badge queries (`QueryPathBadges` over `run.sock`, capped at 512 paths per batch, plus `user.openboxsync.status` and `user.openboxsync.pin` extended attributes on `OnlineOnly` mounts) evaluate both `OnlineOnly` and `ActiveTwoWay` / `LowFreqClone` roots using deterministic roll-up precedence: `Syncing` > `Error` > `PartialOffline` (mixed `Offline` + `OnlineOnly` children) / `Offline` > `OnlineOnly`.
+2. **Strictly Opt-In & Zero-Leftover Uninstall:**
+   - Nothing is written to file-manager plugin directories unless the user explicitly enables badges (`openboxsync badges install` or the `--ui` toggle).
+   - **KDE Plasma 6 Dolphin:** Uses a C++17 `KF6` `KOverlayIconPlugin` (`openboxsync-dolphin-badges.so`) that batches non-blocking `query_path_badges` socket calls on a background worker thread (falling back to `lgetxattr`) alongside an executable KDE Service Menu (`~/.local/share/kio/servicemenus/openboxsync.desktop`).
+   - **GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`) & XFCE (`Thunar`):** Uses a stdlib-only Python client (`openboxsync_badges.py`) implementing GObject `InfoProvider` + `MenuProvider`, `gio` `metadata::emblems` helpers, and reversible XML-id-tagged `<action>` blocks in `~/.config/Thunar/uca.xml` (preserving any pre-existing user custom actions).
+   - `openboxsync badges uninstall` removes 100% of managed plugins, emblems, Python `__pycache__` artifacts, `QT_PLUGIN_PATH` user environment snippets, and empty directories created inside `RealUserHome`.

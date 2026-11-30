@@ -25,8 +25,11 @@
 
 namespace {
 constexpr int kMaxCacheEntries = 8192;
+constexpr int kMaxBatchPaths = 512;
+constexpr int kMaxLiveWatchPaths = 512;
 constexpr qint64 kCacheTtlMs = 2000;
 constexpr int kCoalesceDelayMs = 30;
+constexpr int kLiveRefreshIntervalMs = 2000;
 constexpr int kSocketTimeoutMs = 450;
 constexpr size_t kMaxIpcReplyBytes = 1024 * 1024;
 constexpr const char *kStatusXattr = "user.openboxsync.status";
@@ -40,11 +43,17 @@ OpenBoxSyncOverlayPlugin::OpenBoxSyncOverlayPlugin(QObject *parent)
     m_coalesceTimer.setInterval(kCoalesceDelayMs);
     connect(&m_coalesceTimer, &QTimer::timeout, this, &OpenBoxSyncOverlayPlugin::enqueueBatchFlush);
 
+    m_refreshTimer.setSingleShot(false);
+    m_refreshTimer.setInterval(kLiveRefreshIntervalMs);
+    connect(&m_refreshTimer, &QTimer::timeout, this, &OpenBoxSyncOverlayPlugin::enqueuePeriodicRefresh);
+
     m_workerThread = std::thread(&OpenBoxSyncOverlayPlugin::workerLoop, this);
 }
 
 OpenBoxSyncOverlayPlugin::~OpenBoxSyncOverlayPlugin()
 {
+    m_coalesceTimer.stop();
+    m_refreshTimer.stop();
     m_shuttingDown.store(true);
     m_workerCv.notify_all();
     if (m_workerThread.joinable()) {
@@ -68,8 +77,9 @@ QStringList OpenBoxSyncOverlayPlugin::getOverlays(const QUrl &item)
 
     {
         QMutexLocker locker(&m_cacheMutex);
-        auto it = m_cache.constFind(localPath);
-        if (it != m_cache.constEnd()) {
+        auto it = m_cache.find(localPath);
+        if (it != m_cache.end()) {
+            it->urls.insert(item);
             cachedOverlays = it->overlays;
             needRefresh = (nowMs >= it->expiresAtMs);
         }
@@ -115,6 +125,38 @@ void OpenBoxSyncOverlayPlugin::enqueueBatchFlush()
     m_workerCv.notify_one();
 }
 
+void OpenBoxSyncOverlayPlugin::enqueuePeriodicRefresh()
+{
+    std::vector<QPair<QString, QList<QUrl>>> batch;
+    {
+        QMutexLocker locker(&m_cacheMutex);
+        for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
+            if (it->inSyncRoot && !it->urls.isEmpty()) {
+                batch.emplace_back(it.key(), it->urls.values());
+                if (static_cast<int>(batch.size()) >= kMaxLiveWatchPaths) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (batch.empty()) {
+        m_refreshTimer.stop();
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_workerMutex);
+        if (!m_workQueue.empty()) {
+            return;
+        }
+        for (auto &entry : batch) {
+            m_workQueue.push_back(std::move(entry));
+        }
+    }
+    m_workerCv.notify_one();
+}
+
 void OpenBoxSyncOverlayPlugin::workerLoop()
 {
     while (!m_shuttingDown.load()) {
@@ -146,19 +188,20 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
         }
 
         const QString socketPath = resolveSocketPath(m_realHome);
-        QHash<QString, QString> statuses = querySocketBatch(socketPath, uniquePaths);
+        QHash<QString, BatchItemResult> statuses = querySocketBatch(socketPath, uniquePaths);
 
         if (statuses.isEmpty()) {
             for (const QString &p : uniquePaths) {
                 const QString xattrSt = readStatusXattrFallback(p);
                 if (!xattrSt.isEmpty()) {
-                    statuses.insert(p, xattrSt);
+                    statuses.insert(p, BatchItemResult{xattrSt, true});
                 }
             }
         }
 
         const qint64 expiresAt = QDateTime::currentMSecsSinceEpoch() + kCacheTtlMs;
         QVector<QPair<QUrl, QStringList>> changedSignals;
+        bool hasSyncRootEntries = false;
 
         {
             QMutexLocker locker(&m_cacheMutex);
@@ -166,34 +209,63 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
                 m_cache.clear();
             }
             for (const QString &p : uniquePaths) {
-                const QString st = statuses.value(p);
-                const QStringList nextOverlays = statusToOverlays(st, m_realHome);
-                const QStringList prevOverlays = m_cache.value(p).overlays;
-                m_cache.insert(p, CacheEntry{nextOverlays, expiresAt});
+                const BatchItemResult itemRes = statuses.value(p);
+                const QStringList nextOverlays = statusToOverlays(itemRes.status, m_realHome);
+                const CacheEntry prevEntry = m_cache.value(p);
+                QSet<QUrl> mergedUrls = prevEntry.urls;
+                const auto reqUrls = urlsByPath.value(p);
+                for (const QUrl &u : reqUrls) {
+                    mergedUrls.insert(u);
+                }
 
-                if (nextOverlays != prevOverlays) {
-                    const auto urls = urlsByPath.value(p);
-                    for (const QUrl &u : urls) {
+                m_cache.insert(
+                    p,
+                    CacheEntry{
+                        nextOverlays,
+                        expiresAt,
+                        itemRes.inSyncRoot,
+                        itemRes.inSyncRoot ? mergedUrls : QSet<QUrl>{},
+                    });
+
+                if (nextOverlays != prevEntry.overlays) {
+                    for (const QUrl &u : mergedUrls) {
                         changedSignals.append(qMakePair(u, nextOverlays));
                     }
                 }
             }
+
+            for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
+                if (it->inSyncRoot && !it->urls.isEmpty()) {
+                    hasSyncRootEntries = true;
+                    break;
+                }
+            }
         }
 
-        if (!changedSignals.isEmpty() && !m_shuttingDown.load()) {
+        if (!m_shuttingDown.load()) {
             QMetaObject::invokeMethod(
                 this,
-                [this, changedSignals]() { applyBatchResultsOnUiThread(changedSignals); },
+                [this, changedSignals, hasSyncRootEntries]() {
+                    applyBatchResultsOnUiThread(changedSignals, hasSyncRootEntries);
+                },
                 Qt::QueuedConnection);
         }
     }
 }
 
 void OpenBoxSyncOverlayPlugin::applyBatchResultsOnUiThread(
-    const QVector<QPair<QUrl, QStringList>> &updates)
+    const QVector<QPair<QUrl, QStringList>> &updates,
+    bool hasSyncRootEntries)
 {
     for (const auto &pair : updates) {
         Q_EMIT overlaysChanged(pair.first, pair.second);
+    }
+    if (hasSyncRootEntries) {
+        if (!m_refreshTimer.isActive()) {
+            m_refreshTimer.start();
+        }
+    } else if (m_refreshTimer.isActive()) {
+        m_refreshTimer.stop();
     }
 }
 
@@ -274,11 +346,35 @@ QStringList OpenBoxSyncOverlayPlugin::statusToOverlays(
     return {fallbackIcon};
 }
 
-QHash<QString, QString> OpenBoxSyncOverlayPlugin::querySocketBatch(
+QHash<QString, OpenBoxSyncOverlayPlugin::BatchItemResult>
+OpenBoxSyncOverlayPlugin::querySocketBatch(
     const QString &socketPath,
     const QStringList &paths)
 {
-    QHash<QString, QString> out;
+    QHash<QString, BatchItemResult> out;
+    if (socketPath.isEmpty() || paths.isEmpty()) {
+        return out;
+    }
+
+    for (qsizetype start = 0; start < paths.size(); start += kMaxBatchPaths) {
+        const QStringList slice = paths.mid(start, kMaxBatchPaths);
+        const auto partial = querySocketSingleChunk(socketPath, slice);
+        if (partial.isEmpty()) {
+            return {};
+        }
+        for (auto it = partial.cbegin(); it != partial.cend(); ++it) {
+            out.insert(it.key(), it.value());
+        }
+    }
+    return out;
+}
+
+QHash<QString, OpenBoxSyncOverlayPlugin::BatchItemResult>
+OpenBoxSyncOverlayPlugin::querySocketSingleChunk(
+    const QString &socketPath,
+    const QStringList &paths)
+{
+    QHash<QString, BatchItemResult> out;
     if (socketPath.isEmpty() || paths.isEmpty()) {
         return out;
     }
@@ -392,8 +488,10 @@ QHash<QString, QString> OpenBoxSyncOverlayPlugin::querySocketBatch(
         const QJsonObject item = val.toObject();
         const QString itemPath = QDir::cleanPath(item.value(QStringLiteral("path")).toString());
         const QString st = item.value(QStringLiteral("status")).toString();
+        const QJsonValue rootVal = item.value(QStringLiteral("sync_root_id"));
+        const bool inSyncRoot = !rootVal.isNull() && !rootVal.isUndefined();
         if (!itemPath.isEmpty() && !st.isEmpty()) {
-            out.insert(itemPath, st);
+            out.insert(itemPath, BatchItemResult{st, inSyncRoot});
         }
     }
     return out;

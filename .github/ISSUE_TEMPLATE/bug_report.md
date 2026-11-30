@@ -28,15 +28,17 @@ assignees: ""
 
 ## Environment
 
-- **OpenBoxSync Version / Commit:** (e.g., `openboxsync --version` / `v0.2.0`)
+- **OpenBoxSync Version / Commit:** (e.g., `openboxsync --version` / `v0.3.0`)
 - **Packaging Mode:** Portable `.AppImage` + `.AppImage.home/` / Standard `.AppImage` (`~/.local/share/openboxsync`) / Built from source
-- **Linux Distribution & Kernel:** (e.g., Ubuntu 24.04 LTS, Fedora 41, Arch Linux)
-- **Desktop Environment & Session:** (e.g., KDE Plasma 6 Wayland, GNOME Wayland, XFCE X11, Sway)
-- **Filesystem of Sync Folder:** (e.g., `ext4`, `btrfs`, `xfs`, `exFAT`, `NTFS`)
-- **Box Account Type:** (e.g., Personal Free, Personal Pro, Enterprise / University SSO)
+- **Linux Distribution & Kernel:** (e.g., Ubuntu 24.04 / 26.04 LTS, Fedora 41, Arch Linux)
+- **Desktop Environment & Session:** (e.g., KDE Plasma 6 Wayland, GNOME Wayland, Cinnamon, MATE, XFCE, Sway)
+- **Sync Mode(s) Affected:** (`ActiveTwoWay` / `LowFreqClone` / `OnlineOnly` `/dev/fuse`)
+- **File Manager & Badge Integration:** (e.g., Not enabled / KDE Dolphin `KF6` / GNOME Files `Nautilus` / `Nemo` / `Caja` / `Thunar` — include `python3-nautilus`/`nemo`/`caja` package version if reporting a non-KDE badge or context-menu issue)
+- **Filesystem of Sync / Cache Folder:** (e.g., `ext4`, `btrfs`, `xfs`, `exFAT`, `NTFS`, `fuse.openboxsync`)
+- **Box Account Type:** (e.g., Personal Free, Personal Pro, Enterprise / University SSO, GovCloud)
 
-## Diagnostics (`health-check` / Redacted Logs)
+## Diagnostics (`health-check` / `cache status` / `badges status` / Redacted Logs)
 
 ```text
-Paste output of `openboxsync health-check` or relevant redacted lines from `<state_root>/logs/openboxsync.log` here.
+Paste output of `openboxsync health-check` (and `openboxsync cache status` / `openboxsync badges status` if relevant) or redacted lines from `<state_root>/logs/openboxsync.log` here.
 ```

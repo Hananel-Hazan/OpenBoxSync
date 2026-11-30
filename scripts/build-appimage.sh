@@ -10,12 +10,14 @@ fi
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/build-appimage.sh [--arch x86_64|aarch64] [--target <RUST_TRIPLE>]
+Usage: ./scripts/build-appimage.sh [--arch x86_64|aarch64] [--target <RUST_TRIPLE>] [--dolphin-plugin-so <PATH>] [--skip-dolphin-plugin]
 
 Options:
-  --arch <ARCH>       Target AppImage architecture: x86_64 or aarch64 (default: host uname -m)
-  --target <TRIPLE>   Explicit Rust target triple (default: native for host arch, or <arch>-unknown-linux-gnu when cross-compiling)
-  -h, --help          Show this help message
+  --arch <ARCH>               Target AppImage architecture: x86_64 or aarch64 (default: host uname -m)
+  --target <TRIPLE>           Explicit Rust target triple (default: native for host arch, or <arch>-unknown-linux-gnu when cross-compiling)
+  --dolphin-plugin-so <PATH>  Explicit prebuilt openboxsync-dolphin-badges.so KF6 plugin to bundle
+  --skip-dolphin-plugin       Do not compile/bundle openboxsync-dolphin-badges.so even if KF6 dev headers are installed
+  -h, --help                  Show this help message
 EOF
 }
 
@@ -33,6 +35,8 @@ normalize_arch() {
 HOST_ARCH="$(normalize_arch "$(uname -m)")"
 ARCH=""
 TARGET=""
+DOLPHIN_PLUGIN_SO=""
+SKIP_DOLPHIN_PLUGIN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -58,6 +62,22 @@ while [ $# -gt 0 ]; do
       ;;
     --target=*)
       TARGET="${1#*=}"
+      shift
+      ;;
+    --dolphin-plugin-so)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --dolphin-plugin-so requires a path" >&2
+        exit 1
+      fi
+      DOLPHIN_PLUGIN_SO="$2"
+      shift 2
+      ;;
+    --dolphin-plugin-so=*)
+      DOLPHIN_PLUGIN_SO="${1#*=}"
+      shift
+      ;;
+    --skip-dolphin-plugin)
+      SKIP_DOLPHIN_PLUGIN=1
       shift
       ;;
     -h|--help)
@@ -218,6 +238,8 @@ mkdir -p \
   "$APPDIR_STAGE/usr/bin" \
   "$APPDIR_STAGE/usr/share/icons/hicolor/scalable/apps" \
   "$APPDIR_STAGE/usr/share/licenses/openboxsync" \
+  "$APPDIR_STAGE/usr/share/openboxsync/integrations/dolphin-badges" \
+  "$APPDIR_STAGE/usr/share/openboxsync/integrations/filemanager-python" \
   "$TOOLS_DIR" \
   "$DIST_DIR"
 
@@ -231,6 +253,67 @@ cp -f "$ROOT_DIR/assets/openboxsync.svg" "$APPDIR_STAGE/usr/share/icons/hicolor/
 cp -f "$ROOT_DIR/LICENSE" "$APPDIR_STAGE/usr/share/licenses/openboxsync/LICENSE"
 cp -f "$ROOT_DIR/assets/fonts/OFL-1.1.txt" "$APPDIR_STAGE/usr/share/licenses/openboxsync/OFL-1.1-NotoSansHebrew.txt"
 ln -sf "openboxsync.svg" "$APPDIR_STAGE/.DirIcon"
+
+# Bundle opt-in file manager integration sources & Python helper (Dolphin, Nautilus, Nemo, Caja, Thunar).
+cp -f \
+  "$ROOT_DIR/integrations/dolphin-badges/CMakeLists.txt" \
+  "$ROOT_DIR/integrations/dolphin-badges/openboxsync_dolphin_badges.h" \
+  "$ROOT_DIR/integrations/dolphin-badges/openboxsync_dolphin_badges.cpp" \
+  "$ROOT_DIR/integrations/dolphin-badges/openboxsync_dolphin_badges.json" \
+  "$APPDIR_STAGE/usr/share/openboxsync/integrations/dolphin-badges/"
+chmod 0644 "$APPDIR_STAGE/usr/share/openboxsync/integrations/dolphin-badges/"*
+
+cp -f \
+  "$ROOT_DIR/integrations/filemanager-python/openboxsync_badges.py" \
+  "$APPDIR_STAGE/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
+chmod 0755 "$APPDIR_STAGE/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
+
+# Optionally bundle prebuilt or host-compiled KF6 Dolphin KOverlayIconPlugin (.so).
+# Note: openboxsync itself never links Qt/KF6; Dolphin loads this opt-in plugin only when installed by the user.
+if [ "$SKIP_DOLPHIN_PLUGIN" -eq 1 ]; then
+  echo "==> Skipping optional KF6 Dolphin overlay plugin (.so) per --skip-dolphin-plugin."
+elif [ -n "$DOLPHIN_PLUGIN_SO" ]; then
+  if [ ! -f "$DOLPHIN_PLUGIN_SO" ]; then
+    echo "ERROR: --dolphin-plugin-so '$DOLPHIN_PLUGIN_SO' does not exist" >&2
+    exit 1
+  fi
+  verify_elf_machine "$DOLPHIN_PLUGIN_SO" "openboxsync-dolphin-badges.so"
+  mkdir -p "$APPDIR_STAGE/usr/lib/openboxsync/kf6/overlayicon"
+  cp -f "$DOLPHIN_PLUGIN_SO" "$APPDIR_STAGE/usr/lib/openboxsync/kf6/overlayicon/openboxsync-dolphin-badges.so"
+  chmod 0755 "$APPDIR_STAGE/usr/lib/openboxsync/kf6/overlayicon/openboxsync-dolphin-badges.so"
+  echo "==> Bundled explicit KF6 Dolphin overlay plugin: $DOLPHIN_PLUGIN_SO"
+elif [ "$ARCH" = "$HOST_ARCH" ] \
+  && command -v cmake >/dev/null 2>&1 \
+  && { [ -f /usr/include/KF6/KIOCore/KOverlayIconPlugin ] || [ -f /usr/include/KF6/KIOCore/koverlayiconplugin.h ]; }; then
+  echo "==> Detected host KF6 KIOCore headers + cmake; building optional openboxsync-dolphin-badges.so..."
+  KF6_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/openboxsync-kf6-XXXXXX")"
+  mkdir -p "$KF6_STAGE/src"
+  cp -f \
+    "$ROOT_DIR/integrations/dolphin-badges/CMakeLists.txt" \
+    "$ROOT_DIR/integrations/dolphin-badges/openboxsync_dolphin_badges.h" \
+    "$ROOT_DIR/integrations/dolphin-badges/openboxsync_dolphin_badges.cpp" \
+    "$ROOT_DIR/integrations/dolphin-badges/openboxsync_dolphin_badges.json" \
+    "$KF6_STAGE/src/"
+  cmake -S "$KF6_STAGE/src" -B "$KF6_STAGE/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
+  cmake --build "$KF6_STAGE/build" --parallel >/dev/null
+  BUILT_DOLPHIN_SO="$KF6_STAGE/build/bin/kf6/overlayicon/openboxsync-dolphin-badges.so"
+  if [ ! -f "$BUILT_DOLPHIN_SO" ]; then
+    rm -rf "$KF6_STAGE"
+    echo "ERROR: CMake succeeded but '$BUILT_DOLPHIN_SO' was not produced" >&2
+    exit 1
+  fi
+  verify_elf_machine "$BUILT_DOLPHIN_SO" "openboxsync-dolphin-badges.so"
+  if command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded "$BUILT_DOLPHIN_SO" || true
+  fi
+  mkdir -p "$APPDIR_STAGE/usr/lib/openboxsync/kf6/overlayicon"
+  cp -f "$BUILT_DOLPHIN_SO" "$APPDIR_STAGE/usr/lib/openboxsync/kf6/overlayicon/openboxsync-dolphin-badges.so"
+  chmod 0755 "$APPDIR_STAGE/usr/lib/openboxsync/kf6/overlayicon/openboxsync-dolphin-badges.so"
+  rm -rf "$KF6_STAGE"
+  echo "==> Built and bundled optional KF6 Dolphin overlay plugin (usr/lib/openboxsync/kf6/overlayicon/openboxsync-dolphin-badges.so)."
+else
+  echo "==> Optional KF6 Dolphin overlay plugin (.so) not built (cross-build or KF6KIO dev headers not installed); bundled integration sources & Python helper."
+fi
 
 cat > "$APPDIR_STAGE/AppRun" <<'EOF'
 #!/bin/sh

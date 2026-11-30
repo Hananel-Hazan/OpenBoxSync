@@ -16,6 +16,16 @@ use thiserror::Error;
 pub const EMBEDDED_PYTHON_BADGES_EXT: &str =
     include_str!("../../../integrations/filemanager-python/openboxsync_badges.py");
 
+/// Embedded CMake & C++17 source files for optional host compilation of `openboxsync-dolphin-badges.so`.
+pub const EMBEDDED_DOLPHIN_CMAKE: &str =
+    include_str!("../../../integrations/dolphin-badges/CMakeLists.txt");
+pub const EMBEDDED_DOLPHIN_H: &str =
+    include_str!("../../../integrations/dolphin-badges/openboxsync_dolphin_badges.h");
+pub const EMBEDDED_DOLPHIN_CPP: &str =
+    include_str!("../../../integrations/dolphin-badges/openboxsync_dolphin_badges.cpp");
+pub const EMBEDDED_DOLPHIN_JSON: &str =
+    include_str!("../../../integrations/dolphin-badges/openboxsync_dolphin_badges.json");
+
 pub const DOLPHIN_PLUGIN_SO_FILENAME: &str = "openboxsync-dolphin-badges.so";
 
 const EMBLEM_ONLINE_ONLY_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
@@ -301,7 +311,7 @@ pub fn render_kde_service_menu(
     format!(
         "[Desktop Entry]\n\
          Type=Service\n\
-         MimeType=all/all;inode/directory;\n\
+         MimeType=application/octet-stream;inode/directory;all/all;\n\
          X-KDE-ServiceTypes=KonqPopupMenu/Plugin\n\
          X-KDE-Submenu=OpenBoxSync\n\
          Icon={icon_val}\n\
@@ -627,7 +637,19 @@ pub fn install_file_manager_badges(
             write_file_atomic_preserve_dir(&dst_so, &so_bytes, 0o755)?;
         }
         written_files.push(dst_so);
+        dolphin_plugin_installed = true;
+    } else if options.refresh_desktop_caches {
+        if let Some(compiled_bytes) =
+            try_compile_dolphin_plugin_on_host(real_home, app_paths.root())
+        {
+            let dst_so = dolphin_plugin_target_path(real_home);
+            write_file_atomic_preserve_dir(&dst_so, &compiled_bytes, 0o755)?;
+            written_files.push(dst_so);
+            dolphin_plugin_installed = true;
+        }
+    }
 
+    if dolphin_plugin_installed {
         let plasma_sh = plasma_env_script_path(real_home);
         write_file_atomic_preserve_dir(&plasma_sh, render_plasma_env_script().as_bytes(), 0o644)?;
         written_files.push(plasma_sh);
@@ -635,7 +657,6 @@ pub fn install_file_manager_badges(
         let env_conf = systemd_env_conf_path(real_home);
         write_file_atomic_preserve_dir(&env_conf, render_systemd_env_conf().as_bytes(), 0o644)?;
         written_files.push(env_conf);
-        dolphin_plugin_installed = true;
     }
 
     // 4. Python extension for Nautilus, Nemo, Caja + standalone GIO helper
@@ -674,6 +695,9 @@ pub fn install_file_manager_badges(
     }
 
     if options.refresh_desktop_caches {
+        if dolphin_plugin_installed {
+            sync_session_qt_plugin_path(real_home, app_paths.root(), true);
+        }
         refresh_host_desktop_caches(real_home, app_paths.root());
     }
 
@@ -793,6 +817,7 @@ pub fn uninstall_file_manager_badges(
     }
 
     if refresh_desktop_caches {
+        sync_session_qt_plugin_path(real_home, app_paths.root(), false);
         refresh_host_desktop_caches(real_home, app_paths.root());
     }
 
@@ -857,6 +882,193 @@ fn prune_empty_ancestors(start_dir: &Path, stop_at: &Path) {
         }
         cur = dir.parent();
     }
+}
+
+fn prepend_qt_plugin_dir(existing: Option<&str>, plugin_dir: &Path) -> String {
+    let target = plugin_dir.to_string_lossy();
+    let mut parts = vec![target.clone().into_owned()];
+    if let Some(raw) = existing {
+        for seg in raw.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            if seg != target.as_ref() && !parts.iter().any(|p| p == seg) {
+                parts.push(seg.to_string());
+            }
+        }
+    }
+    parts.join(":")
+}
+
+fn remove_qt_plugin_dir(existing: Option<&str>, plugin_dir: &Path) -> Option<String> {
+    let target = plugin_dir.to_string_lossy();
+    let mut parts = Vec::new();
+    if let Some(raw) = existing {
+        for seg in raw.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            if seg != target.as_ref() && !parts.iter().any(|p| p == seg) {
+                parts.push(seg.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(":"))
+    }
+}
+
+fn read_systemd_user_qt_plugin_path(real_home: &RealUserHome, state_root: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    sanitize_host_command_env(&mut cmd, real_home, Some(state_root));
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(val) = line.strip_prefix("QT_PLUGIN_PATH=") {
+            return Some(val.trim().to_string());
+        }
+    }
+    None
+}
+
+fn sync_session_qt_plugin_path(real_home: &RealUserHome, state_root: &Path, enabled: bool) {
+    let plugin_dir = real_home.path().join(".local/lib/qt6/plugins");
+    let current = read_systemd_user_qt_plugin_path(real_home, state_root)
+        .or_else(|| env::var("QT_PLUGIN_PATH").ok());
+
+    if enabled {
+        let next = prepend_qt_plugin_dir(current.as_deref(), &plugin_dir);
+        let kv = format!("QT_PLUGIN_PATH={next}");
+
+        let mut sc = std::process::Command::new("systemctl");
+        sc.args(["--user", "set-environment", &kv])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        sanitize_host_command_env(&mut sc, real_home, Some(state_root));
+        let _ = sc.status();
+
+        let mut db = std::process::Command::new("dbus-update-activation-environment");
+        db.args(["--systemd", &kv])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        sanitize_host_command_env(&mut db, real_home, Some(state_root));
+        let _ = db.status();
+    } else {
+        match remove_qt_plugin_dir(current.as_deref(), &plugin_dir) {
+            Some(rem) => {
+                let kv = format!("QT_PLUGIN_PATH={rem}");
+                let mut sc = std::process::Command::new("systemctl");
+                sc.args(["--user", "set-environment", &kv])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                sanitize_host_command_env(&mut sc, real_home, Some(state_root));
+                let _ = sc.status();
+
+                let mut db = std::process::Command::new("dbus-update-activation-environment");
+                db.args(["--systemd", &kv])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                sanitize_host_command_env(&mut db, real_home, Some(state_root));
+                let _ = db.status();
+            }
+            None => {
+                let mut sc = std::process::Command::new("systemctl");
+                sc.args(["--user", "unset-environment", "QT_PLUGIN_PATH"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                sanitize_host_command_env(&mut sc, real_home, Some(state_root));
+                let _ = sc.status();
+            }
+        }
+    }
+}
+
+fn try_compile_dolphin_plugin_on_host(
+    real_home: &RealUserHome,
+    state_root: &Path,
+) -> Option<Vec<u8>> {
+    let kf6_hdr = Path::new("/usr/include/KF6/KIOCore/KOverlayIconPlugin");
+    let kf6_hdr_alt = Path::new("/usr/include/KF6/KIOCore/koverlayiconplugin.h");
+    if !kf6_hdr.exists() && !kf6_hdr_alt.exists() {
+        return None;
+    }
+
+    struct TempBuildGuard(PathBuf);
+    impl Drop for TempBuildGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base_tmp = env::temp_dir().join(format!("openboxsync-kf6-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&base_tmp).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&base_tmp, fs::Permissions::from_mode(0o700));
+    }
+    let _guard = TempBuildGuard(base_tmp.clone());
+
+    let src_dir = base_tmp.join("src");
+    let build_dir = base_tmp.join("build");
+    fs::create_dir_all(&src_dir).ok()?;
+
+    fs::write(src_dir.join("CMakeLists.txt"), EMBEDDED_DOLPHIN_CMAKE).ok()?;
+    fs::write(
+        src_dir.join("openboxsync_dolphin_badges.h"),
+        EMBEDDED_DOLPHIN_H,
+    )
+    .ok()?;
+    fs::write(
+        src_dir.join("openboxsync_dolphin_badges.cpp"),
+        EMBEDDED_DOLPHIN_CPP,
+    )
+    .ok()?;
+    fs::write(
+        src_dir.join("openboxsync_dolphin_badges.json"),
+        EMBEDDED_DOLPHIN_JSON,
+    )
+    .ok()?;
+
+    let mut cfg_cmd = std::process::Command::new("cmake");
+    cfg_cmd
+        .arg("-S")
+        .arg(&src_dir)
+        .arg("-B")
+        .arg(&build_dir)
+        .arg("-DCMAKE_BUILD_TYPE=Release")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    sanitize_host_command_env(&mut cfg_cmd, real_home, Some(state_root));
+    if !cfg_cmd.status().ok()?.success() {
+        return None;
+    }
+
+    let mut build_cmd = std::process::Command::new("cmake");
+    build_cmd
+        .arg("--build")
+        .arg(&build_dir)
+        .arg("--parallel")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    sanitize_host_command_env(&mut build_cmd, real_home, Some(state_root));
+    if !build_cmd.status().ok()?.success() {
+        return None;
+    }
+
+    let built_so = build_dir
+        .join("bin/kf6/overlayicon")
+        .join(DOLPHIN_PLUGIN_SO_FILENAME);
+    fs::read(&built_so).ok()
 }
 
 fn refresh_host_desktop_caches(real_home: &RealUserHome, state_root: &Path) {
@@ -1005,6 +1217,39 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "expected zero leftovers in isolated RealUserHome after uninstall, found: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn test_qt_plugin_path_prepend_and_remove_preserves_other_entries() {
+        let dir = Path::new("/home/tester/.local/lib/qt6/plugins");
+        assert_eq!(
+            prepend_qt_plugin_dir(None, dir),
+            "/home/tester/.local/lib/qt6/plugins"
+        );
+        assert_eq!(
+            prepend_qt_plugin_dir(Some("/opt/custom/plugins:/usr/lib/qt6/plugins"), dir),
+            "/home/tester/.local/lib/qt6/plugins:/opt/custom/plugins:/usr/lib/qt6/plugins"
+        );
+        // Idempotent when already present
+        assert_eq!(
+            prepend_qt_plugin_dir(
+                Some("/opt/custom/plugins:/home/tester/.local/lib/qt6/plugins"),
+                dir
+            ),
+            "/home/tester/.local/lib/qt6/plugins:/opt/custom/plugins"
+        );
+
+        assert_eq!(
+            remove_qt_plugin_dir(Some("/home/tester/.local/lib/qt6/plugins"), dir),
+            None
+        );
+        assert_eq!(
+            remove_qt_plugin_dir(
+                Some("/home/tester/.local/lib/qt6/plugins:/opt/custom/plugins"),
+                dir
+            ),
+            Some("/opt/custom/plugins".to_string())
         );
     }
 }

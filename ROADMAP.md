@@ -5,7 +5,31 @@
 
 ---
 
-## Released / Current Baseline — `v0.2.0`
+## Released / Current Baseline — `v0.3.0` (Online-Only Virtual Filesystem & File Manager Badges)
+
+### 1. Pure-Rust `/dev/fuse` `OnlineOnly` Sync Mode
+- [x] `OnlineOnly` sync mode alongside `ActiveTwoWay` and `LowFreqClone` using native Rust `/dev/fuse` + `fusermount3` without dynamically linking `libfuse3.so` (preserving the strict zero-bloat daemon link gate).
+- [x] Accurate cloud `st_size` with `st_blocks = 0` when unhydrated (`0 B` local disk usage at rest), cache-budget `statfs`, and lazy `readdir`/`lookup` backed by a bounded in-memory TTL/LRU metadata cache (`<= 50,000` entries) invalidated live by `/2.0/events` (zero unpinned SQLite bloat).
+- [x] Safe dirty-checked transitions between `ActiveTwoWay`/`LowFreqClone` and `OnlineOnly` plus per-file and subtree `PinnedOffline` (*Always Keep Offline*) overrides via `--ui`, CLI (`pin` / `unpin`), and `user.openboxsync.pin` extended attributes.
+
+### 2. Configurable Zero-At-Rest Hydration Cache
+- [x] Fixed-size (`4 MiB`) HTTP `Range` + `If-Range` read-block LRU cache (`HydrationCacheManager`) bounded by **Max Cache Size** (`max_cache_bytes`), enabling seamless streaming of multi-gigabyte files larger than the cache cap with zero unpinned SQLite bloat.
+- [x] Configurable **Idle Clean-Up Timeout** (`idle_evict_secs`) and **Cache Location** (defaulting to `<state_root>/hydration-cache/`, forbidden inside sync roots), sweeping closed, clean, unpinned blocks back to **`0 bytes` when idle** while strictly locking dirty (`PendingUpload`) edits and `PinnedOffline` overrides against eviction until Box confirms upload.
+- [x] Interactive `--ui` and CLI hydration cache & pin controls (*Max Cache Size*, *Idle Clean-Up Timeout*, *Cache Location* picker, *Keep Offline* / *Make Online-Only*, live usage meter, and *Empty Cache Now*).
+
+### 3. Linux Desktop, Editor & Anti-Storm Guardrails
+- [x] Background desktop thumbnailer and search indexer download-storm protection via caller-PID checks (`/proc/<pid>/comm`) and virtual `.noindex` / `user.xdg.robots.index="false"` hints on unpinned files above a configurable size threshold.
+- [x] Editor atomic-save preservation (`rename(tmp, target)`) mapped to in-place Box file version uploads (retaining `box_file_id`, version history, and shared links) while keeping temp/lock files strictly in local scratch storage.
+- [x] Automatic `fusermount3 -uz` cleanup of stale `ENOTCONN` `fuse.openboxsync` mounts on startup and shutdown without triggering false missing-drive recovery locks.
+
+### 4. Opt-In Cross-Desktop File & Directory Badges
+- [x] Recursive directory status roll-up (`Syncing` > `Error` > `PartialOffline` / `Offline` > `OnlineOnly`) surfaced inside `openboxsync --ui --folders`, over Unix IPC (`query_path_badges` / `query-badges`), and via `user.openboxsync.status` FUSE extended attributes.
+- [x] Strictly opt-in, cleanly removable host file-manager integrations (`openboxsync badges install | uninstall | status` and GUI toggle) for **KDE Plasma 6 Dolphin** (`KF6` `KOverlayIconPlugin` + KDE Service Menu) and **GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`)**.
+- [x] AppImage bundling of optional file-manager integration assets (`openboxsync-dolphin-badges.so` + Python/GIO extension), user documentation, and live KDE Plasma 6 Dolphin verification.
+
+---
+
+## Previous Milestone — `v0.2.0`
 
 - [x] **Portable & Standard Linux State Modes:** `.AppImage.home/` zero-host-footprint portable mode and `~/.local/share/openboxsync` XDG mode, with `/etc/passwd` real-home resolution and host subprocess environment sanitization.
 - [x] **Split-Process Zero-GUI-Bloat Architecture:** Headless `tokio` daemon + pure-Rust `ksni` `StatusNotifierItem` tray (~13 MB idle RSS, `readelf`/`ldd` link-gated) paired with an on-demand `eframe`/`egui` `--ui` helper (`--setup`, `--folders`, `--conflicts`, `--recovery`, and pure-`egui` directory picker).
@@ -16,24 +40,8 @@
 
 ---
 
-## Planned Next Milestone — `v0.3.0` (Online-Only Virtual Filesystem & File Manager Badges)
+## Future Exploration (`v0.4.0+`)
 
-### 1. Pure-Rust `/dev/fuse` `OnlineOnly` Sync Mode
-- [x] Add `OnlineOnly` alongside `ActiveTwoWay` and `LowFreqClone` using native Rust `/dev/fuse` + `fusermount3` without dynamically linking `libfuse3.so` (preserving the strict zero-bloat daemon link gate).
-- [x] Expose accurate cloud `st_size` with `st_blocks = 0` when unhydrated (`0 B` local disk usage at rest), cache-budget `statfs`, and lazy `readdir`/`lookup` backed by a bounded in-memory TTL/LRU metadata cache (`<= 50,000` entries) invalidated live by `/2.0/events` (zero unpinned SQLite bloat).
-- [x] Safe dirty-checked transitions between `ActiveTwoWay`/`LowFreqClone` and `OnlineOnly` plus per-file and subtree `PinnedOffline` (*Always Keep Offline*) overrides via `--ui`, CLI (`pin` / `unpin`), and `user.openboxsync.pin` extended attributes.
-
-### 2. Configurable Zero-At-Rest Hydration Cache
-- [x] Fixed-size (`4 MB`) HTTP `Range` + `If-Range` read-block LRU cache (`HydrationCacheManager`) bounded by **Max Cache Size** (`max_cache_bytes`), enabling seamless streaming of multi-gigabyte files larger than the cache cap with zero unpinned SQLite bloat.
-- [x] Configurable **Idle Clean-Up Timeout** (`idle_evict_secs`) and **Cache Location** (defaulting to `<state_root>/hydration-cache/`, forbidden inside sync roots), sweeping closed, clean, unpinned blocks back to **`0 bytes` when idle** while strictly locking dirty (`PendingUpload`) edits and `PinnedOffline` overrides against eviction until Box confirms upload.
-- [x] Interactive `--ui` and CLI hydration cache & pin controls (*Max Cache Size*, *Idle Clean-Up Timeout*, *Cache Location* picker, *Keep Offline* / *Make Online-Only*, live usage meter, and *Empty Cache Now*).
-
-### 3. Linux Desktop, Editor & Anti-Storm Guardrails
-- [x] Prevent accidental hydration storms from background desktop thumbnailers and search indexers via caller-PID checks (`/proc/<pid>/comm`) and virtual `.noindex` / `user.xdg.robots.index="false"` hints on unpinned files above a configurable size threshold.
-- [x] Preserve editor atomic-save workflows (`rename(tmp, target)`) as in-place Box file version uploads (retaining `box_file_id`, version history, and shared links) while keeping temp/lock files strictly in local scratch storage.
-- [x] Automatically clean up stale `ENOTCONN` `fuse.openboxsync` mounts on startup and shutdown without triggering false missing-drive recovery locks.
-
-### 4. Opt-In Cross-Desktop File & Directory Badges
-- [x] Recursive directory status roll-up (`Syncing` > `Error` > `PartialOffline` / `Offline` > `OnlineOnly`) surfaced inside `openboxsync --ui --folders`, over Unix IPC (`query_path_badges` / `query-badges`), and via `user.openboxsync.status` FUSE extended attributes.
-- [x] Strictly opt-in, cleanly removable host file-manager integrations (`openboxsync badges install | uninstall | status` and GUI toggle) for **KDE Plasma 6 Dolphin** (`KF6` `KOverlayIconPlugin` + KDE Service Menu) and **GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`)**.
-- [ ] AppImage bundling of optional file-manager integration assets, user documentation, and live KDE Plasma 6 Dolphin end-to-end verification for the `v0.3.0` release.
+- [ ] Community compatibility feedback & distro-specific polish for GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`) emblem/context-menu extensions.
+- [ ] Optional Box Enterprise Server Authentication (JWT / Client Credentials Grant) for unattended headless Linux servers.
+- [ ] Optional per-lane upload/download bandwidth rate limiting.

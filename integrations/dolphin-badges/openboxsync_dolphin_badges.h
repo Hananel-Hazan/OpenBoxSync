@@ -32,20 +32,35 @@ public:
     QStringList getOverlays(const QUrl &item) override;
 
 private:
+    struct BatchItemResult {
+        QString status;
+        bool inSyncRoot = false;
+    };
+
     struct CacheEntry {
         QStringList overlays;
         qint64 expiresAtMs = 0;
+        bool inSyncRoot = false;
+        QSet<QUrl> urls;
     };
 
     void scheduleFlushOnUiThread();
     void enqueueBatchFlush();
+    void enqueuePeriodicRefresh();
     void workerLoop();
-    void applyBatchResultsOnUiThread(const QVector<QPair<QUrl, QStringList>> &updates);
+    void applyBatchResultsOnUiThread(
+        const QVector<QPair<QUrl, QStringList>> &updates,
+        bool hasSyncRootEntries);
 
     static QString resolveRealUserHome();
     static QString resolveSocketPath(const QString &realHome);
     static QStringList statusToOverlays(const QString &status, const QString &realHome);
-    static QHash<QString, QString> querySocketBatch(const QString &socketPath, const QStringList &paths);
+    static QHash<QString, BatchItemResult> querySocketBatch(
+        const QString &socketPath,
+        const QStringList &paths);
+    static QHash<QString, BatchItemResult> querySocketSingleChunk(
+        const QString &socketPath,
+        const QStringList &paths);
     static QString readStatusXattrFallback(const QString &localPath);
 
     QString m_realHome;
@@ -53,6 +68,7 @@ private:
     QHash<QString, CacheEntry> m_cache;
     QHash<QString, QSet<QUrl>> m_pendingUrlsByPath;
     QTimer m_coalesceTimer;
+    QTimer m_refreshTimer;
 
     std::mutex m_workerMutex;
     std::condition_variable m_workerCv;
