@@ -2121,12 +2121,18 @@ impl OnlineOnlyFs {
                     }
                     _ = async {
                         if let Some(ref mut rx) = file_cancel_rx {
+                            if *rx.borrow_and_update() {
+                                return;
+                            }
                             let _ = rx.changed().await;
                         } else {
                             std::future::pending::<()>().await;
                         }
                     } => {
-                        return Err(libc::EINTR);
+                        // Return `ECANCELED` rather than `EINTR` for daemon-initiated hydration
+                        // cancellation so userspace helpers (`std::fs::read`, `TEMP_FAILURE_RETRY`,
+                        // Python PEP 475) do not spin retrying `EINTR` on Linux 5.15 page-cache reads.
+                        return Err(libc::ECANCELED);
                     }
                     res = self.hydration.read_at_for_caller(
                         &live_spec,
@@ -2157,7 +2163,7 @@ impl OnlineOnlyFs {
             let mut guard = self.active_hydrations.lock().await;
             if let Some(existing) = guard.get(&spec.box_file_id) {
                 if existing.cancelled {
-                    return Err(libc::EINTR);
+                    return Err(libc::ECANCELED);
                 }
                 existing.cancel_tx.subscribe()
             } else {
@@ -2482,8 +2488,24 @@ impl OnlineOnlyFs {
 
         match handle {
             OpenFileHandle::ReadOnlyVirtual { .. } => {}
-            OpenFileHandle::ReadOnlyCloud { ino, .. }
-            | OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
+            OpenFileHandle::ReadOnlyCloud { ino, spec } => {
+                let remaining_open = {
+                    let mut meta = self.meta.lock().await;
+                    if let Some(rec) = meta.get_mut(ino) {
+                        rec.open_handles = rec.open_handles.saturating_sub(1);
+                        rec.open_handles
+                    } else {
+                        0
+                    }
+                };
+                if remaining_open == 0 {
+                    self.active_hydrations
+                        .lock()
+                        .await
+                        .remove(&spec.box_file_id);
+                }
+            }
+            OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
             | OpenFileHandle::LocalScratch { ino, .. } => {
                 let mut meta = self.meta.lock().await;
                 if let Some(rec) = meta.get_mut(ino) {

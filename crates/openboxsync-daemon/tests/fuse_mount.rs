@@ -1121,19 +1121,30 @@ async fn test_fuse_live_events_invalidation_and_hydration_cancel() {
     // Start slow hydration of `slow.bin` and cancel it live via `cancel_hydration`.
     let slow_path = mount_dir.join("slow.bin");
     let read_handle = tokio::task::spawn_blocking(move || fs::read(slow_path));
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert!(
-        daemon
+    let mut cancelled_ok = false;
+    for _ in 0..80 {
+        if daemon
             .controller
             .cancel_hydration(root.id, "slow_big")
             .await
-    );
+        {
+            cancelled_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cancelled_ok, "expected active hydration for slow_big");
 
     let cancel_res = tokio::time::timeout(Duration::from_secs(3), read_handle)
         .await
         .expect("cancelled FUSE read must return promptly")
         .unwrap();
-    assert!(cancel_res.is_err(), "cancelled hydration must abort read");
+    let cancel_err = cancel_res.expect_err("cancelled hydration must abort read");
+    assert_ne!(
+        cancel_err.kind(),
+        std::io::ErrorKind::Interrupted,
+        "daemon hydration cancel must not return retryable EINTR"
+    );
     assert!(
         notifier
             .snapshot()
