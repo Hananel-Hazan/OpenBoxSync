@@ -533,18 +533,18 @@ fn sample_open_box_icon(u: f32, v: f32, state: TrayVisualState) -> Option<[u8; 3
 
     let (c_left_wall, c_right_wall, c_flap_top, c_flap_front, c_cavity) = match state {
         TrayVisualState::Paused => (
-            [100, 116, 139],
-            [71, 85, 105],
-            [148, 163, 184],
-            [120, 136, 158],
-            [30, 41, 59],
+            [120, 113, 108],
+            [87, 83, 78],
+            [168, 162, 158],
+            [140, 133, 127],
+            [41, 37, 36],
         ),
         _ => (
-            [14, 116, 228],
-            [0, 82, 184],
-            [56, 168, 255],
-            [32, 138, 242],
-            [10, 37, 68],
+            [181, 114, 52],
+            [138, 81, 31],
+            [224, 169, 109],
+            [201, 138, 75],
+            [59, 33, 12],
         ),
     };
 
@@ -618,7 +618,8 @@ fn sample_open_box_icon(u: f32, v: f32, state: TrayVisualState) -> Option<[u8; 3
         let badge_rgb = match state {
             TrayVisualState::Idle => [34, 197, 94],
             TrayVisualState::Syncing => [14, 165, 233],
-            TrayVisualState::Paused | TrayVisualState::NeedsSetup => [245, 158, 11],
+            TrayVisualState::Paused => [245, 158, 11],
+            TrayVisualState::NeedsSetup => [99, 102, 241],
             TrayVisualState::Attention => [239, 68, 68],
         };
         color = Some(badge_rgb);

@@ -634,10 +634,10 @@ fn sample_window_open_box_icon(u: f32, v: f32) -> Option<[u8; 3]> {
 
     let mut color: Option<[u8; 3]> = None;
     if point_in_quad(u, v, &BACK_LEFT_FLAP) || point_in_quad(u, v, &BACK_RIGHT_FLAP) {
-        color = Some([56, 168, 255]);
+        color = Some([224, 169, 109]);
     }
     if point_in_quad(u, v, &CAVITY) {
-        color = Some([10, 37, 68]);
+        color = Some([59, 33, 12]);
     }
     for &(a, b) in &[
         ((0.07, 0.25), (0.36, 0.10)),
@@ -654,10 +654,10 @@ fn sample_window_open_box_icon(u: f32, v: f32) -> Option<[u8; 3]> {
         }
     }
     if point_in_quad(u, v, &LEFT_WALL) {
-        color = Some([14, 116, 228]);
+        color = Some([181, 114, 52]);
     }
     if point_in_quad(u, v, &RIGHT_WALL) {
-        color = Some([0, 82, 184]);
+        color = Some([138, 81, 31]);
     }
     for &(a, b) in &[(L, BL), (BL, BC), (BC, BR), (BR, R), (F, BC)] {
         if dist_seg(u, v, a, b) <= WIRE_HALF_WIDTH {
@@ -665,7 +665,7 @@ fn sample_window_open_box_icon(u: f32, v: f32) -> Option<[u8; 3]> {
         }
     }
     if point_in_quad(u, v, &FRONT_LEFT_FLAP) || point_in_quad(u, v, &FRONT_RIGHT_FLAP) {
-        color = Some([32, 138, 242]);
+        color = Some([201, 138, 75]);
     }
     for &(a, b) in &[
         (L, F),
