@@ -11,9 +11,9 @@ use openboxsync_core::auth::{
 use openboxsync_core::box_api::DEFAULT_BOX_UPLOAD_BASE_URL;
 use openboxsync_core::db::{ActivityEntry, SyncMode};
 use openboxsync_core::ipc::{
-    BoxFolderListing, ConflictResolutionDto, ConflictSummary, DaemonStatus, DeselectDirtyPolicyDto,
-    IpcClient, IpcPayload, IpcRequest, IpcResponse, RecoveryAction, RootStatusSummary,
-    SystemCheckInfo,
+    BadgesStatusDto, BoxFolderListing, ConflictResolutionDto, ConflictSummary, DaemonStatus,
+    DeselectDirtyPolicyDto, HydrationStatusDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
+    PathBadgeEntry, RecoveryAction, RootStatusSummary, SystemCheckInfo,
 };
 use openboxsync_core::paths::{
     open_url_on_host, sanitize_host_command_env, AppPaths, RealUserHome,
@@ -44,6 +44,7 @@ pub enum DirPickTarget {
     SetupDefaultRoot,
     MoveRootNewPath,
     CustomSelectOverride,
+    HydrationCacheDir,
     RecoveryRelink(i64),
 }
 
@@ -84,6 +85,12 @@ pub enum UiEvent {
     },
     ActionFeedback(Result<(String, Option<DaemonStatus>), String>),
     SetupCompleted(Result<(String, DaemonStatus), String>),
+    HydrationStatusUpdated(Result<HydrationStatusDto, String>),
+    HydrationCacheEmptied(Result<(usize, u64, HydrationStatusDto), String>),
+    PathPinUpdated(Result<(PathBadgeEntry, String), String>),
+    PathBadgesUpdated(Result<Vec<PathBadgeEntry>, String>),
+    BadgesStatusUpdated(Result<BadgesStatusDto, String>),
+    BadgesToggled(Result<(bool, BadgesStatusDto), String>),
     DirectoryPicked {
         target: DirPickTarget,
         outcome: NativeDirPickOutcome,
@@ -177,6 +184,8 @@ impl IpcBridge {
     pub fn refresh_all(&self) {
         self.refresh_status();
         self.refresh_system_info();
+        self.refresh_hydration_status();
+        self.refresh_badges_status();
         self.refresh_conflicts();
         self.refresh_activity();
     }
@@ -682,6 +691,99 @@ impl IpcBridge {
 
     pub fn apply_recovery(&self, action: RecoveryAction) {
         self.spawn_ipc(IpcRequest::ApplyRecovery { action }, map_ack_feedback);
+    }
+
+    pub fn refresh_hydration_status(&self) {
+        self.spawn_ipc(IpcRequest::GetHydrationStatus, |res| {
+            UiEvent::HydrationStatusUpdated(res.and_then(|p| match p {
+                IpcPayload::HydrationStatus(dto) => Ok(dto),
+                other => Err(format!("unexpected hydration_status payload: {other:?}")),
+            }))
+        });
+    }
+
+    pub fn update_hydration_settings(
+        &self,
+        max_cache_bytes: u64,
+        idle_evict_secs: u64,
+        thumbnailer_guard_bytes: Option<u64>,
+    ) {
+        self.spawn_ipc(
+            IpcRequest::UpdateHydrationSettings {
+                max_cache_bytes,
+                idle_evict_secs,
+                thumbnailer_guard_bytes,
+            },
+            |res| {
+                UiEvent::HydrationStatusUpdated(res.and_then(|p| match p {
+                    IpcPayload::HydrationStatus(dto) => Ok(dto),
+                    other => Err(format!("unexpected hydration_status payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
+    pub fn move_hydration_cache(&self, new_cache_dir: String) {
+        self.spawn_ipc(IpcRequest::MoveHydrationCache { new_cache_dir }, |res| {
+            UiEvent::HydrationStatusUpdated(res.and_then(|p| match p {
+                IpcPayload::HydrationStatus(dto) => Ok(dto),
+                other => Err(format!("unexpected hydration_status payload: {other:?}")),
+            }))
+        });
+    }
+
+    pub fn empty_hydration_cache(&self) {
+        self.spawn_ipc(IpcRequest::EmptyHydrationCache, |res| {
+            UiEvent::HydrationCacheEmptied(res.and_then(|p| match p {
+                IpcPayload::HydrationCacheEmptied {
+                    evicted_blocks,
+                    evicted_bytes,
+                    hydration,
+                } => Ok((evicted_blocks, evicted_bytes, hydration)),
+                other => Err(format!(
+                    "unexpected hydration_cache_emptied payload: {other:?}"
+                )),
+            }))
+        });
+    }
+
+    pub fn set_path_pinned(&self, path: String, pinned: bool) {
+        self.spawn_ipc(IpcRequest::SetPathPinned { path, pinned }, |res| {
+            UiEvent::PathPinUpdated(res.and_then(|p| match p {
+                IpcPayload::PathPinUpdated { entry, message } => Ok((entry, message)),
+                other => Err(format!("unexpected path_pin_updated payload: {other:?}")),
+            }))
+        });
+    }
+
+    pub fn query_path_badges(&self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.spawn_ipc(IpcRequest::QueryPathBadges { paths }, |res| {
+            UiEvent::PathBadgesUpdated(res.and_then(|p| match p {
+                IpcPayload::PathBadges(entries) => Ok(entries),
+                other => Err(format!("unexpected path_badges payload: {other:?}")),
+            }))
+        });
+    }
+
+    pub fn refresh_badges_status(&self) {
+        self.spawn_ipc(IpcRequest::GetBadgesStatus, |res| {
+            UiEvent::BadgesStatusUpdated(res.and_then(|p| match p {
+                IpcPayload::BadgesStatus(dto) => Ok(dto),
+                other => Err(format!("unexpected badges_status payload: {other:?}")),
+            }))
+        });
+    }
+
+    pub fn set_file_manager_badges(&self, enabled: bool) {
+        self.spawn_ipc(IpcRequest::SetFileManagerBadges { enabled }, move |res| {
+            UiEvent::BadgesToggled(res.and_then(|p| match p {
+                IpcPayload::BadgesStatus(dto) => Ok((enabled, dto)),
+                other => Err(format!("unexpected badges_status payload: {other:?}")),
+            }))
+        });
     }
 
     pub fn pick_directory(&self, target: DirPickTarget, initial_dir: PathBuf) {

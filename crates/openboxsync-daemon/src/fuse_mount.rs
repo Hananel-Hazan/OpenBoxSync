@@ -1,10 +1,14 @@
 use crate::notifications::{NotificationUrgency, Notifier};
+use chrono::Utc;
 use openboxsync_core::box_api::{BoxApiClient, BoxApiError, BoxEntry, BoxEvent};
-use openboxsync_core::db::{HydrationSettings, ItemType, StateStore, SyncMode, SyncRoot};
+use openboxsync_core::db::{
+    DirtyStagingState, HydrationSettings, ItemType, PinnedItem, StateStore, SyncMode, SyncRoot,
+};
 use openboxsync_core::hydration::{
     DirtyFlushOutcome, HydrationCacheManager, HydrationError, RemoteFileSpec, WritableStagingHandle,
 };
 use openboxsync_core::ignore::{IgnoreFilter, BOXIGNORE_FILENAME};
+use openboxsync_core::ipc::{PathBadgeStatus, XATTR_OPENBOXSYNC_PIN, XATTR_OPENBOXSYNC_STATUS};
 use openboxsync_core::paths::{sanitize_host_command_env, AppPaths, RealUserHome};
 use openboxsync_core::startup::{
     effective_sync_root_path, find_fusermount_binary, probe_fuse_available, read_root_marker,
@@ -330,6 +334,13 @@ struct FuseFsyncIn {
     fh: u64,
     fsync_flags: u32,
     padding: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct FuseSetxattrCompatIn {
+    size: u32,
+    flags: u32,
 }
 
 #[repr(C)]
@@ -3341,41 +3352,486 @@ impl OnlineOnlyFs {
         }
     }
 
-    async fn op_getxattr(&self, ino: u64, attr_name: &str, max_size: u32) -> Result<Vec<u8>, i32> {
-        let is_dir = if ino == FUSE_ROOT_ID {
-            true
-        } else if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
-            false
-        } else {
+    async fn resolve_ino_for_rel_path(&self, rel_path: &str) -> Result<u64, i32> {
+        let norm = normalize_rel(rel_path);
+        if norm.is_empty() {
+            return Ok(FUSE_ROOT_ID);
+        }
+
+        // Fast path if already cached in `MetadataTable`.
+        if let Some(&ino) = self.meta.lock().await.by_rel_path.get(&norm) {
+            return Ok(ino);
+        }
+
+        let mut cur_ino = FUSE_ROOT_ID;
+        for part in norm.split('/') {
+            if part.is_empty() {
+                continue;
+            }
+            let child_inos = self.ensure_folder_loaded(cur_ino).await?;
+            let next_opt = {
+                let meta = self.meta.lock().await;
+                child_inos
+                    .into_iter()
+                    .find(|&c_ino| meta.get(c_ino).is_some_and(|r| r.name == part))
+            };
+            cur_ino = next_opt.ok_or(libc::ENOENT)?;
+        }
+        Ok(cur_ino)
+    }
+
+    async fn compute_inode_badge_info(
+        &self,
+        ino: u64,
+    ) -> Result<(PathBadgeStatus, bool, bool, Option<String>), i32> {
+        if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
+            return Ok((PathBadgeStatus::Ignored, false, false, None));
+        }
+
+        // If `ino` is an un-cached folder that has pinned descendants beneath it, load its
+        // immediate children once (cached in `dir_cache`) so `Offline` vs `PartialOffline` is exact.
+        let maybe_preload_rel = {
             let meta = self.meta.lock().await;
-            meta.get(ino).ok_or(libc::ENOENT)?.is_dir()
+            match meta.get(ino) {
+                Some(rec)
+                    if matches!(rec.backing, NodeBacking::RemoteFolder { .. })
+                        && !meta.dir_cache.contains_key(&ino) =>
+                {
+                    Some(rec.rel_path.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(rel_pfx) = maybe_preload_rel {
+            let has_pins = self
+                .store
+                .list_pinned_items_by_prefix(self.root.id, &rel_pfx)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            if has_pins {
+                let _ = self.ensure_folder_loaded(ino).await;
+            }
+        }
+
+        let active_hyd_ids: HashSet<String> = {
+            let guard = self.active_hydrations.lock().await;
+            guard
+                .iter()
+                .filter(|(_, p)| !p.cancelled)
+                .map(|(k, _)| k.clone())
+                .collect()
         };
 
-        let value: &[u8] = if is_dir && attr_name == XDG_ROBOTS_INDEX_XATTR {
-            b"false"
-        } else {
+        // If `ino` is a RemoteFolder whose immediate listing is not cached yet, and `pinned_items`
+        // has explicit pins inside it, load `ino`'s listing once so directory roll-up accurately
+        // distinguishes 100% pinned (`Offline`) from mixed (`PartialOffline`).
+        let should_preload_dir = {
+            let meta = self.meta.lock().await;
+            match meta.get(ino) {
+                Some(rec)
+                    if matches!(rec.backing, NodeBacking::RemoteFolder { .. })
+                        && !meta.dir_cache.contains_key(&ino) =>
+                {
+                    let rel_pfx = rec.rel_path.clone();
+                    !self
+                        .store
+                        .list_pinned_items_by_prefix(self.root.id, &rel_pfx)
+                        .unwrap_or_default()
+                        .is_empty()
+                }
+                _ => false,
+            }
+        };
+        if should_preload_dir {
+            let _ = self.ensure_folder_loaded(ino).await;
+        }
+
+        let meta = self.meta.lock().await;
+        let rec = meta.get(ino).ok_or(libc::ENOENT)?;
+
+        match &rec.backing {
+            NodeBacking::LocalScratchFile { .. } => {
+                Ok((PathBadgeStatus::Ignored, false, false, None))
+            }
+            NodeBacking::LocalScratchFolder { .. } => {
+                Ok((PathBadgeStatus::Ignored, false, true, None))
+            }
+            NodeBacking::LocalDirtyOnlyFile { .. } => {
+                let has_writer = self
+                    .hydration
+                    .writer_count_for_path(self.root.id, &rec.rel_path)
+                    > 0;
+                if has_writer {
+                    return Ok((PathBadgeStatus::Syncing, false, false, None));
+                }
+                if let Ok(Some(dirty)) = self
+                    .store
+                    .get_dirty_staging_by_rel_path(self.root.id, &rec.rel_path)
+                {
+                    match dirty.dirty_state {
+                        DirtyStagingState::PendingUpload | DirtyStagingState::Uploading => {
+                            return Ok((PathBadgeStatus::Syncing, false, false, None));
+                        }
+                        DirtyStagingState::Rejected | DirtyStagingState::Conflict => {
+                            return Ok((PathBadgeStatus::Error, false, false, dirty.last_error));
+                        }
+                    }
+                }
+                if let Ok(Some(rej)) = self.store.get_rejected_upload(self.root.id, &rec.rel_path) {
+                    return Ok((PathBadgeStatus::Error, false, false, Some(rej.message)));
+                }
+                Ok((PathBadgeStatus::Syncing, false, false, None))
+            }
+            NodeBacking::RemoteFile { box_id, size, .. } => {
+                let pinned = self
+                    .store
+                    .is_item_pinned(self.root.id, Some(box_id), &rec.rel_path)
+                    .unwrap_or(false);
+
+                if self
+                    .hydration
+                    .writer_count_for_path(self.root.id, &rec.rel_path)
+                    > 0
+                    || active_hyd_ids.contains(box_id)
+                {
+                    return Ok((PathBadgeStatus::Syncing, pinned, false, None));
+                }
+                if self
+                    .store
+                    .has_active_transfer_sessions_by_prefix(self.root.id, &rec.rel_path, Utc::now())
+                    .unwrap_or(false)
+                {
+                    return Ok((PathBadgeStatus::Syncing, pinned, false, None));
+                }
+                if let Ok(Some(dirty)) = self
+                    .store
+                    .get_dirty_staging_by_rel_path(self.root.id, &rec.rel_path)
+                    .or_else(|_| self.store.get_dirty_staging_by_box_id(self.root.id, box_id))
+                {
+                    match dirty.dirty_state {
+                        DirtyStagingState::PendingUpload | DirtyStagingState::Uploading => {
+                            return Ok((PathBadgeStatus::Syncing, pinned, false, None));
+                        }
+                        DirtyStagingState::Rejected | DirtyStagingState::Conflict => {
+                            return Ok((PathBadgeStatus::Error, pinned, false, dirty.last_error));
+                        }
+                    }
+                }
+                if let Ok(Some(rej)) = self.store.get_rejected_upload(self.root.id, &rec.rel_path) {
+                    return Ok((PathBadgeStatus::Error, pinned, false, Some(rej.message)));
+                }
+
+                let resident = self
+                    .hydration
+                    .item_resident_bytes(self.root.id, Some(box_id), &rec.rel_path)
+                    .unwrap_or(0);
+                let pin_hydrated = self
+                    .store
+                    .get_pinned_item_by_box_id(self.root.id, box_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.hydrated);
+
+                let status = if (pinned && (pin_hydrated || *size == 0))
+                    || (*size > 0 && resident >= *size)
+                {
+                    PathBadgeStatus::Offline
+                } else if resident > 0 && resident < *size {
+                    PathBadgeStatus::PartialOffline
+                } else {
+                    PathBadgeStatus::OnlineOnly
+                };
+
+                Ok((status, pinned, false, None))
+            }
+            NodeBacking::RemoteFolder { box_id, .. } => {
+                let rel_pfx = rec.rel_path.clone();
+                let pinned = self
+                    .store
+                    .is_item_pinned(self.root.id, Some(box_id), &rel_pfx)
+                    .unwrap_or(false);
+
+                if self
+                    .hydration
+                    .has_open_writers_under_prefix(self.root.id, &rel_pfx)
+                    || self
+                        .store
+                        .has_active_transfer_sessions_by_prefix(self.root.id, &rel_pfx, Utc::now())
+                        .unwrap_or(false)
+                {
+                    return Ok((PathBadgeStatus::Syncing, pinned, true, None));
+                }
+
+                let hyd_under_pfx = active_hyd_ids.iter().any(|bid| {
+                    meta.by_box_id
+                        .get(bid)
+                        .and_then(|&f_ino| meta.get(f_ino))
+                        .is_some_and(|f_rec| is_rel_at_or_under(&f_rec.rel_path, &rel_pfx))
+                });
+                if hyd_under_pfx {
+                    return Ok((PathBadgeStatus::Syncing, pinned, true, None));
+                }
+
+                let dirty_rows = self
+                    .store
+                    .list_dirty_staging_by_prefix(self.root.id, &rel_pfx)
+                    .unwrap_or_default();
+                if dirty_rows.iter().any(|d| {
+                    matches!(
+                        d.dirty_state,
+                        DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+                    )
+                }) {
+                    return Ok((PathBadgeStatus::Syncing, pinned, true, None));
+                }
+                if let Some(err_dirty) = dirty_rows.iter().find(|d| {
+                    matches!(
+                        d.dirty_state,
+                        DirtyStagingState::Rejected | DirtyStagingState::Conflict
+                    )
+                }) {
+                    return Ok((
+                        PathBadgeStatus::Error,
+                        pinned,
+                        true,
+                        err_dirty.last_error.clone(),
+                    ));
+                }
+
+                let rejected_rows = self
+                    .store
+                    .list_rejected_uploads_by_prefix(self.root.id, &rel_pfx)
+                    .unwrap_or_default();
+                if let Some(first_rej) = rejected_rows.first() {
+                    return Ok((
+                        PathBadgeStatus::Error,
+                        pinned,
+                        true,
+                        Some(first_rej.message.clone()),
+                    ));
+                }
+
+                let pinned_rows = self
+                    .store
+                    .list_pinned_items_by_prefix(self.root.id, &rel_pfx)
+                    .unwrap_or_default();
+                let resident_map = self.hydration.resident_clean_bytes_by_file_id();
+
+                let rolled = eval_dir_rollup_in_meta(
+                    &meta,
+                    ino,
+                    &rel_pfx,
+                    pinned,
+                    &pinned_rows,
+                    &resident_map,
+                );
+                Ok((rolled, pinned, true, None))
+            }
+        }
+    }
+
+    async fn set_inode_pinned(
+        &self,
+        ino: u64,
+        pinned: bool,
+    ) -> Result<(PathBadgeStatus, bool, bool), i32> {
+        if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
+            return Err(libc::EOPNOTSUPP);
+        }
+        let rec = {
+            let meta = self.meta.lock().await;
+            meta.get(ino).cloned().ok_or(libc::ENOENT)?
+        };
+
+        match &rec.backing {
+            NodeBacking::LocalScratchFile { .. } | NodeBacking::LocalScratchFolder { .. } => {
+                return Err(libc::EOPNOTSUPP);
+            }
+            NodeBacking::LocalDirtyOnlyFile { .. } => {
+                // Uncommitted new file has no remote Box ID yet; once uploaded it can be pinned/unpinned.
+                if !pinned {
+                    return Err(libc::EBUSY);
+                }
+            }
+            NodeBacking::RemoteFile { box_id, .. } => {
+                if pinned {
+                    let spec = rec.remote_file_spec(self.root.id).ok_or(libc::ENOENT)?;
+                    self.hydration
+                        .pin_file_offline(&spec)
+                        .await
+                        .map_err(hydration_err_to_errno)?;
+                } else {
+                    self.hydration
+                        .unpin_item(self.root.id, box_id)
+                        .await
+                        .map_err(hydration_err_to_errno)?;
+                }
+            }
+            NodeBacking::RemoteFolder { .. } => {
+                if pinned {
+                    let mut folder_stack = vec![ino];
+                    while let Some(cur_dir_ino) = folder_stack.pop() {
+                        let (dir_box_id, dir_rel) = {
+                            let meta = self.meta.lock().await;
+                            let Some(drec) = meta.get(cur_dir_ino) else {
+                                continue;
+                            };
+                            match &drec.backing {
+                                NodeBacking::RemoteFolder { box_id, .. } => {
+                                    (box_id.clone(), drec.rel_path.clone())
+                                }
+                                _ => continue,
+                            }
+                        };
+                        self.hydration
+                            .pin_folder_offline(self.root.id, &dir_box_id, &dir_rel)
+                            .map_err(hydration_err_to_errno)?;
+
+                        let child_inos = self.ensure_folder_loaded(cur_dir_ino).await?;
+                        let mut child_files = Vec::new();
+                        {
+                            let meta = self.meta.lock().await;
+                            for c_ino in child_inos {
+                                let Some(crec) = meta.get(c_ino) else {
+                                    continue;
+                                };
+                                match &crec.backing {
+                                    NodeBacking::RemoteFolder { .. } => {
+                                        folder_stack.push(c_ino);
+                                    }
+                                    NodeBacking::RemoteFile { .. } => {
+                                        if let Some(spec) = crec.remote_file_spec(self.root.id) {
+                                            child_files.push(spec);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        for spec in child_files {
+                            self.hydration
+                                .pin_file_offline(&spec)
+                                .await
+                                .map_err(hydration_err_to_errno)?;
+                        }
+                    }
+                } else {
+                    let rel_pfx = rec.rel_path.clone();
+                    self.hydration
+                        .unpin_subtree(self.root.id, &rel_pfx)
+                        .await
+                        .map_err(hydration_err_to_errno)?;
+
+                    let file_ids_to_drop: Vec<String> = {
+                        let meta = self.meta.lock().await;
+                        meta.inodes
+                            .values()
+                            .filter(|r| is_rel_at_or_under(&r.rel_path, &rel_pfx))
+                            .filter_map(|r| match &r.backing {
+                                NodeBacking::RemoteFile { box_id, .. } => Some(box_id.clone()),
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    for bid in file_ids_to_drop {
+                        self.hydration
+                            .invalidate_file_blocks_except_etag(&bid, None);
+                    }
+                }
+            }
+        }
+
+        let (st, next_pin, is_dir, _) = self.compute_inode_badge_info(ino).await?;
+        Ok((st, next_pin, is_dir))
+    }
+
+    async fn op_getxattr(&self, ino: u64, attr_name: &str, max_size: u32) -> Result<Vec<u8>, i32> {
+        if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
             return Err(libc::ENODATA);
-        };
+        }
 
-        encode_xattr_reply(value, max_size)
+        if attr_name == XDG_ROBOTS_INDEX_XATTR {
+            let is_dir = if ino == FUSE_ROOT_ID {
+                true
+            } else {
+                let meta = self.meta.lock().await;
+                meta.get(ino).ok_or(libc::ENOENT)?.is_dir()
+            };
+            if is_dir {
+                return encode_xattr_reply(b"false", max_size);
+            }
+            return Err(libc::ENODATA);
+        }
+
+        if attr_name == XATTR_OPENBOXSYNC_STATUS {
+            let (status, _, _, _) = self.compute_inode_badge_info(ino).await?;
+            return encode_xattr_reply(status.as_str().as_bytes(), max_size);
+        }
+
+        if attr_name == XATTR_OPENBOXSYNC_PIN {
+            let (_, pinned, _, _) = self.compute_inode_badge_info(ino).await?;
+            let val: &[u8] = if pinned { b"1" } else { b"0" };
+            return encode_xattr_reply(val, max_size);
+        }
+
+        Err(libc::ENODATA)
     }
 
     async fn op_listxattr(&self, ino: u64, max_size: u32) -> Result<Vec<u8>, i32> {
+        if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
+            return encode_xattr_reply(b"", max_size);
+        }
+
         let is_dir = if ino == FUSE_ROOT_ID {
             true
-        } else if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
-            false
         } else {
             let meta = self.meta.lock().await;
             meta.get(ino).ok_or(libc::ENOENT)?.is_dir()
         };
 
         let list_bytes: &[u8] = if is_dir {
-            b"user.xdg.robots.index\0"
+            b"user.xdg.robots.index\0user.openboxsync.status\0user.openboxsync.pin\0"
         } else {
-            b""
+            b"user.openboxsync.status\0user.openboxsync.pin\0"
         };
         encode_xattr_reply(list_bytes, max_size)
+    }
+
+    async fn op_setxattr(
+        &self,
+        ino: u64,
+        attr_name: &str,
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), i32> {
+        if attr_name == XATTR_OPENBOXSYNC_STATUS {
+            return Err(libc::EACCES);
+        }
+        if attr_name != XATTR_OPENBOXSYNC_PIN {
+            return Err(libc::EOPNOTSUPP);
+        }
+        if (flags & (libc::XATTR_CREATE as u32)) != 0 {
+            return Err(libc::EEXIST);
+        }
+        let raw = std::str::from_utf8(value)
+            .map_err(|_| libc::EINVAL)?
+            .trim()
+            .to_ascii_lowercase();
+        let want_pinned = match raw.as_str() {
+            "1" | "true" | "pinned" | "yes" | "on" => true,
+            "0" | "false" | "unpinned" | "online_only" | "no" | "off" => false,
+            _ => return Err(libc::EINVAL),
+        };
+        let _ = self.set_inode_pinned(ino, want_pinned).await?;
+        Ok(())
+    }
+
+    async fn op_removexattr(&self, ino: u64, attr_name: &str) -> Result<(), i32> {
+        if attr_name != XATTR_OPENBOXSYNC_PIN {
+            return Err(libc::EOPNOTSUPP);
+        }
+        let _ = self.set_inode_pinned(ino, false).await?;
+        Ok(())
     }
 
     // --- Packet Dispatcher ---
@@ -3630,7 +4086,37 @@ impl OnlineOnlyFs {
                 Some(arg) => self.op_listxattr(header.nodeid, arg.size).await,
                 None => Err(libc::EINVAL),
             },
-            FUSE_SETXATTR | FUSE_REMOVEXATTR => Err(libc::EOPNOTSUPP),
+            FUSE_SETXATTR => match try_read_pod::<FuseSetxattrCompatIn>(body) {
+                Some(arg) => {
+                    let rest = &body[size_of::<FuseSetxattrCompatIn>()..];
+                    match parse_cstr(rest) {
+                        Some((attr_name, val_slice)) => {
+                            let val_len = arg.size as usize;
+                            if val_len > val_slice.len() {
+                                Err(libc::EINVAL)
+                            } else {
+                                self.op_setxattr(
+                                    header.nodeid,
+                                    attr_name,
+                                    &val_slice[..val_len],
+                                    arg.flags,
+                                )
+                                .await
+                                .map(|()| Vec::new())
+                            }
+                        }
+                        None => Err(libc::EINVAL),
+                    }
+                }
+                None => Err(libc::EINVAL),
+            },
+            FUSE_REMOVEXATTR => match parse_cstr(body) {
+                Some((attr_name, _)) => self
+                    .op_removexattr(header.nodeid, attr_name)
+                    .await
+                    .map(|()| Vec::new()),
+                None => Err(libc::EINVAL),
+            },
             _ => Err(libc::ENOSYS),
         };
 
@@ -3800,6 +4286,23 @@ impl OnlineOnlyMountHandle {
         self.fs.meta.lock().await.inodes.len()
     }
 
+    pub async fn query_rel_path_badge(
+        &self,
+        rel_path: &str,
+    ) -> Result<(PathBadgeStatus, bool, bool, Option<String>), i32> {
+        let ino = self.fs.resolve_ino_for_rel_path(rel_path).await?;
+        self.fs.compute_inode_badge_info(ino).await
+    }
+
+    pub async fn set_rel_path_pinned(
+        &self,
+        rel_path: &str,
+        pinned: bool,
+    ) -> Result<(PathBadgeStatus, bool, bool), i32> {
+        let ino = self.fs.resolve_ino_for_rel_path(rel_path).await?;
+        self.fs.set_inode_pinned(ino, pinned).await
+    }
+
     /// Cleanly unmounts this `OnlineOnly` mount via `fusermount3 -uz` and waits for the
     /// `/dev/fuse` loop task to exit (preventing any orphaned `ENOTCONN` mountpoint).
     pub async fn unmount(self) -> io::Result<()> {
@@ -3965,6 +4468,39 @@ impl OnlineOnlyMountManager {
         } else {
             false
         }
+    }
+
+    pub async fn query_rel_path_badge(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+    ) -> Option<Result<(PathBadgeStatus, bool, bool, Option<String>), i32>> {
+        let fs = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        }?;
+        let res = match fs.resolve_ino_for_rel_path(rel_path).await {
+            Ok(ino) => fs.compute_inode_badge_info(ino).await,
+            Err(errno) => Err(errno),
+        };
+        Some(res)
+    }
+
+    pub async fn set_rel_path_pinned(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+        pinned: bool,
+    ) -> Option<Result<(PathBadgeStatus, bool, bool), i32>> {
+        let fs = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        }?;
+        let res = match fs.resolve_ino_for_rel_path(rel_path).await {
+            Ok(ino) => fs.set_inode_pinned(ino, pinned).await,
+            Err(errno) => Err(errno),
+        };
+        Some(res)
     }
 }
 
@@ -4352,6 +4888,122 @@ fn hydration_err_to_errno(err: HydrationError) -> i32 {
     }
 }
 
+fn is_rel_at_or_under(candidate: &str, prefix: &str) -> bool {
+    let norm_cand = candidate.trim_matches('/');
+    let norm_pfx = prefix.trim_matches('/');
+    if norm_pfx.is_empty() {
+        return true;
+    }
+    norm_cand == norm_pfx
+        || norm_cand
+            .strip_prefix(norm_pfx)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_rel_strictly_under(candidate: &str, prefix: &str) -> bool {
+    let norm_cand = candidate.trim_matches('/');
+    let norm_pfx = prefix.trim_matches('/');
+    if norm_cand.is_empty() {
+        return false;
+    }
+    if norm_pfx.is_empty() {
+        return true;
+    }
+    norm_cand
+        .strip_prefix(norm_pfx)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn eval_dir_rollup_in_meta(
+    meta: &MetadataTable,
+    dir_ino: u64,
+    dir_rel: &str,
+    folder_pinned: bool,
+    pinned_rows: &[PinnedItem],
+    resident_map: &HashMap<String, u64>,
+) -> PathBadgeStatus {
+    if folder_pinned {
+        let any_unhydrated_pin = pinned_rows.iter().any(|p| {
+            p.item_type == ItemType::File && is_rel_at_or_under(&p.rel_path, dir_rel) && !p.hydrated
+        });
+        return if any_unhydrated_pin {
+            PathBadgeStatus::PartialOffline
+        } else {
+            PathBadgeStatus::Offline
+        };
+    }
+
+    if let Some(listing) = meta.dir_cache.get(&dir_ino) {
+        let mut child_statuses = Vec::with_capacity(listing.child_inos.len());
+        for &c_ino in &listing.child_inos {
+            let Some(crec) = meta.get(c_ino) else {
+                continue;
+            };
+            let st = match &crec.backing {
+                NodeBacking::LocalScratchFile { .. } | NodeBacking::LocalScratchFolder { .. } => {
+                    PathBadgeStatus::Ignored
+                }
+                NodeBacking::LocalDirtyOnlyFile { .. } => PathBadgeStatus::Syncing,
+                NodeBacking::RemoteFile { box_id, size, .. } => {
+                    let pin_entry = pinned_rows.iter().find(|p| p.box_id == *box_id);
+                    let inherited_folder_pin = pinned_rows.iter().any(|p| {
+                        p.item_type == ItemType::Folder
+                            && is_rel_strictly_under(&crec.rel_path, &p.rel_path)
+                    });
+                    let is_pinned = pin_entry.is_some() || inherited_folder_pin;
+                    let pin_hydrated = pin_entry.is_some_and(|p| p.hydrated);
+                    let resident = resident_map.get(box_id).copied().unwrap_or(0);
+                    if (is_pinned && (pin_hydrated || *size == 0))
+                        || (*size > 0 && resident >= *size)
+                    {
+                        PathBadgeStatus::Offline
+                    } else if resident > 0 && resident < *size {
+                        PathBadgeStatus::PartialOffline
+                    } else {
+                        PathBadgeStatus::OnlineOnly
+                    }
+                }
+                NodeBacking::RemoteFolder { box_id, .. } => {
+                    let child_folder_pinned = pinned_rows.iter().any(|p| {
+                        p.item_type == ItemType::Folder
+                            && (p.box_id == *box_id || p.rel_path == crec.rel_path)
+                    });
+                    eval_dir_rollup_in_meta(
+                        meta,
+                        c_ino,
+                        &crec.rel_path,
+                        child_folder_pinned,
+                        pinned_rows,
+                        resident_map,
+                    )
+                }
+            };
+            child_statuses.push(st);
+        }
+        return PathBadgeStatus::combine_children(child_statuses, false);
+    }
+
+    // Cold folder whose directory listing has not been fetched yet:
+    // if any pinned item or resident clean block lies strictly beneath `dir_rel`, roll up to `PartialOffline`.
+    let has_pinned_descendant = pinned_rows
+        .iter()
+        .any(|p| is_rel_strictly_under(&p.rel_path, dir_rel));
+    let has_cached_descendant = meta.inodes.values().any(|r| {
+        is_rel_strictly_under(&r.rel_path, dir_rel)
+            && match &r.backing {
+                NodeBacking::RemoteFile { box_id, .. } => {
+                    resident_map.get(box_id).copied().unwrap_or(0) > 0
+                }
+                _ => false,
+            }
+    });
+    if has_pinned_descendant || has_cached_descendant {
+        PathBadgeStatus::PartialOffline
+    } else {
+        PathBadgeStatus::OnlineOnly
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4381,6 +5033,7 @@ mod tests {
         assert_eq!(size_of::<FuseFlushIn>(), 24);
         assert_eq!(size_of::<FuseReleaseIn>(), 24);
         assert_eq!(size_of::<FuseFsyncIn>(), 16);
+        assert_eq!(size_of::<FuseSetxattrCompatIn>(), 8);
         assert_eq!(size_of::<FuseGetxattrIn>(), 8);
         assert_eq!(size_of::<FuseGetxattrOut>(), 8);
         assert_eq!(size_of::<FuseInterruptIn>(), 8);

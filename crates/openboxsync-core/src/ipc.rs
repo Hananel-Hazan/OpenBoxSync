@@ -11,6 +11,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_BADGE_QUERY_PATHS: usize = 2048;
+pub const XATTR_OPENBOXSYNC_STATUS: &str = "user.openboxsync.status";
+pub const XATTR_OPENBOXSYNC_PIN: &str = "user.openboxsync.pin";
 const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKET_PING_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -124,6 +127,8 @@ pub struct DaemonStatus {
     pub autostart_enabled: bool,
     #[serde(default)]
     pub desktop_shortcut_enabled: bool,
+    #[serde(default)]
+    pub badges_enabled: bool,
     pub auth_configured: bool,
     pub auth_health: AuthHealth,
     pub watched_roots_count: usize,
@@ -220,6 +225,150 @@ pub struct SystemCheckInfo {
     pub fuse_available: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathBadgeStatus {
+    Syncing,
+    Error,
+    PartialOffline,
+    Offline,
+    OnlineOnly,
+    Ignored,
+    Untracked,
+}
+
+impl PathBadgeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Syncing => "syncing",
+            Self::Error => "error",
+            Self::PartialOffline => "partial_offline",
+            Self::Offline => "offline",
+            Self::OnlineOnly => "online_only",
+            Self::Ignored => "ignored",
+            Self::Untracked => "untracked",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "syncing" => Some(Self::Syncing),
+            "error" => Some(Self::Error),
+            "partial_offline" => Some(Self::PartialOffline),
+            "offline" => Some(Self::Offline),
+            "online_only" => Some(Self::OnlineOnly),
+            "ignored" => Some(Self::Ignored),
+            "untracked" => Some(Self::Untracked),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Syncing => "Syncing",
+            Self::Error => "Error",
+            Self::PartialOffline => "Partial Offline",
+            Self::Offline => "Offline",
+            Self::OnlineOnly => "Online-Only",
+            Self::Ignored => "Ignored",
+            Self::Untracked => "Untracked",
+        }
+    }
+
+    /// Rolls up child file/subfolder statuses into a parent directory status enforcing strict
+    /// precedence: `Syncing` > `Error` > `PartialOffline` / `Offline` > `OnlineOnly`.
+    pub fn combine_children<I>(children: I, folder_pinned: bool) -> Self
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        let mut count = 0usize;
+        let mut has_syncing = false;
+        let mut has_error = false;
+        let mut has_partial = false;
+        let mut has_offline = false;
+        let mut has_online_only = false;
+
+        for st in children {
+            match st {
+                Self::Ignored | Self::Untracked => continue,
+                Self::Syncing => has_syncing = true,
+                Self::Error => has_error = true,
+                Self::PartialOffline => has_partial = true,
+                Self::Offline => has_offline = true,
+                Self::OnlineOnly => has_online_only = true,
+            }
+            count += 1;
+        }
+
+        if has_syncing {
+            Self::Syncing
+        } else if has_error {
+            Self::Error
+        } else if count == 0 {
+            if folder_pinned {
+                Self::Offline
+            } else {
+                Self::OnlineOnly
+            }
+        } else if has_partial || (has_offline && has_online_only) {
+            Self::PartialOffline
+        } else if has_offline {
+            Self::Offline
+        } else {
+            Self::OnlineOnly
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathBadgeEntry {
+    pub path: String,
+    pub status: PathBadgeStatus,
+    pub pinned: bool,
+    pub sync_mode: Option<SyncMode>,
+    pub sync_root_id: Option<i64>,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HydrationStatusDto {
+    pub cache_dir: String,
+    pub default_cache_dir: String,
+    pub is_default_cache_dir: bool,
+    pub max_cache_bytes: u64,
+    pub idle_evict_secs: u64,
+    pub thumbnailer_guard_bytes: u64,
+    pub clean_block_count: usize,
+    pub clean_cache_bytes: u64,
+    pub active_read_blocks: usize,
+    pub dirty_file_count: usize,
+    pub dirty_locked_bytes: u64,
+    pub pinned_file_count: usize,
+    pub pinned_bytes: u64,
+    pub mounted_online_only_roots: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeIntegrationTargetDto {
+    pub id: String,
+    pub label: String,
+    pub installed: bool,
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgesStatusDto {
+    pub enabled: bool,
+    pub real_user_home: String,
+    pub socket_path: String,
+    pub dolphin_plugin_binary_installed: bool,
+    pub targets: Vec<BadgeIntegrationTargetDto>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -282,6 +431,28 @@ pub enum IpcRequest {
     SetDesktopShortcut {
         enabled: bool,
     },
+    GetHydrationStatus,
+    UpdateHydrationSettings {
+        max_cache_bytes: u64,
+        idle_evict_secs: u64,
+        #[serde(default)]
+        thumbnailer_guard_bytes: Option<u64>,
+    },
+    MoveHydrationCache {
+        new_cache_dir: String,
+    },
+    EmptyHydrationCache,
+    SetPathPinned {
+        path: String,
+        pinned: bool,
+    },
+    QueryPathBadges {
+        paths: Vec<String>,
+    },
+    GetBadgesStatus,
+    SetFileManagerBadges {
+        enabled: bool,
+    },
     ListConflicts,
     RecentActivity {
         limit: usize,
@@ -325,6 +496,18 @@ pub enum IpcPayload {
         rel_path_prefix: String,
         dirty_paths: Vec<String>,
     },
+    HydrationStatus(HydrationStatusDto),
+    HydrationCacheEmptied {
+        evicted_blocks: usize,
+        evicted_bytes: u64,
+        hydration: HydrationStatusDto,
+    },
+    PathPinUpdated {
+        entry: PathBadgeEntry,
+        message: String,
+    },
+    PathBadges(Vec<PathBadgeEntry>),
+    BadgesStatus(BadgesStatusDto),
     Conflicts(Vec<ConflictSummary>),
     Activity(Vec<ActivityEntry>),
 }
@@ -472,6 +655,28 @@ mod tests {
             IpcRequest::Resume,
             IpcRequest::SetAutostart { enabled: true },
             IpcRequest::SetDesktopShortcut { enabled: true },
+            IpcRequest::GetHydrationStatus,
+            IpcRequest::UpdateHydrationSettings {
+                max_cache_bytes: 4 * 1024 * 1024 * 1024,
+                idle_evict_secs: 600,
+                thumbnailer_guard_bytes: Some(2 * 1024 * 1024),
+            },
+            IpcRequest::MoveHydrationCache {
+                new_cache_dir: "/mnt/nvme/openboxsync-cache".to_string(),
+            },
+            IpcRequest::EmptyHydrationCache,
+            IpcRequest::SetPathPinned {
+                path: "/home/alice/Box/Datasets/paper.pdf".to_string(),
+                pinned: true,
+            },
+            IpcRequest::QueryPathBadges {
+                paths: vec![
+                    "/home/alice/Box/Datasets".to_string(),
+                    "/home/alice/Box/Datasets/paper.pdf".to_string(),
+                ],
+            },
+            IpcRequest::GetBadgesStatus,
+            IpcRequest::SetFileManagerBadges { enabled: true },
             IpcRequest::ListConflicts,
             IpcRequest::RecentActivity { limit: 25 },
             IpcRequest::Quit,
@@ -491,6 +696,7 @@ mod tests {
             paused: false,
             autostart_enabled: true,
             desktop_shortcut_enabled: false,
+            badges_enabled: false,
             auth_configured: true,
             auth_health: AuthHealth::Healthy,
             watched_roots_count: 1,
@@ -559,11 +765,116 @@ mod tests {
                 rel_path_prefix: "Work".to_string(),
                 dirty_paths: vec!["Work/draft.txt".to_string()],
             },
+            IpcPayload::HydrationStatus(HydrationStatusDto {
+                cache_dir: "/opt/OpenBoxSync.AppImage.home/hydration-cache".to_string(),
+                default_cache_dir: "/opt/OpenBoxSync.AppImage.home/hydration-cache".to_string(),
+                is_default_cache_dir: true,
+                max_cache_bytes: 2 * 1024 * 1024 * 1024,
+                idle_evict_secs: 300,
+                thumbnailer_guard_bytes: 2 * 1024 * 1024,
+                clean_block_count: 0,
+                clean_cache_bytes: 0,
+                active_read_blocks: 0,
+                dirty_file_count: 0,
+                dirty_locked_bytes: 0,
+                pinned_file_count: 1,
+                pinned_bytes: 4096,
+                mounted_online_only_roots: 1,
+            }),
+            IpcPayload::PathBadges(vec![PathBadgeEntry {
+                path: "/home/alice/Box/Work".to_string(),
+                status: PathBadgeStatus::PartialOffline,
+                pinned: false,
+                sync_mode: Some(SyncMode::OnlineOnly),
+                sync_root_id: Some(1),
+                is_dir: true,
+                detail: None,
+            }]),
         ];
         for p in extra_payloads {
             let r = IpcResponse::Ok(p);
             let s = serde_json::to_string(&r).unwrap();
             assert_eq!(serde_json::from_str::<IpcResponse>(&s).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn test_path_badge_status_rollup_precedence() {
+        // Syncing > Error > PartialOffline / Offline > OnlineOnly
+        assert_eq!(
+            PathBadgeStatus::combine_children(
+                [
+                    PathBadgeStatus::OnlineOnly,
+                    PathBadgeStatus::Error,
+                    PathBadgeStatus::Syncing,
+                    PathBadgeStatus::Offline,
+                ],
+                false
+            ),
+            PathBadgeStatus::Syncing
+        );
+        assert_eq!(
+            PathBadgeStatus::combine_children(
+                [
+                    PathBadgeStatus::OnlineOnly,
+                    PathBadgeStatus::Error,
+                    PathBadgeStatus::Offline,
+                ],
+                false
+            ),
+            PathBadgeStatus::Error
+        );
+        assert_eq!(
+            PathBadgeStatus::combine_children(
+                [PathBadgeStatus::OnlineOnly, PathBadgeStatus::Offline],
+                false
+            ),
+            PathBadgeStatus::PartialOffline
+        );
+        assert_eq!(
+            PathBadgeStatus::combine_children(
+                [PathBadgeStatus::PartialOffline, PathBadgeStatus::Offline],
+                true
+            ),
+            PathBadgeStatus::PartialOffline
+        );
+        assert_eq!(
+            PathBadgeStatus::combine_children(
+                [
+                    PathBadgeStatus::Offline,
+                    PathBadgeStatus::Offline,
+                    PathBadgeStatus::Ignored
+                ],
+                false
+            ),
+            PathBadgeStatus::Offline
+        );
+        assert_eq!(
+            PathBadgeStatus::combine_children(
+                [PathBadgeStatus::OnlineOnly, PathBadgeStatus::Untracked],
+                false
+            ),
+            PathBadgeStatus::OnlineOnly
+        );
+        assert_eq!(
+            PathBadgeStatus::combine_children(std::iter::empty(), false),
+            PathBadgeStatus::OnlineOnly
+        );
+        assert_eq!(
+            PathBadgeStatus::combine_children(std::iter::empty(), true),
+            PathBadgeStatus::Offline
+        );
+
+        for st in [
+            PathBadgeStatus::Syncing,
+            PathBadgeStatus::Error,
+            PathBadgeStatus::PartialOffline,
+            PathBadgeStatus::Offline,
+            PathBadgeStatus::OnlineOnly,
+            PathBadgeStatus::Ignored,
+            PathBadgeStatus::Untracked,
+        ] {
+            assert_eq!(PathBadgeStatus::parse(st.as_str()), Some(st));
         }
     }
 }

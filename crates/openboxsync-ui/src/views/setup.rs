@@ -780,13 +780,38 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
         .as_ref()
         .is_some_and(|s| s.auth_configured);
     if can_browse {
-        ui.horizontal(|ui| {
+        let fuse_ok = state
+            .system_info
+            .as_ref()
+            .map(|s| s.fuse_available)
+            .unwrap_or(true);
+        ui.horizontal_wrapped(|ui| {
             let root_path = state.effective_default_sync_root();
             if ui.button("Sync Entire Box Root (Active Two-Way)").clicked() {
                 bridge.upsert_sync_root(
                     "0".to_string(),
                     "Box".to_string(),
                     SyncMode::ActiveTwoWay,
+                    root_path.clone(),
+                    None,
+                );
+            }
+            if ui
+                .add_enabled(
+                    fuse_ok,
+                    egui::Button::new("Mount Entire Box Root (Online-Only)"),
+                )
+                .on_hover_text(if fuse_ok {
+                    "Mounts your entire Box root on demand via /dev/fuse with 0 B local disk usage when idle."
+                } else {
+                    "Requires /dev/fuse + fusermount3 (`fuse3` package) on the host."
+                })
+                .clicked()
+            {
+                bridge.upsert_sync_root(
+                    "0".to_string(),
+                    "Box".to_string(),
+                    SyncMode::OnlineOnly,
                     root_path.clone(),
                     None,
                 );

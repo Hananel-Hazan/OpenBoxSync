@@ -1,0 +1,10 @@
+{
+    "KPlugin": {
+        "Name": "OpenBoxSync Status Badges",
+        "Description": "Cloud, offline, partial-offline, syncing, and error overlay badges for OpenBoxSync folders (Unofficial — not affiliated with Box, Inc.)",
+        "Icon": "folder-cloud",
+        "License": "AGPL-3.0-or-later",
+        "Category": "Utilities",
+        "EnabledByDefault": true
+    }
+}

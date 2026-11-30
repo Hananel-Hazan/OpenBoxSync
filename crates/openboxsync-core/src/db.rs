@@ -730,6 +730,17 @@ impl StateStore {
         )
     }
 
+    pub fn file_manager_badges_enabled(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("file_manager_badges_enabled")?.as_deref() == Some("true"))
+    }
+
+    pub fn set_file_manager_badges_enabled_meta(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_meta(
+            "file_manager_badges_enabled",
+            if enabled { "true" } else { "false" },
+        )
+    }
+
     pub fn event_stream_position(&self) -> Result<Option<String>, DbError> {
         self.get_meta("event_stream_position")
     }
@@ -1460,6 +1471,43 @@ impl StateStore {
             }
         }
         Ok(None)
+    }
+
+    /// Returns `true` if any non-expired `transfer_sessions` row exists at `rel_path_prefix`
+    /// or inside `rel_path_prefix/...` for `sync_root_id`.
+    pub fn has_active_transfer_sessions_by_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let trimmed = rel_path_prefix.trim_matches('/');
+        let conn = self.lock_conn();
+        let mut out = Vec::new();
+        if trimmed.is_empty() {
+            let mut stmt =
+                conn.prepare("SELECT expires_at FROM transfer_sessions WHERE sync_root_id = ?1;")?;
+            let mut rows = stmt.query([sync_root_id])?;
+            while let Some(row) = rows.next()? {
+                out.push(row.get::<_, String>(0)?);
+            }
+        } else {
+            let like_pattern = format!("{}/%", escape_like(trimmed));
+            let mut stmt = conn.prepare(
+                "SELECT expires_at
+                 FROM transfer_sessions
+                 WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
+            while let Some(row) = rows.next()? {
+                out.push(row.get::<_, String>(0)?);
+            }
+        }
+        Ok(out.into_iter().any(|raw| {
+            DateTime::parse_from_rfc3339(&raw)
+                .map(|dt| dt.with_timezone(&Utc) > now)
+                .unwrap_or(false)
+        }))
     }
 
     // --- activity_log ---
@@ -2201,6 +2249,67 @@ impl StateStore {
             )?
         };
         Ok(changed)
+    }
+
+    pub fn list_pinned_items_by_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+    ) -> Result<Vec<PinnedItem>, DbError> {
+        let trimmed = rel_path_prefix.trim_matches('/');
+        if trimmed.is_empty() {
+            return self.list_pinned_items_for_root(sync_root_id);
+        }
+        let like_pattern = format!("{}/%", escape_like(trimmed));
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             FROM pinned_items
+             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
+             ORDER BY rel_path ASC, id ASC;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_pinned_item(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Removes any `item_type = 'folder'` pin rows on strict ancestor folders of `rel_path`
+    /// (including `""` if the root folder was pinned) so unpinning a single child item inside a
+    /// previously pinned folder converts the folder cleanly to `PartialOffline` while keeping
+    /// sibling file pins intact.
+    pub fn delete_ancestor_folder_pins(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<usize, DbError> {
+        let norm_rel = rel_path.trim_matches('/');
+        if norm_rel.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock_conn();
+        let mut total = 0usize;
+        let mut cur = norm_rel;
+        loop {
+            let ancestor = match cur.rsplit_once('/') {
+                Some((parent, _)) => parent,
+                None if !cur.is_empty() => "",
+                None => break,
+            };
+            total += conn.execute(
+                "DELETE FROM pinned_items
+                 WHERE sync_root_id = ?1 AND item_type = 'folder' AND rel_path = ?2;",
+                params![sync_root_id, ancestor],
+            )?;
+            if ancestor.is_empty() {
+                break;
+            }
+            cur = ancestor;
+        }
+        Ok(total)
     }
 
     // --- dirty_staging_files ---

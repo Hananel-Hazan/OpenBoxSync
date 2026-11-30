@@ -1,0 +1,1010 @@
+use crate::db::{DbError, StateStore};
+use crate::ipc::{BadgeIntegrationTargetDto, BadgesStatusDto};
+use crate::paths::{
+    sanitize_host_command_env, write_file_atomic_preserve_dir, AppPaths, RealUserHome,
+};
+use crate::startup::ensure_state_icon_svg;
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use thiserror::Error;
+
+/// Embedded stdlib-only Python extension & GIO emblem helper for Nautilus, Nemo, Caja, and Thunar.
+pub const EMBEDDED_PYTHON_BADGES_EXT: &str =
+    include_str!("../../../integrations/filemanager-python/openboxsync_badges.py");
+
+pub const DOLPHIN_PLUGIN_SO_FILENAME: &str = "openboxsync-dolphin-badges.so";
+
+const EMBLEM_ONLINE_ONLY_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <circle cx="16" cy="16" r="15" fill="#0f172a" fill-opacity="0.88"/>
+  <path d="M11.5 22.5h9.2a4.8 4.8 0 0 0 .6-9.55A6.2 6.2 0 0 0 9.4 11.7a4.6 4.6 0 0 0 2.1 10.8z" fill="#38bdf8"/>
+</svg>
+"##;
+
+const EMBLEM_OFFLINE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <circle cx="16" cy="16" r="15" fill="#16a34a"/>
+  <path d="M9.5 16.5l4.3 4.3 8.8-9.2" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+"##;
+
+const EMBLEM_PARTIAL_OFFLINE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <circle cx="16" cy="16" r="15" fill="#0f172a" fill-opacity="0.88"/>
+  <path d="M9.5 20.5h8.2a4.1 4.1 0 0 0 .5-8.15 5.3 5.3 0 0 0-10.2-1.1A3.9 3.9 0 0 0 9.5 20.5z" fill="#38bdf8"/>
+  <circle cx="22.5" cy="21.5" r="6.5" fill="#16a34a"/>
+  <path d="M19.7 21.5l1.9 1.9 3.8-4" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+"##;
+
+const EMBLEM_SYNCING_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <circle cx="16" cy="16" r="15" fill="#0284c7"/>
+  <path d="M10 14.5a6.5 6.5 0 0 1 11.1-3.2M22 17.5a6.5 6.5 0 0 1-11.1 3.2" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
+  <path d="M21.5 8.5v3.8h-3.8M10.5 23.5v-3.8h3.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+"##;
+
+const EMBLEM_ERROR_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <circle cx="16" cy="16" r="15" fill="#dc2626"/>
+  <path d="M16 9v8.5" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="16" cy="22.5" r="1.9" fill="#ffffff"/>
+</svg>
+"##;
+
+const CUSTOM_EMBLEM_SVGS: &[(&str, &str)] = &[
+    ("emblem-openboxsync-online-only.svg", EMBLEM_ONLINE_ONLY_SVG),
+    ("emblem-openboxsync-offline.svg", EMBLEM_OFFLINE_SVG),
+    (
+        "emblem-openboxsync-partial-offline.svg",
+        EMBLEM_PARTIAL_OFFLINE_SVG,
+    ),
+    ("emblem-openboxsync-syncing.svg", EMBLEM_SYNCING_SVG),
+    ("emblem-openboxsync-error.svg", EMBLEM_ERROR_SVG),
+];
+
+#[derive(Debug, Error)]
+pub enum BadgesError {
+    #[error("database error: {0}")]
+    Db(#[from] DbError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BadgesInstallOptions {
+    /// When `true`, best-effort refreshes desktop service-menu/icon caches via sanitized host env.
+    pub refresh_desktop_caches: bool,
+    /// Optional explicit path to a compiled `openboxsync-dolphin-badges.so` KF6 plugin.
+    pub dolphin_plugin_so_override: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgesRuntimeConfig {
+    pub version: u32,
+    pub socket_path: String,
+    pub exec_path: String,
+    pub state_root: String,
+    #[serde(default)]
+    pub thunar_uca_created: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgesInstallReport {
+    pub written_files: Vec<PathBuf>,
+    pub dolphin_plugin_installed: bool,
+    pub status: BadgesStatusDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgesUninstallReport {
+    pub removed_files: Vec<PathBuf>,
+    pub updated_files: Vec<PathBuf>,
+    pub status: BadgesStatusDto,
+}
+
+fn badges_config_path(real_home: &RealUserHome) -> PathBuf {
+    real_home.path().join(".config/openboxsync/badges.json")
+}
+
+fn emblems_dir(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".local/share/icons/hicolor/scalable/emblems")
+}
+
+fn kde_service_menu_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".local/share/kio/servicemenus/openboxsync.desktop")
+}
+
+fn dolphin_plugin_target_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".local/lib/qt6/plugins/kf6/overlayicon")
+        .join(DOLPHIN_PLUGIN_SO_FILENAME)
+}
+
+fn plasma_env_script_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".config/plasma-workspace/env/openboxsync-badges.sh")
+}
+
+fn systemd_env_conf_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".config/environment.d/90-openboxsync-badges.conf")
+}
+
+fn nautilus_ext_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".local/share/nautilus-python/extensions/openboxsync_badges.py")
+}
+
+fn nemo_ext_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".local/share/nemo-python/extensions/openboxsync_badges.py")
+}
+
+fn caja_ext_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".local/share/caja-python/extensions/openboxsync_badges.py")
+}
+
+fn shared_helper_py_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".local/share/openboxsync-badges/openboxsync_badges.py")
+}
+
+fn thunar_uca_path(real_home: &RealUserHome) -> PathBuf {
+    real_home.path().join(".config/Thunar/uca.xml")
+}
+
+/// Discovers a prebuilt `openboxsync-dolphin-badges.so` bundled inside `$APPDIR` or beside `current_exec`.
+pub fn discover_dolphin_plugin_so(current_exec: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(appdir) = env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(appdir);
+        candidates.push(
+            base.join("usr/lib/openboxsync/kf6/overlayicon")
+                .join(DOLPHIN_PLUGIN_SO_FILENAME),
+        );
+        candidates.push(
+            base.join("usr/lib/qt6/plugins/kf6/overlayicon")
+                .join(DOLPHIN_PLUGIN_SO_FILENAME),
+        );
+    }
+    if let Some(exe) = current_exec {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("kf6/overlayicon").join(DOLPHIN_PLUGIN_SO_FILENAME));
+            candidates.push(
+                dir.join("../lib/openboxsync/kf6/overlayicon")
+                    .join(DOLPHIN_PLUGIN_SO_FILENAME),
+            );
+            candidates.push(dir.join(DOLPHIN_PLUGIN_SO_FILENAME));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn shell_quote_arg(raw: &str) -> String {
+    let safe = !raw.is_empty()
+        && raw.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '+' | '@')
+        });
+    if safe {
+        return raw.to_string();
+    }
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn desktop_quote_arg(raw: &str) -> String {
+    let needs_quotes = raw.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '\\' | '$' | '`' | '>' | '<' | '~' | '|' | '&' | ';' | '(' | ')'
+            )
+    });
+    if !needs_quotes {
+        return raw.to_string();
+    }
+    let mut escaped = String::with_capacity(raw.len() + 4);
+    escaped.push('"');
+    for ch in raw.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn needs_explicit_home_arg(
+    exec_path: &Path,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+) -> bool {
+    let state_root = app_paths.root();
+    if state_root == real_home.default_non_portable_state_root() {
+        return false;
+    }
+    let mut portable_home_os = exec_path.as_os_str().to_os_string();
+    portable_home_os.push(".home");
+    Path::new(&portable_home_os) != state_root
+}
+
+fn build_desktop_cli_prefix(
+    exec_path: &Path,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+) -> String {
+    let exec_q = desktop_quote_arg(&exec_path.to_string_lossy());
+    if needs_explicit_home_arg(exec_path, app_paths, real_home) {
+        let home_q = desktop_quote_arg(&app_paths.root().to_string_lossy());
+        format!("{exec_q} --home {home_q}")
+    } else {
+        exec_q
+    }
+}
+
+fn build_shell_cli_prefix(
+    exec_path: &Path,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+) -> String {
+    let exec_q = shell_quote_arg(&exec_path.to_string_lossy());
+    if needs_explicit_home_arg(exec_path, app_paths, real_home) {
+        let home_q = shell_quote_arg(&app_paths.root().to_string_lossy());
+        format!("{exec_q} --home {home_q}")
+    } else {
+        exec_q
+    }
+}
+
+pub fn render_kde_service_menu(
+    exec_path: &Path,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+    icon_path: Option<&Path>,
+) -> String {
+    let cli = build_desktop_cli_prefix(exec_path, app_paths, real_home);
+    let icon_val = icon_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folder-cloud".to_string());
+    format!(
+        "[Desktop Entry]\n\
+         Type=Service\n\
+         MimeType=all/all;inode/directory;\n\
+         X-KDE-ServiceTypes=KonqPopupMenu/Plugin\n\
+         X-KDE-Submenu=OpenBoxSync\n\
+         Icon={icon_val}\n\
+         Actions=KeepOffline;MakeOnlineOnly;SyncNow;OpenFoldersUi;\n\
+         \n\
+         [Desktop Action KeepOffline]\n\
+         Name=Always Keep Offline (Pin)\n\
+         Icon=emblem-openboxsync-offline\n\
+         Exec={cli} pin %F\n\
+         \n\
+         [Desktop Action MakeOnlineOnly]\n\
+         Name=Make Online-Only (Free Local Space)\n\
+         Icon=emblem-openboxsync-online-only\n\
+         Exec={cli} unpin %F\n\
+         \n\
+         [Desktop Action SyncNow]\n\
+         Name=Sync Now\n\
+         Icon=emblem-openboxsync-syncing\n\
+         Exec={cli} sync\n\
+         \n\
+         [Desktop Action OpenFoldersUi]\n\
+         Name=Open OpenBoxSync Folders & Cache...\n\
+         Icon={icon_val}\n\
+         Exec={cli} --ui --folders\n"
+    )
+}
+
+fn render_plasma_env_script() -> &'static str {
+    "# Managed by OpenBoxSync (`openboxsync badges install`). Removed cleanly by `openboxsync badges uninstall`.\n\
+     case \":${QT_PLUGIN_PATH:-}:\" in\n\
+       *\":$HOME/.local/lib/qt6/plugins:\"*) ;;\n\
+       *) export QT_PLUGIN_PATH=\"$HOME/.local/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}\" ;;\n\
+     esac\n"
+}
+
+fn render_systemd_env_conf() -> &'static str {
+    "# Managed by OpenBoxSync (`openboxsync badges install`).\n\
+     QT_PLUGIN_PATH=${HOME}/.local/lib/qt6/plugins${QT_PLUGIN_PATH:+:${QT_PLUGIN_PATH}}\n"
+}
+
+fn render_thunar_action_blocks(
+    exec_path: &Path,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+) -> String {
+    let cli = build_shell_cli_prefix(exec_path, app_paths, real_home);
+    let helper_q = shell_quote_arg(&shared_helper_py_path(real_home).to_string_lossy());
+    let sock_q = shell_quote_arg(&app_paths.socket_path().to_string_lossy());
+
+    let keep_cmd = xml_escape(&format!(
+        "{cli} pin %F && python3 {helper_q} --socket {sock_q} --apply-gio-emblems %F"
+    ));
+    let unpin_cmd = xml_escape(&format!(
+        "{cli} unpin %F && python3 {helper_q} --socket {sock_q} --apply-gio-emblems %F"
+    ));
+    let refresh_cmd = xml_escape(&format!(
+        "python3 {helper_q} --socket {sock_q} --apply-gio-emblems %F"
+    ));
+
+    format!(
+        "<action>\n\
+         \t<icon>emblem-openboxsync-offline</icon>\n\
+         \t<name>OpenBoxSync: Always Keep Offline</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-keep-offline</unique-id>\n\
+         \t<command>{keep_cmd}</command>\n\
+         \t<description>Download and keep selected Box item(s) available offline</description>\n\
+         \t<range>*</range>\n\
+         \t<patterns>*</patterns>\n\
+         \t<directories/>\n\
+         \t<audio-files/>\n\
+         \t<image-files/>\n\
+         \t<other-files/>\n\
+         \t<text-files/>\n\
+         \t<video-files/>\n\
+         </action>\n\
+         <action>\n\
+         \t<icon>emblem-openboxsync-online-only</icon>\n\
+         \t<name>OpenBoxSync: Make Online-Only</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-make-online-only</unique-id>\n\
+         \t<command>{unpin_cmd}</command>\n\
+         \t<description>Free clean local cached copy while keeping item safe on Box</description>\n\
+         \t<range>*</range>\n\
+         \t<patterns>*</patterns>\n\
+         \t<directories/>\n\
+         \t<audio-files/>\n\
+         \t<image-files/>\n\
+         \t<other-files/>\n\
+         \t<text-files/>\n\
+         \t<video-files/>\n\
+         </action>\n\
+         <action>\n\
+         \t<icon>emblem-openboxsync-syncing</icon>\n\
+         \t<name>OpenBoxSync: Refresh Status Badges</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-refresh-badges</unique-id>\n\
+         \t<command>{refresh_cmd}</command>\n\
+         \t<description>Refresh GIO status emblems for selected OpenBoxSync item(s)</description>\n\
+         \t<range>*</range>\n\
+         \t<patterns>*</patterns>\n\
+         \t<directories/>\n\
+         \t<audio-files/>\n\
+         \t<image-files/>\n\
+         \t<other-files/>\n\
+         \t<text-files/>\n\
+         \t<video-files/>\n\
+         </action>\n"
+    )
+}
+
+/// Removes all `<action>...</action>` elements whose `<unique-id>` starts with `openboxsync-`
+/// from a Thunar `uca.xml` document, preserving all user-authored `<action>` elements intact.
+pub fn strip_openboxsync_thunar_actions(xml: &str) -> (String, usize) {
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
+    let mut removed = 0usize;
+
+    while let Some(rel_start) = xml[cursor..].find("<action>") {
+        let start = cursor + rel_start;
+        let Some(rel_end) = xml[start..].find("</action>") else {
+            break;
+        };
+        let end = start + rel_end + "</action>".len();
+        let block = &xml[start..end];
+        let is_managed = block.contains("<unique-id>openboxsync-");
+
+        if is_managed {
+            // Trim trailing horizontal whitespace just before `<action>` on its line, plus one trailing newline.
+            let prefix = &xml[cursor..start];
+            let trimmed_prefix = prefix.trim_end_matches([' ', '\t']);
+            out.push_str(trimmed_prefix);
+            let mut next_cursor = end;
+            if xml[next_cursor..].starts_with("\r\n") {
+                next_cursor += 2;
+            } else if xml[next_cursor..].starts_with('\n') {
+                next_cursor += 1;
+            }
+            cursor = next_cursor;
+            removed += 1;
+        } else {
+            out.push_str(&xml[cursor..end]);
+            cursor = end;
+        }
+    }
+    out.push_str(&xml[cursor..]);
+    (out, removed)
+}
+
+/// Injects (or idempotently replaces) OpenBoxSync's `<action>` blocks inside a Thunar `uca.xml` document.
+pub fn upsert_openboxsync_thunar_actions(existing_xml: Option<&str>, blocks: &str) -> String {
+    match existing_xml {
+        Some(raw) if raw.contains("</actions>") => {
+            let (cleaned, _) = strip_openboxsync_thunar_actions(raw);
+            if let Some(close_idx) = cleaned.rfind("</actions>") {
+                let mut merged = String::with_capacity(cleaned.len() + blocks.len() + 2);
+                merged.push_str(&cleaned[..close_idx]);
+                if !merged.ends_with('\n') {
+                    merged.push('\n');
+                }
+                merged.push_str(blocks);
+                merged.push_str(&cleaned[close_idx..]);
+                return merged;
+            }
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<actions>\n{blocks}</actions>\n")
+        }
+        _ => format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<actions>\n{blocks}</actions>\n"),
+    }
+}
+
+/// Inspects current installation status of all opt-in file manager badge & menu integrations
+/// inside `real_home` without writing any files.
+pub fn query_file_manager_badges_status(
+    store: Option<&StateStore>,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+) -> BadgesStatusDto {
+    let enabled_meta = store
+        .and_then(|s| s.file_manager_badges_enabled().ok())
+        .unwrap_or(false);
+
+    let cfg_path = badges_config_path(real_home);
+    let kde_menu = kde_service_menu_path(real_home);
+    let dolphin_so = dolphin_plugin_target_path(real_home);
+    let nautilus_py = nautilus_ext_path(real_home);
+    let nemo_py = nemo_ext_path(real_home);
+    let caja_py = caja_ext_path(real_home);
+    let helper_py = shared_helper_py_path(real_home);
+    let uca = thunar_uca_path(real_home);
+
+    let thunar_installed = fs::read_to_string(&uca)
+        .map(|s| s.contains("<unique-id>openboxsync-"))
+        .unwrap_or(false);
+    let dolphin_so_installed = dolphin_so.is_file();
+    let kde_installed = kde_menu.is_file();
+    let nautilus_installed = nautilus_py.is_file();
+    let nemo_installed = nemo_py.is_file();
+    let caja_installed = caja_py.is_file();
+
+    let any_installed = cfg_path.is_file()
+        || kde_installed
+        || dolphin_so_installed
+        || nautilus_installed
+        || nemo_installed
+        || caja_installed
+        || thunar_installed;
+
+    let dolphin_note = if dolphin_so_installed {
+        Some("KF6 KOverlayIconPlugin + KDE Service Menu installed".to_string())
+    } else if kde_installed {
+        Some(
+            "KDE Service Menu installed (build/bundle openboxsync-dolphin-badges.so for live KOverlayIconPlugin overlays)"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let targets = vec![
+        BadgeIntegrationTargetDto {
+            id: "dolphin".to_string(),
+            label: "KDE Plasma 6 Dolphin".to_string(),
+            installed: kde_installed,
+            paths: if dolphin_so_installed {
+                vec![
+                    kde_menu.display().to_string(),
+                    dolphin_so.display().to_string(),
+                ]
+            } else {
+                vec![kde_menu.display().to_string()]
+            },
+            note: dolphin_note,
+        },
+        BadgeIntegrationTargetDto {
+            id: "nautilus".to_string(),
+            label: "GNOME Files (Nautilus)".to_string(),
+            installed: nautilus_installed,
+            paths: vec![nautilus_py.display().to_string()],
+            note: Some("Requires python3-nautilus / nautilus-python host package".to_string()),
+        },
+        BadgeIntegrationTargetDto {
+            id: "nemo".to_string(),
+            label: "Cinnamon (Nemo)".to_string(),
+            installed: nemo_installed,
+            paths: vec![nemo_py.display().to_string()],
+            note: Some("Requires python3-nemo / nemo-python host package".to_string()),
+        },
+        BadgeIntegrationTargetDto {
+            id: "caja".to_string(),
+            label: "MATE (Caja)".to_string(),
+            installed: caja_installed,
+            paths: vec![caja_py.display().to_string()],
+            note: Some("Requires python3-caja / caja-python host package".to_string()),
+        },
+        BadgeIntegrationTargetDto {
+            id: "thunar".to_string(),
+            label: "XFCE (Thunar)".to_string(),
+            installed: thunar_installed && helper_py.is_file(),
+            paths: vec![uca.display().to_string(), helper_py.display().to_string()],
+            note: Some("Context menu actions + GIO metadata::emblems helper".to_string()),
+        },
+    ];
+
+    BadgesStatusDto {
+        enabled: enabled_meta || any_installed,
+        real_user_home: real_home.path().display().to_string(),
+        socket_path: app_paths.socket_path().display().to_string(),
+        dolphin_plugin_binary_installed: dolphin_so_installed,
+        targets,
+    }
+}
+
+/// Installs opt-in file manager badges and context menu actions across KDE Dolphin,
+/// GNOME Files (Nautilus), Cinnamon (Nemo), MATE (Caja), and XFCE (Thunar) inside `real_home`.
+pub fn install_file_manager_badges(
+    store: Option<&StateStore>,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+    exec_path: &Path,
+    options: &BadgesInstallOptions,
+) -> Result<BadgesInstallReport, BadgesError> {
+    let mut written_files = Vec::new();
+
+    let cfg_path = badges_config_path(real_home);
+    let prev_cfg: Option<BadgesRuntimeConfig> = fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    let uca_path = thunar_uca_path(real_home);
+    let existing_uca_xml = fs::read_to_string(&uca_path).ok();
+    let thunar_uca_created = match (&prev_cfg, &existing_uca_xml) {
+        (Some(prev), _) => prev.thunar_uca_created,
+        (None, None) => true,
+        (None, Some(_)) => false,
+    };
+
+    // 1. Custom scalable SVG emblems (`~/.local/share/icons/hicolor/scalable/emblems/`)
+    let emb_dir = emblems_dir(real_home);
+    for (filename, svg) in CUSTOM_EMBLEM_SVGS {
+        let p = emb_dir.join(filename);
+        write_file_atomic_preserve_dir(&p, svg.as_bytes(), 0o644)?;
+        written_files.push(p);
+    }
+
+    // 2. KDE Service Menu (`~/.local/share/kio/servicemenus/openboxsync.desktop`, executable `0755`)
+    let icon_path = ensure_state_icon_svg(app_paths.root()).ok();
+    let kde_menu_path = kde_service_menu_path(real_home);
+    let kde_menu = render_kde_service_menu(exec_path, app_paths, real_home, icon_path.as_deref());
+    write_file_atomic_preserve_dir(&kde_menu_path, kde_menu.as_bytes(), 0o755)?;
+    written_files.push(kde_menu_path);
+
+    // 3. Optional KF6 Dolphin `KOverlayIconPlugin` `.so` + user `QT_PLUGIN_PATH` env snippets
+    let source_so = options
+        .dolphin_plugin_so_override
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| discover_dolphin_plugin_so(Some(exec_path)));
+    let mut dolphin_plugin_installed = false;
+    if let Some(src_so) = source_so {
+        let dst_so = dolphin_plugin_target_path(real_home);
+        if src_so != dst_so {
+            let so_bytes = fs::read(&src_so)?;
+            write_file_atomic_preserve_dir(&dst_so, &so_bytes, 0o755)?;
+        }
+        written_files.push(dst_so);
+
+        let plasma_sh = plasma_env_script_path(real_home);
+        write_file_atomic_preserve_dir(&plasma_sh, render_plasma_env_script().as_bytes(), 0o644)?;
+        written_files.push(plasma_sh);
+
+        let env_conf = systemd_env_conf_path(real_home);
+        write_file_atomic_preserve_dir(&env_conf, render_systemd_env_conf().as_bytes(), 0o644)?;
+        written_files.push(env_conf);
+        dolphin_plugin_installed = true;
+    }
+
+    // 4. Python extension for Nautilus, Nemo, Caja + standalone GIO helper
+    for ext_path in [
+        nautilus_ext_path(real_home),
+        nemo_ext_path(real_home),
+        caja_ext_path(real_home),
+    ] {
+        write_file_atomic_preserve_dir(&ext_path, EMBEDDED_PYTHON_BADGES_EXT.as_bytes(), 0o644)?;
+        written_files.push(ext_path);
+    }
+    let helper_path = shared_helper_py_path(real_home);
+    write_file_atomic_preserve_dir(&helper_path, EMBEDDED_PYTHON_BADGES_EXT.as_bytes(), 0o755)?;
+    written_files.push(helper_path);
+
+    // 5. Reversible XFCE Thunar `uca.xml` actions
+    let blocks = render_thunar_action_blocks(exec_path, app_paths, real_home);
+    let merged_uca = upsert_openboxsync_thunar_actions(existing_uca_xml.as_deref(), &blocks);
+    write_file_atomic_preserve_dir(&uca_path, merged_uca.as_bytes(), 0o644)?;
+    written_files.push(uca_path);
+
+    // 6. Runtime discovery config (`~/.config/openboxsync/badges.json`)
+    let runtime_cfg = BadgesRuntimeConfig {
+        version: 1,
+        socket_path: app_paths.socket_path().to_string_lossy().into_owned(),
+        exec_path: exec_path.to_string_lossy().into_owned(),
+        state_root: app_paths.root().to_string_lossy().into_owned(),
+        thunar_uca_created,
+    };
+    let cfg_json = serde_json::to_vec_pretty(&runtime_cfg)?;
+    write_file_atomic_preserve_dir(&cfg_path, &cfg_json, 0o644)?;
+    written_files.push(cfg_path);
+
+    if let Some(st) = store {
+        st.set_file_manager_badges_enabled_meta(true)?;
+    }
+
+    if options.refresh_desktop_caches {
+        refresh_host_desktop_caches(real_home, app_paths.root());
+    }
+
+    let status = query_file_manager_badges_status(store, app_paths, real_home);
+    Ok(BadgesInstallReport {
+        written_files,
+        dolphin_plugin_installed,
+        status,
+    })
+}
+
+/// Cleanly removes 100% of OpenBoxSync-managed file manager badge plugins, emblems, env files,
+/// and context menu entries from `real_home`, preserving any pre-existing user Thunar actions
+/// and pruning empty directories.
+pub fn uninstall_file_manager_badges(
+    store: Option<&StateStore>,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+    refresh_desktop_caches: bool,
+) -> Result<BadgesUninstallReport, BadgesError> {
+    let mut removed_files = Vec::new();
+    let mut updated_files = Vec::new();
+
+    let cfg_path = badges_config_path(real_home);
+    let prev_cfg: Option<BadgesRuntimeConfig> = fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let thunar_uca_created = prev_cfg.map(|c| c.thunar_uca_created).unwrap_or(false);
+
+    let emb_dir = emblems_dir(real_home);
+    let mut managed_files: Vec<PathBuf> = CUSTOM_EMBLEM_SVGS
+        .iter()
+        .map(|(name, _)| emb_dir.join(name))
+        .collect();
+    managed_files.extend([
+        kde_service_menu_path(real_home),
+        dolphin_plugin_target_path(real_home),
+        plasma_env_script_path(real_home),
+        systemd_env_conf_path(real_home),
+        nautilus_ext_path(real_home),
+        nemo_ext_path(real_home),
+        caja_ext_path(real_home),
+        shared_helper_py_path(real_home),
+        cfg_path,
+    ]);
+
+    for file_path in managed_files {
+        if file_path.exists() {
+            fs::remove_file(&file_path)?;
+            removed_files.push(file_path);
+        }
+    }
+
+    // Clean any Python bytecode caches (`__pycache__/openboxsync_badges*.pyc`) created by file managers.
+    for ext_parent in [
+        real_home
+            .path()
+            .join(".local/share/nautilus-python/extensions"),
+        real_home.path().join(".local/share/nemo-python/extensions"),
+        real_home.path().join(".local/share/caja-python/extensions"),
+        real_home.path().join(".local/share/openboxsync-badges"),
+    ] {
+        let pycache = ext_parent.join("__pycache__");
+        if let Ok(rd) = fs::read_dir(&pycache) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("openboxsync_badges.") {
+                    let p = entry.path();
+                    if fs::remove_file(&p).is_ok() {
+                        removed_files.push(p);
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir(&pycache);
+    }
+
+    // Reversibly clean XFCE Thunar `uca.xml`.
+    let uca_path = thunar_uca_path(real_home);
+    if uca_path.is_file() {
+        let raw_xml = fs::read_to_string(&uca_path)?;
+        let (cleaned, stripped_count) = strip_openboxsync_thunar_actions(&raw_xml);
+        let has_other_actions = cleaned.contains("<action>");
+        if !has_other_actions && (thunar_uca_created || stripped_count > 0) {
+            fs::remove_file(&uca_path)?;
+            removed_files.push(uca_path);
+        } else if stripped_count > 0 {
+            write_file_atomic_preserve_dir(&uca_path, cleaned.as_bytes(), 0o644)?;
+            updated_files.push(uca_path);
+        }
+    }
+
+    // Prune empty directories created inside `real_home` (never removing non-empty dirs or `real_home` itself).
+    let leaf_dirs = [
+        emb_dir,
+        real_home.path().join(".local/share/kio/servicemenus"),
+        real_home
+            .path()
+            .join(".local/lib/qt6/plugins/kf6/overlayicon"),
+        real_home.path().join(".config/plasma-workspace/env"),
+        real_home.path().join(".config/environment.d"),
+        real_home
+            .path()
+            .join(".local/share/nautilus-python/extensions"),
+        real_home.path().join(".local/share/nemo-python/extensions"),
+        real_home.path().join(".local/share/caja-python/extensions"),
+        real_home.path().join(".local/share/openboxsync-badges"),
+        real_home.path().join(".config/Thunar"),
+        real_home.path().join(".config/openboxsync"),
+    ];
+    for leaf in leaf_dirs {
+        prune_empty_ancestors(&leaf, real_home.path());
+    }
+
+    if let Some(st) = store {
+        st.set_file_manager_badges_enabled_meta(false)?;
+    }
+
+    if refresh_desktop_caches {
+        refresh_host_desktop_caches(real_home, app_paths.root());
+    }
+
+    let status = query_file_manager_badges_status(store, app_paths, real_home);
+    Ok(BadgesUninstallReport {
+        removed_files,
+        updated_files,
+        status,
+    })
+}
+
+/// Self-heals installed file manager badge configs (`badges.json`, KDE Service Menu `Exec=`,
+/// Thunar `uca.xml` commands) on daemon startup ONLY when `enabled == true`.
+/// Performs zero host writes when `enabled == false`.
+pub fn heal_file_manager_badges(
+    store: Option<&StateStore>,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+    enabled: bool,
+    current_exec: Option<&Path>,
+) -> Result<bool, BadgesError> {
+    if !enabled {
+        return Ok(false);
+    }
+    let Some(exec_path) = current_exec else {
+        return Ok(false);
+    };
+
+    let cfg_path = badges_config_path(real_home);
+    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+        if let Ok(existing) = serde_json::from_str::<BadgesRuntimeConfig>(&raw) {
+            if existing.exec_path == exec_path.to_string_lossy()
+                && existing.socket_path == app_paths.socket_path().to_string_lossy()
+                && kde_service_menu_path(real_home).is_file()
+            {
+                return Ok(false);
+            }
+        }
+    }
+
+    let _ = install_file_manager_badges(
+        store,
+        app_paths,
+        real_home,
+        exec_path,
+        &BadgesInstallOptions {
+            refresh_desktop_caches: false,
+            dolphin_plugin_so_override: None,
+        },
+    )?;
+    Ok(true)
+}
+
+fn prune_empty_ancestors(start_dir: &Path, stop_at: &Path) {
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        if dir == stop_at || !dir.starts_with(stop_at) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+fn refresh_host_desktop_caches(real_home: &RealUserHome, state_root: &Path) {
+    let mut cmd = std::process::Command::new("kbuildsycoca6");
+    cmd.arg("--noincremental")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    sanitize_host_command_env(&mut cmd, real_home, Some(state_root));
+    let _ = cmd.status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_thunar_uca_xml_upsert_and_strip_preserves_user_actions() {
+        let user_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<actions>\n\
+<action>\n\
+\t<icon>utilities-terminal</icon>\n\
+\t<name>Open Terminal Here</name>\n\
+\t<unique-id>1700000000000000-1</unique-id>\n\
+\t<command>exo-open --working-directory %f --launch TerminalEmulator</command>\n\
+\t<directories/>\n\
+</action>\n\
+</actions>\n";
+
+        let real_home = RealUserHome::from_path("/home/alice");
+        let app_paths = AppPaths::from_root("/opt/OpenBoxSync.AppImage.home");
+        let blocks = render_thunar_action_blocks(
+            Path::new("/opt/OpenBoxSync.AppImage"),
+            &app_paths,
+            &real_home,
+        );
+
+        let merged = upsert_openboxsync_thunar_actions(Some(user_xml), &blocks);
+        assert!(merged.contains("<unique-id>openboxsync-keep-offline</unique-id>"));
+        assert!(merged.contains("<unique-id>openboxsync-make-online-only</unique-id>"));
+        assert!(merged.contains("<unique-id>openboxsync-refresh-badges</unique-id>"));
+        assert!(merged.contains("Open Terminal Here"));
+        assert!(merged.contains("1700000000000000-1"));
+
+        // Re-upserting is idempotent (never duplicates unique-ids)
+        let moved_blocks = render_thunar_action_blocks(
+            Path::new("/opt/Moved/OpenBoxSync.AppImage"),
+            &app_paths,
+            &real_home,
+        );
+        let remerged = upsert_openboxsync_thunar_actions(Some(&merged), &moved_blocks);
+        assert_eq!(
+            remerged
+                .matches("<unique-id>openboxsync-keep-offline</unique-id>")
+                .count(),
+            1
+        );
+        assert!(remerged.contains("/opt/Moved/OpenBoxSync.AppImage"));
+
+        let (stripped, count) = strip_openboxsync_thunar_actions(&remerged);
+        assert_eq!(count, 3);
+        assert!(!stripped.contains("openboxsync-"));
+        assert_eq!(stripped, user_xml);
+    }
+
+    #[test]
+    fn test_opt_in_badges_install_heal_and_uninstall_zero_leftovers_in_isolated_home() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home_dir = tmp.path().join("real-home");
+        fs::create_dir_all(&fake_home_dir).unwrap();
+        let real_home = RealUserHome::from_path(&fake_home_dir);
+
+        let state_dir = tmp.path().join("OpenBoxSync-x86_64.AppImage.home");
+        let app_paths = AppPaths::from_root(&state_dir);
+        app_paths.ensure_dirs().unwrap();
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+
+        let fake_exec = tmp.path().join("OpenBoxSync-x86_64.AppImage");
+        fs::write(&fake_exec, b"#!/bin/sh\n").unwrap();
+        let fake_so = tmp.path().join("openboxsync-dolphin-badges.so");
+        fs::write(&fake_so, b"\x7fELF-mock-dolphin-plugin").unwrap();
+
+        // 1. Before opt-in: zero files in `real_home`, heal is a strict no-op.
+        assert!(!heal_file_manager_badges(
+            Some(&store),
+            &app_paths,
+            &real_home,
+            false,
+            Some(&fake_exec)
+        )
+        .unwrap());
+        let initial = query_file_manager_badges_status(Some(&store), &app_paths, &real_home);
+        assert!(!initial.enabled);
+        assert!(!initial.dolphin_plugin_binary_installed);
+        assert!(fs::read_dir(&fake_home_dir).unwrap().next().is_none());
+
+        // 2. Opt-in install (including mock Dolphin KF6 .so)
+        let opts = BadgesInstallOptions {
+            refresh_desktop_caches: false,
+            dolphin_plugin_so_override: Some(fake_so),
+        };
+        let rep =
+            install_file_manager_badges(Some(&store), &app_paths, &real_home, &fake_exec, &opts)
+                .unwrap();
+        assert!(rep.dolphin_plugin_installed);
+        assert!(rep.status.enabled);
+        assert!(rep.status.dolphin_plugin_binary_installed);
+        assert!(store.file_manager_badges_enabled().unwrap());
+        for t in &rep.status.targets {
+            assert!(t.installed, "target {} should be installed", t.id);
+        }
+
+        // Simulate Python file manager creating `__pycache__/openboxsync_badges.cpython-312.pyc`
+        let pycache_dir = fake_home_dir.join(".local/share/nautilus-python/extensions/__pycache__");
+        fs::create_dir_all(&pycache_dir).unwrap();
+        fs::write(
+            pycache_dir.join("openboxsync_badges.cpython-312.pyc"),
+            b"bytecode",
+        )
+        .unwrap();
+
+        // Moving AppImage triggers self-heal when enabled
+        let moved_exec = tmp.path().join("Moved-OpenBoxSync-x86_64.AppImage");
+        fs::write(&moved_exec, b"#!/bin/sh\n").unwrap();
+        assert!(heal_file_manager_badges(
+            Some(&store),
+            &app_paths,
+            &real_home,
+            true,
+            Some(&moved_exec)
+        )
+        .unwrap());
+
+        // 3. Uninstall: 100% of files, pycache, and empty directories in `real_home` are removed!
+        let unrep =
+            uninstall_file_manager_badges(Some(&store), &app_paths, &real_home, false).unwrap();
+        assert!(!unrep.status.enabled);
+        assert!(!unrep.status.dolphin_plugin_binary_installed);
+        assert!(!store.file_manager_badges_enabled().unwrap());
+
+        let leftovers: Vec<_> = fs::read_dir(&fake_home_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected zero leftovers in isolated RealUserHome after uninstall, found: {leftovers:?}"
+        );
+    }
+}

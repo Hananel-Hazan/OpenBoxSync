@@ -120,6 +120,10 @@ impl OpenBoxSyncUiApp {
                     self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
                     self.state.daemon_status = Some(status);
                     self.state.last_ipc_error = None;
+                    let visible = self.state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        self.bridge.query_path_badges(visible);
+                    }
                 }
                 UiEvent::DaemonStatusUpdated(Err(err)) => {
                     self.state.last_ipc_error = Some(err);
@@ -180,7 +184,13 @@ impl OpenBoxSyncUiApp {
                     append,
                     result,
                 } => match result {
-                    Ok(listing) => self.state.folder_cache.apply_listing(listing, append),
+                    Ok(listing) => {
+                        self.state.folder_cache.apply_listing(listing, append);
+                        let visible = self.state.collect_visible_badge_query_paths();
+                        if !visible.is_empty() {
+                            self.bridge.query_path_badges(visible);
+                        }
+                    }
                     Err(err) => self.state.folder_cache.set_error(&folder_id, err),
                 },
                 UiEvent::RootUpdated(Ok((root, status))) => {
@@ -193,6 +203,11 @@ impl OpenBoxSyncUiApp {
                             root.name, root.sync_mode, root.effective_path
                         ),
                     ));
+                    self.bridge.refresh_hydration_status();
+                    let visible = self.state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        self.bridge.query_path_badges(visible);
+                    }
                 }
                 UiEvent::RootUpdated(Err(err)) => {
                     self.state.banner = Some((true, format!("Folder update failed: {err}")));
@@ -249,6 +264,67 @@ impl OpenBoxSyncUiApp {
                 UiEvent::ActionFeedback(Err(err)) => {
                     self.state.banner = Some((true, err));
                 }
+                UiEvent::HydrationStatusUpdated(Ok(dto)) => {
+                    self.state.hydration_form.sync_from_dto(&dto, false);
+                    self.state.hydration_status = Some(dto);
+                }
+                UiEvent::HydrationStatusUpdated(Err(err)) => {
+                    self.state.banner =
+                        Some((true, format!("Hydration cache update failed: {err}")));
+                }
+                UiEvent::HydrationCacheEmptied(Ok((blocks, bytes, dto))) => {
+                    self.state.hydration_form.sync_from_dto(&dto, false);
+                    self.state.hydration_status = Some(dto);
+                    self.state.banner = Some((
+                        false,
+                        format!(
+                            "Emptied {} clean cache block(s) ({} freed).",
+                            blocks,
+                            crate::state::format_bytes(bytes as i64)
+                        ),
+                    ));
+                    let visible = self.state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        self.bridge.query_path_badges(visible);
+                    }
+                }
+                UiEvent::HydrationCacheEmptied(Err(err)) => {
+                    self.state.banner = Some((true, format!("Empty cache failed: {err}")));
+                }
+                UiEvent::PathPinUpdated(Ok((entry, msg))) => {
+                    self.state.path_badges.insert(entry.path.clone(), entry);
+                    self.state.banner = Some((false, msg));
+                    self.bridge.refresh_hydration_status();
+                    let visible = self.state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        self.bridge.query_path_badges(visible);
+                    }
+                }
+                UiEvent::PathPinUpdated(Err(err)) => {
+                    self.state.banner = Some((true, format!("Pin/unpin failed: {err}")));
+                }
+                UiEvent::PathBadgesUpdated(Ok(entries)) => {
+                    self.state.apply_path_badges(entries);
+                }
+                UiEvent::PathBadgesUpdated(Err(_)) => {}
+                UiEvent::BadgesStatusUpdated(Ok(dto)) => {
+                    self.state.badges_status = Some(dto);
+                }
+                UiEvent::BadgesStatusUpdated(Err(_)) => {}
+                UiEvent::BadgesToggled(Ok((enabled, dto))) => {
+                    let msg = if enabled {
+                        "Installed file manager badges & context menus."
+                    } else {
+                        "Removed file manager badges & context menus cleanly."
+                    };
+                    self.state.badges_status = Some(dto);
+                    self.state.banner = Some((false, msg.to_string()));
+                    self.bridge.refresh_status();
+                }
+                UiEvent::BadgesToggled(Err(err)) => {
+                    self.state.banner =
+                        Some((true, format!("File manager badges update failed: {err}")));
+                }
                 UiEvent::DirectoryPicked {
                     target,
                     outcome,
@@ -287,7 +363,12 @@ impl eframe::App for OpenBoxSyncUiApp {
         if self.last_poll.elapsed() >= Duration::from_secs(3) {
             self.last_poll = Instant::now();
             self.bridge.refresh_status();
+            self.bridge.refresh_hydration_status();
             self.bridge.refresh_conflicts();
+            let visible = self.state.collect_visible_badge_query_paths();
+            if !visible.is_empty() {
+                self.bridge.query_path_badges(visible);
+            }
         }
 
         egui::TopBottomPanel::top("openboxsync_top_bar").show(ctx, |ui| {

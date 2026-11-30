@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// OpenBoxSync KDE Plasma 6 Dolphin Overlay Badge Plugin (KOverlayIconPlugin)
+// Unofficial — not affiliated with Box, Inc. Provided AS IS without warranty.
+
+#ifndef OPENBOXSYNC_DOLPHIN_BADGES_H
+#define OPENBOXSYNC_DOLPHIN_BADGES_H
+
+#include <KOverlayIconPlugin>
+#include <QHash>
+#include <QMutex>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QTimer>
+#include <QUrl>
+
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+class OpenBoxSyncOverlayPlugin final : public KOverlayIconPlugin
+{
+    Q_OBJECT
+    Q_PLUGIN_METADATA(IID "org.kde.overlayicon.openboxsync" FILE "openboxsync_dolphin_badges.json")
+
+public:
+    explicit OpenBoxSyncOverlayPlugin(QObject *parent = nullptr);
+    ~OpenBoxSyncOverlayPlugin() override;
+
+    QStringList getOverlays(const QUrl &item) override;
+
+private:
+    struct CacheEntry {
+        QStringList overlays;
+        qint64 expiresAtMs = 0;
+    };
+
+    void scheduleFlushOnUiThread();
+    void enqueueBatchFlush();
+    void workerLoop();
+    void applyBatchResultsOnUiThread(const QVector<QPair<QUrl, QStringList>> &updates);
+
+    static QString resolveRealUserHome();
+    static QString resolveSocketPath(const QString &realHome);
+    static QStringList statusToOverlays(const QString &status, const QString &realHome);
+    static QHash<QString, QString> querySocketBatch(const QString &socketPath, const QStringList &paths);
+    static QString readStatusXattrFallback(const QString &localPath);
+
+    QString m_realHome;
+    mutable QMutex m_cacheMutex;
+    QHash<QString, CacheEntry> m_cache;
+    QHash<QString, QSet<QUrl>> m_pendingUrlsByPath;
+    QTimer m_coalesceTimer;
+
+    std::mutex m_workerMutex;
+    std::condition_variable m_workerCv;
+    std::vector<QPair<QString, QList<QUrl>>> m_workQueue;
+    std::atomic<bool> m_shuttingDown{false};
+    std::thread m_workerThread;
+};
+
+#endif // OPENBOXSYNC_DOLPHIN_BADGES_H

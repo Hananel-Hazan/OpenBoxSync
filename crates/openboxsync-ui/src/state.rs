@@ -7,13 +7,15 @@ use openboxsync_core::auth::oauth2::{
 use openboxsync_core::auth::{
     explain_auth_error, AuthModeConfig, BoxCloudEndpoints, BoxCloudPreset, OAuthErrorHint,
 };
-use openboxsync_core::db::{ActivityEntry, SyncMode};
+use openboxsync_core::db::{
+    ActivityEntry, SyncMode, DEFAULT_HYDRATION_IDLE_EVICT_SECS, DEFAULT_HYDRATION_MAX_CACHE_BYTES,
+};
 use openboxsync_core::ipc::{
-    BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonStatus, RootStatusSummary,
-    SystemCheckInfo,
+    BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonStatus,
+    HydrationStatusDto, PathBadgeEntry, RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS,
 };
 use openboxsync_core::paths::AppPaths;
-use openboxsync_core::startup::{is_path_inside, RecoveryIssue};
+use openboxsync_core::startup::{is_path_inside, paths_overlap, RecoveryIssue};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -367,11 +369,77 @@ impl SetupWizardState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct HydrationUiForm {
+    pub max_cache_mb_input: String,
+    pub idle_evict_secs_input: String,
+    pub cache_dir_input: String,
+    pub limits_dirty: bool,
+    pub cache_dir_dirty: bool,
+}
+
+impl HydrationUiForm {
+    pub fn from_paths(paths: &AppPaths) -> Self {
+        Self {
+            max_cache_mb_input: (DEFAULT_HYDRATION_MAX_CACHE_BYTES / (1024 * 1024)).to_string(),
+            idle_evict_secs_input: DEFAULT_HYDRATION_IDLE_EVICT_SECS.to_string(),
+            cache_dir_input: paths.default_hydration_cache_dir().display().to_string(),
+            limits_dirty: false,
+            cache_dir_dirty: false,
+        }
+    }
+
+    pub fn sync_from_dto(&mut self, dto: &HydrationStatusDto, force: bool) {
+        if force || !self.limits_dirty {
+            let mb = (dto.max_cache_bytes / (1024 * 1024)).max(1);
+            self.max_cache_mb_input = mb.to_string();
+            self.idle_evict_secs_input = dto.idle_evict_secs.to_string();
+            self.limits_dirty = false;
+        }
+        if force || !self.cache_dir_dirty {
+            self.cache_dir_input = dto.cache_dir.clone();
+            self.cache_dir_dirty = false;
+        }
+    }
+
+    pub fn parse_limits(&self) -> Result<(u64, u64), String> {
+        let mb: u64 =
+            self.max_cache_mb_input.trim().parse().map_err(|_| {
+                "Max Cache Size must be a positive whole number of MiB.".to_string()
+            })?;
+        if mb < 16 {
+            return Err("Max Cache Size must be at least 16 MiB.".to_string());
+        }
+        let max_bytes = mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "Max Cache Size is too large.".to_string())?;
+        let idle_secs: u64 =
+            self.idle_evict_secs_input.trim().parse().map_err(|_| {
+                "Idle Clean-Up Timeout must be a whole number of seconds.".to_string()
+            })?;
+        Ok((max_bytes, idle_secs))
+    }
+
+    pub fn set_preset_max_mb(&mut self, mb: u64) {
+        self.max_cache_mb_input = mb.to_string();
+        self.limits_dirty = true;
+    }
+
+    pub fn set_preset_idle_secs(&mut self, secs: u64) {
+        self.idle_evict_secs_input = secs.to_string();
+        self.limits_dirty = true;
+    }
+}
+
 pub struct UiAppState {
     pub paths: AppPaths,
     pub active_tab: ActiveTab,
     pub daemon_status: Option<DaemonStatus>,
     pub system_info: Option<SystemCheckInfo>,
+    pub hydration_status: Option<HydrationStatusDto>,
+    pub hydration_form: HydrationUiForm,
+    pub badges_status: Option<BadgesStatusDto>,
+    pub path_badges: HashMap<String, PathBadgeEntry>,
     pub conflicts: Vec<ConflictSummary>,
     pub activity: Vec<ActivityEntry>,
     pub folder_cache: FolderNodeCache,
@@ -391,11 +459,16 @@ impl UiAppState {
         let mut expanded = HashSet::new();
         expanded.insert("0".to_string());
         let setup = SetupWizardState::from_paths(&paths);
+        let hydration_form = HydrationUiForm::from_paths(&paths);
         Self {
             paths,
             active_tab: initial_tab,
             daemon_status: None,
             system_info: None,
+            hydration_status: None,
+            hydration_form,
+            badges_status: None,
+            path_badges: HashMap::new(),
             conflicts: Vec::new(),
             activity: Vec::new(),
             folder_cache: FolderNodeCache::default(),
@@ -427,8 +500,92 @@ impl UiAppState {
                     modal.override_path = s;
                 }
             }
+            DirPickTarget::HydrationCacheDir => {
+                self.hydration_form.cache_dir_input = s;
+                self.hydration_form.cache_dir_dirty = true;
+            }
             DirPickTarget::RecoveryRelink(root_id) => {
                 self.relink_inputs.insert(root_id, s);
+            }
+        }
+    }
+
+    pub fn apply_path_badges(&mut self, entries: Vec<PathBadgeEntry>) {
+        for entry in entries {
+            self.path_badges.insert(entry.path.clone(), entry);
+        }
+    }
+
+    pub fn badge_for_path(&self, path: &str) -> Option<&PathBadgeEntry> {
+        self.path_badges.get(path)
+    }
+
+    /// Collects local filesystem paths for all configured sync roots and currently expanded
+    /// visible folder/file nodes inside synced roots so a single `QueryPathBadges` IPC call
+    /// keeps inline UI status badges up to date.
+    pub fn collect_visible_badge_query_paths(&self) -> Vec<String> {
+        let Some(ref status) = self.daemon_status else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |p: String| {
+            if out.len() < MAX_BADGE_QUERY_PATHS && seen.insert(p.clone()) {
+                out.push(p);
+            }
+        };
+
+        for root in &status.roots {
+            push_unique(root.effective_path.clone());
+        }
+
+        // Walk expanded tree nodes starting from Box root `"0"`.
+        let root_zero = status.roots.iter().find(|r| r.box_folder_id == "0");
+        self.collect_visible_under_folder(
+            "0",
+            root_zero.map(|r| r.effective_path.as_str()),
+            &status.roots,
+            &mut push_unique,
+        );
+        out
+    }
+
+    fn collect_visible_under_folder(
+        &self,
+        folder_id: &str,
+        enclosing_effective_dir: Option<&str>,
+        roots: &[RootStatusSummary],
+        push_fn: &mut impl FnMut(String),
+    ) {
+        if !self.expanded_folders.contains(folder_id) {
+            return;
+        }
+        let FolderChildrenState::Loaded { entries, .. } = self.folder_cache.state_for(folder_id)
+        else {
+            return;
+        };
+
+        for item in entries {
+            if item.item_type == "folder" {
+                let matched_root = roots.iter().find(|r| r.box_folder_id == item.id);
+                let item_local_dir = if let Some(r) = matched_root {
+                    Some(r.effective_path.clone())
+                } else {
+                    enclosing_effective_dir
+                        .map(|base| Path::new(base).join(&item.name).display().to_string())
+                };
+                if let Some(ref p) = item_local_dir {
+                    push_fn(p.clone());
+                }
+                self.collect_visible_under_folder(
+                    &item.id,
+                    item_local_dir.as_deref(),
+                    roots,
+                    push_fn,
+                );
+            } else if let Some(base) = enclosing_effective_dir {
+                let file_local = Path::new(base).join(&item.name).display().to_string();
+                push_fn(file_local);
             }
         }
     }
@@ -491,6 +648,56 @@ pub fn validate_sync_path_not_in_state_root(
             "Sync data must NOT be placed inside the portable state directory ({}).",
             state_root.display()
         ));
+    }
+    Ok(())
+}
+
+/// Validates a user-selected `OnlineOnly` hydration cache directory in UI:
+/// permits `<state_root>/hydration-cache` (portable default), while forbidding `<state_root>` itself,
+/// reserved `<state_root>/{auth,logs,tmp,state.sqlite,run.sock}`, and any configured sync root.
+pub fn validate_hydration_cache_ui_path(
+    candidate: &str,
+    paths: &AppPaths,
+    roots: &[RootStatusSummary],
+) -> Result<(), String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return Err("Cache folder path cannot be empty.".to_string());
+    }
+    let cand = Path::new(trimmed);
+    if !cand.is_absolute() {
+        return Err("Please provide an absolute Linux path.".to_string());
+    }
+    let state_root = paths.root();
+    if cand == state_root || is_path_inside(state_root, cand) {
+        return Err(format!(
+            "Cache path cannot be or enclose the state directory ({}) itself (use `{}` instead).",
+            state_root.display(),
+            paths.default_hydration_cache_dir().display()
+        ));
+    }
+    for reserved in [
+        paths.auth_dir(),
+        paths.logs_dir(),
+        paths.tmp_dir(),
+        paths.db_path(),
+        paths.socket_path(),
+    ] {
+        if paths_overlap(cand, &reserved) {
+            return Err(format!(
+                "Cache path cannot overlap reserved state path `{}`.",
+                reserved.display()
+            ));
+        }
+    }
+    for root in roots {
+        let rp = Path::new(&root.effective_path);
+        if paths_overlap(cand, rp) {
+            return Err(format!(
+                "Cache path cannot be inside or enclose synced folder `{}` ({}).",
+                root.name, root.effective_path
+            ));
+        }
     }
     Ok(())
 }
@@ -870,5 +1077,194 @@ mod tests {
         assert_eq!(reloaded.cloud_preset, BoxCloudPreset::GovCloud);
         assert_eq!(reloaded.client_id, "saved-cid");
         assert_eq!(reloaded.cli_bin, "/opt/box/bin/box");
+    }
+
+    #[test]
+    fn test_hydration_ui_form_cache_path_validation_and_visible_badge_queries() {
+        use openboxsync_core::ipc::{DaemonPhase, PathBadgeStatus};
+
+        let paths = AppPaths::from_root("/opt/OpenBoxSync-x86_64.AppImage.home");
+        let roots = vec![
+            RootStatusSummary {
+                id: 1,
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::OnlineOnly,
+                effective_path: "/home/alice/Box".to_string(),
+                enabled: true,
+                watched_by_inotify: false,
+                tracked_items: 2,
+                last_full_scan_at: None,
+            },
+            RootStatusSummary {
+                id: 2,
+                box_folder_id: "200".to_string(),
+                name: "ExternalArchive".to_string(),
+                sync_mode: SyncMode::LowFreqClone,
+                effective_path: "/mnt/ssd/ExternalArchive".to_string(),
+                enabled: true,
+                watched_by_inotify: false,
+                tracked_items: 10,
+                last_full_scan_at: None,
+            },
+        ];
+
+        // Portable default `<state_root>/hydration-cache` is explicitly allowed,
+        // while `<state_root>` itself, reserved state files/dirs, and sync roots are rejected.
+        assert!(validate_hydration_cache_ui_path(
+            &paths.default_hydration_cache_dir().display().to_string(),
+            &paths,
+            &roots
+        )
+        .is_ok());
+        assert!(validate_hydration_cache_ui_path("/mnt/nvme/box-cache", &paths, &roots).is_ok());
+        assert!(validate_hydration_cache_ui_path(
+            "/opt/OpenBoxSync-x86_64.AppImage.home",
+            &paths,
+            &roots
+        )
+        .is_err());
+        assert!(validate_hydration_cache_ui_path(
+            "/opt/OpenBoxSync-x86_64.AppImage.home/auth/sub",
+            &paths,
+            &roots
+        )
+        .is_err());
+        assert!(validate_hydration_cache_ui_path("/home/alice/Box/cache", &paths, &roots).is_err());
+        assert!(validate_hydration_cache_ui_path("/home/alice", &paths, &roots).is_err());
+        assert!(
+            validate_hydration_cache_ui_path("/mnt/ssd/ExternalArchive/sub", &paths, &roots)
+                .is_err()
+        );
+
+        // HydrationUiForm parsing, presets, and dirty-preserving DTO sync
+        let mut form = HydrationUiForm::from_paths(&paths);
+        assert_eq!(form.parse_limits().unwrap(), (2 * 1024 * 1024 * 1024, 300));
+        form.max_cache_mb_input = "8".to_string();
+        assert!(form.parse_limits().is_err());
+        form.set_preset_max_mb(4096);
+        form.set_preset_idle_secs(60);
+        assert!(form.limits_dirty);
+        assert_eq!(form.parse_limits().unwrap(), (4 * 1024 * 1024 * 1024, 60));
+
+        let dto = HydrationStatusDto {
+            cache_dir: "/mnt/nvme/custom-cache".to_string(),
+            default_cache_dir: paths.default_hydration_cache_dir().display().to_string(),
+            is_default_cache_dir: false,
+            max_cache_bytes: 10 * 1024 * 1024 * 1024,
+            idle_evict_secs: 900,
+            thumbnailer_guard_bytes: 2 * 1024 * 1024,
+            clean_block_count: 0,
+            clean_cache_bytes: 0,
+            active_read_blocks: 0,
+            dirty_file_count: 0,
+            dirty_locked_bytes: 0,
+            pinned_file_count: 1,
+            pinned_bytes: 4096,
+            mounted_online_only_roots: 1,
+        };
+        // Non-forced sync preserves dirty limits while updating clean cache_dir
+        form.sync_from_dto(&dto, false);
+        assert_eq!(form.max_cache_mb_input, "4096");
+        assert_eq!(form.cache_dir_input, "/mnt/nvme/custom-cache");
+        // Forced sync updates all fields and clears dirty flags
+        form.sync_from_dto(&dto, true);
+        assert_eq!(form.max_cache_mb_input, "10240");
+        assert_eq!(form.idle_evict_secs_input, "900");
+        assert!(!form.limits_dirty);
+
+        // Visible badge path collection across roots, mapped folders, subfolders, and files
+        let mut app = UiAppState::new(paths, ActiveTab::Folders);
+        app.apply_picked_directory(
+            DirPickTarget::HydrationCacheDir,
+            PathBuf::from("/mnt/nvme/picked-cache"),
+        );
+        assert_eq!(app.hydration_form.cache_dir_input, "/mnt/nvme/picked-cache");
+        assert!(app.hydration_form.cache_dir_dirty);
+
+        app.daemon_status = Some(DaemonStatus {
+            pid: 1234,
+            uptime_secs: 30,
+            state_root: "/opt/OpenBoxSync-x86_64.AppImage.home".to_string(),
+            phase: DaemonPhase::Idle,
+            paused: false,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: true,
+            auth_configured: true,
+            auth_health: openboxsync_core::startup::AuthHealth::Healthy,
+            watched_roots_count: 0,
+            roots,
+            queue: openboxsync_core::ipc::QueueMetricsDto::default(),
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            last_sync_at: None,
+            last_error: None,
+        });
+        app.folder_cache.apply_listing(
+            BoxFolderListing {
+                folder_id: "0".to_string(),
+                entries: vec![
+                    BoxFolderItemDto {
+                        id: "100".to_string(),
+                        name: "Docs".to_string(),
+                        item_type: "folder".to_string(),
+                        size: None,
+                        modified_at: None,
+                        selected_root_id: None,
+                        sync_mode: None,
+                    },
+                    BoxFolderItemDto {
+                        id: "200".to_string(),
+                        name: "ExternalArchive".to_string(),
+                        item_type: "folder".to_string(),
+                        size: None,
+                        modified_at: None,
+                        selected_root_id: Some(2),
+                        sync_mode: Some(SyncMode::LowFreqClone),
+                    },
+                    BoxFolderItemDto {
+                        id: "300".to_string(),
+                        name: "readme.md".to_string(),
+                        item_type: "file".to_string(),
+                        size: Some(128),
+                        modified_at: None,
+                        selected_root_id: None,
+                        sync_mode: None,
+                    },
+                ],
+                next_marker: None,
+                total_count: Some(3),
+            },
+            false,
+        );
+
+        let paths_to_query = app.collect_visible_badge_query_paths();
+        assert_eq!(
+            paths_to_query,
+            vec![
+                "/home/alice/Box".to_string(),
+                "/mnt/ssd/ExternalArchive".to_string(),
+                "/home/alice/Box/Docs".to_string(),
+                "/home/alice/Box/readme.md".to_string(),
+            ]
+        );
+
+        app.apply_path_badges(vec![PathBadgeEntry {
+            path: "/home/alice/Box/readme.md".to_string(),
+            status: PathBadgeStatus::OnlineOnly,
+            pinned: false,
+            sync_mode: Some(SyncMode::OnlineOnly),
+            sync_root_id: Some(1),
+            is_dir: false,
+            detail: None,
+        }]);
+        assert_eq!(
+            app.badge_for_path("/home/alice/Box/readme.md")
+                .map(|b| b.status),
+            Some(PathBadgeStatus::OnlineOnly)
+        );
     }
 }

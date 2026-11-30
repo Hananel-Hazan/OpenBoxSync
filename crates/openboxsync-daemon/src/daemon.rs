@@ -10,17 +10,27 @@ use openboxsync_core::auth::oauth2::{
 };
 use openboxsync_core::auth::probe::probe_box_api;
 use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthProvider};
+use openboxsync_core::badges::{
+    install_file_manager_badges, query_file_manager_badges_status, uninstall_file_manager_badges,
+    BadgesInstallOptions,
+};
 use openboxsync_core::box_api::{
     BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
 };
 use openboxsync_core::db::{
-    format_utc, ActivityLevel, DirtyStagingState, ExclusionRuleType, StateStore, SyncMode,
-    SyncRoot, SyncState,
+    format_utc, ActivityLevel, DirtyStagingState, ExclusionRuleType, ItemType, StateStore,
+    SyncMode, SyncRoot, SyncState,
 };
-use openboxsync_core::hydration::{HydrationCacheManager, HydrationConfig, HydrationError};
+use openboxsync_core::hydration::{
+    validate_cache_path_not_in_sync_roots, HydrationCacheManager, HydrationConfig, HydrationError,
+    RemoteFileSpec,
+};
+use openboxsync_core::ignore::{IgnoreFilter, BOXIGNORE_FILENAME};
 use openboxsync_core::ipc::{
-    BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, IpcPayload,
-    IpcRequest, IpcResponse, QueueMetricsDto, RecoveryAction, RootStatusSummary, SystemCheckInfo,
+    BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase,
+    DaemonStatus, HydrationStatusDto, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry,
+    PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary, SystemCheckInfo,
+    MAX_BADGE_QUERY_PATHS,
 };
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
@@ -33,8 +43,9 @@ use openboxsync_core::startup::{
     probe_fuse_available, refresh_healthy_roots_for_new_machine, relink_or_recreate_root_marker,
     set_autostart_enabled, set_desktop_shortcut_enabled, sweep_orphaned_fuse_mounts, AuthHealth,
     AutostartAction, MountTable, RecoveryIssue, StartupEnvironment, StartupMode, StartupValidator,
+    LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
 };
-use openboxsync_core::transfers::TransferConfig;
+use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -633,6 +644,7 @@ impl DaemonController {
         let roots = self.store.list_sync_roots().unwrap_or_default();
         let autostart_enabled = self.store.autostart_enabled().unwrap_or(false);
         let desktop_shortcut_enabled = self.store.desktop_shortcut_enabled().unwrap_or(false);
+        let badges_enabled = self.store.file_manager_badges_enabled().unwrap_or(false);
         let pending_conflicts = self
             .store
             .count_tracked_items_by_state(SyncState::ConflictPendingUser)
@@ -687,6 +699,7 @@ impl DaemonController {
             paused: st.paused,
             autostart_enabled,
             desktop_shortcut_enabled,
+            badges_enabled,
             auth_configured: st.auth_configured,
             auth_health: st.auth_health.clone(),
             watched_roots_count: watched_ids.len(),
@@ -973,6 +986,83 @@ impl DaemonController {
                             status,
                         })
                     }
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::GetHydrationStatus => match self.get_hydration_status().await {
+                Ok(dto) => IpcResponse::Ok(IpcPayload::HydrationStatus(dto)),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::UpdateHydrationSettings {
+                max_cache_bytes,
+                idle_evict_secs,
+                thumbnailer_guard_bytes,
+            } => match self
+                .update_hydration_settings(
+                    max_cache_bytes,
+                    idle_evict_secs,
+                    thumbnailer_guard_bytes,
+                )
+                .await
+            {
+                Ok(dto) => IpcResponse::Ok(IpcPayload::HydrationStatus(dto)),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::MoveHydrationCache { new_cache_dir } => {
+                match self.move_hydration_cache(&new_cache_dir).await {
+                    Ok(dto) => IpcResponse::Ok(IpcPayload::HydrationStatus(dto)),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::EmptyHydrationCache => match self.empty_hydration_cache().await {
+                Ok((evicted_blocks, evicted_bytes, hydration)) => {
+                    IpcResponse::Ok(IpcPayload::HydrationCacheEmptied {
+                        evicted_blocks,
+                        evicted_bytes,
+                        hydration,
+                    })
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::SetPathPinned { path, pinned } => {
+                match self.set_path_pinned(&path, pinned).await {
+                    Ok((entry, message)) => {
+                        IpcResponse::Ok(IpcPayload::PathPinUpdated { entry, message })
+                    }
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::QueryPathBadges { paths } => match self.query_path_badges(&paths).await {
+                Ok(entries) => IpcResponse::Ok(IpcPayload::PathBadges(entries)),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::GetBadgesStatus => {
+                IpcResponse::Ok(IpcPayload::BadgesStatus(self.get_badges_status()))
+            }
+            IpcRequest::SetFileManagerBadges { enabled } => {
+                match self.set_file_manager_badges(enabled).await {
+                    Ok(dto) => IpcResponse::Ok(IpcPayload::BadgesStatus(dto)),
                     Err((code, message)) => IpcResponse::Error {
                         code: code.to_string(),
                         message,
@@ -2653,6 +2743,1318 @@ impl DaemonController {
             }
         }
     }
+
+    // --- Hydration Cache, Pinning, Recursive Badge Roll-Up & File Manager Badges IPC ---
+
+    async fn get_hydration_status(&self) -> Result<HydrationStatusDto, (&'static str, String)> {
+        let default_dir = self.paths.default_hydration_cache_dir();
+        let mounted_online_only_roots = self.mount_manager.mounted_root_ids().await.len();
+
+        if let Some(hyd) = self.current_hydration().await {
+            let stats = hyd
+                .stats()
+                .await
+                .map_err(|e| ("hydration_error", e.to_string()))?;
+            let is_default = paths_equal_canon_or_lex(&stats.cache_dir, &default_dir);
+            return Ok(HydrationStatusDto {
+                cache_dir: stats.cache_dir.display().to_string(),
+                default_cache_dir: default_dir.display().to_string(),
+                is_default_cache_dir: is_default,
+                max_cache_bytes: stats.max_cache_bytes,
+                idle_evict_secs: stats.idle_evict_secs,
+                thumbnailer_guard_bytes: stats.thumbnailer_guard_bytes,
+                clean_block_count: stats.clean_block_count,
+                clean_cache_bytes: stats.clean_cache_bytes,
+                active_read_blocks: stats.active_read_blocks,
+                dirty_file_count: stats.dirty_file_count,
+                dirty_locked_bytes: stats.dirty_locked_bytes,
+                pinned_file_count: stats.pinned_file_count,
+                pinned_bytes: stats.pinned_bytes,
+                mounted_online_only_roots,
+            });
+        }
+
+        let settings = self
+            .store
+            .load_hydration_settings(&self.paths)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let dirty_rows = self
+            .store
+            .list_all_dirty_staging_files()
+            .unwrap_or_default();
+        let dirty_locked_bytes: u64 = dirty_rows
+            .iter()
+            .map(|r| {
+                std::fs::metadata(&r.staging_path)
+                    .map(|m| m.len())
+                    .unwrap_or(r.size.max(0) as u64)
+            })
+            .sum();
+        let pinned_rows = self.store.list_all_pinned_items().unwrap_or_default();
+        let mut pinned_file_count = 0usize;
+        let mut pinned_bytes = 0u64;
+        for p in pinned_rows {
+            if p.item_type == ItemType::File && p.hydrated {
+                if let Some(ref p_str) = p.pinned_path {
+                    if let Ok(m) = std::fs::metadata(p_str) {
+                        pinned_file_count += 1;
+                        pinned_bytes += m.len();
+                    }
+                }
+            }
+        }
+        let is_default = paths_equal_canon_or_lex(&settings.cache_dir, &default_dir);
+
+        Ok(HydrationStatusDto {
+            cache_dir: settings.cache_dir.display().to_string(),
+            default_cache_dir: default_dir.display().to_string(),
+            is_default_cache_dir: is_default,
+            max_cache_bytes: settings.max_cache_bytes,
+            idle_evict_secs: settings.idle_evict_secs,
+            thumbnailer_guard_bytes: settings.thumbnailer_guard_bytes,
+            clean_block_count: 0,
+            clean_cache_bytes: 0,
+            active_read_blocks: 0,
+            dirty_file_count: dirty_rows.len(),
+            dirty_locked_bytes,
+            pinned_file_count,
+            pinned_bytes,
+            mounted_online_only_roots,
+        })
+    }
+
+    async fn update_hydration_settings(
+        &self,
+        max_cache_bytes: u64,
+        idle_evict_secs: u64,
+        thumbnailer_guard_bytes: Option<u64>,
+    ) -> Result<HydrationStatusDto, (&'static str, String)> {
+        if max_cache_bytes == 0 {
+            return Err((
+                "invalid_settings",
+                "Max cache size must be greater than 0 bytes".to_string(),
+            ));
+        }
+
+        if let Some(hyd) = self.current_hydration().await {
+            let cur = hyd.settings().await;
+            let next_guard = thumbnailer_guard_bytes.unwrap_or(cur.thumbnailer_guard_bytes);
+            hyd.update_limits(max_cache_bytes, idle_evict_secs, next_guard)
+                .await
+                .map_err(|e| ("hydration_error", e.to_string()))?;
+        } else {
+            let mut next = self
+                .store
+                .load_hydration_settings(&self.paths)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            next.max_cache_bytes = max_cache_bytes;
+            next.idle_evict_secs = idle_evict_secs;
+            if let Some(gb) = thumbnailer_guard_bytes {
+                next.thumbnailer_guard_bytes = gb;
+            }
+            self.store
+                .save_hydration_settings(&self.paths, &next)
+                .map_err(|e| ("db_error", e.to_string()))?;
+        }
+
+        self.get_hydration_status().await
+    }
+
+    async fn move_hydration_cache(
+        &self,
+        new_cache_dir: &str,
+    ) -> Result<HydrationStatusDto, (&'static str, String)> {
+        let trimmed = new_cache_dir.trim();
+        if trimmed.is_empty() {
+            return Err((
+                "invalid_path",
+                "Hydration cache directory path cannot be empty".to_string(),
+            ));
+        }
+        let dst = Path::new(trimmed);
+        let roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+        validate_cache_path_not_in_sync_roots(dst, &self.paths, &roots)
+            .map_err(|e| ("invalid_cache_path", e.to_string()))?;
+
+        if let Some(hyd) = self.current_hydration().await {
+            hyd.move_cache_dir(dst)
+                .await
+                .map_err(|e| ("move_cache_failed", e.to_string()))?;
+        } else {
+            let mut next = self
+                .store
+                .load_hydration_settings(&self.paths)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            if dst.exists() {
+                if !dst.is_dir() {
+                    return Err((
+                        "invalid_cache_path",
+                        format!("Destination path {} is not a directory", dst.display()),
+                    ));
+                }
+                if dst != next.cache_dir
+                    && std::fs::read_dir(dst)
+                        .map_err(|e| ("io_error", e.to_string()))?
+                        .next()
+                        .is_some()
+                {
+                    return Err((
+                        "invalid_cache_path",
+                        format!(
+                            "Destination directory {} already exists and is not empty",
+                            dst.display()
+                        ),
+                    ));
+                }
+            }
+            std::fs::create_dir_all(dst).map_err(|e| ("io_error", e.to_string()))?;
+            next.cache_dir = dst.to_path_buf();
+            self.store
+                .save_hydration_settings(&self.paths, &next)
+                .map_err(|e| ("db_error", e.to_string()))?;
+        }
+
+        self.get_hydration_status().await
+    }
+
+    async fn empty_hydration_cache(
+        &self,
+    ) -> Result<(usize, u64, HydrationStatusDto), (&'static str, String)> {
+        let (evicted_blocks, evicted_bytes) = if let Some(hyd) = self.current_hydration().await {
+            let rep = hyd
+                .empty_clean_cache()
+                .await
+                .map_err(|e| ("hydration_error", e.to_string()))?;
+            (rep.evicted_blocks, rep.evicted_bytes)
+        } else {
+            (0, 0)
+        };
+        let status = self.get_hydration_status().await?;
+        Ok((evicted_blocks, evicted_bytes, status))
+    }
+
+    fn get_badges_status(&self) -> BadgesStatusDto {
+        query_file_manager_badges_status(Some(&self.store), &self.paths, &self.env.real_user_home)
+    }
+
+    async fn set_file_manager_badges(
+        &self,
+        enabled: bool,
+    ) -> Result<BadgesStatusDto, (&'static str, String)> {
+        let dto = if enabled {
+            let Some(exec_path) = self.env.current_exec.as_deref() else {
+                return Err((
+                    "no_exec_path",
+                    "Cannot install file manager badges without executable path".to_string(),
+                ));
+            };
+            install_file_manager_badges(
+                Some(&self.store),
+                &self.paths,
+                &self.env.real_user_home,
+                exec_path,
+                &BadgesInstallOptions::default(),
+            )
+            .map_err(|e| ("badges_install_failed", e.to_string()))?
+            .status
+        } else {
+            uninstall_file_manager_badges(
+                Some(&self.store),
+                &self.paths,
+                &self.env.real_user_home,
+                true,
+            )
+            .map_err(|e| ("badges_uninstall_failed", e.to_string()))?
+            .status
+        };
+        self.refresh_tray().await;
+        Ok(dto)
+    }
+
+    async fn set_path_pinned(
+        &self,
+        raw_path: &str,
+        pinned: bool,
+    ) -> Result<(PathBadgeEntry, String), (&'static str, String)> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(("invalid_path", "Target path cannot be empty".to_string()));
+        }
+        let target_path = Path::new(trimmed);
+        let roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let Some((root, rel_path)) = match_path_to_sync_root(target_path, &roots) else {
+            return Err((
+                "not_in_sync_root",
+                format!(
+                    "Path '{}' is not inside any configured OpenBoxSync folder",
+                    target_path.display()
+                ),
+            ));
+        };
+
+        if root.sync_mode != SyncMode::OnlineOnly {
+            return Err((
+                "unsupported_mode",
+                format!(
+                    "Folder '{}' uses {:?} mode (all selected files are already kept offline). Switch the folder to Online-Only mode to pin/unpin individual items.",
+                    root.name, root.sync_mode
+                ),
+            ));
+        }
+
+        // Fast path: delegate to active `OnlineOnly` FUSE mount if mounted.
+        if let Some(mount_res) = self
+            .mount_manager
+            .set_rel_path_pinned(root.id, &rel_path, pinned)
+            .await
+        {
+            return match mount_res {
+                Ok((status, now_pinned, is_dir)) => {
+                    let action_lbl = if pinned {
+                        "Pinned offline"
+                    } else {
+                        "Set to Online-Only"
+                    };
+                    let entry = PathBadgeEntry {
+                        path: trimmed.to_string(),
+                        status,
+                        pinned: now_pinned,
+                        sync_mode: Some(root.sync_mode),
+                        sync_root_id: Some(root.id),
+                        is_dir,
+                        detail: None,
+                    };
+                    Ok((entry, format!("{action_lbl}: {}", target_path.display())))
+                }
+                Err(errno) => Err((
+                    "pin_failed",
+                    format!(
+                        "Failed updating pin state on '{}' (errno {errno})",
+                        target_path.display()
+                    ),
+                )),
+            };
+        }
+
+        // Headless / unmounted fallback via `BoxApiClient` + `HydrationCacheManager`.
+        let engine = self.current_engine().await.ok_or((
+            "auth_missing",
+            "Box authentication is required to pin or unpin Online-Only items".to_string(),
+        ))?;
+        let hyd = self.current_hydration().await.ok_or((
+            "auth_missing",
+            "Hydration cache is not initialized yet".to_string(),
+        ))?;
+
+        let is_dir = self
+            .set_online_only_pinned_headless(&root, &rel_path, pinned, &engine.client, &hyd)
+            .await?;
+        let entry = self
+            .query_single_path_badge(trimmed, &roots, engine.as_ref(), hyd.as_ref())
+            .await;
+        let final_entry = PathBadgeEntry { is_dir, ..entry };
+        let action_lbl = if pinned {
+            "Pinned offline"
+        } else {
+            "Set to Online-Only"
+        };
+        Ok((
+            final_entry,
+            format!("{action_lbl}: {}", target_path.display()),
+        ))
+    }
+
+    async fn set_online_only_pinned_headless(
+        &self,
+        root: &SyncRoot,
+        rel_path: &str,
+        pinned: bool,
+        client: &BoxApiClient,
+        hyd: &HydrationCacheManager,
+    ) -> Result<bool, (&'static str, String)> {
+        let norm_rel = rel_path.trim_matches('/');
+        let ignore = self.load_root_ignore_filter(root);
+
+        if norm_rel.is_empty() {
+            if pinned {
+                self.pin_remote_folder_recursive_headless(
+                    root.id,
+                    &root.box_folder_id,
+                    "",
+                    &ignore,
+                    client,
+                    hyd,
+                )
+                .await?;
+            } else {
+                hyd.unpin_subtree(root.id, "")
+                    .await
+                    .map_err(|e| ("pin_failed", e.to_string()))?;
+            }
+            return Ok(true);
+        }
+
+        let (entry, parent_box_id) =
+            resolve_remote_entry_by_rel_path(client, &root.box_folder_id, norm_rel)
+                .await
+                .map_err(|e| ("pin_failed", e))?;
+
+        if entry.item_type == "folder" {
+            if pinned {
+                self.pin_remote_folder_recursive_headless(
+                    root.id, &entry.id, norm_rel, &ignore, client, hyd,
+                )
+                .await?;
+            } else {
+                hyd.unpin_subtree(root.id, norm_rel)
+                    .await
+                    .map_err(|e| ("pin_failed", e.to_string()))?;
+            }
+            Ok(true)
+        } else {
+            if pinned {
+                let spec = RemoteFileSpec::from_box_entry(root.id, norm_rel, parent_box_id, &entry);
+                hyd.pin_file_offline(&spec)
+                    .await
+                    .map_err(|e| ("pin_failed", e.to_string()))?;
+            } else {
+                hyd.unpin_item(root.id, &entry.id)
+                    .await
+                    .map_err(|e| ("pin_failed", e.to_string()))?;
+            }
+            Ok(false)
+        }
+    }
+
+    async fn pin_remote_folder_recursive_headless(
+        &self,
+        root_id: i64,
+        folder_box_id: &str,
+        folder_rel: &str,
+        ignore: &IgnoreFilter,
+        client: &BoxApiClient,
+        hyd: &HydrationCacheManager,
+    ) -> Result<(), (&'static str, String)> {
+        let mut stack = vec![(folder_box_id.to_string(), folder_rel.to_string())];
+        while let Some((cur_fid, cur_rel)) = stack.pop() {
+            hyd.pin_folder_offline(root_id, &cur_fid, &cur_rel)
+                .map_err(|e| ("pin_failed", e.to_string()))?;
+            let items = client
+                .list_all_folder_items(&cur_fid)
+                .await
+                .map_err(|e| ("box_api_error", e.to_string()))?;
+            for item in items {
+                let child_rel = if cur_rel.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{cur_rel}/{}", item.name)
+                };
+                if ignore.should_ignore_remote(&item.id, &item.item_type, &child_rel, &item.name) {
+                    continue;
+                }
+                if item.item_type == "folder" {
+                    stack.push((item.id, child_rel));
+                } else if item.item_type == "file" {
+                    let spec = RemoteFileSpec::from_box_entry(root_id, &child_rel, &cur_fid, &item);
+                    hyd.pin_file_offline(&spec)
+                        .await
+                        .map_err(|e| ("pin_failed", e.to_string()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn query_path_badges(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<PathBadgeEntry>, (&'static str, String)> {
+        if paths.len() > MAX_BADGE_QUERY_PATHS {
+            return Err((
+                "batch_too_large",
+                format!(
+                    "QueryPathBadges supports at most {MAX_BADGE_QUERY_PATHS} paths per request"
+                ),
+            ));
+        }
+
+        let roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let engine = self.current_engine().await;
+        let hyd = self.current_hydration().await;
+
+        let mut out = Vec::with_capacity(paths.len());
+        for raw in paths {
+            out.push(
+                self.query_single_path_badge_opt(raw, &roots, engine.as_deref(), hyd.as_deref())
+                    .await,
+            );
+        }
+        Ok(out)
+    }
+
+    async fn query_single_path_badge(
+        &self,
+        raw_path: &str,
+        roots: &[SyncRoot],
+        engine: &SyncEngine,
+        hyd: &HydrationCacheManager,
+    ) -> PathBadgeEntry {
+        self.query_single_path_badge_opt(raw_path, roots, Some(engine), Some(hyd))
+            .await
+    }
+
+    async fn query_single_path_badge_opt(
+        &self,
+        raw_path: &str,
+        roots: &[SyncRoot],
+        engine: Option<&SyncEngine>,
+        hyd: Option<&HydrationCacheManager>,
+    ) -> PathBadgeEntry {
+        let trimmed = raw_path.trim();
+        let target_path = Path::new(trimmed);
+        let Some((root, rel_path)) = match_path_to_sync_root(target_path, roots) else {
+            let is_dir = std::fs::symlink_metadata(target_path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Untracked,
+                pinned: false,
+                sync_mode: None,
+                sync_root_id: None,
+                is_dir,
+                detail: None,
+            };
+        };
+
+        if !rel_path.is_empty()
+            && matches!(
+                rel_path.as_str(),
+                ROOT_MARKER_FILENAME | LEGACY_ROOT_MARKER_FILENAME | ".noindex"
+            )
+        {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Ignored,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: false,
+                detail: None,
+            };
+        }
+
+        let ignore = self.load_root_ignore_filter(&root);
+
+        if root.sync_mode == SyncMode::OnlineOnly {
+            if let Some(mount_res) = self
+                .mount_manager
+                .query_rel_path_badge(root.id, &rel_path)
+                .await
+            {
+                return match mount_res {
+                    Ok((status, pinned, is_dir, detail)) => PathBadgeEntry {
+                        path: raw_path.to_string(),
+                        status,
+                        pinned,
+                        sync_mode: Some(root.sync_mode),
+                        sync_root_id: Some(root.id),
+                        is_dir,
+                        detail,
+                    },
+                    Err(_) => PathBadgeEntry {
+                        path: raw_path.to_string(),
+                        status: PathBadgeStatus::Untracked,
+                        pinned: false,
+                        sync_mode: Some(root.sync_mode),
+                        sync_root_id: Some(root.id),
+                        is_dir: false,
+                        detail: None,
+                    },
+                };
+            }
+
+            return self
+                .query_online_only_badge_headless(raw_path, &root, &rel_path, &ignore, engine, hyd)
+                .await;
+        }
+
+        // `ActiveTwoWay` or `LowFreqClone` disk sync root:
+        self.query_disk_root_badge(raw_path, &root, &rel_path, &ignore)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_online_only_badge_headless(
+        &self,
+        raw_path: &str,
+        root: &SyncRoot,
+        rel_path: &str,
+        ignore: &IgnoreFilter,
+        engine: Option<&SyncEngine>,
+        hyd: Option<&HydrationCacheManager>,
+    ) -> PathBadgeEntry {
+        let norm_rel = rel_path.trim_matches('/');
+
+        if !norm_rel.is_empty() && ignore.should_ignore_local(norm_rel, false) {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Ignored,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: false,
+                detail: None,
+            };
+        }
+
+        // Check if `norm_rel` is an uncommitted dirty file first.
+        if !norm_rel.is_empty() {
+            if let Ok(Some(dirty)) = self.store.get_dirty_staging_by_rel_path(root.id, norm_rel) {
+                let pinned = self
+                    .store
+                    .is_item_pinned(root.id, dirty.box_file_id.as_deref(), norm_rel)
+                    .unwrap_or(false);
+                let (status, detail) = match dirty.dirty_state {
+                    DirtyStagingState::PendingUpload | DirtyStagingState::Uploading => {
+                        (PathBadgeStatus::Syncing, None)
+                    }
+                    DirtyStagingState::Rejected | DirtyStagingState::Conflict => {
+                        (PathBadgeStatus::Error, dirty.last_error)
+                    }
+                };
+                return PathBadgeEntry {
+                    path: raw_path.to_string(),
+                    status,
+                    pinned,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: false,
+                    detail,
+                };
+            }
+        }
+
+        let resolved_remote = if norm_rel.is_empty() {
+            Some((root.box_folder_id.clone(), ItemType::Folder, 0u64))
+        } else if let Some(eng) = engine {
+            resolve_remote_entry_by_rel_path(&eng.client, &root.box_folder_id, norm_rel)
+                .await
+                .ok()
+                .map(|(e, _)| {
+                    let itype = if e.item_type == "folder" {
+                        ItemType::Folder
+                    } else {
+                        ItemType::File
+                    };
+                    (e.id, itype, e.size.unwrap_or(0))
+                })
+        } else {
+            self.store
+                .get_pinned_item_by_rel_path(root.id, norm_rel)
+                .ok()
+                .flatten()
+                .map(|p| {
+                    (
+                        p.box_id,
+                        p.item_type,
+                        p.expected_size.unwrap_or(0).max(0) as u64,
+                    )
+                })
+        };
+
+        let Some((box_id, item_type, remote_size)) = resolved_remote else {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Untracked,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: false,
+                detail: None,
+            };
+        };
+
+        let pinned = self
+            .store
+            .is_item_pinned(root.id, Some(&box_id), norm_rel)
+            .unwrap_or(false);
+
+        if item_type == ItemType::File {
+            if hyd.is_some_and(|h| h.writer_count_for_path(root.id, norm_rel) > 0)
+                || self
+                    .store
+                    .has_active_transfer_sessions_by_prefix(root.id, norm_rel, Utc::now())
+                    .unwrap_or(false)
+            {
+                return PathBadgeEntry {
+                    path: raw_path.to_string(),
+                    status: PathBadgeStatus::Syncing,
+                    pinned,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: false,
+                    detail: None,
+                };
+            }
+            if let Ok(Some(rej)) = self.store.get_rejected_upload(root.id, norm_rel) {
+                return PathBadgeEntry {
+                    path: raw_path.to_string(),
+                    status: PathBadgeStatus::Error,
+                    pinned,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: false,
+                    detail: Some(rej.message),
+                };
+            }
+            let resident = hyd
+                .and_then(|h| h.item_resident_bytes(root.id, Some(&box_id), norm_rel).ok())
+                .unwrap_or(0);
+            let pin_hydrated = self
+                .store
+                .get_pinned_item_by_box_id(root.id, &box_id)
+                .ok()
+                .flatten()
+                .is_some_and(|p| p.hydrated);
+            let status = if (pinned && (pin_hydrated || remote_size == 0))
+                || (remote_size > 0 && resident >= remote_size)
+            {
+                PathBadgeStatus::Offline
+            } else if resident > 0 && resident < remote_size {
+                PathBadgeStatus::PartialOffline
+            } else {
+                PathBadgeStatus::OnlineOnly
+            };
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status,
+                pinned,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: false,
+                detail: None,
+            };
+        }
+
+        // Folder recursive roll-up (headless):
+        if hyd.is_some_and(|h| h.has_open_writers_under_prefix(root.id, norm_rel))
+            || self
+                .store
+                .has_active_transfer_sessions_by_prefix(root.id, norm_rel, Utc::now())
+                .unwrap_or(false)
+        {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Syncing,
+                pinned,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+
+        let dirty_rows = self
+            .store
+            .list_dirty_staging_by_prefix(root.id, norm_rel)
+            .unwrap_or_default();
+        if dirty_rows.iter().any(|d| {
+            matches!(
+                d.dirty_state,
+                DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+            )
+        }) {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Syncing,
+                pinned,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+        if let Some(err_dirty) = dirty_rows.iter().find(|d| {
+            matches!(
+                d.dirty_state,
+                DirtyStagingState::Rejected | DirtyStagingState::Conflict
+            )
+        }) {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Error,
+                pinned,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: err_dirty.last_error.clone(),
+            };
+        }
+        if let Some(first_rej) = self
+            .store
+            .list_rejected_uploads_by_prefix(root.id, norm_rel)
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+        {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Error,
+                pinned,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: Some(first_rej.message),
+            };
+        }
+
+        let pinned_rows = self
+            .store
+            .list_pinned_items_by_prefix(root.id, norm_rel)
+            .unwrap_or_default();
+        if pinned {
+            let any_unhydrated = pinned_rows
+                .iter()
+                .any(|p| p.item_type == ItemType::File && !p.hydrated);
+            let status = if any_unhydrated {
+                PathBadgeStatus::PartialOffline
+            } else {
+                PathBadgeStatus::Offline
+            };
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+
+        let resident_map = hyd
+            .map(|h| h.resident_clean_bytes_by_file_id())
+            .unwrap_or_default();
+        if pinned_rows.is_empty() && resident_map.is_empty() {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::OnlineOnly,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+
+        let status = if let Some(eng) = engine {
+            eval_remote_folder_rollup_headless(
+                &eng.client,
+                &box_id,
+                norm_rel,
+                ignore,
+                &pinned_rows,
+                &resident_map,
+            )
+            .await
+        } else if !pinned_rows.is_empty() {
+            PathBadgeStatus::PartialOffline
+        } else {
+            PathBadgeStatus::OnlineOnly
+        };
+
+        PathBadgeEntry {
+            path: raw_path.to_string(),
+            status,
+            pinned: false,
+            sync_mode: Some(root.sync_mode),
+            sync_root_id: Some(root.id),
+            is_dir: true,
+            detail: None,
+        }
+    }
+
+    fn query_disk_root_badge(
+        &self,
+        raw_path: &str,
+        root: &SyncRoot,
+        rel_path: &str,
+        ignore: &IgnoreFilter,
+    ) -> PathBadgeEntry {
+        let norm_rel = rel_path.trim_matches('/');
+        let root_dir = effective_sync_root_path(root);
+        let full_path = if norm_rel.is_empty() {
+            root_dir.to_path_buf()
+        } else {
+            root_dir.join(norm_rel)
+        };
+
+        let disk_meta = std::fs::symlink_metadata(&full_path).ok();
+        let tracked_exact = if norm_rel.is_empty() {
+            None
+        } else {
+            self.store
+                .get_tracked_item_by_rel_path(root.id, norm_rel)
+                .ok()
+                .flatten()
+        };
+
+        let is_dir = if norm_rel.is_empty() {
+            true
+        } else if let Some(ref m) = disk_meta {
+            m.is_dir()
+        } else {
+            tracked_exact
+                .as_ref()
+                .is_some_and(|t| t.item_type == ItemType::Folder)
+        };
+
+        if !norm_rel.is_empty() && ignore.should_ignore_local(norm_rel, is_dir) {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Ignored,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir,
+                detail: None,
+            };
+        }
+
+        if !is_dir {
+            if disk_meta.is_none() && tracked_exact.is_none() {
+                return PathBadgeEntry {
+                    path: raw_path.to_string(),
+                    status: PathBadgeStatus::Untracked,
+                    pinned: false,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: false,
+                    detail: None,
+                };
+            }
+            if self
+                .store
+                .has_active_transfer_sessions_by_prefix(root.id, norm_rel, Utc::now())
+                .unwrap_or(false)
+            {
+                return PathBadgeEntry {
+                    path: raw_path.to_string(),
+                    status: PathBadgeStatus::Syncing,
+                    pinned: true,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: false,
+                    detail: None,
+                };
+            }
+            if let Ok(Some(rej)) = self.store.get_rejected_upload(root.id, norm_rel) {
+                return PathBadgeEntry {
+                    path: raw_path.to_string(),
+                    status: PathBadgeStatus::Error,
+                    pinned: true,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: false,
+                    detail: Some(rej.message),
+                };
+            }
+            if let Some(tracked) = tracked_exact {
+                let status = match tracked.sync_state {
+                    SyncState::PendingUpload | SyncState::PendingDownload => {
+                        PathBadgeStatus::Syncing
+                    }
+                    SyncState::ConflictPendingUser | SyncState::Error => PathBadgeStatus::Error,
+                    SyncState::Synced => match disk_meta {
+                        None => PathBadgeStatus::Syncing,
+                        Some(ref m) => {
+                            let size_diff = m.len() as i64 != tracked.size;
+                            let mtime_diff = match (metadata_mtime_ns(m), tracked.local_mtime_ns) {
+                                (Some(cur), Some(saved)) => cur != saved,
+                                _ => false,
+                            };
+                            if size_diff || mtime_diff {
+                                PathBadgeStatus::Syncing
+                            } else {
+                                PathBadgeStatus::Offline
+                            }
+                        }
+                    },
+                };
+                return PathBadgeEntry {
+                    path: raw_path.to_string(),
+                    status,
+                    pinned: true,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: false,
+                    detail: None,
+                };
+            }
+            // Untracked non-ignored local file inside synced root -> pending next scan/upload!
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Syncing,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: false,
+                detail: None,
+            };
+        }
+
+        // Directory recursive roll-up on `ActiveTwoWay` / `LowFreqClone`:
+        if !norm_rel.is_empty() && disk_meta.is_none() && tracked_exact.is_none() {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Untracked,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+
+        if self
+            .store
+            .has_active_transfer_sessions_by_prefix(root.id, norm_rel, Utc::now())
+            .unwrap_or(false)
+        {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Syncing,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+
+        let tracked_under = self
+            .store
+            .list_tracked_items_by_prefix(root.id, norm_rel)
+            .unwrap_or_default();
+        if tracked_under.iter().any(|t| {
+            matches!(
+                t.sync_state,
+                SyncState::PendingUpload | SyncState::PendingDownload
+            )
+        }) {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Syncing,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+
+        if tracked_under.len() <= 256 {
+            for t in tracked_under
+                .iter()
+                .filter(|t| t.item_type == ItemType::File && t.sync_state == SyncState::Synced)
+            {
+                let tp = root_dir.join(&t.rel_path);
+                match std::fs::symlink_metadata(&tp) {
+                    Ok(m) => {
+                        let mtime_changed = match (metadata_mtime_ns(&m), t.local_mtime_ns) {
+                            (Some(cur), Some(saved)) => cur != saved,
+                            _ => false,
+                        };
+                        if m.len() as i64 != t.size || mtime_changed {
+                            return PathBadgeEntry {
+                                path: raw_path.to_string(),
+                                status: PathBadgeStatus::Syncing,
+                                pinned: true,
+                                sync_mode: Some(root.sync_mode),
+                                sync_root_id: Some(root.id),
+                                is_dir: true,
+                                detail: None,
+                            };
+                        }
+                    }
+                    Err(_) => {
+                        return PathBadgeEntry {
+                            path: raw_path.to_string(),
+                            status: PathBadgeStatus::Syncing,
+                            pinned: true,
+                            sync_mode: Some(root.sync_mode),
+                            sync_root_id: Some(root.id),
+                            is_dir: true,
+                            detail: None,
+                        };
+                    }
+                }
+            }
+        }
+
+        if tracked_under.iter().any(|t| {
+            matches!(
+                t.sync_state,
+                SyncState::ConflictPendingUser | SyncState::Error
+            )
+        }) {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Error,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+
+        if let Some(first_rej) = self
+            .store
+            .list_rejected_uploads_by_prefix(root.id, norm_rel)
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+        {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Error,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: Some(first_rej.message),
+            };
+        }
+
+        // Quick direct-child check for brand-new untracked non-ignored files in small folders
+        if tracked_under.len() <= 256 && full_path.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&full_path) {
+                for entry in rd.take(128).flatten() {
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    let child_rel = if norm_rel.is_empty() {
+                        name_str.to_string()
+                    } else {
+                        format!("{norm_rel}/{name_str}")
+                    };
+                    let child_is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                    if ignore.should_ignore_local(&child_rel, child_is_dir) {
+                        continue;
+                    }
+                    if !tracked_under.iter().any(|t| t.rel_path == child_rel) {
+                        return PathBadgeEntry {
+                            path: raw_path.to_string(),
+                            status: PathBadgeStatus::Syncing,
+                            pinned: true,
+                            sync_mode: Some(root.sync_mode),
+                            sync_root_id: Some(root.id),
+                            is_dir: true,
+                            detail: None,
+                        };
+                    }
+                }
+            }
+        }
+
+        PathBadgeEntry {
+            path: raw_path.to_string(),
+            status: PathBadgeStatus::Offline,
+            pinned: true,
+            sync_mode: Some(root.sync_mode),
+            sync_root_id: Some(root.id),
+            is_dir: true,
+            detail: None,
+        }
+    }
+
+    fn load_root_ignore_filter(&self, root: &SyncRoot) -> IgnoreFilter {
+        let rules = self.store.list_exclusion_rules(root.id).unwrap_or_default();
+        let mut filter = IgnoreFilter::from_exclusion_rules(&rules);
+        if root.sync_mode != SyncMode::OnlineOnly {
+            let root_dir = effective_sync_root_path(root);
+            if let Ok(content) = std::fs::read_to_string(root_dir.join(BOXIGNORE_FILENAME)) {
+                filter.add_boxignore_file("", &content);
+            }
+        }
+        filter
+    }
+}
+
+fn paths_equal_canon_or_lex(a: &Path, b: &Path) -> bool {
+    use openboxsync_core::startup::{normalize_lexical_path, resolve_existing_prefix};
+    if a == b || normalize_lexical_path(a) == normalize_lexical_path(b) {
+        return true;
+    }
+    resolve_existing_prefix(a) == resolve_existing_prefix(b)
+}
+
+fn match_path_to_sync_root(target: &Path, roots: &[SyncRoot]) -> Option<(SyncRoot, String)> {
+    use openboxsync_core::startup::{normalize_lexical_path, resolve_existing_prefix};
+
+    let lex_target = normalize_lexical_path(target);
+    let mut best: Option<(usize, SyncRoot, String)> = None;
+
+    for root in roots.iter().filter(|r| r.enabled) {
+        let eff = effective_sync_root_path(root);
+        let lex_eff = normalize_lexical_path(eff);
+
+        // Fast zero-syscall lexical prefix check first (never touches `/dev/fuse`).
+        let rel_opt = if let Ok(stripped) = lex_target.strip_prefix(&lex_eff) {
+            Some(
+                stripped
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(os) => os.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        } else {
+            // Symlink-outside-mount fallback using FUSE-safe `resolve_existing_prefix`.
+            let res_target = resolve_existing_prefix(target);
+            let res_eff = resolve_existing_prefix(eff);
+            res_target.strip_prefix(&res_eff).ok().map(|s| {
+                s.components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(os) => os.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+        };
+
+        let Some(rel) = rel_opt else {
+            continue;
+        };
+
+        let depth = lex_eff.components().count();
+        if best.as_ref().is_none_or(|(d, _, _)| depth > *d) {
+            best = Some((depth, root.clone(), rel));
+        }
+    }
+    best.map(|(_, r, rel)| (r, rel))
+}
+
+async fn resolve_remote_entry_by_rel_path(
+    client: &BoxApiClient,
+    root_box_folder_id: &str,
+    rel_path: &str,
+) -> Result<(openboxsync_core::box_api::BoxEntry, String), String> {
+    let parts: Vec<&str> = rel_path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err("empty relative path".to_string());
+    }
+
+    let mut cur_folder_id = root_box_folder_id.to_string();
+    for (idx, part) in parts.iter().enumerate() {
+        let items = client
+            .list_all_folder_items(&cur_folder_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let found = items
+            .into_iter()
+            .find(|e| e.name == *part)
+            .ok_or_else(|| format!("Box item '{rel_path}' not found"))?;
+        if idx + 1 == parts.len() {
+            return Ok((found, cur_folder_id));
+        }
+        if found.item_type != "folder" {
+            return Err(format!("'{}' is not a folder", found.name));
+        }
+        cur_folder_id = found.id;
+    }
+    Err(format!("Box item '{rel_path}' not found"))
+}
+
+async fn eval_remote_folder_rollup_headless(
+    client: &BoxApiClient,
+    folder_box_id: &str,
+    folder_rel: &str,
+    ignore: &IgnoreFilter,
+    pinned_rows: &[openboxsync_core::db::PinnedItem],
+    resident_map: &std::collections::HashMap<String, u64>,
+) -> PathBadgeStatus {
+    let Ok(items) = client.list_all_folder_items(folder_box_id).await else {
+        return PathBadgeStatus::PartialOffline;
+    };
+    let mut statuses = Vec::with_capacity(items.len());
+    for item in items {
+        let child_rel = if folder_rel.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{folder_rel}/{}", item.name)
+        };
+        if ignore.should_ignore_remote(&item.id, &item.item_type, &child_rel, &item.name) {
+            continue;
+        }
+        if item.item_type == "file" {
+            let pin = pinned_rows.iter().find(|p| p.box_id == item.id);
+            let inherited = pinned_rows.iter().any(|p| {
+                p.item_type == ItemType::Folder
+                    && child_rel
+                        .strip_prefix(&p.rel_path)
+                        .is_some_and(|r| p.rel_path.is_empty() || r.starts_with('/'))
+            });
+            let is_pinned = pin.is_some() || inherited;
+            let pin_hydrated = pin.is_some_and(|p| p.hydrated);
+            let sz = item.size.unwrap_or(0);
+            let res = resident_map.get(&item.id).copied().unwrap_or(0);
+            let st = if (is_pinned && (pin_hydrated || sz == 0)) || (sz > 0 && res >= sz) {
+                PathBadgeStatus::Offline
+            } else if res > 0 && res < sz {
+                PathBadgeStatus::PartialOffline
+            } else {
+                PathBadgeStatus::OnlineOnly
+            };
+            statuses.push(st);
+        } else if item.item_type == "folder" {
+            let child_folder_pinned = pinned_rows.iter().any(|p| {
+                p.item_type == ItemType::Folder && (p.box_id == item.id || p.rel_path == child_rel)
+            });
+            if child_folder_pinned {
+                statuses.push(PathBadgeStatus::Offline);
+            } else {
+                let pfx_slash = format!("{child_rel}/");
+                let has_descendant_pin = pinned_rows
+                    .iter()
+                    .any(|p| p.rel_path.starts_with(&pfx_slash));
+                if has_descendant_pin {
+                    statuses.push(
+                        Box::pin(eval_remote_folder_rollup_headless(
+                            client,
+                            &item.id,
+                            &child_rel,
+                            ignore,
+                            pinned_rows,
+                            resident_map,
+                        ))
+                        .await,
+                    );
+                } else {
+                    statuses.push(PathBadgeStatus::OnlineOnly);
+                }
+            }
+        }
+    }
+    PathBadgeStatus::combine_children(statuses, false)
 }
 
 fn compute_active_phase(auth_health: &AuthHealth, initialized: bool, paused: bool) -> DaemonPhase {

@@ -1097,7 +1097,8 @@ impl HydrationCacheManager {
     }
 
     /// Removes a `PinnedOffline` (*Make Online-Only*) override and deletes its clean pinned copy
-    /// from disk so disk usage returns to `0 bytes` (leaving any uncommitted dirty staging untouched).
+    /// (plus any clean read-cache blocks) from disk so disk usage returns to `0 bytes`, while
+    /// leaving any uncommitted dirty staging untouched.
     pub async fn unpin_item(
         &self,
         sync_root_id: i64,
@@ -1108,6 +1109,7 @@ impl HydrationCacheManager {
         let removed = self
             .store
             .delete_pinned_item_by_box_id(sync_root_id, box_id)?;
+        let mut ancestor_removed = 0usize;
         if let Some(pin) = existing {
             if let Some(ref p_str) = pin.pinned_path {
                 let p_path = Path::new(p_str);
@@ -1115,11 +1117,59 @@ impl HydrationCacheManager {
                     let _ = fs::remove_file(p_path);
                 }
             }
+            ancestor_removed = self
+                .store
+                .delete_ancestor_folder_pins(sync_root_id, &pin.rel_path)?;
         }
-        if removed {
+        self.invalidate_file_blocks_except_etag(box_id, None);
+        if removed || ancestor_removed > 0 {
             let _ = self.store.reclaim_space();
         }
-        Ok(removed)
+        Ok(removed || ancestor_removed > 0)
+    }
+
+    /// Removes all `PinnedOffline` overrides at or beneath `rel_path_prefix` (plus any enclosing
+    /// ancestor folder pin rows), deletes clean `.pin` files and clean read-cache blocks from disk,
+    /// and reclaims SQLite space — leaving uncommitted `dirty_staging_files` untouched.
+    pub async fn unpin_subtree(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+    ) -> Result<usize, HydrationError> {
+        let _mig_guard = self.migration_lock.read().await;
+        let norm_pfx = normalize_rel(rel_path_prefix);
+        let pins = self
+            .store
+            .list_pinned_items_by_prefix(sync_root_id, &norm_pfx)?;
+        for pin in &pins {
+            if let Some(ref p_str) = pin.pinned_path {
+                let p_path = Path::new(p_str);
+                if p_path.exists() {
+                    let _ = fs::remove_file(p_path);
+                }
+            }
+            self.invalidate_file_blocks_except_etag(&pin.box_id, None);
+        }
+        let deleted = self
+            .store
+            .delete_pinned_items_by_prefix(sync_root_id, &norm_pfx)?;
+        let anc_deleted = self
+            .store
+            .delete_ancestor_folder_pins(sync_root_id, &norm_pfx)?;
+        if deleted > 0 || anc_deleted > 0 {
+            let _ = self.store.reclaim_space();
+        }
+        Ok(deleted + anc_deleted)
+    }
+
+    /// Returns total resident clean read-cache bytes grouped by `box_file_id` for fast badge queries.
+    pub fn resident_clean_bytes_by_file_id(&self) -> HashMap<String, u64> {
+        let pool = self.lock_pool();
+        let mut out: HashMap<String, u64> = HashMap::new();
+        for (key, entry) in &pool.blocks {
+            *out.entry(key.box_file_id.clone()).or_insert(0) += entry.size_bytes;
+        }
+        out
     }
 
     // --- Copy-on-Write Writable Staging & Dirty Lock ---
@@ -1468,6 +1518,22 @@ impl HydrationCacheManager {
         let map = self.open_writers.lock().unwrap_or_else(|e| e.into_inner());
         map.iter()
             .any(|((rid, _), &cnt)| *rid == sync_root_id && cnt > 0)
+    }
+
+    pub fn has_open_writers_under_prefix(&self, sync_root_id: i64, rel_path_prefix: &str) -> bool {
+        let norm_pfx = normalize_rel(rel_path_prefix);
+        if norm_pfx.is_empty() {
+            return self.has_open_writers_for_root(sync_root_id);
+        }
+        let map = self.open_writers.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter().any(|((rid, rel), &cnt)| {
+            *rid == sync_root_id
+                && cnt > 0
+                && (rel == &norm_pfx
+                    || rel
+                        .strip_prefix(&norm_pfx)
+                        .is_some_and(|rest| rest.starts_with('/')))
+        })
     }
 
     /// Uploads a closed dirty staging file to Box (`< 20 MiB` multipart or `>= 20 MiB` `/plan`

@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// OpenBoxSync KDE Plasma 6 Dolphin Overlay Badge Plugin (KOverlayIconPlugin)
+// Unofficial — not affiliated with Box, Inc. Provided AS IS without warranty.
+
+#include "openboxsync_dolphin_badges.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMetaObject>
+
+#include <cerrno>
+#include <cstring>
+#include <poll.h>
+#include <pwd.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+namespace {
+constexpr int kMaxCacheEntries = 8192;
+constexpr qint64 kCacheTtlMs = 2000;
+constexpr int kCoalesceDelayMs = 30;
+constexpr int kSocketTimeoutMs = 450;
+constexpr size_t kMaxIpcReplyBytes = 1024 * 1024;
+constexpr const char *kStatusXattr = "user.openboxsync.status";
+} // namespace
+
+OpenBoxSyncOverlayPlugin::OpenBoxSyncOverlayPlugin(QObject *parent)
+    : KOverlayIconPlugin(parent)
+    , m_realHome(resolveRealUserHome())
+{
+    m_coalesceTimer.setSingleShot(true);
+    m_coalesceTimer.setInterval(kCoalesceDelayMs);
+    connect(&m_coalesceTimer, &QTimer::timeout, this, &OpenBoxSyncOverlayPlugin::enqueueBatchFlush);
+
+    m_workerThread = std::thread(&OpenBoxSyncOverlayPlugin::workerLoop, this);
+}
+
+OpenBoxSyncOverlayPlugin::~OpenBoxSyncOverlayPlugin()
+{
+    m_shuttingDown.store(true);
+    m_workerCv.notify_all();
+    if (m_workerThread.joinable()) {
+        m_workerThread.join();
+    }
+}
+
+QStringList OpenBoxSyncOverlayPlugin::getOverlays(const QUrl &item)
+{
+    if (!item.isLocalFile()) {
+        return {};
+    }
+    const QString localPath = QDir::cleanPath(item.toLocalFile());
+    if (localPath.isEmpty()) {
+        return {};
+    }
+
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    QStringList cachedOverlays;
+    bool needRefresh = true;
+
+    {
+        QMutexLocker locker(&m_cacheMutex);
+        auto it = m_cache.constFind(localPath);
+        if (it != m_cache.constEnd()) {
+            cachedOverlays = it->overlays;
+            needRefresh = (nowMs >= it->expiresAtMs);
+        }
+        if (needRefresh) {
+            m_pendingUrlsByPath[localPath].insert(item);
+        }
+    }
+
+    if (needRefresh) {
+        scheduleFlushOnUiThread();
+    }
+    return cachedOverlays;
+}
+
+void OpenBoxSyncOverlayPlugin::scheduleFlushOnUiThread()
+{
+    if (!m_coalesceTimer.isActive()) {
+        m_coalesceTimer.start();
+    }
+}
+
+void OpenBoxSyncOverlayPlugin::enqueueBatchFlush()
+{
+    std::vector<QPair<QString, QList<QUrl>>> batch;
+    {
+        QMutexLocker locker(&m_cacheMutex);
+        if (m_pendingUrlsByPath.isEmpty()) {
+            return;
+        }
+        batch.reserve(static_cast<size_t>(m_pendingUrlsByPath.size()));
+        for (auto it = m_pendingUrlsByPath.cbegin(); it != m_pendingUrlsByPath.cend(); ++it) {
+            batch.emplace_back(it.key(), it.value().values());
+        }
+        m_pendingUrlsByPath.clear();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_workerMutex);
+        for (auto &entry : batch) {
+            m_workQueue.push_back(std::move(entry));
+        }
+    }
+    m_workerCv.notify_one();
+}
+
+void OpenBoxSyncOverlayPlugin::workerLoop()
+{
+    while (!m_shuttingDown.load()) {
+        std::vector<QPair<QString, QList<QUrl>>> pending;
+        {
+            std::unique_lock<std::mutex> lk(m_workerMutex);
+            m_workerCv.wait(lk, [this] {
+                return m_shuttingDown.load() || !m_workQueue.empty();
+            });
+            if (m_shuttingDown.load()) {
+                return;
+            }
+            pending.swap(m_workQueue);
+        }
+
+        QStringList uniquePaths;
+        QHash<QString, QSet<QUrl>> urlsByPath;
+        for (const auto &pair : pending) {
+            if (!urlsByPath.contains(pair.first)) {
+                uniquePaths.append(pair.first);
+            }
+            auto &urlSet = urlsByPath[pair.first];
+            for (const QUrl &u : pair.second) {
+                urlSet.insert(u);
+            }
+        }
+        if (uniquePaths.isEmpty()) {
+            continue;
+        }
+
+        const QString socketPath = resolveSocketPath(m_realHome);
+        QHash<QString, QString> statuses = querySocketBatch(socketPath, uniquePaths);
+
+        if (statuses.isEmpty()) {
+            for (const QString &p : uniquePaths) {
+                const QString xattrSt = readStatusXattrFallback(p);
+                if (!xattrSt.isEmpty()) {
+                    statuses.insert(p, xattrSt);
+                }
+            }
+        }
+
+        const qint64 expiresAt = QDateTime::currentMSecsSinceEpoch() + kCacheTtlMs;
+        QVector<QPair<QUrl, QStringList>> changedSignals;
+
+        {
+            QMutexLocker locker(&m_cacheMutex);
+            if (m_cache.size() + uniquePaths.size() > kMaxCacheEntries) {
+                m_cache.clear();
+            }
+            for (const QString &p : uniquePaths) {
+                const QString st = statuses.value(p);
+                const QStringList nextOverlays = statusToOverlays(st, m_realHome);
+                const QStringList prevOverlays = m_cache.value(p).overlays;
+                m_cache.insert(p, CacheEntry{nextOverlays, expiresAt});
+
+                if (nextOverlays != prevOverlays) {
+                    const auto urls = urlsByPath.value(p);
+                    for (const QUrl &u : urls) {
+                        changedSignals.append(qMakePair(u, nextOverlays));
+                    }
+                }
+            }
+        }
+
+        if (!changedSignals.isEmpty() && !m_shuttingDown.load()) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, changedSignals]() { applyBatchResultsOnUiThread(changedSignals); },
+                Qt::QueuedConnection);
+        }
+    }
+}
+
+void OpenBoxSyncOverlayPlugin::applyBatchResultsOnUiThread(
+    const QVector<QPair<QUrl, QStringList>> &updates)
+{
+    for (const auto &pair : updates) {
+        Q_EMIT overlaysChanged(pair.first, pair.second);
+    }
+}
+
+QString OpenBoxSyncOverlayPlugin::resolveRealUserHome()
+{
+    struct passwd pwd {};
+    struct passwd *result = nullptr;
+    char buf[4096];
+    if (getpwuid_r(getuid(), &pwd, buf, sizeof(buf), &result) == 0 && result != nullptr
+        && result->pw_dir != nullptr && result->pw_dir[0] != '\0') {
+        return QString::fromLocal8Bit(result->pw_dir);
+    }
+    return QDir::homePath();
+}
+
+QString OpenBoxSyncOverlayPlugin::resolveSocketPath(const QString &realHome)
+{
+    const QByteArray envSock = qgetenv("OPENBOXSYNC_SOCKET").trimmed();
+    if (!envSock.isEmpty()) {
+        return QString::fromLocal8Bit(envSock);
+    }
+
+    const QString cfgPath = realHome + QStringLiteral("/.config/openboxsync/badges.json");
+    QFile cfgFile(cfgPath);
+    if (cfgFile.open(QIODevice::ReadOnly)) {
+        const QJsonDocument doc = QJsonDocument::fromJson(cfgFile.readAll());
+        if (doc.isObject()) {
+            const QString sock = doc.object().value(QStringLiteral("socket_path")).toString().trimmed();
+            if (!sock.isEmpty()) {
+                return sock;
+            }
+            const QString sr = doc.object().value(QStringLiteral("state_root")).toString().trimmed();
+            if (!sr.isEmpty()) {
+                return sr + QStringLiteral("/run.sock");
+            }
+        }
+    }
+
+    const QByteArray envHome = qgetenv("OPENBOXSYNC_HOME").trimmed();
+    if (!envHome.isEmpty()) {
+        return QString::fromLocal8Bit(envHome) + QStringLiteral("/run.sock");
+    }
+
+    return realHome + QStringLiteral("/.local/share/openboxsync/run.sock");
+}
+
+QStringList OpenBoxSyncOverlayPlugin::statusToOverlays(
+    const QString &status,
+    const QString &realHome)
+{
+    QString customSvgName;
+    QString fallbackIcon;
+
+    if (status == QLatin1String("online_only")) {
+        customSvgName = QStringLiteral("emblem-openboxsync-online-only.svg");
+        fallbackIcon = QStringLiteral("cloud-download");
+    } else if (status == QLatin1String("offline")) {
+        customSvgName = QStringLiteral("emblem-openboxsync-offline.svg");
+        fallbackIcon = QStringLiteral("emblem-checked");
+    } else if (status == QLatin1String("partial_offline")) {
+        customSvgName = QStringLiteral("emblem-openboxsync-partial-offline.svg");
+        fallbackIcon = QStringLiteral("emblem-mounted");
+    } else if (status == QLatin1String("syncing")) {
+        customSvgName = QStringLiteral("emblem-openboxsync-syncing.svg");
+        fallbackIcon = QStringLiteral("emblem-synchronizing-symbolic");
+    } else if (status == QLatin1String("error")) {
+        customSvgName = QStringLiteral("emblem-openboxsync-error.svg");
+        fallbackIcon = QStringLiteral("emblem-error");
+    } else {
+        return {};
+    }
+
+    const QString customPath = realHome
+        + QStringLiteral("/.local/share/icons/hicolor/scalable/emblems/") + customSvgName;
+    if (QFileInfo::exists(customPath)) {
+        return {customPath};
+    }
+    return {fallbackIcon};
+}
+
+QHash<QString, QString> OpenBoxSyncOverlayPlugin::querySocketBatch(
+    const QString &socketPath,
+    const QStringList &paths)
+{
+    QHash<QString, QString> out;
+    if (socketPath.isEmpty() || paths.isEmpty()) {
+        return out;
+    }
+
+    const QByteArray sockBytes = QFile::encodeName(socketPath);
+    if (sockBytes.isEmpty() || static_cast<size_t>(sockBytes.size()) >= sizeof(sockaddr_un::sun_path)) {
+        return out;
+    }
+
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        return out;
+    }
+
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sockBytes.constData(), static_cast<size_t>(sockBytes.size()));
+
+    if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
+        if (errno != EINPROGRESS) {
+            ::close(fd);
+            return out;
+        }
+        struct pollfd pfd {
+            fd, POLLOUT, 0
+        };
+        if (::poll(&pfd, 1, kSocketTimeoutMs) <= 0) {
+            ::close(fd);
+            return out;
+        }
+    }
+
+    QJsonArray pathArr;
+    for (const QString &p : paths) {
+        pathArr.append(p);
+    }
+    QJsonObject reqObj;
+    reqObj.insert(QStringLiteral("op"), QStringLiteral("query_path_badges"));
+    reqObj.insert(QStringLiteral("paths"), pathArr);
+    QByteArray payload = QJsonDocument(reqObj).toJson(QJsonDocument::Compact);
+    payload.append('\n');
+
+    ssize_t written = 0;
+    while (written < payload.size()) {
+        struct pollfd wpfd {
+            fd, POLLOUT, 0
+        };
+        if (::poll(&wpfd, 1, kSocketTimeoutMs) <= 0) {
+            ::close(fd);
+            return out;
+        }
+        const ssize_t n = ::send(fd, payload.constData() + written,
+                                 static_cast<size_t>(payload.size() - written), MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            return out;
+        }
+        written += n;
+    }
+
+    QByteArray replyBuf;
+    char chunk[8192];
+    while (static_cast<size_t>(replyBuf.size()) < kMaxIpcReplyBytes) {
+        struct pollfd rpfd {
+            fd, POLLIN, 0
+        };
+        if (::poll(&rpfd, 1, kSocketTimeoutMs) <= 0) {
+            break;
+        }
+        const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        const char *nl = static_cast<const char *>(std::memchr(chunk, '\n', static_cast<size_t>(n)));
+        if (nl != nullptr) {
+            replyBuf.append(chunk, static_cast<qsizetype>(nl - chunk));
+            break;
+        }
+        replyBuf.append(chunk, static_cast<qsizetype>(n));
+    }
+    ::close(fd);
+
+    if (replyBuf.isEmpty()) {
+        return out;
+    }
+
+    const QJsonDocument respDoc = QJsonDocument::fromJson(replyBuf);
+    if (!respDoc.isObject()) {
+        return out;
+    }
+    const QJsonObject respObj = respDoc.object();
+    if (respObj.value(QStringLiteral("status")).toString() != QLatin1String("ok")
+        || respObj.value(QStringLiteral("kind")).toString() != QLatin1String("path_badges")) {
+        return out;
+    }
+
+    const QJsonArray entries = respObj.value(QStringLiteral("data")).toArray();
+    for (const QJsonValue &val : entries) {
+        if (!val.isObject()) {
+            continue;
+        }
+        const QJsonObject item = val.toObject();
+        const QString itemPath = QDir::cleanPath(item.value(QStringLiteral("path")).toString());
+        const QString st = item.value(QStringLiteral("status")).toString();
+        if (!itemPath.isEmpty() && !st.isEmpty()) {
+            out.insert(itemPath, st);
+        }
+    }
+    return out;
+}
+
+QString OpenBoxSyncOverlayPlugin::readStatusXattrFallback(const QString &localPath)
+{
+    const QByteArray encoded = QFile::encodeName(localPath);
+    if (encoded.isEmpty()) {
+        return {};
+    }
+    char buf[64] = {0};
+    const ssize_t len = ::lgetxattr(encoded.constData(), kStatusXattr, buf, sizeof(buf) - 1);
+    if (len <= 0) {
+        return {};
+    }
+    return QString::fromUtf8(buf, static_cast<qsizetype>(len)).trimmed();
+}

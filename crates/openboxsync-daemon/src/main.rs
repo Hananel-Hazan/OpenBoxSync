@@ -6,12 +6,21 @@ use openboxsync_core::auth::probe::probe_box_api;
 use openboxsync_core::auth::{
     resolve_configured_api_urls, AuthModeConfig, AuthProvider, BoxCloudPreset,
 };
+use openboxsync_core::badges::{
+    install_file_manager_badges, query_file_manager_badges_status, uninstall_file_manager_badges,
+    BadgesInstallOptions,
+};
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use openboxsync_core::db::StateStore;
-use openboxsync_core::ipc::{DaemonStatus, IpcClient, IpcPayload, IpcRequest, IpcResponse};
+use openboxsync_core::ipc::{
+    is_socket_alive, BadgesStatusDto, DaemonStatus, HydrationStatusDto, IpcClient, IpcPayload,
+    IpcRequest, IpcResponse, PathBadgeEntry,
+};
 use openboxsync_core::logging::init_daemon_logging;
-use openboxsync_core::paths::AppPaths;
-use openboxsync_core::startup::{StartupEnvironment, StartupMode, StartupValidator};
+use openboxsync_core::paths::{AppPaths, RealUserHome};
+use openboxsync_core::startup::{
+    validate_cache_path_not_in_sync_roots, StartupEnvironment, StartupMode, StartupValidator,
+};
 use openboxsync_core::UNOFFICIAL_NOTICE;
 use openboxsync_daemon::daemon::{resolve_ui_binary_path, start_daemon, DaemonConfig};
 use std::path::PathBuf;
@@ -97,8 +106,143 @@ enum Commands {
     Pause(OutputArgs),
     /// Resume background syncing over Unix socket IPC
     Resume(OutputArgs),
+    /// Manage the Online-Only hydration cache (status, limits, location, or immediate purge)
+    Cache(CacheCommandArgs),
+    /// Pin Online-Only file(s) or folder(s) offline ("Always Keep Offline")
+    Pin(PinPathsArgs),
+    /// Unpin Online-Only file(s) or folder(s) ("Make Online-Only" to free local space)
+    Unpin(PinPathsArgs),
+    /// Query status badges (and recursive folder roll-ups) for one or more local paths
+    #[command(alias = "path-badges")]
+    QueryBadges(QueryBadgesArgs),
+    /// Install, remove, or inspect opt-in file manager status badges & context menus
+    Badges(BadgesCommandArgs),
     /// Stop the running daemon cleanly over Unix socket IPC
     Quit(OutputArgs),
+}
+
+#[derive(Args, Debug)]
+struct CacheCommandArgs {
+    #[command(subcommand)]
+    action: CacheSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum CacheSubcommand {
+    /// Display hydration cache location, limits, and live disk usage
+    Status(OutputArgs),
+    /// Update Max Cache Size, Idle Clean-Up Timeout, or Thumbnailer Guard threshold
+    Set(CacheSetArgs),
+    /// Move the hydration cache directory to another path or drive outside sync roots
+    Move(CacheMoveArgs),
+    /// Immediately purge all closed clean unpinned blocks back to 0 B (keeping dirty & pinned files safe)
+    #[command(alias = "purge", alias = "clear")]
+    Empty(OutputArgs),
+}
+
+#[derive(Args, Debug)]
+struct CacheSetArgs {
+    /// Maximum clean cache size in bytes (mutually exclusive with --max-mb / --max-gb)
+    #[arg(long, conflicts_with_all = ["max_mb", "max_gb"])]
+    max_bytes: Option<u64>,
+
+    /// Maximum clean cache size in MiB
+    #[arg(long, conflicts_with_all = ["max_bytes", "max_gb"])]
+    max_mb: Option<u64>,
+
+    /// Maximum clean cache size in GiB
+    #[arg(long, conflicts_with_all = ["max_bytes", "max_mb"])]
+    max_gb: Option<u64>,
+
+    /// Idle clean-up timeout in seconds (sweeps unused clean blocks to 0 B after this idle duration)
+    #[arg(long)]
+    idle_evict_secs: Option<u64>,
+
+    /// Unpinned file size threshold in bytes above which background thumbnailers/indexers are blocked
+    #[arg(long)]
+    thumbnailer_guard_bytes: Option<u64>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct CacheMoveArgs {
+    /// New absolute directory path for the hydration cache (must not overlap any sync folder)
+    new_path: PathBuf,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct PinPathsArgs {
+    /// One or more local file or folder paths inside an Online-Only sync root
+    #[arg(required = true)]
+    paths: Vec<PathBuf>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct QueryBadgesArgs {
+    /// One or more local file or folder paths to inspect
+    #[arg(required = true)]
+    paths: Vec<PathBuf>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct BadgesCommandArgs {
+    #[command(subcommand)]
+    action: BadgesSubcommand,
+
+    /// Internal test override for RealUserHome (used by isolated integration tests)
+    #[arg(long, hide = true, global = true)]
+    real_home_override: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+enum BadgesSubcommand {
+    /// Install opt-in file manager status badges & context menus (Dolphin, Nautilus, Nemo, Caja, Thunar)
+    Install(BadgesInstallArgs),
+    /// Cleanly remove all OpenBoxSync file manager badge plugins, icons, and context menus
+    Uninstall(BadgesUninstallArgs),
+    /// Show current file manager badge & context menu installation status
+    Status(OutputArgs),
+}
+
+#[derive(Args, Debug)]
+struct BadgesInstallArgs {
+    /// Optional path to a compiled `openboxsync-dolphin-badges.so` KF6 KOverlayIconPlugin binary
+    #[arg(long)]
+    dolphin_plugin_so: Option<PathBuf>,
+
+    /// Skip best-effort desktop service-menu cache refresh (`kbuildsycoca6`)
+    #[arg(long)]
+    no_refresh_caches: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct BadgesUninstallArgs {
+    /// Skip best-effort desktop service-menu cache refresh (`kbuildsycoca6`)
+    #[arg(long)]
+    no_refresh_caches: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -225,6 +369,11 @@ async fn main() -> Result<()> {
         Some(Commands::Resume(args)) => {
             run_ipc_command(&paths, IpcRequest::Resume, args.json).await
         }
+        Some(Commands::Cache(args)) => run_cache_command(&paths, args).await,
+        Some(Commands::Pin(args)) => run_pin_command(&paths, args, true).await,
+        Some(Commands::Unpin(args)) => run_pin_command(&paths, args, false).await,
+        Some(Commands::QueryBadges(args)) => run_query_badges_command(&paths, args).await,
+        Some(Commands::Badges(args)) => run_badges_command(&paths, args).await,
         Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
         None => run_daemon_entrypoint(paths, &cli).await,
     }
@@ -361,6 +510,29 @@ async fn run_ipc_command(paths: &AppPaths, req: IpcRequest, as_json: bool) -> Re
             println!("OpenBoxSync daemon alive (PID {pid})");
             Ok(())
         }
+        IpcResponse::Ok(IpcPayload::HydrationStatus(dto)) => {
+            print_hydration_status(&dto);
+            Ok(())
+        }
+        IpcResponse::Ok(IpcPayload::HydrationCacheEmptied {
+            evicted_blocks,
+            evicted_bytes,
+            hydration,
+        }) => {
+            println!(
+                "Purged {evicted_blocks} clean cache block(s) ({evicted_bytes} bytes reclaimed)."
+            );
+            print_hydration_status(&hydration);
+            Ok(())
+        }
+        IpcResponse::Ok(IpcPayload::PathBadges(entries)) => {
+            print_path_badges(&entries);
+            Ok(())
+        }
+        IpcResponse::Ok(IpcPayload::BadgesStatus(dto)) => {
+            print_badges_status(&dto);
+            Ok(())
+        }
         IpcResponse::Ok(other) => {
             println!("{}", serde_json::to_string_pretty(&other)?);
             Ok(())
@@ -385,6 +557,7 @@ fn print_status(status: &DaemonStatus) {
     println!("  Auth Health:      {:?}", status.auth_health);
     println!("  Autostart:        {}", status.autostart_enabled);
     println!("  Desktop Shortcut: {}", status.desktop_shortcut_enabled);
+    println!("  File Mgr Badges:  {}", status.badges_enabled);
     println!("  inotify Watches:  {}", status.watched_roots_count);
     println!(
         "  Queue:            fast(in_flight={}, done={}, fail={}), heavy(in_flight={}, done={}, fail={})",
@@ -596,6 +769,351 @@ async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
     Ok(())
 }
 
+fn print_offline_cache_status(paths: &AppPaths, as_json: bool) -> Result<()> {
+    paths.ensure_dirs()?;
+    let store = StateStore::open_in_app_paths(paths)?;
+    let settings = store.load_hydration_settings(paths)?;
+    let default_dir = paths.default_hydration_cache_dir();
+    let dto = HydrationStatusDto {
+        is_default_cache_dir: settings.cache_dir == default_dir,
+        cache_dir: settings.cache_dir.display().to_string(),
+        default_cache_dir: default_dir.display().to_string(),
+        max_cache_bytes: settings.max_cache_bytes,
+        idle_evict_secs: settings.idle_evict_secs,
+        thumbnailer_guard_bytes: settings.thumbnailer_guard_bytes,
+        clean_block_count: 0,
+        clean_cache_bytes: 0,
+        active_read_blocks: 0,
+        dirty_file_count: store.count_dirty_staging_files()?.max(0) as usize,
+        dirty_locked_bytes: 0,
+        pinned_file_count: store.count_pinned_items()?.max(0) as usize,
+        pinned_bytes: 0,
+        mounted_online_only_roots: 0,
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&IpcResponse::Ok(IpcPayload::HydrationStatus(dto)))?
+        );
+    } else {
+        print_hydration_status(&dto);
+    }
+    Ok(())
+}
+
+async fn run_cache_command(paths: &AppPaths, args: CacheCommandArgs) -> Result<()> {
+    let sock = paths.socket_path();
+    let daemon_alive = is_socket_alive(&sock).await;
+
+    match args.action {
+        CacheSubcommand::Status(out) => {
+            if daemon_alive {
+                return run_ipc_command(paths, IpcRequest::GetHydrationStatus, out.json).await;
+            }
+            print_offline_cache_status(paths, out.json)
+        }
+        CacheSubcommand::Set(set_args) => {
+            let requested_max = set_args
+                .max_bytes
+                .or_else(|| set_args.max_mb.map(|mb| mb.saturating_mul(1024 * 1024)))
+                .or_else(|| {
+                    set_args
+                        .max_gb
+                        .map(|gb| gb.saturating_mul(1024 * 1024 * 1024))
+                });
+            if requested_max.is_none()
+                && set_args.idle_evict_secs.is_none()
+                && set_args.thumbnailer_guard_bytes.is_none()
+            {
+                bail!(
+                    "pass at least one setting to update (--max-bytes/--max-mb/--max-gb, --idle-evict-secs, or --thumbnailer-guard-bytes)"
+                );
+            }
+
+            if daemon_alive {
+                let current = match IpcClient::send(&sock, &IpcRequest::GetHydrationStatus).await? {
+                    IpcResponse::Ok(IpcPayload::HydrationStatus(dto)) => dto,
+                    IpcResponse::Error { code, message } => {
+                        bail!("daemon error [{code}]: {message}");
+                    }
+                    other => bail!("unexpected hydration status payload: {other:?}"),
+                };
+                let max_cache_bytes = requested_max.unwrap_or(current.max_cache_bytes);
+                let idle_evict_secs = set_args.idle_evict_secs.unwrap_or(current.idle_evict_secs);
+                return run_ipc_command(
+                    paths,
+                    IpcRequest::UpdateHydrationSettings {
+                        max_cache_bytes,
+                        idle_evict_secs,
+                        thumbnailer_guard_bytes: set_args.thumbnailer_guard_bytes,
+                    },
+                    set_args.json,
+                )
+                .await;
+            }
+
+            paths.ensure_dirs()?;
+            let store = StateStore::open_in_app_paths(paths)?;
+            let mut next = store.load_hydration_settings(paths)?;
+            if let Some(m) = requested_max {
+                next.max_cache_bytes = m;
+            }
+            if let Some(secs) = set_args.idle_evict_secs {
+                next.idle_evict_secs = secs;
+            }
+            if let Some(gb) = set_args.thumbnailer_guard_bytes {
+                next.thumbnailer_guard_bytes = gb;
+            }
+            store.save_hydration_settings(paths, &next)?;
+            print_offline_cache_status(paths, set_args.json)
+        }
+        CacheSubcommand::Move(mv) => {
+            if daemon_alive {
+                return run_ipc_command(
+                    paths,
+                    IpcRequest::MoveHydrationCache {
+                        new_cache_dir: mv.new_path.display().to_string(),
+                    },
+                    mv.json,
+                )
+                .await;
+            }
+            paths.ensure_dirs()?;
+            let store = StateStore::open_in_app_paths(paths)?;
+            let roots = store.list_sync_roots()?;
+            validate_cache_path_not_in_sync_roots(&mv.new_path, paths, &roots)?;
+            std::fs::create_dir_all(&mv.new_path)?;
+            let mut next = store.load_hydration_settings(paths)?;
+            next.cache_dir = mv.new_path;
+            store.save_hydration_settings(paths, &next)?;
+            print_offline_cache_status(paths, mv.json)
+        }
+        CacheSubcommand::Empty(out) => {
+            run_ipc_command(paths, IpcRequest::EmptyHydrationCache, out.json).await
+        }
+    }
+}
+
+async fn run_pin_command(paths: &AppPaths, args: PinPathsArgs, pinned: bool) -> Result<()> {
+    let sock = paths.socket_path();
+    let mut results = Vec::with_capacity(args.paths.len());
+    for p in &args.paths {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            std::env::current_dir()?.join(p)
+        };
+        let resp = IpcClient::send(
+            &sock,
+            &IpcRequest::SetPathPinned {
+                path: abs.display().to_string(),
+                pinned,
+            },
+        )
+        .await
+        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+        match resp {
+            IpcResponse::Ok(IpcPayload::PathPinUpdated { entry, message }) => {
+                if !args.json {
+                    println!(
+                        "{message} (status={}, pinned={})",
+                        entry.status.as_str(),
+                        entry.pinned
+                    );
+                }
+                results.push(entry);
+            }
+            IpcResponse::Error { code, message } => {
+                bail!("daemon error [{code}]: {message}");
+            }
+            IpcResponse::Ok(other) => {
+                bail!("unexpected response payload: {other:?}");
+            }
+        }
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    }
+    Ok(())
+}
+
+async fn run_query_badges_command(paths: &AppPaths, args: QueryBadgesArgs) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let norm_paths: Vec<String> = args
+        .paths
+        .iter()
+        .map(|p| {
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                cwd.join(p)
+            };
+            abs.display().to_string()
+        })
+        .collect();
+    run_ipc_command(
+        paths,
+        IpcRequest::QueryPathBadges { paths: norm_paths },
+        args.json,
+    )
+    .await
+}
+
+async fn run_badges_command(paths: &AppPaths, args: BadgesCommandArgs) -> Result<()> {
+    let sock = paths.socket_path();
+    let use_daemon_ipc = args.real_home_override.is_none() && is_socket_alive(&sock).await;
+
+    let real_home = match args.real_home_override {
+        Some(ref custom) => RealUserHome::from_path(custom),
+        None => RealUserHome::resolve()?,
+    };
+    let current_exec = std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok());
+
+    match args.action {
+        BadgesSubcommand::Status(out) => {
+            if use_daemon_ipc {
+                return run_ipc_command(paths, IpcRequest::GetBadgesStatus, out.json).await;
+            }
+            paths.ensure_dirs()?;
+            let store = StateStore::open_in_app_paths(paths)?;
+            let dto = query_file_manager_badges_status(Some(&store), paths, &real_home);
+            if out.json {
+                println!("{}", serde_json::to_string_pretty(&dto)?);
+            } else {
+                print_badges_status(&dto);
+            }
+            Ok(())
+        }
+        BadgesSubcommand::Install(inst) => {
+            if use_daemon_ipc && inst.dolphin_plugin_so.is_none() && !inst.no_refresh_caches {
+                return run_ipc_command(
+                    paths,
+                    IpcRequest::SetFileManagerBadges { enabled: true },
+                    inst.json,
+                )
+                .await;
+            }
+            paths.ensure_dirs()?;
+            let store = StateStore::open_in_app_paths(paths)?;
+            let exec_path = current_exec.context("cannot resolve current executable path")?;
+            let rep = install_file_manager_badges(
+                Some(&store),
+                paths,
+                &real_home,
+                &exec_path,
+                &BadgesInstallOptions {
+                    refresh_desktop_caches: !inst.no_refresh_caches,
+                    dolphin_plugin_so_override: inst.dolphin_plugin_so,
+                },
+            )?;
+            if inst.json {
+                println!("{}", serde_json::to_string_pretty(&rep.status)?);
+            } else {
+                println!(
+                    "Installed OpenBoxSync file manager badges ({} file(s) written).",
+                    rep.written_files.len()
+                );
+                print_badges_status(&rep.status);
+            }
+            Ok(())
+        }
+        BadgesSubcommand::Uninstall(uninst) => {
+            if use_daemon_ipc && !uninst.no_refresh_caches {
+                return run_ipc_command(
+                    paths,
+                    IpcRequest::SetFileManagerBadges { enabled: false },
+                    uninst.json,
+                )
+                .await;
+            }
+            paths.ensure_dirs()?;
+            let store = StateStore::open_in_app_paths(paths)?;
+            let rep = uninstall_file_manager_badges(
+                Some(&store),
+                paths,
+                &real_home,
+                !uninst.no_refresh_caches,
+            )?;
+            if uninst.json {
+                println!("{}", serde_json::to_string_pretty(&rep.status)?);
+            } else {
+                println!(
+                    "Removed OpenBoxSync file manager badges ({} file(s) removed).",
+                    rep.removed_files.len()
+                );
+                print_badges_status(&rep.status);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_hydration_status(dto: &HydrationStatusDto) {
+    println!("OpenBoxSync Hydration Cache ({UNOFFICIAL_NOTICE})");
+    println!(
+        "  Cache Location:    {} ({})",
+        dto.cache_dir,
+        if dto.is_default_cache_dir {
+            "default portable"
+        } else {
+            "custom"
+        }
+    );
+    println!("  Max Cache Size:    {} bytes", dto.max_cache_bytes);
+    println!("  Idle Evict Timeout:{}s", dto.idle_evict_secs);
+    println!(
+        "  Clean Cache Used:  {} bytes ({} block(s), active_readers={}, 0 B when idle)",
+        dto.clean_cache_bytes, dto.clean_block_count, dto.active_read_blocks
+    );
+    println!(
+        "  Pinned Offline:    {} bytes ({} file(s))",
+        dto.pinned_bytes, dto.pinned_file_count
+    );
+    println!(
+        "  Dirty Unsynced:    {} bytes ({} locked file(s))",
+        dto.dirty_locked_bytes, dto.dirty_file_count
+    );
+    println!("  Mounted FUSE Roots:{}", dto.mounted_online_only_roots);
+}
+
+fn print_path_badges(entries: &[PathBadgeEntry]) {
+    for entry in entries {
+        println!(
+            "{}\tstatus={}\tpinned={}\tmode={:?}\tis_dir={}",
+            entry.path,
+            entry.status.as_str(),
+            entry.pinned,
+            entry.sync_mode,
+            entry.is_dir
+        );
+    }
+}
+
+fn print_badges_status(dto: &BadgesStatusDto) {
+    println!("OpenBoxSync File Manager Badges ({UNOFFICIAL_NOTICE})");
+    println!("  Enabled:           {}", dto.enabled);
+    println!("  Real User Home:    {}", dto.real_user_home);
+    println!("  Daemon Socket:     {}", dto.socket_path);
+    println!(
+        "  Dolphin KF6 .so:   {}",
+        dto.dolphin_plugin_binary_installed
+    );
+    for t in &dto.targets {
+        println!(
+            "  - [{}] {}",
+            if t.installed {
+                "installed"
+            } else {
+                "not installed"
+            },
+            t.label
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +1127,42 @@ mod tests {
                 panic!("expected AuthTest subcommand");
             };
             assert_eq!(args.cloud_preset, Some(CloudPresetArg::GovCloud));
+        }
+    }
+
+    #[test]
+    fn test_cli_parses_cache_pin_unpin_query_badges_and_badges_subcommands() {
+        let p_cache = Cli::try_parse_from([
+            "openboxsync",
+            "cache",
+            "set",
+            "--max-mb",
+            "512",
+            "--idle-evict-secs",
+            "120",
+        ])
+        .unwrap();
+        assert!(matches!(p_cache.command, Some(Commands::Cache(_))));
+
+        let p_empty = Cli::try_parse_from(["openboxsync", "cache", "empty", "--json"]).unwrap();
+        assert!(matches!(p_empty.command, Some(Commands::Cache(_))));
+
+        let p_pin = Cli::try_parse_from(["openboxsync", "pin", "/tmp/a", "/tmp/b"]).unwrap();
+        let Some(Commands::Pin(pin_args)) = p_pin.command else {
+            panic!("expected Pin subcommand");
+        };
+        assert_eq!(pin_args.paths.len(), 2);
+
+        let p_unpin = Cli::try_parse_from(["openboxsync", "unpin", "/tmp/a"]).unwrap();
+        assert!(matches!(p_unpin.command, Some(Commands::Unpin(_))));
+
+        let p_qb =
+            Cli::try_parse_from(["openboxsync", "query-badges", "--json", "/tmp/a"]).unwrap();
+        assert!(matches!(p_qb.command, Some(Commands::QueryBadges(_))));
+
+        for sub in ["install", "uninstall", "status"] {
+            let parsed = Cli::try_parse_from(["openboxsync", "badges", sub]).unwrap();
+            assert!(matches!(parsed.command, Some(Commands::Badges(_))));
         }
     }
 }

@@ -1,0 +1,1353 @@
+use async_trait::async_trait;
+use openboxsync_core::auth::{AuthError, AuthProvider};
+use openboxsync_core::db::{
+    ItemType, NewRejectedUpload, StateStore, SyncMode, SyncState, TrackedItem, TransferDirection,
+    TransferSession, UploadRejectionReason,
+};
+use openboxsync_core::ipc::{
+    BadgesStatusDto, IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry,
+    PathBadgeStatus, XATTR_OPENBOXSYNC_PIN, XATTR_OPENBOXSYNC_STATUS,
+};
+use openboxsync_core::paths::{AppPaths, RealUserHome};
+use openboxsync_core::startup::{
+    initialize_sync_root, probe_fuse_available, unmount_fuse_mountpoint, MountTable,
+    StartupEnvironment, DEFAULT_STALE_BOXPART_AGE,
+};
+use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
+use serde_json::json;
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+struct DummyAuth;
+
+#[async_trait]
+impl AuthProvider for DummyAuth {
+    fn provider_name(&self) -> &'static str {
+        "TestBearer"
+    }
+
+    async fn access_token(&self) -> Result<String, AuthError> {
+        Ok("test-bearer-token".to_string())
+    }
+
+    async fn force_refresh(&self) -> Result<String, AuthError> {
+        Ok("test-bearer-token-refreshed".to_string())
+    }
+
+    async fn is_authenticated(&self) -> bool {
+        true
+    }
+}
+
+struct RangeBytesResponder {
+    data: Arc<Vec<u8>>,
+    etag: String,
+}
+
+impl Respond for RangeBytesResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let total = self.data.len();
+        if let Some(range_hdr) = request.headers.get("range").and_then(|v| v.to_str().ok()) {
+            if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                if let Some((start_s, end_s)) = spec.split_once('-') {
+                    if let Ok(start) = start_s.trim().parse::<usize>() {
+                        if start >= total {
+                            return ResponseTemplate::new(416)
+                                .insert_header("Content-Range", format!("bytes */{total}"));
+                        }
+                        let end_incl = if end_s.trim().is_empty() {
+                            total - 1
+                        } else {
+                            end_s
+                                .trim()
+                                .parse::<usize>()
+                                .unwrap_or(total - 1)
+                                .min(total - 1)
+                        };
+                        return ResponseTemplate::new(206)
+                            .insert_header("ETag", format!("\"{}\"", self.etag))
+                            .insert_header(
+                                "Content-Range",
+                                format!("bytes {start}-{end_incl}/{total}"),
+                            )
+                            .set_body_bytes(self.data[start..=end_incl].to_vec());
+                    }
+                }
+            }
+        }
+        ResponseTemplate::new(200)
+            .insert_header("ETag", format!("\"{}\"", self.etag))
+            .set_body_bytes(self.data.as_slice().to_vec())
+    }
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+fn make_test_env(paths: AppPaths, real_home: RealUserHome, machine_id: &str) -> StartupEnvironment {
+    StartupEnvironment {
+        app_paths: paths,
+        real_user_home: real_home,
+        machine_id: machine_id.to_string(),
+        mount_table: MountTable::from_proc_mountinfo()
+            .unwrap_or_else(|_| MountTable::from_mount_points(["/"])),
+        current_exec: Some(PathBuf::from(env!("CARGO_BIN_EXE_openboxsync"))),
+        now: chrono::Utc::now(),
+        now_system: SystemTime::now(),
+        stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+    }
+}
+
+struct MountCleanupGuard(PathBuf);
+
+impl Drop for MountCleanupGuard {
+    fn drop(&mut self) {
+        let _ = unmount_fuse_mountpoint(&self.0);
+    }
+}
+
+async fn mount_idle_events_mock(server: &MockServer) {
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [{ "url": format!("{}/realtime", server.uri()) }]
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/realtime"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_json(json!({ "message": "reconnect" })),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "cursor_badges_1"
+        })))
+        .mount(server)
+        .await;
+}
+
+fn lgetxattr_string(path: &Path, name: &str) -> io::Result<String> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let c_name = CString::new(name).unwrap();
+    let mut buf = vec![0u8; 256];
+    let rc = unsafe {
+        libc::lgetxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(rc as usize);
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn llistxattr_names(path: &Path) -> io::Result<Vec<String>> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut buf = vec![0u8; 1024];
+    let rc = unsafe { libc::llistxattr(c_path.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(rc as usize);
+    Ok(buf
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect())
+}
+
+fn lsetxattr_bytes(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let c_name = CString::new(name).unwrap();
+    let rc = unsafe {
+        libc::lsetxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn lremovexattr_name(path: &Path, name: &str) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let c_name = CString::new(name).unwrap();
+    let rc = unsafe { libc::lremovexattr(c_path.as_ptr(), c_name.as_ptr()) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn badge_map(entries: Vec<PathBadgeEntry>) -> HashMap<String, PathBadgeEntry> {
+    entries.into_iter().map(|e| (e.path.clone(), e)).collect()
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let dest = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &dest);
+        } else {
+            fs::copy(&path, &dest).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_hydration_cache_ipc_settings_move_empty_and_pin_unpin() {
+    if !probe_fuse_available() {
+        eprintln!("skipping hydration cache IPC + FUSE test: /dev/fuse unavailable");
+        return;
+    }
+
+    let server = MockServer::start().await;
+    mount_idle_events_mock(&server).await;
+
+    let alpha_bytes = vec![0x41u8; 64 * 1024];
+    let alpha_sha1 = sha1_hex(&alpha_bytes);
+    let beta_bytes = b"pinned offline project roadmap".to_vec();
+    let beta_sha1 = sha1_hex(&beta_bytes);
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/folder_hyd/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 2,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "f_alpha",
+                    "name": "alpha.bin",
+                    "size": alpha_bytes.len(),
+                    "sha1": alpha_sha1,
+                    "etag": "1",
+                    "content_modified_at": "2026-11-29T12:00:00Z",
+                    "parent": { "type": "folder", "id": "folder_hyd" },
+                    "item_status": "active"
+                },
+                {
+                    "type": "folder",
+                    "id": "sub_hyd",
+                    "name": "Sub",
+                    "etag": "1",
+                    "parent": { "type": "folder", "id": "folder_hyd" },
+                    "item_status": "active"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/sub_hyd/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "f_beta",
+                    "name": "beta.txt",
+                    "size": beta_bytes.len(),
+                    "sha1": beta_sha1,
+                    "etag": "1",
+                    "content_modified_at": "2026-11-29T12:00:00Z",
+                    "parent": { "type": "folder", "id": "sub_hyd" },
+                    "item_status": "active"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f_alpha/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::new(alpha_bytes.clone()),
+            etag: "1".to_string(),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f_beta/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::new(beta_bytes.clone()),
+            etag: "1".to_string(),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let mount_dir = tmp.path().join("OnlineMount");
+    let _guard = MountCleanupGuard(mount_dir.clone());
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-hyd-1").unwrap();
+    let host_mt =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    initialize_sync_root(
+        &store,
+        &host_mt,
+        "folder_hyd",
+        "OnlineMount",
+        SyncMode::OnlineOnly,
+        &mount_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-hyd-1");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.use_live_mount_table = true;
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = paths.socket_path();
+
+    // 1. Read `alpha.bin` through FUSE to warm 1 clean block in default `<state_root>/hydration-cache`
+    let m_read = mount_dir.clone();
+    let read_alpha = tokio::task::spawn_blocking(move || fs::read(m_read.join("alpha.bin")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_alpha, alpha_bytes);
+
+    let IpcResponse::Ok(IpcPayload::HydrationStatus(st0)) =
+        IpcClient::send(&sock, &IpcRequest::GetHydrationStatus)
+            .await
+            .unwrap()
+    else {
+        panic!("expected HydrationStatus");
+    };
+    assert!(st0.is_default_cache_dir);
+    assert_eq!(
+        Path::new(&st0.cache_dir),
+        paths.default_hydration_cache_dir()
+    );
+    assert_eq!(st0.clean_block_count, 1);
+    assert_eq!(st0.clean_cache_bytes, alpha_bytes.len() as u64);
+
+    // 2. `UpdateHydrationSettings` updates limits live
+    let new_max = 512 * 1024 * 1024u64;
+    let IpcResponse::Ok(IpcPayload::HydrationStatus(st1)) = IpcClient::send(
+        &sock,
+        &IpcRequest::UpdateHydrationSettings {
+            max_cache_bytes: new_max,
+            idle_evict_secs: 120,
+            thumbnailer_guard_bytes: Some(8 * 1024 * 1024),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected updated HydrationStatus");
+    };
+    assert_eq!(st1.max_cache_bytes, new_max);
+    assert_eq!(st1.idle_evict_secs, 120);
+    assert_eq!(st1.thumbnailer_guard_bytes, 8 * 1024 * 1024);
+
+    // 3. Pin `Sub/beta.txt` via `SetPathPinned`
+    let beta_path = mount_dir.join("Sub/beta.txt");
+    let IpcResponse::Ok(IpcPayload::PathPinUpdated {
+        entry: pin_entry, ..
+    }) = IpcClient::send(
+        &sock,
+        &IpcRequest::SetPathPinned {
+            path: beta_path.to_string_lossy().into_owned(),
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected PathPinUpdated");
+    };
+    assert!(pin_entry.pinned);
+    assert_eq!(pin_entry.status, PathBadgeStatus::Offline);
+
+    // 4. `EmptyHydrationCache` purges clean blocks to 0 B while preserving pinned `Sub/beta.txt`!
+    let IpcResponse::Ok(IpcPayload::HydrationCacheEmptied {
+        evicted_blocks,
+        evicted_bytes,
+        hydration: st_empty,
+    }) = IpcClient::send(&sock, &IpcRequest::EmptyHydrationCache)
+        .await
+        .unwrap()
+    else {
+        panic!("expected HydrationCacheEmptied");
+    };
+    assert_eq!(evicted_blocks, 1);
+    assert_eq!(evicted_bytes, alpha_bytes.len() as u64);
+    assert_eq!(st_empty.clean_cache_bytes, 0);
+    assert_eq!(st_empty.clean_block_count, 0);
+    assert_eq!(st_empty.pinned_file_count, 1);
+    assert_eq!(st_empty.pinned_bytes, beta_bytes.len() as u64);
+
+    // Verify root rolls up to `PartialOffline` (`alpha.bin` is OnlineOnly, `Sub/beta.txt` is Offline)
+    let root_str = mount_dir.to_string_lossy().into_owned();
+    let sub_str = mount_dir.join("Sub").to_string_lossy().into_owned();
+    let alpha_str = mount_dir.join("alpha.bin").to_string_lossy().into_owned();
+    let beta_str = beta_path.to_string_lossy().into_owned();
+    let IpcResponse::Ok(IpcPayload::PathBadges(badges_vec)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![
+                root_str.clone(),
+                sub_str.clone(),
+                alpha_str.clone(),
+                beta_str.clone(),
+            ],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    let bm = badge_map(badges_vec);
+    assert_eq!(bm[&alpha_str].status, PathBadgeStatus::OnlineOnly);
+    assert_eq!(bm[&beta_str].status, PathBadgeStatus::Offline);
+    assert_eq!(bm[&sub_str].status, PathBadgeStatus::Offline);
+    assert_eq!(bm[&root_str].status, PathBadgeStatus::PartialOffline);
+
+    // 5. `MoveHydrationCache` rejects sync-root overlap and state_root itself, then relocates live
+    let bad_inside_sync = IpcClient::send(
+        &sock,
+        &IpcRequest::MoveHydrationCache {
+            new_cache_dir: mount_dir.join("bad-cache").to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(bad_inside_sync, IpcResponse::Error { .. }));
+
+    let bad_state_root = IpcClient::send(
+        &sock,
+        &IpcRequest::MoveHydrationCache {
+            new_cache_dir: paths.root().to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(bad_state_root, IpcResponse::Error { .. }));
+
+    let custom_cache = tmp.path().join("nvme-hydration-cache");
+    let IpcResponse::Ok(IpcPayload::HydrationStatus(st_moved)) = IpcClient::send(
+        &sock,
+        &IpcRequest::MoveHydrationCache {
+            new_cache_dir: custom_cache.to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected moved HydrationStatus");
+    };
+    assert!(!st_moved.is_default_cache_dir);
+    assert_eq!(Path::new(&st_moved.cache_dir), custom_cache);
+    assert_eq!(st_moved.pinned_file_count, 1);
+
+    // Reading pinned `Sub/beta.txt` after relocation still succeeds seamlessly
+    let beta_for_read = beta_path.clone();
+    let read_beta = tokio::task::spawn_blocking(move || fs::read(beta_for_read))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_beta, beta_bytes);
+
+    // Move back to portable default `<state_root>/hydration-cache`
+    let IpcResponse::Ok(IpcPayload::HydrationStatus(st_restored)) = IpcClient::send(
+        &sock,
+        &IpcRequest::MoveHydrationCache {
+            new_cache_dir: paths
+                .default_hydration_cache_dir()
+                .to_string_lossy()
+                .into_owned(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected restored HydrationStatus");
+    };
+    assert!(st_restored.is_default_cache_dir);
+
+    // 6. Unpin `Sub/beta.txt` -> `pinned_file_count == 0` and root returns to `OnlineOnly`
+    let IpcResponse::Ok(IpcPayload::PathPinUpdated {
+        entry: unpin_entry, ..
+    }) = IpcClient::send(
+        &sock,
+        &IpcRequest::SetPathPinned {
+            path: beta_str.clone(),
+            pinned: false,
+        },
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected PathPinUpdated unpin");
+    };
+    assert!(!unpin_entry.pinned);
+    assert_eq!(unpin_entry.status, PathBadgeStatus::OnlineOnly);
+
+    let IpcResponse::Ok(IpcPayload::PathBadges(after_unpin)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![root_str.clone()],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    assert_eq!(after_unpin[0].status, PathBadgeStatus::OnlineOnly);
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_query_path_badges_recursive_rollup_across_disk_roots_precedence() {
+    let server = MockServer::start().await;
+    mount_idle_events_mock(&server).await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let disk_root = tmp.path().join("CloneArchive");
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-rollup-1").unwrap();
+    let host_mt =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    let root = initialize_sync_root(
+        &store,
+        &host_mt,
+        "folder_clone",
+        "CloneArchive",
+        SyncMode::LowFreqClone,
+        &disk_root,
+        None,
+    )
+    .unwrap();
+
+    // Seed clean synced files `SubA/spec.txt` and `SubB/data.txt`
+    fs::create_dir_all(disk_root.join("SubA")).unwrap();
+    fs::create_dir_all(disk_root.join("SubB")).unwrap();
+    let spec_file = disk_root.join("SubA/spec.txt");
+    let data_file = disk_root.join("SubB/data.txt");
+    fs::write(&spec_file, b"v1 clean").unwrap();
+    fs::write(&data_file, b"v1 data").unwrap();
+
+    let spec_meta = fs::metadata(&spec_file).unwrap();
+    let data_meta = fs::metadata(&data_file).unwrap();
+    let spec_mtime = openboxsync_core::transfers::metadata_mtime_ns(&spec_meta).unwrap();
+    let data_mtime = openboxsync_core::transfers::metadata_mtime_ns(&data_meta).unwrap();
+    let now_iso = "2026-11-29T12:00:00Z".to_string();
+
+    store
+        .bulk_upsert_tracked_items(&[
+            TrackedItem {
+                box_id: "dir_suba".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("folder_clone".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "SubA".to_string(),
+                name: "SubA".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_iso.clone()),
+                updated_at: now_iso.clone(),
+            },
+            TrackedItem {
+                box_id: "dir_subb".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("folder_clone".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "SubB".to_string(),
+                name: "SubB".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_iso.clone()),
+                updated_at: now_iso.clone(),
+            },
+            TrackedItem {
+                box_id: "f_spec".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("dir_suba".to_string()),
+                item_type: ItemType::File,
+                rel_path: "SubA/spec.txt".to_string(),
+                name: "spec.txt".to_string(),
+                size: 8,
+                sha1: Some(sha1_hex(b"v1 clean")),
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(spec_mtime),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_iso.clone()),
+                updated_at: now_iso.clone(),
+            },
+            TrackedItem {
+                box_id: "f_data".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("dir_subb".to_string()),
+                item_type: ItemType::File,
+                rel_path: "SubB/data.txt".to_string(),
+                name: "data.txt".to_string(),
+                size: 7,
+                sha1: Some(sha1_hex(b"v1 data")),
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(data_mtime),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_iso.clone()),
+                updated_at: now_iso,
+            },
+        ])
+        .unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-rollup-1");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = paths.socket_path();
+
+    let root_s = disk_root.to_string_lossy().into_owned();
+    let suba_s = disk_root.join("SubA").to_string_lossy().into_owned();
+    let subb_s = disk_root.join("SubB").to_string_lossy().into_owned();
+    let spec_s = spec_file.to_string_lossy().into_owned();
+    let ignored_s = disk_root.join(".DS_Store").to_string_lossy().into_owned();
+    let outside_s = tmp
+        .path()
+        .join("untracked.txt")
+        .to_string_lossy()
+        .into_owned();
+
+    // 1. Clean baseline: everything inside `CloneArchive` is `Offline`, `.DS_Store` is `Ignored`, outside is `Untracked`.
+    let IpcResponse::Ok(IpcPayload::PathBadges(b0)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![
+                root_s.clone(),
+                suba_s.clone(),
+                subb_s.clone(),
+                spec_s.clone(),
+                ignored_s.clone(),
+                outside_s.clone(),
+            ],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    let m0 = badge_map(b0);
+    assert_eq!(m0[&root_s].status, PathBadgeStatus::Offline);
+    assert_eq!(m0[&suba_s].status, PathBadgeStatus::Offline);
+    assert_eq!(m0[&subb_s].status, PathBadgeStatus::Offline);
+    assert_eq!(m0[&spec_s].status, PathBadgeStatus::Offline);
+    assert_eq!(m0[&ignored_s].status, PathBadgeStatus::Ignored);
+    assert_eq!(m0[&outside_s].status, PathBadgeStatus::Untracked);
+
+    // 2. Record a rejected upload (`Error`) on `SubA/spec.txt` -> `SubA` and `CloneArchive` roll up to `Error`!
+    {
+        let st = StateStore::open_in_app_paths(&paths).unwrap();
+        st.upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "SubA/spec.txt".to_string(),
+            item_type: ItemType::File,
+            size: 8,
+            mtime_ns: spec_mtime,
+            reason: UploadRejectionReason::Forbidden,
+            message: "403 Forbidden: viewer permission only".to_string(),
+        })
+        .unwrap();
+    }
+    let IpcResponse::Ok(IpcPayload::PathBadges(b1)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![
+                root_s.clone(),
+                suba_s.clone(),
+                subb_s.clone(),
+                spec_s.clone(),
+            ],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    let m1 = badge_map(b1);
+    assert_eq!(m1[&spec_s].status, PathBadgeStatus::Error);
+    assert_eq!(m1[&suba_s].status, PathBadgeStatus::Error);
+    assert_eq!(m1[&subb_s].status, PathBadgeStatus::Offline);
+    assert_eq!(m1[&root_s].status, PathBadgeStatus::Error);
+
+    // 3. Modify `SubB/data.txt` locally on disk (unreconciled dirty edit -> `Syncing`) while `SubA` is `Error`:
+    //    `CloneArchive` MUST roll up to `Syncing` (`Syncing > Error` strict precedence!).
+    fs::write(&data_file, b"v2 locally modified longer payload").unwrap();
+    let IpcResponse::Ok(IpcPayload::PathBadges(b2)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![root_s.clone(), suba_s.clone(), subb_s.clone()],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    let m2 = badge_map(b2);
+    assert_eq!(m2[&suba_s].status, PathBadgeStatus::Error);
+    assert_eq!(m2[&subb_s].status, PathBadgeStatus::Syncing);
+    assert_eq!(m2[&root_s].status, PathBadgeStatus::Syncing);
+
+    // Also verify an active transfer session (`transfer_sessions`) marks a path `Syncing`
+    {
+        let st = StateStore::open_in_app_paths(&paths).unwrap();
+        st.upsert_transfer_session(&TransferSession {
+            session_id: "sess_upload_1".to_string(),
+            sync_root_id: root.id,
+            box_item_id: Some("f_spec".to_string()),
+            rel_path: "SubA/spec.txt".to_string(),
+            direction: TransferDirection::Upload,
+            local_temp_path: None,
+            total_size: 64 * 1024 * 1024,
+            part_size: 8 * 1024 * 1024,
+            completed_parts_json: "[]".to_string(),
+            etag: Some("1".to_string()),
+            expires_at: "2026-12-01T00:00:00Z".to_string(),
+            created_at: "2026-11-29T12:00:00Z".to_string(),
+            updated_at: "2026-11-29T12:00:00Z".to_string(),
+        })
+        .unwrap();
+    }
+    let IpcResponse::Ok(IpcPayload::PathBadges(b3)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![suba_s.clone()],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    assert_eq!(b3[0].status, PathBadgeStatus::Syncing);
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_fuse_xattr_status_and_pin_read_write_remove_and_rollup() {
+    if !probe_fuse_available() {
+        eprintln!("skipping FUSE xattr test: /dev/fuse unavailable");
+        return;
+    }
+
+    let server = MockServer::start().await;
+    mount_idle_events_mock(&server).await;
+
+    let doc1 = b"first cloud document".to_vec();
+    let doc2 = b"second cloud document".to_vec();
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/folder_xattr/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 2,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "fx_1",
+                    "name": "doc1.txt",
+                    "size": doc1.len(),
+                    "sha1": sha1_hex(&doc1),
+                    "etag": "1",
+                    "content_modified_at": "2026-11-29T12:00:00Z",
+                    "parent": { "type": "folder", "id": "folder_xattr" },
+                    "item_status": "active"
+                },
+                {
+                    "type": "file",
+                    "id": "fx_2",
+                    "name": "doc2.txt",
+                    "size": doc2.len(),
+                    "sha1": sha1_hex(&doc2),
+                    "etag": "1",
+                    "content_modified_at": "2026-11-29T12:00:00Z",
+                    "parent": { "type": "folder", "id": "folder_xattr" },
+                    "item_status": "active"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/fx_1/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::new(doc1.clone()),
+            etag: "1".to_string(),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/fx_2/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::new(doc2.clone()),
+            etag: "1".to_string(),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let mount_dir = tmp.path().join("XattrMount");
+    let _guard = MountCleanupGuard(mount_dir.clone());
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-xattr-1").unwrap();
+    let host_mt =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    initialize_sync_root(
+        &store,
+        &host_mt,
+        "folder_xattr",
+        "XattrMount",
+        SyncMode::OnlineOnly,
+        &mount_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-xattr-1");
+    let mut cfg = DaemonConfig::new(paths, env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.use_live_mount_table = true;
+
+    let daemon = start_daemon(cfg).await.unwrap();
+
+    let mdir = mount_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let p_doc1 = mdir.join("doc1.txt");
+        let p_doc2 = mdir.join("doc2.txt");
+
+        // 1. `llistxattr` exposes `user.openboxsync.status` and `user.openboxsync.pin`
+        let names = llistxattr_names(&p_doc1).unwrap();
+        assert!(names.contains(&XATTR_OPENBOXSYNC_STATUS.to_string()));
+        assert!(names.contains(&XATTR_OPENBOXSYNC_PIN.to_string()));
+
+        // 2. Initial state: `online_only` + `pin="0"`
+        assert_eq!(
+            lgetxattr_string(&p_doc1, XATTR_OPENBOXSYNC_STATUS).unwrap(),
+            "online_only"
+        );
+        assert_eq!(
+            lgetxattr_string(&p_doc1, XATTR_OPENBOXSYNC_PIN).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            lgetxattr_string(&mdir, XATTR_OPENBOXSYNC_STATUS).unwrap(),
+            "online_only"
+        );
+
+        // 3. Pin `doc1.txt` via `setxattr("user.openboxsync.pin", "1")` -> parent rolls up to `partial_offline`
+        lsetxattr_bytes(&p_doc1, XATTR_OPENBOXSYNC_PIN, b"1").unwrap();
+        assert_eq!(
+            lgetxattr_string(&p_doc1, XATTR_OPENBOXSYNC_PIN).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            lgetxattr_string(&p_doc1, XATTR_OPENBOXSYNC_STATUS).unwrap(),
+            "offline"
+        );
+        assert_eq!(
+            lgetxattr_string(&p_doc2, XATTR_OPENBOXSYNC_STATUS).unwrap(),
+            "online_only"
+        );
+        assert_eq!(
+            lgetxattr_string(&mdir, XATTR_OPENBOXSYNC_STATUS).unwrap(),
+            "partial_offline"
+        );
+
+        // 4. Pin parent directory via `setxattr` -> both files & folder become `offline` (`pin="1"`)
+        lsetxattr_bytes(&mdir, XATTR_OPENBOXSYNC_PIN, b"true").unwrap();
+        assert_eq!(lgetxattr_string(&mdir, XATTR_OPENBOXSYNC_PIN).unwrap(), "1");
+        assert_eq!(
+            lgetxattr_string(&p_doc2, XATTR_OPENBOXSYNC_PIN).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            lgetxattr_string(&mdir, XATTR_OPENBOXSYNC_STATUS).unwrap(),
+            "offline"
+        );
+
+        // 5. `removexattr("user.openboxsync.pin")` on `doc1.txt` unpins `doc1.txt` AND clears ancestor folder pin!
+        lremovexattr_name(&p_doc1, XATTR_OPENBOXSYNC_PIN).unwrap();
+        assert_eq!(
+            lgetxattr_string(&p_doc1, XATTR_OPENBOXSYNC_PIN).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            lgetxattr_string(&p_doc1, XATTR_OPENBOXSYNC_STATUS).unwrap(),
+            "online_only"
+        );
+        assert_eq!(lgetxattr_string(&mdir, XATTR_OPENBOXSYNC_PIN).unwrap(), "0");
+        assert_eq!(
+            lgetxattr_string(&mdir, XATTR_OPENBOXSYNC_STATUS).unwrap(),
+            "partial_offline"
+        );
+
+        // 6. Reject invalid pin payloads (`EINVAL`) and writes to read-only `status` (`EACCES`)
+        let bad_val = lsetxattr_bytes(&p_doc1, XATTR_OPENBOXSYNC_PIN, b"maybe").unwrap_err();
+        assert_eq!(bad_val.raw_os_error(), Some(libc::EINVAL));
+        let ro_err = lsetxattr_bytes(&p_doc1, XATTR_OPENBOXSYNC_STATUS, b"offline").unwrap_err();
+        assert!(matches!(
+            ro_err.raw_os_error(),
+            Some(libc::EACCES) | Some(libc::EPERM)
+        ));
+    })
+    .await
+    .unwrap();
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_python_filemanager_extension_ipc_and_gio_emblems() {
+    if !probe_fuse_available() {
+        eprintln!("skipping Python badge integration test: /dev/fuse unavailable");
+        return;
+    }
+
+    let server = MockServer::start().await;
+    mount_idle_events_mock(&server).await;
+
+    let report_bytes = b"quarterly financial summary".to_vec();
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/folder_py/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "f_report",
+                    "name": "report.pdf",
+                    "size": report_bytes.len(),
+                    "sha1": sha1_hex(&report_bytes),
+                    "etag": "1",
+                    "content_modified_at": "2026-11-29T12:00:00Z",
+                    "parent": { "type": "folder", "id": "folder_py" },
+                    "item_status": "active"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f_report/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::new(report_bytes),
+            etag: "1".to_string(),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let mount_dir = tmp.path().join("PyMount");
+    let _guard = MountCleanupGuard(mount_dir.clone());
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-py-1").unwrap();
+    let host_mt =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    initialize_sync_root(
+        &store,
+        &host_mt,
+        "folder_py",
+        "PyMount",
+        SyncMode::OnlineOnly,
+        &mount_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-py-1");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.use_live_mount_table = true;
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = paths.socket_path();
+
+    let script_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../integrations/filemanager-python/openboxsync_badges.py");
+    assert!(script_path.is_file());
+
+    // Create a mock `gio` executable in `mock-bin` to verify `--apply-gio-emblems` and `--clear-gio-emblems`
+    let mock_bin = tmp.path().join("mock-bin");
+    fs::create_dir_all(&mock_bin).unwrap();
+    let gio_log = tmp.path().join("gio-calls.log");
+    let mock_gio = mock_bin.join("gio");
+    fs::write(
+        &mock_gio,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            gio_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_gio, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let report_path = mount_dir.join("report.pdf");
+    let host_path = std::env::var("PATH").unwrap_or_default();
+    let combined_path = format!("{}:{host_path}", mock_bin.display());
+
+    // 1. `--query` returns `online_only`
+    let out_q1 = Command::new("python3")
+        .arg(&script_path)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--query")
+        .arg(&report_path)
+        .env("PATH", &combined_path)
+        .output()
+        .unwrap();
+    assert!(out_q1.status.success());
+    let parsed_q1: serde_json::Value = serde_json::from_slice(&out_q1.stdout).unwrap();
+    assert_eq!(parsed_q1[0]["status"], "online_only");
+    assert_eq!(parsed_q1[0]["pinned"], false);
+
+    // 2. `--pin` pins `report.pdf` offline and `--apply-gio-emblems` sets `emblem-openboxsync-offline`
+    let out_pin = Command::new("python3")
+        .arg(&script_path)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--pin")
+        .arg(&report_path)
+        .env("PATH", &combined_path)
+        .output()
+        .unwrap();
+    assert!(out_pin.status.success());
+
+    let out_emblem = Command::new("python3")
+        .arg(&script_path)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--apply-gio-emblems")
+        .arg(&report_path)
+        .env("PATH", &combined_path)
+        .output()
+        .unwrap();
+    assert!(out_emblem.status.success());
+
+    let out_clear = Command::new("python3")
+        .arg(&script_path)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--clear-gio-emblems")
+        .arg(&report_path)
+        .env("PATH", &combined_path)
+        .output()
+        .unwrap();
+    assert!(out_clear.status.success());
+
+    let logged = fs::read_to_string(&gio_log).unwrap();
+    assert!(
+        logged.contains("emblem-openboxsync-offline"),
+        "expected offline emblem in gio log: {logged}"
+    );
+    assert!(
+        logged.contains("set -t unset"),
+        "expected unset call in gio log: {logged}"
+    );
+
+    // 3. `--unpin` restores `online_only`
+    let out_unpin = Command::new("python3")
+        .arg(&script_path)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--unpin")
+        .arg(&report_path)
+        .env("PATH", &combined_path)
+        .output()
+        .unwrap();
+    assert!(out_unpin.status.success());
+
+    let out_q2 = Command::new("python3")
+        .arg(&script_path)
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--query")
+        .arg(&report_path)
+        .env("PATH", &combined_path)
+        .output()
+        .unwrap();
+    let parsed_q2: serde_json::Value = serde_json::from_slice(&out_q2.stdout).unwrap();
+    assert_eq!(parsed_q2[0]["status"], "online_only");
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[test]
+fn test_cli_badges_install_status_uninstall_zero_leftovers_and_thunar_uca_preservation() {
+    let tmp = TempDir::new().unwrap();
+    let state_root = tmp.path().join("OpenBoxSync-x86_64.AppImage.home");
+    let fake_home_existing = tmp.path().join("home-with-thunar");
+    let bin = env!("CARGO_BIN_EXE_openboxsync");
+
+    // Case A: Pre-existing Thunar `uca.xml` with a custom user action is preserved intact on uninstall!
+    let thunar_dir = fake_home_existing.join(".config/Thunar");
+    fs::create_dir_all(&thunar_dir).unwrap();
+    let user_uca = r#"<?xml version="1.0" encoding="UTF-8"?>
+<actions>
+<action>
+	<icon>utilities-terminal</icon>
+	<name>Open Terminal Here</name>
+	<unique-id>1700000000000000-1</unique-id>
+	<command>exo-open --working-directory %f --launch TerminalEmulator</command>
+	<description>Example custom action</description>
+	<patterns>*</patterns>
+	<directories/>
+</action>
+</actions>
+"#;
+    fs::write(thunar_dir.join("uca.xml"), user_uca).unwrap();
+
+    let install_out = Command::new(bin)
+        .arg("--home")
+        .arg(&state_root)
+        .args(["badges", "install", "--no-refresh-caches", "--json"])
+        .arg("--real-home-override")
+        .arg(&fake_home_existing)
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    let installed_dto: BadgesStatusDto = serde_json::from_slice(&install_out.stdout).unwrap();
+    assert!(installed_dto.enabled);
+    assert!(fake_home_existing
+        .join(".local/share/kio/servicemenus/openboxsync.desktop")
+        .is_file());
+    assert!(fake_home_existing
+        .join(".local/share/nautilus-python/extensions/openboxsync_badges.py")
+        .is_file());
+    assert!(fake_home_existing
+        .join(".local/share/nemo-python/extensions/openboxsync_badges.py")
+        .is_file());
+    assert!(fake_home_existing
+        .join(".local/share/caja-python/extensions/openboxsync_badges.py")
+        .is_file());
+    let uca_during = fs::read_to_string(thunar_dir.join("uca.xml")).unwrap();
+    assert!(uca_during.contains("Open Terminal Here"));
+    assert!(uca_during.contains("openboxsync-keep-offline"));
+
+    // Status command reflects `enabled: true`
+    let status_out = Command::new(bin)
+        .arg("--home")
+        .arg(&state_root)
+        .args(["badges", "status", "--json"])
+        .arg("--real-home-override")
+        .arg(&fake_home_existing)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_dto: BadgesStatusDto = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert!(status_dto.enabled);
+
+    // Uninstall strips OpenBoxSync actions while preserving user's `Open Terminal Here`
+    let uninstall_out = Command::new(bin)
+        .arg("--home")
+        .arg(&state_root)
+        .args(["badges", "uninstall", "--no-refresh-caches", "--json"])
+        .arg("--real-home-override")
+        .arg(&fake_home_existing)
+        .output()
+        .unwrap();
+    assert!(uninstall_out.status.success());
+    let uninstalled_dto: BadgesStatusDto = serde_json::from_slice(&uninstall_out.stdout).unwrap();
+    assert!(!uninstalled_dto.enabled);
+    assert!(!fake_home_existing.join(".local").exists());
+    assert!(!fake_home_existing.join(".config/openboxsync").exists());
+    let uca_after = fs::read_to_string(thunar_dir.join("uca.xml")).unwrap();
+    assert!(uca_after.contains("Open Terminal Here"));
+    assert!(!uca_after.contains("openboxsync"));
+
+    // Case B: Fresh `RealUserHome` with zero pre-existing files -> install + uninstall leaves 0 files/dirs!
+    let fake_home_clean = tmp.path().join("home-clean");
+    fs::create_dir_all(&fake_home_clean).unwrap();
+    assert!(Command::new(bin)
+        .arg("--home")
+        .arg(&state_root)
+        .args(["badges", "install", "--no-refresh-caches"])
+        .arg("--real-home-override")
+        .arg(&fake_home_clean)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin)
+        .arg("--home")
+        .arg(&state_root)
+        .args(["badges", "uninstall", "--no-refresh-caches"])
+        .arg("--real-home-override")
+        .arg(&fake_home_clean)
+        .status()
+        .unwrap()
+        .success());
+    let remaining: Vec<_> = fs::read_dir(&fake_home_clean).unwrap().collect();
+    assert!(
+        remaining.is_empty(),
+        "expected zero leftovers in clean home after badges uninstall, found: {remaining:?}"
+    );
+}
+
+#[test]
+fn test_dolphin_kf6_overlay_plugin_cmake_build_and_exported_symbols() {
+    let kf6_header = Path::new("/usr/include/KF6/KIOCore/KOverlayIconPlugin");
+    let kf6_header_alt = Path::new("/usr/include/KF6/KIOCore/koverlayiconplugin.h");
+    if !kf6_header.exists() && !kf6_header_alt.exists() {
+        eprintln!("skipping Dolphin KF6 CMake build test: KF6KIOCore headers not installed");
+        return;
+    }
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipping Dolphin KF6 CMake build test: cmake not installed");
+        return;
+    }
+
+    // Stage CMake source inside a `#`-free TempDir so GNU Make handles all generated rules cleanly.
+    let tmp = TempDir::new().unwrap();
+    let staged_src = tmp.path().join("dolphin-badges-src");
+    let build_dir = tmp.path().join("dolphin-badges-build");
+    let repo_plugin_src =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/dolphin-badges");
+    copy_dir_recursive(&repo_plugin_src, &staged_src);
+
+    let cfg_out = Command::new("cmake")
+        .arg("-S")
+        .arg(&staged_src)
+        .arg("-B")
+        .arg(&build_dir)
+        .arg("-DCMAKE_BUILD_TYPE=Release")
+        .output()
+        .unwrap();
+    assert!(
+        cfg_out.status.success(),
+        "cmake configure failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cfg_out.stdout),
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+
+    let build_out = Command::new("cmake")
+        .arg("--build")
+        .arg(&build_dir)
+        .arg("--parallel")
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "cmake build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let so_path = build_dir.join("bin/kf6/overlayicon/openboxsync-dolphin-badges.so");
+    assert!(
+        so_path.is_file(),
+        "expected compiled KF6 KOverlayIconPlugin at {}",
+        so_path.display()
+    );
+
+    let nm_out = Command::new("nm").arg("-D").arg(&so_path).output().unwrap();
+    assert!(nm_out.status.success());
+    let syms = String::from_utf8_lossy(&nm_out.stdout);
+    assert!(
+        syms.contains("qt_plugin_instance") && syms.contains("qt_plugin_query_metadata_v2"),
+        "expected Qt6 plugin entrypoints in {syms}"
+    );
+}

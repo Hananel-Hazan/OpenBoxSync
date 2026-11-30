@@ -1,17 +1,44 @@
 use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 use crate::state::{
-    format_bytes, validate_sync_path_not_in_state_root, CustomSelectModal, FolderChildrenState,
-    MoveRootModal, UiAppState,
+    format_bytes, validate_hydration_cache_ui_path, validate_sync_path_not_in_state_root,
+    CustomSelectModal, FolderChildrenState, MoveRootModal, UiAppState,
 };
 use openboxsync_core::db::SyncMode;
-use openboxsync_core::ipc::{BoxFolderItemDto, DaemonPhase, DeselectDirtyPolicyDto};
+use openboxsync_core::ipc::{
+    BoxFolderItemDto, DaemonPhase, DeselectDirtyPolicyDto, PathBadgeEntry, PathBadgeStatus,
+    RootStatusSummary,
+};
 use openboxsync_core::startup::paths_overlap;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy)]
+struct EnclosingRootCtx<'a> {
+    root_id: i64,
+    root_name: &'a str,
+    effective_root_path: &'a str,
+    sync_mode: SyncMode,
+    rel_prefix: &'a str,
+}
+
 pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
-    ui.heading("Selective Sync & Folder Mapping");
-    ui.label("Unselected Box folders are never stored in SQLite. Choose Active Two-Way (real-time inotify) or Low-Freq Clone (24h/manual local scan + live remote events).");
+    egui::ScrollArea::vertical()
+        .id_salt("folders_tab_outer_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            render_inner(ui, state, bridge);
+        });
+
+    render_move_modal(ui, state, bridge);
+    render_custom_select_modal(ui, state, bridge);
+    render_dirty_modal(ui, state, bridge);
+}
+
+fn render_inner(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
+    ui.heading("Selective Sync, Online-Only Virtual Files & Folder Mapping");
+    ui.label(
+        "Unselected Box folders are never stored in SQLite. Choose Active Two-Way (real-time inotify), Low-Freq Clone (24h/manual scan), or Online-Only (0 B at rest on-demand FUSE mount).",
+    );
     ui.add_space(6.0);
 
     if let Some((_needs_init, auth_ok, autostart_cur, shortcut_cur)) = state
@@ -34,11 +61,13 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                     "Setup Not Finalized Yet:",
                 );
                 if auth_ok {
-                    ui.label("Your Box account is connected, but background syncing is waiting for setup activation.");
+                    ui.label(
+                        "Your Box account is connected, but background syncing is waiting for setup activation.",
+                    );
                     if ui
                         .button("Activate Syncing Now")
                         .on_hover_text(
-                            "Marks first-run setup complete, records your host machine ID safety lock, and starts syncing your configured folders immediately.",
+                            "Marks first-run setup complete, records your host machine ID safety lock, and starts syncing/mounting your configured folders immediately.",
                         )
                         .clicked()
                     {
@@ -71,6 +100,12 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
         ui.add_space(6.0);
     }
 
+    let fuse_available = state
+        .system_info
+        .as_ref()
+        .map(|s| s.fuse_available)
+        .unwrap_or(true);
+
     // Section 1: Configured Sync Roots
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
@@ -78,7 +113,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
             if ui
                 .button("Sync Now")
                 .on_hover_text(
-                    "Checks Box immediately for remote cloud changes and reconciles all enabled sync folders.",
+                    "Checks Box immediately for remote cloud changes, flushes pending Online-Only edits, and reconciles all enabled sync folders.",
                 )
                 .clicked()
             {
@@ -87,7 +122,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
             if ui
                 .button("Scan All Local")
                 .on_hover_text(
-                    "Forces a full local disk scan across every enabled folder (including Low-Freq Clone folders that normally scan local changes once every 24 hours).",
+                    "Forces a full local disk scan across Active Two-Way and Low-Freq Clone folders.",
                 )
                 .clicked()
             {
@@ -109,7 +144,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 if ui
                     .checkbox(&mut shortcut, "Show in Application Menu")
                     .on_hover_text(
-                        "Adds or removes the OpenBoxSync launcher icon in your Linux Start / Application Menu (~/.local/share/applications/openboxsync.desktop).\n\n• Checked: Shows OpenBoxSync in your Start Menu / App Launcher (with right-click actions for Folders, Setup, Conflicts, Recovery, and Quit).\n• Unchecked: Deletes the .desktop shortcut cleanly.",
+                        "Adds or removes the OpenBoxSync launcher icon in your Linux Start / Application Menu (~/.local/share/applications/openboxsync.desktop).",
                     )
                     .changed()
                 {
@@ -129,95 +164,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
             ui.label("No Box folders selected yet. Expand \"All Files\" below to pick folders.");
         } else {
             for root in roots {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(bidi_display(&root.name).as_ref());
-                    ui.monospace(format!("(Box ID: {})", root.box_folder_id));
-                    ui.label("|");
-                    ui.monospace(bidi_display(&root.effective_path).as_ref());
-                    ui.label(format!(
-                        "| tracked: {} | inotify: {}",
-                        root.tracked_items,
-                        if root.watched_by_inotify { "on" } else { "off" }
-                    ))
-                    .on_hover_text(
-                        "• tracked: Number of synced files & folders indexed in SQLite for this root (unselected Box folders take 0 rows).\n• inotify: Whether Linux real-time filesystem watching is active ('on' for Active Two-Way, 'off' for Low-Freq Clone).",
-                    );
-                });
-                ui.horizontal(|ui| {
-                    let is_active = root.sync_mode == SyncMode::ActiveTwoWay;
-                    let is_clone = root.sync_mode == SyncMode::LowFreqClone;
-                    if ui
-                        .selectable_label(is_active, "Active Two-Way")
-                        .on_hover_text(
-                            "Real-time two-way sync: watches local edits/renames/moves continuously via Linux inotify and syncs Box cloud changes live.\nRecommended for active daily working folders.",
-                        )
-                        .clicked()
-                        && !is_active
-                    {
-                        bridge.upsert_sync_root(
-                            root.box_folder_id.clone(),
-                            root.name.clone(),
-                            SyncMode::ActiveTwoWay,
-                            root.effective_path.clone(),
-                            None,
-                        );
-                    }
-                    if ui
-                        .selectable_label(is_clone, "Low-Freq Clone (24h)")
-                        .on_hover_text(
-                            "Archive / secondary-drive mode: still downloads remote Box changes live, but scans local disk changes once every 24 hours (or when you click 'Scan Now') using zero inotify watches.\nRecommended for huge reference archives or external drives.",
-                        )
-                        .clicked()
-                        && !is_clone
-                    {
-                        bridge.upsert_sync_root(
-                            root.box_folder_id.clone(),
-                            root.name.clone(),
-                            SyncMode::LowFreqClone,
-                            root.effective_path.clone(),
-                            None,
-                        );
-                    }
-                    if ui
-                        .button("Scan Now")
-                        .on_hover_text(
-                            "Immediately scans this folder on local disk and reconciles any local or remote changes with Box.",
-                        )
-                        .clicked()
-                    {
-                        bridge.scan_now(Some(root.id));
-                    }
-                    if ui
-                        .button("Move / Remap Path...")
-                        .on_hover_text(
-                            "Moves or re-maps this synced folder to another Linux directory or external drive while preserving its .openboxsync-root UUID safety marker (no re-upload).",
-                        )
-                        .clicked()
-                    {
-                        state.move_modal = Some(MoveRootModal {
-                            root_id: root.id,
-                            root_name: root.name.clone(),
-                            current_path: root.effective_path.clone(),
-                            new_path: root.effective_path.clone(),
-                            as_override: root.box_folder_id != "0",
-                            move_existing_files: true,
-                        });
-                    }
-                    if ui
-                        .button("Deselect (Strict)")
-                        .on_hover_text(
-                            "Dropbox-style selective sync removal: stops syncing this folder, deletes clean local copies from your Linux disk, and reclaims SQLite space.\n\nNEVER deletes files from your Box cloud account, and warns first if unsynced local edits exist.",
-                        )
-                        .clicked()
-                    {
-                        bridge.deselect_sync_root(
-                            root.id,
-                            root.name.clone(),
-                            DeselectDirtyPolicyDto::AbortIfDirty,
-                            true,
-                        );
-                    }
-                });
+                render_configured_root_row(ui, state, bridge, &root, fuse_available);
                 ui.separator();
             }
         }
@@ -225,7 +172,12 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
     ui.add_space(8.0);
 
-    // Section 2: Lazy Box Folder Browser
+    // Section 2: Hydration Cache & Opt-In File Manager Badges
+    render_hydration_and_badges_panel(ui, state, bridge);
+
+    ui.add_space(8.0);
+
+    // Section 3: Lazy Box Folder Browser
     ui.group(|ui| {
         ui.horizontal(|ui| {
             ui.strong("Box Cloud Folders (Lazy On-Demand Tree)");
@@ -244,10 +196,483 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
         ui.separator();
         render_lazy_tree_only(ui, state, bridge);
     });
+}
 
-    render_move_modal(ui, state, bridge);
-    render_custom_select_modal(ui, state, bridge);
-    render_dirty_modal(ui, state, bridge);
+fn render_configured_root_row(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    root: &RootStatusSummary,
+    fuse_available: bool,
+) {
+    let badge_opt = state.badge_for_path(&root.effective_path).cloned();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(bidi_display(&root.name).as_ref());
+        if let Some(ref b) = badge_opt {
+            render_inline_badge_pill(ui, b);
+        }
+        ui.monospace(format!("(Box ID: {})", root.box_folder_id));
+        ui.label("|");
+        ui.monospace(bidi_display(&root.effective_path).as_ref());
+        if root.sync_mode == SyncMode::OnlineOnly {
+            ui.label("| FUSE virtual mount (0 B unpinned DB rows)")
+                .on_hover_text(
+                    "Mounted via pure-Rust /dev/fuse: unpinned cloud files take 0 bytes on disk when idle and 0 rows in SQLite.",
+                );
+        } else {
+            ui.label(format!(
+                "| tracked: {} | inotify: {}",
+                root.tracked_items,
+                if root.watched_by_inotify { "on" } else { "off" }
+            ))
+            .on_hover_text(
+                "• tracked: Number of synced files & folders indexed in SQLite for this root.\n• inotify: Whether Linux real-time filesystem watching is active.",
+            );
+        }
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        let is_active = root.sync_mode == SyncMode::ActiveTwoWay;
+        let is_clone = root.sync_mode == SyncMode::LowFreqClone;
+        let is_online = root.sync_mode == SyncMode::OnlineOnly;
+
+        if ui
+            .selectable_label(is_active, "Active Two-Way")
+            .on_hover_text(
+                "Real-time two-way sync: keeps full local copies on disk and watches local edits continuously via Linux inotify.",
+            )
+            .clicked()
+            && !is_active
+        {
+            bridge.upsert_sync_root(
+                root.box_folder_id.clone(),
+                root.name.clone(),
+                SyncMode::ActiveTwoWay,
+                root.effective_path.clone(),
+                None,
+            );
+        }
+        if ui
+            .selectable_label(is_clone, "Low-Freq Clone (24h)")
+            .on_hover_text(
+                "Archive / secondary-drive mode: keeps local copies updated from Box live, scanning local disk once per 24h (zero inotify watches).",
+            )
+            .clicked()
+            && !is_clone
+        {
+            bridge.upsert_sync_root(
+                root.box_folder_id.clone(),
+                root.name.clone(),
+                SyncMode::LowFreqClone,
+                root.effective_path.clone(),
+                None,
+            );
+        }
+
+        let online_tip = if fuse_available {
+            "On-Demand Virtual Files (/dev/fuse): shows real cloud file names & sizes at 0 B local disk usage, streams blocks into a bounded cache on open, and sweeps unused blocks back to 0 B when idle."
+        } else {
+            "Unavailable: install Linux fuse3 (/dev/fuse + fusermount3) to enable Online-Only virtual mounts."
+        };
+        if ui
+            .add_enabled(
+                fuse_available || is_online,
+                egui::SelectableLabel::new(is_online, "Online-Only (On-Demand)"),
+            )
+            .on_hover_text(online_tip)
+            .clicked()
+            && !is_online
+        {
+            bridge.upsert_sync_root(
+                root.box_folder_id.clone(),
+                root.name.clone(),
+                SyncMode::OnlineOnly,
+                root.effective_path.clone(),
+                None,
+            );
+        }
+
+        if is_online {
+            let root_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+            if root_pinned {
+                if ui
+                    .button("Make Online-Only")
+                    .on_hover_text(
+                        "Unpins this Online-Only folder and frees clean pinned offline copies so local disk usage drops back to 0 B.",
+                    )
+                    .clicked()
+                {
+                    bridge.set_path_pinned(root.effective_path.clone(), false);
+                }
+            } else if ui
+                .button("Keep All Offline")
+                .on_hover_text(
+                    "Pins and downloads all files in this Online-Only folder so they stay available offline without idle eviction.",
+                )
+                .clicked()
+            {
+                bridge.set_path_pinned(root.effective_path.clone(), true);
+            }
+        } else if ui
+            .button("Scan Now")
+            .on_hover_text(
+                "Immediately scans this folder on local disk and reconciles any local or remote changes with Box.",
+            )
+            .clicked()
+        {
+            bridge.scan_now(Some(root.id));
+        }
+
+        if ui
+            .button("Move / Remap Path...")
+            .on_hover_text(
+                "Moves or re-maps this synced folder to another Linux directory or external drive while preserving its .openboxsync-root UUID safety marker.",
+            )
+            .clicked()
+        {
+            state.move_modal = Some(MoveRootModal {
+                root_id: root.id,
+                root_name: root.name.clone(),
+                current_path: root.effective_path.clone(),
+                new_path: root.effective_path.clone(),
+                as_override: root.box_folder_id != "0",
+                move_existing_files: root.sync_mode != SyncMode::OnlineOnly,
+            });
+        }
+        if ui
+            .button("Deselect (Strict)")
+            .on_hover_text(
+                "Dropbox-style selective sync removal: stops syncing/mounting this folder, deletes clean local copies, and reclaims SQLite space (never deletes from Box).",
+            )
+            .clicked()
+        {
+            bridge.deselect_sync_root(
+                root.id,
+                root.name.clone(),
+                DeselectDirtyPolicyDto::AbortIfDirty,
+                true,
+            );
+        }
+    });
+}
+
+fn render_hydration_and_badges_panel(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+) {
+    ui.group(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Online-Only Hydration Cache & File Manager Badges");
+            if ui
+                .small_button("Refresh")
+                .on_hover_text("Refreshes live hydration cache usage and file manager badge status.")
+                .clicked()
+            {
+                bridge.refresh_hydration_status();
+                bridge.refresh_badges_status();
+            }
+        });
+        ui.separator();
+
+        if let Some(hyd) = state.hydration_status.clone() {
+            let max_b = hyd.max_cache_bytes.max(1);
+            let ratio = (hyd.clean_cache_bytes as f32 / max_b as f32).clamp(0.0, 1.0);
+            let usage_text = format!(
+                "Clean Cache Used: {} / {} (drops to 0 B after {}s idle)",
+                format_bytes(hyd.clean_cache_bytes as i64),
+                format_bytes(hyd.max_cache_bytes as i64),
+                hyd.idle_evict_secs
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::ProgressBar::new(ratio)
+                        .desired_width(340.0)
+                        .text(usage_text),
+                )
+                .on_hover_text(
+                    "4 MiB HTTP Range block LRU pool bounded strictly by Max Cache Size.\nClosed clean unpinned blocks are automatically swept back to 0 B when idle.",
+                );
+
+                let can_empty = hyd.clean_cache_bytes > 0 || hyd.clean_block_count > 0;
+                if ui
+                    .add_enabled(can_empty, egui::Button::new("Empty Cache Now"))
+                    .on_hover_text(
+                        "Immediately evicts all closed clean unpinned cached blocks down to 0 B.\nPinned Offline files and unsynced local edits are never evicted.",
+                    )
+                    .clicked()
+                {
+                    bridge.empty_hydration_cache();
+                }
+
+                if hyd.clean_cache_bytes == 0 {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(34, 197, 94),
+                        "✓ 0 B clean cache on disk (idle)",
+                    );
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!(
+                    "Pinned Offline: {} ({} file(s)) • Dirty Unsynced (Locked): {} ({} file(s)) • Mounted Online-Only Roots: {}",
+                    format_bytes(hyd.pinned_bytes as i64),
+                    hyd.pinned_file_count,
+                    format_bytes(hyd.dirty_locked_bytes as i64),
+                    hyd.dirty_file_count,
+                    hyd.mounted_online_only_roots
+                ));
+            });
+            ui.add_space(4.0);
+        }
+
+        // Editable Max Cache Size & Idle Clean-Up Timeout
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Max Cache Size (MiB):")
+                .on_hover_text(
+                    "Maximum disk budget for unpinned Online-Only read blocks. Files larger than Max Cache Size (e.g. an 8 GB video inside a 2 GB cap) stream seamlessly via 4 MiB chunks without ENOSPC.",
+                );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.hydration_form.max_cache_mb_input)
+                        .desired_width(80.0),
+                )
+                .changed()
+            {
+                state.hydration_form.limits_dirty = true;
+            }
+            for (lbl, mb) in [
+                ("512 MB", 512u64),
+                ("2 GB", 2048),
+                ("5 GB", 5120),
+                ("10 GB", 10240),
+            ] {
+                if ui.small_button(lbl).clicked() {
+                    state.hydration_form.set_preset_max_mb(mb);
+                }
+            }
+
+            ui.separator();
+            ui.label("Idle Clean-Up Timeout (s):")
+                .on_hover_text(
+                    "Seconds after a file is closed before its clean unpinned cache blocks are deleted from disk, returning cache usage to 0 B.",
+                );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.hydration_form.idle_evict_secs_input)
+                        .desired_width(70.0),
+                )
+                .changed()
+            {
+                state.hydration_form.limits_dirty = true;
+            }
+            for (lbl, secs) in [("1m", 60u64), ("5m", 300), ("15m", 900), ("1h", 3600)] {
+                if ui.small_button(lbl).clicked() {
+                    state.hydration_form.set_preset_idle_secs(secs);
+                }
+            }
+
+            let parsed_limits = state.hydration_form.parse_limits();
+            if ui
+                .add_enabled(parsed_limits.is_ok(), egui::Button::new("Save Cache Limits"))
+                .on_hover_text("Applies Max Cache Size and Idle Clean-Up Timeout immediately.")
+                .clicked()
+            {
+                if let Ok((max_bytes, idle_secs)) = parsed_limits {
+                    state.hydration_form.limits_dirty = false;
+                    bridge.update_hydration_settings(max_bytes, idle_secs, None);
+                }
+            }
+        });
+
+        if let Err(limit_err) = state.hydration_form.parse_limits() {
+            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), limit_err);
+        }
+
+        ui.add_space(4.0);
+
+        // Editable Cache Location
+        let roots_slice = state
+            .daemon_status
+            .as_ref()
+            .map(|s| s.roots.as_slice())
+            .unwrap_or(&[]);
+        let default_cache_str = state
+            .paths
+            .default_hydration_cache_dir()
+            .display()
+            .to_string();
+        let is_default_loc = state.hydration_form.cache_dir_input.trim() == default_cache_str;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Cache Location:")
+                .on_hover_text(
+                    "Defaults to <state_root>/hydration-cache/ (portable inside .AppImage.home/). Can be moved to any fast local SSD outside synced folders.",
+                );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.hydration_form.cache_dir_input)
+                        .desired_width(340.0),
+                )
+                .changed()
+            {
+                state.hydration_form.cache_dir_dirty = true;
+            }
+            if is_default_loc {
+                ui.colored_label(
+                    egui::Color32::from_rgb(56, 189, 248),
+                    "(Portable Default)",
+                );
+            }
+            if ui
+                .button("Browse...")
+                .on_hover_text(
+                    "Pick a custom hydration cache directory via sanitized host dialog (or built-in fallback picker).",
+                )
+                .clicked()
+            {
+                bridge.pick_directory(
+                    DirPickTarget::HydrationCacheDir,
+                    PathBuf::from(state.hydration_form.cache_dir_input.trim()),
+                );
+            }
+
+            let path_check = validate_hydration_cache_ui_path(
+                &state.hydration_form.cache_dir_input,
+                &state.paths,
+                roots_slice,
+            );
+            if ui
+                .add_enabled(path_check.is_ok(), egui::Button::new("Move Cache"))
+                .on_hover_text(
+                    "Migrates locked dirty edits, pinned offline files, and warm blocks live to the selected directory.",
+                )
+                .clicked()
+            {
+                let target = state.hydration_form.cache_dir_input.trim().to_string();
+                state.hydration_form.cache_dir_dirty = false;
+                bridge.move_hydration_cache(target);
+            }
+            if !is_default_loc
+                && ui
+                    .small_button("Reset to Default")
+                    .on_hover_text(format!("Move cache back to `{default_cache_str}`."))
+                    .clicked()
+            {
+                state.hydration_form.cache_dir_input = default_cache_str.clone();
+                state.hydration_form.cache_dir_dirty = false;
+                bridge.move_hydration_cache(default_cache_str);
+            }
+        });
+
+        if let Err(cache_err) = validate_hydration_cache_ui_path(
+            &state.hydration_form.cache_dir_input,
+            &state.paths,
+            roots_slice,
+        ) {
+            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), cache_err);
+        }
+
+        ui.separator();
+
+        // Strictly Opt-In File Manager Badges & Context Menus Toggle
+        let mut badges_on = state
+            .badges_status
+            .as_ref()
+            .map(|b| b.enabled)
+            .or_else(|| state.daemon_status.as_ref().map(|s| s.badges_enabled))
+            .unwrap_or(false);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(
+                    &mut badges_on,
+                    "Enable File Manager Badges & Context Menus (Opt-In)",
+                )
+                .on_hover_text(
+                    "Strictly opt-in host integration (`openboxsync badges install | uninstall`):\n\
+                     • KDE Plasma 6 Dolphin: KF6 KOverlayIconPlugin + right-click Service Menu (Always Keep Offline / Make Online-Only).\n\
+                     • GNOME Files (Nautilus), Cinnamon (Nemo), MATE (Caja): Python Unix-socket extension + status emblems.\n\
+                     • XFCE (Thunar): Reversible uca.xml right-click actions + GIO emblems.\n\n\
+                     Unchecking removes 100% of OpenBoxSync-managed plugin/menu files from your home folder.",
+                )
+                .changed()
+            {
+                bridge.set_file_manager_badges(badges_on);
+            }
+
+            if let Some(ref b_dto) = state.badges_status {
+                let active_labels: Vec<&str> = b_dto
+                    .targets
+                    .iter()
+                    .filter(|t| t.installed)
+                    .map(|t| t.label.as_str())
+                    .collect();
+                if active_labels.is_empty() {
+                    ui.weak("(Disabled — zero files written outside state directory)");
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(34, 197, 94),
+                        format!("Active: {}", active_labels.join(" • ")),
+                    );
+                }
+            }
+        });
+    });
+}
+
+fn render_inline_badge_pill(ui: &mut egui::Ui, badge: &PathBadgeEntry) {
+    let (text, color, tip) = match badge.status {
+        PathBadgeStatus::Syncing => (
+            "🔄 Syncing",
+            egui::Color32::from_rgb(56, 189, 248),
+            "Item or descendant is actively syncing, hydrating, or awaiting upload to Box.",
+        ),
+        PathBadgeStatus::Error => (
+            "⚠️ Error",
+            egui::Color32::from_rgb(239, 68, 68),
+            badge
+                .detail
+                .as_deref()
+                .unwrap_or("Upload rejected or conflict pending resolution."),
+        ),
+        PathBadgeStatus::PartialOffline => (
+            "⛅ Partial Offline",
+            egui::Color32::from_rgb(245, 158, 11),
+            "Folder contains a mix of Pinned/Offline items and Online-Only cloud items.",
+        ),
+        PathBadgeStatus::Offline => {
+            if badge.sync_mode == Some(SyncMode::OnlineOnly) && badge.pinned {
+                (
+                    "✅ Offline (Pinned)",
+                    egui::Color32::from_rgb(34, 197, 94),
+                    "Pinned offline ('Always Keep Offline'): stored locally and exempt from idle cache eviction.",
+                )
+            } else if badge.sync_mode == Some(SyncMode::OnlineOnly) {
+                (
+                    "✅ Cached",
+                    egui::Color32::from_rgb(34, 197, 94),
+                    "Currently cached in the hydration pool; will return to 0 B Online-Only after the idle timeout.",
+                )
+            } else {
+                (
+                    "✅ Offline",
+                    egui::Color32::from_rgb(34, 197, 94),
+                    "Synced and available offline on local disk.",
+                )
+            }
+        }
+        PathBadgeStatus::OnlineOnly => (
+            "☁️ Online-Only",
+            egui::Color32::from_rgb(148, 163, 184),
+            "0 B local disk usage; streams on demand from Box when opened.",
+        ),
+        PathBadgeStatus::Ignored | PathBadgeStatus::Untracked => return,
+    };
+
+    ui.colored_label(color, text).on_hover_text(tip);
 }
 
 pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
@@ -264,15 +689,31 @@ pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
         bridge.load_box_folder("0".to_string(), None, false);
     }
 
-    let box_root_ctx = state
+    let box_root_owned = state
         .daemon_status
         .as_ref()
         .and_then(|s| s.roots.iter().find(|r| r.box_folder_id == "0"))
-        .map(|r| (r.id, r.name.clone(), String::new()));
+        .map(|r| (r.id, r.name.clone(), r.effective_path.clone(), r.sync_mode));
+
+    let fuse_available = state
+        .system_info
+        .as_ref()
+        .map(|s| s.fuse_available)
+        .unwrap_or(true);
 
     egui::ScrollArea::vertical()
-        .max_height(300.0)
+        .id_salt("box_lazy_folder_tree_scroll")
+        .max_height(320.0)
         .show(ui, |ui| {
+            let root_ctx = box_root_owned
+                .as_ref()
+                .map(|(id, name, eff, mode)| EnclosingRootCtx {
+                    root_id: *id,
+                    root_name: name.as_str(),
+                    effective_root_path: eff.as_str(),
+                    sync_mode: *mode,
+                    rel_prefix: "",
+                });
             render_folder_node(
                 ui,
                 state,
@@ -280,9 +721,8 @@ pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
                 "0",
                 "All Files (Box Root)",
                 &default_root,
-                box_root_ctx
-                    .as_ref()
-                    .map(|(id, name, pfx)| (*id, name.as_str(), pfx.as_str())),
+                root_ctx,
+                fuse_available,
                 0,
             );
         });
@@ -296,7 +736,8 @@ fn render_folder_node(
     folder_id: &str,
     label: &str,
     default_local_root: &str,
-    enclosing_root: Option<(i64, &str, &str)>,
+    enclosing_root: Option<EnclosingRootCtx<'_>>,
+    fuse_available: bool,
     depth: usize,
 ) {
     let is_expanded = state.expanded_folders.contains(folder_id);
@@ -314,11 +755,23 @@ fn render_folder_node(
                 ) {
                     state.folder_cache.set_loading(folder_id);
                     bridge.load_box_folder(folder_id.to_string(), None, false);
+                } else {
+                    let visible = state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        bridge.query_path_badges(visible);
+                    }
                 }
             }
         }
         ui.strong(bidi_display(label).as_ref());
         ui.monospace(format!("#{folder_id}"));
+        if let Some(enc) = enclosing_root {
+            if enc.rel_prefix.is_empty() {
+                if let Some(b) = state.badge_for_path(enc.effective_root_path).cloned() {
+                    render_inline_badge_pill(ui, &b);
+                }
+            }
+        }
     });
 
     if !is_expanded {
@@ -365,14 +818,11 @@ fn render_folder_node(
                         entry,
                         default_local_root,
                         enclosing_root,
+                        fuse_available,
                         depth + 1,
                     );
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.add_space(((depth + 1) * 18 + 20) as f32);
-                        let sz = entry.size.map(format_bytes).unwrap_or_default();
-                        ui.label(format!("[file] {}  ({sz})", bidi_display(&entry.name)));
-                    });
+                    render_file_row(ui, state, bridge, entry, enclosing_root, depth + 1);
                 }
             }
 
@@ -391,6 +841,63 @@ fn render_folder_node(
     }
 }
 
+fn render_file_row(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    entry: &BoxFolderItemDto,
+    enclosing_root: Option<EnclosingRootCtx<'_>>,
+    depth: usize,
+) {
+    let local_file_path = enclosing_root.map(|enc| {
+        let mut p = PathBuf::from(enc.effective_root_path);
+        if !enc.rel_prefix.is_empty() {
+            p.push(enc.rel_prefix);
+        }
+        p.push(&entry.name);
+        p.display().to_string()
+    });
+    let badge_opt = local_file_path
+        .as_deref()
+        .and_then(|p| state.badge_for_path(p))
+        .cloned();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space((depth * 18 + 20) as f32);
+        let sz = entry.size.map(format_bytes).unwrap_or_default();
+        ui.label(format!("[file] {}  ({sz})", bidi_display(&entry.name)));
+
+        if let Some(ref b) = badge_opt {
+            render_inline_badge_pill(ui, b);
+        }
+
+        if let (Some(enc), Some(ref path_str)) = (enclosing_root, &local_file_path) {
+            if enc.sync_mode == SyncMode::OnlineOnly {
+                let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                if is_pinned {
+                    if ui
+                        .small_button("Make Online-Only")
+                        .on_hover_text(
+                            "Removes the clean offline copy from local disk so this file uses 0 B locally (stays safe in Box).",
+                        )
+                        .clicked()
+                    {
+                        bridge.set_path_pinned(path_str.clone(), false);
+                    }
+                } else if ui
+                    .small_button("Keep Offline")
+                    .on_hover_text(
+                        "Downloads and pins this file offline so it stays available without internet and is never evicted when idle.",
+                    )
+                    .clicked()
+                {
+                    bridge.set_path_pinned(path_str.clone(), true);
+                }
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_child_folder_row(
     ui: &mut egui::Ui,
@@ -398,7 +905,8 @@ fn render_child_folder_row(
     bridge: &IpcBridge,
     entry: &BoxFolderItemDto,
     default_local_root: &str,
-    enclosing_root: Option<(i64, &str, &str)>,
+    enclosing_root: Option<EnclosingRootCtx<'_>>,
+    fuse_available: bool,
     depth: usize,
 ) {
     let target_default = Path::new(default_local_root)
@@ -406,15 +914,40 @@ fn render_child_folder_row(
         .display()
         .to_string();
     let is_expanded = state.expanded_folders.contains(&entry.id);
-    let child_rel_prefix = enclosing_root.map(|(_, _, pfx)| {
-        if pfx.is_empty() {
+    let child_rel_prefix = enclosing_root.map(|enc| {
+        if enc.rel_prefix.is_empty() {
             entry.name.clone()
         } else {
-            format!("{pfx}/{}", entry.name)
+            format!("{}/{}", enc.rel_prefix, entry.name)
         }
     });
 
-    ui.horizontal(|ui| {
+    let matched_selected_root = entry.selected_root_id.and_then(|rid| {
+        state
+            .daemon_status
+            .as_ref()
+            .and_then(|s| s.roots.iter().find(|r| r.id == rid).cloned())
+    });
+
+    let folder_local_path = if let Some(ref r) = matched_selected_root {
+        Some(r.effective_path.clone())
+    } else if let (Some(enc), Some(ref rel_pfx)) = (enclosing_root, &child_rel_prefix) {
+        Some(
+            Path::new(enc.effective_root_path)
+                .join(rel_pfx)
+                .display()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let badge_opt = folder_local_path
+        .as_deref()
+        .and_then(|p| state.badge_for_path(p))
+        .cloned();
+
+    ui.horizontal_wrapped(|ui| {
         ui.add_space((depth * 18) as f32);
         let arrow = if is_expanded { "v" } else { ">" };
         if ui.small_button(arrow).clicked() {
@@ -428,11 +961,19 @@ fn render_child_folder_row(
                 ) {
                     state.folder_cache.set_loading(&entry.id);
                     bridge.load_box_folder(entry.id.clone(), None, false);
+                } else {
+                    let visible = state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        bridge.query_path_badges(visible);
+                    }
                 }
             }
         }
 
         ui.label(format!("[dir] {}", bidi_display(&entry.name)));
+        if let Some(ref b) = badge_opt {
+            render_inline_badge_pill(ui, b);
+        }
 
         match (entry.selected_root_id, entry.sync_mode) {
             (Some(rid), Some(mode)) => {
@@ -440,11 +981,25 @@ fn render_child_folder_row(
                     egui::Color32::from_rgb(34, 197, 94),
                     format!("[{mode:?}]"),
                 )
-                .on_hover_text("This Box folder is currently selected and syncing locally.");
+                .on_hover_text("This Box folder is currently selected locally.");
+
+                if mode == SyncMode::OnlineOnly {
+                    if let Some(ref dir_path) = folder_local_path {
+                        let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                        if is_pinned {
+                            if ui.small_button("Make Online-Only").clicked() {
+                                bridge.set_path_pinned(dir_path.clone(), false);
+                            }
+                        } else if ui.small_button("Keep Offline").clicked() {
+                            bridge.set_path_pinned(dir_path.clone(), true);
+                        }
+                    }
+                }
+
                 if ui
                     .small_button("Deselect")
                     .on_hover_text(
-                        "Stops syncing this folder and removes clean local copies from Linux disk (never deletes anything from Box).",
+                        "Stops syncing/mounting this folder and removes clean local copies from Linux disk (never deletes anything from Box).",
                     )
                     .clicked()
                 {
@@ -457,18 +1012,44 @@ fn render_child_folder_row(
                 }
             }
             _ => {
-                if let Some((enc_id, enc_name, _)) = enclosing_root {
+                if let Some(enc) = enclosing_root {
                     ui.colored_label(
                         egui::Color32::from_rgb(148, 163, 184),
-                        format!("(in {})", bidi_display(enc_name)),
+                        format!("(in {})", bidi_display(enc.root_name)),
                     )
                     .on_hover_text(
-                        "Already included inside an active parent sync folder. Use 'Exclude Subfolder' to skip it locally, or 'Map Drive...' to redirect it to an external drive.",
+                        "Included inside an active parent sync folder.",
                     );
+
+                    if enc.sync_mode == SyncMode::OnlineOnly {
+                        if let Some(ref dir_path) = folder_local_path {
+                            let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                            if is_pinned {
+                                if ui
+                                    .small_button("Make Online-Only")
+                                    .on_hover_text(
+                                        "Unpins this subfolder and frees clean offline copies back to 0 B.",
+                                    )
+                                    .clicked()
+                                {
+                                    bridge.set_path_pinned(dir_path.clone(), false);
+                                }
+                            } else if ui
+                                .small_button("Keep Offline")
+                                .on_hover_text(
+                                    "Recursively pins and downloads all files in this subfolder for offline access.",
+                                )
+                                .clicked()
+                            {
+                                bridge.set_path_pinned(dir_path.clone(), true);
+                            }
+                        }
+                    }
+
                     if ui
                         .small_button("Map Drive...")
                         .on_hover_text(
-                            "Sync this subfolder to a separate external drive or directory outside its parent sync folder (automatically excludes it from the parent folder).",
+                            "Sync or mount this subfolder on a separate external drive or directory outside its parent sync folder.",
                         )
                         .clicked()
                     {
@@ -485,13 +1066,13 @@ fn render_child_folder_row(
                         if ui
                             .small_button("Exclude Subfolder")
                             .on_hover_text(
-                                "Selective Sync exclude: stops syncing this subfolder inside its parent folder, removes clean local copies from Linux disk, and leaves Box untouched.",
+                                "Selective Sync exclude: skips this subfolder inside its parent folder, removes clean local copies, and leaves Box untouched.",
                             )
                             .clicked()
                         {
                             bridge.deselect_subtree(
-                                enc_id,
-                                enc_name.to_string(),
+                                enc.root_id,
+                                enc.root_name.to_string(),
                                 rel_pfx.clone(),
                                 DeselectDirtyPolicyDto::AbortIfDirty,
                             );
@@ -529,16 +1110,37 @@ fn render_child_folder_row(
                         );
                     }
                     if ui
+                        .add_enabled(fuse_available, egui::Button::new("+ Online-Only").small())
+                        .on_hover_text(if fuse_available {
+                            "Mount this Box folder in Online-Only (On-Demand) virtual mode: 0 B disk usage at rest, streaming hydration on open, and automatic idle cleanup."
+                        } else {
+                            "Install fuse3 (/dev/fuse + fusermount3) to enable Online-Only virtual folders."
+                        })
+                        .clicked()
+                    {
+                        bridge.upsert_sync_root(
+                            entry.id.clone(),
+                            entry.name.clone(),
+                            SyncMode::OnlineOnly,
+                            target_default.clone(),
+                            None,
+                        );
+                    }
+                    if ui
                         .small_button("Map Drive...")
                         .on_hover_text(
-                            "Choose a custom Linux folder or external drive (e.g. /mnt/ExternalSSD/...) for this Box folder and pick Active Two-Way or Low-Freq Clone.",
+                            "Choose a custom Linux folder or external drive for this Box folder and pick Active Two-Way, Low-Freq Clone, or Online-Only.",
                         )
                         .clicked()
                     {
                         state.custom_select_modal = Some(CustomSelectModal {
                             box_folder_id: entry.id.clone(),
                             name: entry.name.clone(),
-                            sync_mode: SyncMode::LowFreqClone,
+                            sync_mode: if fuse_available {
+                                SyncMode::OnlineOnly
+                            } else {
+                                SyncMode::LowFreqClone
+                            },
                             local_path: target_default.clone(),
                             override_path: target_default,
                             use_override: true,
@@ -575,15 +1177,26 @@ fn render_child_folder_row(
                     .join(&entry.name)
                     .display()
                     .to_string();
-                let next_enclosing = if let Some(rid) = entry.selected_root_id {
-                    Some((rid, entry.name.as_str(), ""))
-                } else if let (Some((enc_id, enc_name, _)), Some(ref rel_pfx)) =
-                    (enclosing_root, &child_rel_prefix)
-                {
-                    Some((enc_id, enc_name, rel_pfx.as_str()))
+                let next_enclosing = if let Some(ref sel_root) = matched_selected_root {
+                    Some(EnclosingRootCtx {
+                        root_id: sel_root.id,
+                        root_name: sel_root.name.as_str(),
+                        effective_root_path: sel_root.effective_path.as_str(),
+                        sync_mode: sel_root.sync_mode,
+                        rel_prefix: "",
+                    })
+                } else if let (Some(enc), Some(ref rel_pfx)) = (enclosing_root, &child_rel_prefix) {
+                    Some(EnclosingRootCtx {
+                        root_id: enc.root_id,
+                        root_name: enc.root_name,
+                        effective_root_path: enc.effective_root_path,
+                        sync_mode: enc.sync_mode,
+                        rel_prefix: rel_pfx.as_str(),
+                    })
                 } else {
                     None
                 };
+
                 for sub in &entries {
                     if sub.item_type == "folder" {
                         render_child_folder_row(
@@ -593,14 +1206,11 @@ fn render_child_folder_row(
                             sub,
                             &child_base,
                             next_enclosing,
+                            fuse_available,
                             depth + 1,
                         );
                     } else {
-                        ui.horizontal(|ui| {
-                            ui.add_space(((depth + 1) * 18 + 20) as f32);
-                            let sz = sub.size.map(format_bytes).unwrap_or_default();
-                            ui.label(format!("[file] {}  ({sz})", bidi_display(&sub.name)));
-                        });
+                        render_file_row(ui, state, bridge, sub, next_enclosing, depth + 1);
                     }
                 }
                 if let Some(m) = next_marker {
@@ -693,13 +1303,18 @@ fn render_custom_select_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
     let Some(mut modal) = state.custom_select_modal.clone() else {
         return;
     };
+    let fuse_available = state
+        .system_info
+        .as_ref()
+        .map(|s| s.fuse_available)
+        .unwrap_or(true);
     let mut keep_open = true;
     egui::Window::new(format!("Map Box Folder `{}`", bidi_display(&modal.name)))
         .collapsible(false)
         .resizable(false)
         .open(&mut keep_open)
         .show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Sync Mode:");
                 ui.radio_value(
                     &mut modal.sync_mode,
@@ -711,6 +1326,13 @@ fn render_custom_select_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
                     SyncMode::LowFreqClone,
                     "Low-Freq Clone (24h)",
                 );
+                ui.add_enabled_ui(fuse_available, |ui| {
+                    ui.radio_value(
+                        &mut modal.sync_mode,
+                        SyncMode::OnlineOnly,
+                        "Online-Only (On-Demand)",
+                    );
+                });
             });
             ui.horizontal(|ui| {
                 ui.label("Target Linux Path:");
@@ -787,6 +1409,7 @@ fn render_dirty_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                 modal.dirty_paths.len()
             ));
             egui::ScrollArea::vertical()
+                .id_salt("dirty_deselect_paths_scroll")
                 .max_height(140.0)
                 .show(ui, |ui| {
                     for p in modal.dirty_paths.iter().take(50) {

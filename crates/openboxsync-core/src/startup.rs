@@ -1047,9 +1047,35 @@ fn unescape_mountinfo_field(raw: &str) -> PathBuf {
     }
 }
 
-fn resolve_existing_prefix(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
+    let Ok(content) = fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    if !content.contains(FUSE_OPENBOXSYNC_FSTYPE) {
+        return Vec::new();
+    }
+    MountTable::parse(&content)
+        .entries
+        .into_iter()
+        .filter(|e| {
+            e.fstype
+                .as_deref()
+                .is_some_and(|fs| fs.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE))
+        })
+        .map(|e| normalize_lexical_path(&e.mount_point))
+        .collect()
+}
+
+fn resolve_existing_prefix_raw(path: &Path, fuse_mounts: &[PathBuf]) -> PathBuf {
+    let is_inside_fuse = |p: &Path| {
+        let lp = normalize_lexical_path(p);
+        fuse_mounts.iter().any(|mp| lp == *mp || lp.starts_with(mp))
+    };
+
+    if !is_inside_fuse(path) {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return canon;
+        }
     }
     let mut missing_tail = Vec::new();
     let mut cur = path;
@@ -1058,18 +1084,28 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
         let Some(parent) = cur.parent() else {
             break;
         };
-        if let Ok(mut canon) = fs::canonicalize(parent) {
-            for part in missing_tail.iter().rev() {
-                canon.push(part);
+        if !is_inside_fuse(parent) {
+            if let Ok(mut canon) = fs::canonicalize(parent) {
+                for part in missing_tail.iter().rev() {
+                    canon.push(part);
+                }
+                return normalize_lexical_path(&canon);
             }
-            return normalize_lexical_path(&canon);
         }
         cur = parent;
     }
     normalize_lexical_path(path)
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
+/// Resolves canonical ancestor prefixes of `path` while **never** issuing synchronous VFS syscalls
+/// (`fs::canonicalize`) at or inside active `fuse.openboxsync` mountpoints (preventing self-FUSE
+/// re-entrancy deadlocks when called on Tokio worker threads inside the daemon).
+pub fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let fuse_mounts = active_openboxsync_fuse_mounts();
+    resolve_existing_prefix_raw(path, &fuse_mounts)
+}
+
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -1761,6 +1797,13 @@ impl StartupValidator {
             env.current_exec.as_deref(),
             Some(env.app_paths.root()),
         )?;
+        let _ = crate::badges::heal_file_manager_badges(
+            Some(store),
+            &env.app_paths,
+            &env.real_user_home,
+            store.file_manager_badges_enabled()?,
+            env.current_exec.as_deref(),
+        );
 
         // 4. Optional Box auth check
         let auth_health = match auth {

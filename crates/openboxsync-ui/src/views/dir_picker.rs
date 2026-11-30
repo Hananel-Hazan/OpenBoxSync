@@ -1,6 +1,10 @@
 use crate::fonts::bidi_display;
 use crate::ipc_bridge::DirPickTarget;
-use crate::state::{validate_sync_path_not_in_state_root, UiAppState};
+use crate::state::{
+    validate_hydration_cache_ui_path, validate_sync_path_not_in_state_root, UiAppState,
+};
+use openboxsync_core::ipc::RootStatusSummary;
+use openboxsync_core::paths::AppPaths;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -122,7 +126,7 @@ impl DirPickerModalState {
 
         let target = self.current_dir.join(name);
         if let Err(err) =
-            validate_sync_path_not_in_state_root(&target.display().to_string(), state_root)
+            self.validate_candidate_for_target(&target.display().to_string(), state_root, &[])
         {
             self.last_error = Some(err.clone());
             return Err(err);
@@ -139,15 +143,38 @@ impl DirPickerModalState {
         Ok(target)
     }
 
+    #[cfg(test)]
     pub fn selected_path(&self, state_root: &Path) -> Result<PathBuf, String> {
+        self.selected_path_with_roots(state_root, &[])
+    }
+
+    pub fn selected_path_with_roots(
+        &self,
+        state_root: &Path,
+        roots: &[RootStatusSummary],
+    ) -> Result<PathBuf, String> {
         let raw = self.path_input.trim();
         let candidate = if raw.is_empty() {
             self.current_dir.display().to_string()
         } else {
             raw.to_string()
         };
-        validate_sync_path_not_in_state_root(&candidate, state_root)?;
+        self.validate_candidate_for_target(&candidate, state_root, roots)?;
         Ok(PathBuf::from(candidate))
+    }
+
+    fn validate_candidate_for_target(
+        &self,
+        candidate: &str,
+        state_root: &Path,
+        roots: &[RootStatusSummary],
+    ) -> Result<(), String> {
+        if self.target == DirPickTarget::HydrationCacheDir {
+            let paths = AppPaths::from_root(state_root);
+            validate_hydration_cache_ui_path(candidate, &paths, roots)
+        } else {
+            validate_sync_path_not_in_state_root(candidate, state_root)
+        }
     }
 }
 
@@ -257,7 +284,12 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                 }
             });
 
-            let selection_check = modal.selected_path(&state_root);
+            let roots_snapshot: Vec<RootStatusSummary> = state
+                .daemon_status
+                .as_ref()
+                .map(|s| s.roots.clone())
+                .unwrap_or_default();
+            let selection_check = modal.selected_path_with_roots(&state_root, &roots_snapshot);
             if let Some(ref err) = modal.last_error {
                 ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
             } else if let Err(ref err) = selection_check {
@@ -366,5 +398,55 @@ mod tests {
         assert!(picker.selected_path(&state_root).is_err());
         picker.new_folder_name = "NestedBad".to_string();
         assert!(picker.create_subfolder(&state_root).is_err());
+    }
+
+    #[test]
+    fn test_dir_picker_hydration_cache_target_allows_portable_default_and_blocks_sync_roots() {
+        use openboxsync_core::db::SyncMode;
+
+        let tmp = TempDir::new().unwrap();
+        let state_root = tmp.path().join("OpenBoxSync-x86_64.AppImage.home");
+        let default_cache = state_root.join("hydration-cache");
+        fs::create_dir_all(&default_cache).unwrap();
+        fs::create_dir_all(state_root.join("auth")).unwrap();
+        let synced_box = tmp.path().join("real-home/Box");
+        fs::create_dir_all(&synced_box).unwrap();
+
+        let roots = vec![RootStatusSummary {
+            id: 1,
+            box_folder_id: "0".to_string(),
+            name: "Box".to_string(),
+            sync_mode: SyncMode::OnlineOnly,
+            effective_path: synced_box.display().to_string(),
+            enabled: true,
+            watched_by_inotify: false,
+            tracked_items: 0,
+            last_full_scan_at: None,
+        }];
+
+        let mut picker =
+            DirPickerModalState::open(DirPickTarget::HydrationCacheDir, &default_cache, None);
+        assert_eq!(
+            picker
+                .selected_path_with_roots(&state_root, &roots)
+                .unwrap(),
+            default_cache
+        );
+
+        // Reject `<state_root>` itself and `<state_root>/auth`
+        picker.navigate_to(&state_root).unwrap();
+        assert!(picker
+            .selected_path_with_roots(&state_root, &roots)
+            .is_err());
+        picker.navigate_to(&state_root.join("auth")).unwrap();
+        assert!(picker
+            .selected_path_with_roots(&state_root, &roots)
+            .is_err());
+
+        // Reject synced Box root
+        picker.navigate_to(&synced_box).unwrap();
+        assert!(picker
+            .selected_path_with_roots(&state_root, &roots)
+            .is_err());
     }
 }

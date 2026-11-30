@@ -919,7 +919,7 @@ async fn stream_response_to_file(
     Ok(())
 }
 
-pub(crate) fn metadata_mtime_ns(meta: &fs::Metadata) -> Option<i64> {
+pub fn metadata_mtime_ns(meta: &fs::Metadata) -> Option<i64> {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
