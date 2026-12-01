@@ -133,7 +133,10 @@ pub fn paths_overlap(a: &Path, b: &Path) -> bool {
     is_path_inside(a, b) || is_path_inside(b, a)
 }
 
-fn ensure_path_outside_state_root(candidate: &Path, app_paths: &AppPaths) -> io::Result<()> {
+pub(crate) fn ensure_path_outside_state_root(
+    candidate: &Path,
+    app_paths: &AppPaths,
+) -> io::Result<()> {
     if is_path_inside(candidate, app_paths.root()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -147,7 +150,7 @@ fn ensure_path_outside_state_root(candidate: &Path, app_paths: &AppPaths) -> io:
     Ok(())
 }
 
-fn ensure_path_outside_custom_cache_dir(
+pub(crate) fn ensure_path_outside_custom_cache_dir(
     candidate: &Path,
     store: &StateStore,
 ) -> Result<(), StartupError> {
@@ -276,7 +279,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn capture_mount_and_device(
+pub(crate) fn capture_mount_and_device(
     mount_table: &MountTable,
     dir: &Path,
 ) -> io::Result<(Option<String>, Option<i64>)> {

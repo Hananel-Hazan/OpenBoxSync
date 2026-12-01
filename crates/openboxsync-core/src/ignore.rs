@@ -93,10 +93,10 @@ impl IgnoreFilter {
         if norm.is_empty() {
             return false;
         }
-        let name = rel_basename(&norm);
-        if is_builtin_local_ignored_name(name) {
+        if norm.split('/').any(is_builtin_local_ignored_name) {
             return true;
         }
+        let name = rel_basename(&norm);
         if self.matches_db_exclusions(None, &norm, name) {
             return true;
         }
@@ -114,10 +114,11 @@ impl IgnoreFilter {
         if is_remote_virtual_item(item_type, name) {
             return true;
         }
-        if is_builtin_local_ignored_name(name) {
+        let norm = normalize_rel_path(rel_path);
+        if is_builtin_local_ignored_name(name) || norm.split('/').any(is_builtin_local_ignored_name)
+        {
             return true;
         }
-        let norm = normalize_rel_path(rel_path);
         if self.matches_db_exclusions(Some(box_id), &norm, name) {
             return true;
         }
@@ -168,8 +169,8 @@ impl IgnoreFilter {
     }
 }
 
-/// Built-in editor temp/lock files and internal OpenBoxSync / legacy BoxSync files.
-/// `.git` is intentionally NOT ignored.
+/// Built-in editor temp/lock files, Windows/Office metadata clutter, and internal
+/// OpenBoxSync / legacy BoxSync files. `.git` is intentionally NOT ignored.
 pub fn is_builtin_local_ignored_name(name: &str) -> bool {
     name == ".DS_Store"
         || name == ".openboxsync-root"
@@ -177,12 +178,42 @@ pub fn is_builtin_local_ignored_name(name: &str) -> bool {
         || name == ".boxsync-root"
         || name.starts_with("..boxsync-root.tmp.")
         || name == ".noindex"
+        || name.starts_with(".obs-case-tmp-")
+        || name.starts_with(".obs-adopt-dl-")
         || name.starts_with(".goutputstream-")
         || name.ends_with(".kate-swp")
         || name.ends_with(".swp")
         || name.ends_with('~')
         || name.starts_with(".~lock.")
         || name.ends_with(".boxpart")
+        || is_windows_os_artifact_name(name)
+        || is_msoffice_owner_lock_name(name)
+}
+
+/// Case-insensitive Windows OS metadata files and system directories commonly left behind
+/// on NTFS/exFAT drives or migrated Windows `Box Sync` folders.
+fn is_windows_os_artifact_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case("thumbs.db")
+        || name.eq_ignore_ascii_case("ehthumbs.db")
+        || name.eq_ignore_ascii_case("$recycle.bin")
+        || name.eq_ignore_ascii_case("system volume information")
+}
+
+/// Case-insensitive MS Office owner lock files (`~$*.doc*`, `~$*.xls*`, `~$*.ppt*`, `~$*.vsd*`).
+fn is_msoffice_owner_lock_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("~$") else {
+        return false;
+    };
+    let Some((_, ext)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let ext_bytes = ext.as_bytes();
+    ext_bytes.len() >= 3
+        && (ext_bytes[..3].eq_ignore_ascii_case(b"doc")
+            || ext_bytes[..3].eq_ignore_ascii_case(b"xls")
+            || ext_bytes[..3].eq_ignore_ascii_case(b"ppt")
+            || ext_bytes[..3].eq_ignore_ascii_case(b"vsd"))
 }
 
 /// Box virtual items (`web_link`, `.boxnote`) are skipped by default.
@@ -325,5 +356,80 @@ build/
         assert!(filter.should_ignore_remote("11", "file", "Datasets/Archive/a.bin", "a.bin"));
         assert!(!filter.should_ignore_remote("12", "file", "Datasets/Active/a.bin", "a.bin"));
         assert!(filter.should_ignore_remote("9999", "file", "Secret.pdf", "Secret.pdf"));
+    }
+
+    #[test]
+    fn test_windows_os_artifacts_and_msoffice_owner_locks_ignored_case_insensitively() {
+        let filter = IgnoreFilter::empty();
+
+        // Case-insensitive Windows OS artifacts (files and system folders + nested files)
+        for path in [
+            "desktop.ini",
+            "Desktop.ini",
+            "Sub/DESKTOP.INI",
+            "thumbs.db",
+            "Photos/Thumbs.db",
+            "Photos/THUMBS.DB",
+            "ehthumbs.db",
+            "Media/EhThumbs.db",
+            "Media/EHTHUMBS.DB",
+            "$recycle.bin",
+            "$RECYCLE.BIN",
+            "$Recycle.Bin/S-1-5-21/deleted.docx",
+            "system volume information",
+            "System Volume Information",
+            "SYSTEM VOLUME INFORMATION/WPSettings.dat",
+        ] {
+            assert!(
+                filter.should_ignore_local(path, false),
+                "expected `{path}` to be ignored locally"
+            );
+        }
+
+        // Case-insensitive MS Office owner lock files (~$*.doc*, ~$*.xls*, ~$*.ppt*, ~$*.vsd*)
+        for lock_path in [
+            "~$Report.doc",
+            "~$Report.docx",
+            "~$Report.DOCM",
+            "Docs/~$Q4.2026.Proposal.Docx",
+            "~$.docx",
+            "~$Budget.xls",
+            "~$Budget.xlsx",
+            "Finance/~$Model.XLSB",
+            "Finance/~$Macro.xlsm",
+            "~$Slides.ppt",
+            "~$Slides.pptx",
+            "Deck/~$Keynote.PPTM",
+            "~$Architecture.vsd",
+            "~$Architecture.vsdx",
+            "Diagrams/~$Network.VSDM",
+        ] {
+            assert!(
+                filter.should_ignore_local(lock_path, false),
+                "expected MS Office lock `{lock_path}` to be ignored"
+            );
+        }
+
+        // Internal temporary case-rename / adoption staging files
+        assert!(filter.should_ignore_local("Docs/.obs-case-tmp-1234", false));
+        assert!(filter.should_ignore_local("Docs/.obs-adopt-dl-1234", false));
+
+        // Real Office documents and unrelated ~$ files must NOT be ignored
+        for kept_path in [
+            "Report.doc",
+            "Report.docx",
+            "$Budget.xlsx",
+            "~Report.docx",
+            "Budget.xlsx",
+            "Slides.pptx",
+            "Architecture.vsdx",
+            "~$notes.txt",
+            "~$data.csv",
+        ] {
+            assert!(
+                !filter.should_ignore_local(kept_path, false),
+                "expected `{kept_path}` NOT to be ignored"
+            );
+        }
     }
 }

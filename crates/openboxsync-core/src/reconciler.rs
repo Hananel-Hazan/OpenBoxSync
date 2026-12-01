@@ -860,7 +860,7 @@ pub async fn fetch_remote_tree(
 }
 
 /// Lazily fetches active remote Box descendants starting at `(start_folder_id, start_rel)`.
-async fn fetch_remote_subtree(
+pub(crate) async fn fetch_remote_subtree(
     client: &BoxApiClient,
     start_folder_id: &str,
     start_rel: &str,
@@ -5126,7 +5126,7 @@ async fn resolve_small_conflict_transfer(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn ensure_remote_parents_exist(
+pub(crate) async fn ensure_remote_parents_exist(
     client: &BoxApiClient,
     store: &StateStore,
     root_id: i64,
@@ -5169,7 +5169,10 @@ async fn ensure_remote_parents_exist(
     Ok(current_parent)
 }
 
-fn verify_root_marker(root_dir: &Path, expected_uuid: &str) -> Result<(), ReconcileError> {
+pub(crate) fn verify_root_marker(
+    root_dir: &Path,
+    expected_uuid: &str,
+) -> Result<(), ReconcileError> {
     if !root_dir.is_dir() {
         return Err(ReconcileError::RootSafetyFailed {
             path: root_dir.to_path_buf(),
@@ -5200,7 +5203,7 @@ fn verify_root_marker(root_dir: &Path, expected_uuid: &str) -> Result<(), Reconc
     }
 }
 
-fn resolve_parent_box_id(
+pub(crate) fn resolve_parent_box_id(
     rel_path: &str,
     root_box_folder_id: &str,
     folder_id_map: &HashMap<String, String>,
@@ -5215,12 +5218,12 @@ fn resolve_parent_box_id(
     }
 }
 
-fn path_depth(rel_path: &str) -> usize {
+pub(crate) fn path_depth(rel_path: &str) -> usize {
     rel_path.split('/').filter(|s| !s.is_empty()).count()
 }
 
 /// Directly unlinks a file or folder from Linux disk (NEVER moves to `$HOME/.local/share/Trash`).
-fn unlink_local_path(target: &Path) -> io::Result<()> {
+pub(crate) fn unlink_local_path(target: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(target) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -5233,7 +5236,7 @@ fn unlink_local_path(target: &Path) -> io::Result<()> {
     }
 }
 
-fn remote_snapshot_from_entry(
+pub(crate) fn remote_snapshot_from_entry(
     entry: &BoxEntry,
     rel_path: &str,
     fallback_size: u64,
@@ -5361,7 +5364,7 @@ fn snapshot_single_local(path: &Path, rel_path: &str) -> io::Result<LocalSnapsho
     snapshot_single_local_with_inodes(path, rel_path, true)
 }
 
-fn snapshot_single_local_with_inodes(
+pub(crate) fn snapshot_single_local_with_inodes(
     path: &Path,
     rel_path: &str,
     trust_inodes: bool,
@@ -5390,7 +5393,7 @@ fn snapshot_single_local_with_inodes(
     })
 }
 
-fn tracked_from_remote_and_path(
+pub(crate) fn tracked_from_remote_and_path(
     remote: &RemoteSnapshotEntry,
     sync_root_id: i64,
     local_path: &Path,
@@ -5417,7 +5420,7 @@ fn tracked_from_remote_and_path(
     })
 }
 
-fn tracked_from_remote_and_local(
+pub(crate) fn tracked_from_remote_and_local(
     sync_root_id: i64,
     remote: &RemoteSnapshotEntry,
     local: &LocalSnapshotEntry,
@@ -5443,7 +5446,7 @@ fn tracked_from_remote_and_local(
     }
 }
 
-fn tracked_from_download(
+pub(crate) fn tracked_from_download(
     sync_root_id: i64,
     remote: &RemoteSnapshotEntry,
     dl: &crate::transfers::DownloadOutcome,
@@ -5475,7 +5478,7 @@ fn tracked_from_download(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_upload_rejection(
+pub(crate) fn record_upload_rejection(
     store: &StateStore,
     sync_root_id: i64,
     rel_path: &str,
@@ -5519,7 +5522,7 @@ fn is_strict_descendant_of(rel_path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn tracked_from_box_entry(
+pub(crate) fn tracked_from_box_entry(
     sync_root_id: i64,
     entry: &BoxEntry,
     rel_path: &str,
@@ -5770,7 +5773,7 @@ fn any_inode_present_in_root(
     }
 }
 
-fn compute_sha1_hex_sync(path: &Path) -> io::Result<String> {
+pub(crate) fn compute_sha1_hex_sync(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; DEFAULT_HASH_BUFFER_BYTES];

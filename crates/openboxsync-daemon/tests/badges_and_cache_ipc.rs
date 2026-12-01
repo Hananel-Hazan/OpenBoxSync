@@ -780,7 +780,7 @@ async fn test_query_path_badges_recursive_rollup_across_disk_roots_precedence() 
             part_size: 8 * 1024 * 1024,
             completed_parts_json: "[]".to_string(),
             etag: Some("1".to_string()),
-            expires_at: "2026-12-01T00:00:00Z".to_string(),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
             created_at: "2026-11-29T12:00:00Z".to_string(),
             updated_at: "2026-11-29T12:00:00Z".to_string(),
         })
