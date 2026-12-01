@@ -4,9 +4,14 @@ use crate::db::{
     NewActivityEntry, NewRejectedUpload, RejectedUpload, StateStore, SyncMode, SyncRoot, SyncState,
     TrackedItem, UploadRejectionReason,
 };
-use crate::ignore::{normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME};
+use crate::ignore::{
+    is_builtin_local_ignored_name, normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME,
+};
 use crate::queue::{TransferLane, TwoLaneExecutor};
-use crate::startup::{effective_sync_root_path, read_root_marker, MarkerError, MountTable};
+use crate::startup::{
+    effective_sync_root_path, is_virtual_fuse_fstype, nested_online_only_children,
+    read_root_marker, relative_subpath_str, MarkerError, MountTable,
+};
 use crate::transfers::{
     download_file_resumable, format_mtime_ns_rfc3339, metadata_mtime_ns, upload_file_smart,
     DownloadRequest, TransferConfig, TransferError, UploadRequest, DEFAULT_HASH_BUFFER_BYTES,
@@ -1496,6 +1501,15 @@ fn remote_changed(b: &TrackedItem, r: &RemoteSnapshotEntry) -> bool {
     false
 }
 
+/// Raw `/2.0/events` batch fetched prior to mutating local disk roots.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteEventsFetch {
+    pub initial_pos: Option<String>,
+    pub next_cursor: String,
+    pub events: Vec<BoxEvent>,
+    pub hit_page_cap: bool,
+}
+
 /// Result of polling `/2.0/events` across both disk-synced roots (`ActiveTwoWay`/`LowFreqClone`)
 /// and virtual `OnlineOnly` mounts.
 #[derive(Debug, Clone, Default)]
@@ -2060,41 +2074,17 @@ impl SyncEngine {
         Ok(self.consume_remote_events(&disk_only).await?.reports)
     }
 
-    /// Consumes Box User Event Stream updates across both disk-synced roots (`ActiveTwoWay` /
-    /// `LowFreqClone`) and virtual `OnlineOnly` roots, advancing `event_stream_position` once and
-    /// returning the raw `BoxEvent` batch + `full_invalidation` flag so mounted `OnlineOnly` FUSE
-    /// filesystems invalidate stale directory and block caches live.
-    pub async fn consume_remote_events(
-        &self,
-        roots: &[SyncRoot],
-    ) -> Result<RemoteEventsCycleOutcome, ReconcileError> {
-        if roots.is_empty() {
-            return Ok(RemoteEventsCycleOutcome::default());
-        }
-        let disk_roots: Vec<SyncRoot> = roots
-            .iter()
-            .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
-            .cloned()
-            .collect();
-
+    /// Fetches pending Box User Event Stream pages without mutating disk roots yet, enabling
+    /// callers (such as `openboxsync-daemon`) to safely unmount affected nested `OnlineOnly`
+    /// carve-outs before local folder deletes or renames run.
+    pub async fn fetch_remote_events_batch(&self) -> Result<RemoteEventsFetch, ReconcileError> {
         let Some(initial_pos) = self.store.event_stream_position()? else {
             let now_pos = self.client.get_current_stream_position().await?;
-            let mut reports = Vec::with_capacity(disk_roots.len());
-            for root in &disk_roots {
-                let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
-                let report = self.reconcile_and_sync_root(root, scan_local).await?;
-                reports.push((root.id, report));
-            }
-            if !reports
-                .iter()
-                .any(|(_, rep)| matches!(rep, SyncRunReport::CircuitBreakerTripped { .. }))
-            {
-                self.store.set_event_stream_position(&now_pos)?;
-            }
-            return Ok(RemoteEventsCycleOutcome {
-                reports,
+            return Ok(RemoteEventsFetch {
+                initial_pos: None,
+                next_cursor: now_pos,
                 events: Vec::new(),
-                full_invalidation: true,
+                hit_page_cap: false,
             });
         };
 
@@ -2118,14 +2108,61 @@ impl SyncEngine {
             }
         }
 
+        Ok(RemoteEventsFetch {
+            initial_pos: Some(initial_pos),
+            next_cursor: cursor,
+            events: all_events,
+            hit_page_cap,
+        })
+    }
+
+    /// Applies a previously fetched Box event batch across `roots` and advances
+    /// `event_stream_position` when no circuit breaker trips and `advance_cursor` is `true`.
+    pub async fn apply_fetched_remote_events(
+        &self,
+        roots: &[SyncRoot],
+        fetched: RemoteEventsFetch,
+        advance_cursor: bool,
+    ) -> Result<RemoteEventsCycleOutcome, ReconcileError> {
+        if roots.is_empty() {
+            return Ok(RemoteEventsCycleOutcome::default());
+        }
+        let disk_roots: Vec<SyncRoot> = roots
+            .iter()
+            .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
+            .cloned()
+            .collect();
+
+        if fetched.initial_pos.is_none() {
+            let mut reports = Vec::with_capacity(disk_roots.len());
+            for root in &disk_roots {
+                let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
+                let report = self.reconcile_and_sync_root(root, scan_local).await?;
+                reports.push((root.id, report));
+            }
+            if advance_cursor
+                && !reports
+                    .iter()
+                    .any(|(_, rep)| matches!(rep, SyncRunReport::CircuitBreakerTripped { .. }))
+            {
+                self.store.set_event_stream_position(&fetched.next_cursor)?;
+            }
+            return Ok(RemoteEventsCycleOutcome {
+                reports,
+                events: Vec::new(),
+                full_invalidation: true,
+            });
+        }
+
+        let initial_pos = fetched.initial_pos.as_deref().unwrap_or_default();
         let mut reports = Vec::new();
         if !disk_roots.is_empty() {
-            let scopes = if all_events.is_empty() {
+            let scopes = if fetched.events.is_empty() {
                 vec![RootEventScope::Untouched; disk_roots.len()]
-            } else if hit_page_cap {
+            } else if fetched.hit_page_cap {
                 vec![RootEventScope::FullRoot; disk_roots.len()]
             } else {
-                self.classify_events_for_roots(&disk_roots, &all_events)?
+                self.classify_events_for_roots(&disk_roots, &fetched.events)?
             };
 
             for (root, scope) in disk_roots.iter().zip(scopes) {
@@ -2146,19 +2183,35 @@ impl SyncEngine {
             }
         }
 
-        if !reports
-            .iter()
-            .any(|(_, rep)| matches!(rep, SyncRunReport::CircuitBreakerTripped { .. }))
-            && cursor != initial_pos
+        if advance_cursor
+            && !reports
+                .iter()
+                .any(|(_, rep)| matches!(rep, SyncRunReport::CircuitBreakerTripped { .. }))
+            && fetched.next_cursor != initial_pos
         {
-            self.store.set_event_stream_position(&cursor)?;
+            self.store.set_event_stream_position(&fetched.next_cursor)?;
         }
 
         Ok(RemoteEventsCycleOutcome {
             reports,
-            events: all_events,
-            full_invalidation: hit_page_cap,
+            events: fetched.events,
+            full_invalidation: fetched.hit_page_cap,
         })
+    }
+
+    /// Consumes Box User Event Stream updates across both disk-synced roots (`ActiveTwoWay` /
+    /// `LowFreqClone`) and virtual `OnlineOnly` roots, advancing `event_stream_position` once and
+    /// returning the raw `BoxEvent` batch + `full_invalidation` flag so mounted `OnlineOnly` FUSE
+    /// filesystems invalidate stale directory and block caches live.
+    pub async fn consume_remote_events(
+        &self,
+        roots: &[SyncRoot],
+    ) -> Result<RemoteEventsCycleOutcome, ReconcileError> {
+        if roots.is_empty() {
+            return Ok(RemoteEventsCycleOutcome::default());
+        }
+        let fetched = self.fetch_remote_events_batch().await?;
+        self.apply_fetched_remote_events(roots, fetched, true).await
     }
 
     fn classify_events_for_roots(
@@ -4157,16 +4210,8 @@ impl SyncEngine {
             }
         }
 
-        // Unlink clean local copies directly (never Trash, never Box DELETE).
-        if let Ok(meta) = fs::symlink_metadata(&target_path) {
-            if !meta.file_type().is_symlink() {
-                if meta.is_dir() {
-                    fs::remove_dir_all(&target_path)?;
-                } else if meta.is_file() {
-                    fs::remove_file(&target_path)?;
-                }
-            }
-        }
+        // Unlink clean local copies directly (never Trash, never Box DELETE, never crossing FUSE mounts).
+        unlink_local_path(&target_path)?;
 
         self.store
             .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, &trimmed)?;
@@ -4245,7 +4290,7 @@ impl SyncEngine {
 
             if let Ok(meta) = fs::symlink_metadata(&root_dir) {
                 if !meta.file_type().is_symlink() && meta.is_dir() {
-                    fs::remove_dir_all(&root_dir)?;
+                    unlink_local_path(&root_dir)?;
                 }
             }
         }
@@ -4253,18 +4298,76 @@ impl SyncEngine {
         Ok(self.store.deselect_sync_root(root.id)?)
     }
 
+    fn collect_nested_online_only_rel_prefixes(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+    ) -> Result<Vec<String>, ReconcileError> {
+        let mut prefixes = Vec::new();
+        let mut seen = HashSet::new();
+        let all_roots = self.store.list_sync_roots()?;
+        for child in nested_online_only_children(&all_roots, root) {
+            if let Some(rel) = relative_subpath_str(root_dir, effective_sync_root_path(&child)) {
+                let norm = normalize_rel_path(&rel);
+                if !norm.is_empty() && seen.insert(norm.clone()) {
+                    prefixes.push(norm);
+                }
+            }
+        }
+        if let Ok(mt) = MountTable::from_proc_mountinfo() {
+            for mp in mt.virtual_fuse_mount_points() {
+                if let Some(rel) = relative_subpath_str(root_dir, &mp) {
+                    let norm = normalize_rel_path(&rel);
+                    if !norm.is_empty() && seen.insert(norm.clone()) {
+                        prefixes.push(norm);
+                    }
+                }
+            }
+        }
+        Ok(prefixes)
+    }
+
     /// Scans a disk-synced (`ActiveTwoWay` or `LowFreqClone`) root and returns any unsynced local
-    /// file paths (modified tracked files, untracked non-ignored files, case-colliding files, or
-    /// `ConflictPendingUser` items). Returns an empty `Vec` when 100% clean.
+    /// file paths (non-`Synced` tracked items, modified tracked files, untracked non-ignored files,
+    /// `rejected_uploads`, case-colliding files, `LeaveAlone` local items, or non-builtin ignored /
+    /// symlink local files that dehydration would otherwise destroy). Active nested `OnlineOnly`
+    /// carve-outs are skipped lexically without touching their FUSE mounts.
     pub fn find_dirty_local_paths_for_root(
         &self,
         root: &SyncRoot,
+    ) -> Result<Vec<String>, ReconcileError> {
+        self.find_dirty_local_paths_for_root_inner(root, true)
+    }
+
+    /// Pre-deselect dirty scan for an enclosing disk root (`deselect_sync_root(..., AbortIfDirty)`):
+    /// skips active nested `OnlineOnly` mounts lexically while honoring `.boxignore` build rules.
+    pub fn find_dirty_local_paths_for_deselect_root(
+        &self,
+        root: &SyncRoot,
+    ) -> Result<Vec<String>, ReconcileError> {
+        self.find_dirty_local_paths_for_root_inner(root, false)
+    }
+
+    fn find_dirty_local_paths_for_root_inner(
+        &self,
+        root: &SyncRoot,
+        protect_non_builtin_ignored: bool,
     ) -> Result<Vec<String>, ReconcileError> {
         let root_dir = effective_sync_root_path(root).to_path_buf();
         if !root_dir.is_dir() {
             return Ok(Vec::new());
         }
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+
+        let nested_online_rels = self.collect_nested_online_only_rel_prefixes(root, &root_dir)?;
+        let is_under_nested_online = |rel: &str| -> bool {
+            nested_online_rels.iter().any(|p| {
+                rel == p.as_str()
+                    || rel
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
 
         let tracked = self.store.list_tracked_items_for_root(root.id)?;
         let tracked_by_rel: HashMap<&str, &TrackedItem> =
@@ -4276,14 +4379,49 @@ impl SyncEngine {
         let mut seen_dirty: HashSet<String> = HashSet::new();
 
         for t in &tracked {
-            if t.sync_state == SyncState::ConflictPendingUser
+            if t.sync_state != SyncState::Synced
+                && !is_under_nested_online(&t.rel_path)
                 && seen_dirty.insert(t.rel_path.clone())
             {
                 dirty_paths.push(t.rel_path.clone());
             }
         }
 
-        let exclusions = self.store.list_exclusion_rules(root.id)?;
+        if protect_non_builtin_ignored {
+            for rej in self.store.list_rejected_uploads_by_prefix(root.id, "")? {
+                if !is_under_nested_online(&rej.rel_path) && seen_dirty.insert(rej.rel_path.clone())
+                {
+                    dirty_paths.push(rej.rel_path);
+                }
+            }
+        }
+
+        let mut exclusions = self.store.list_exclusion_rules(root.id)?;
+        if protect_non_builtin_ignored {
+            for ex in &exclusions {
+                if ex.rule_type == ExclusionRuleType::RelPath {
+                    let ex_norm = normalize_rel_path(&ex.pattern);
+                    if !ex_norm.is_empty()
+                        && !is_under_nested_online(&ex_norm)
+                        && fs::symlink_metadata(root_dir.join(&ex_norm)).is_ok()
+                        && seen_dirty.insert(ex_norm.clone())
+                    {
+                        dirty_paths.push(ex_norm);
+                    }
+                }
+            }
+        }
+        // Always ensure active nested OnlineOnly carve-outs are excluded lexically during local scans.
+        for nested in &nested_online_rels {
+            exclusions.push(crate::db::ExclusionRule {
+                id: 0,
+                sync_root_id: root.id,
+                rule_type: ExclusionRuleType::RelPath,
+                pattern: nested.clone(),
+                created_at: String::new(),
+            });
+        }
+
         let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
         let scan_out =
             scan_local_tree_checked(&root_dir, &ignore, Some(&known_tracked_rels), true)?;
@@ -4305,6 +4443,24 @@ impl SyncEngine {
         {
             if seen_dirty.insert(col_rel.clone()) {
                 dirty_paths.push(col_rel);
+            }
+        }
+        if protect_non_builtin_ignored {
+            let glob_exclusions: Vec<_> = exclusions
+                .iter()
+                .filter(|r| r.rule_type == ExclusionRuleType::Glob)
+                .cloned()
+                .collect();
+            for ignored_rel in collect_non_builtin_ignored_local_paths(
+                &root_dir,
+                "",
+                &nested_online_rels,
+                &glob_exclusions,
+                true,
+            )? {
+                if seen_dirty.insert(ignored_rel.clone()) {
+                    dirty_paths.push(ignored_rel);
+                }
             }
         }
 
@@ -4341,13 +4497,7 @@ impl SyncEngine {
                 {
                     continue;
                 }
-                let child_path = entry.path();
-                let meta = fs::symlink_metadata(&child_path)?;
-                if meta.file_type().is_symlink() || meta.is_file() {
-                    fs::remove_file(&child_path)?;
-                } else if meta.is_dir() {
-                    fs::remove_dir_all(&child_path)?;
-                }
+                unlink_local_path(&entry.path())?;
             }
         }
 
@@ -4356,13 +4506,34 @@ impl SyncEngine {
 
     /// Scans a subfolder (`rel_path_prefix`) inside an `ActiveTwoWay` or `LowFreqClone` root and
     /// returns any unsynced local file paths (non-`Synced` tracked items, modified tracked files,
-    /// untracked non-ignored files, `rejected_uploads`, case-colliding newcomers, or nested
-    /// `LeaveAlone` `RelPath`-excluded local items still present on disk). Returns an empty `Vec`
-    /// when the subtree is 100% clean and safe to dehydrate for an `OnlineOnly` carve-out.
+    /// untracked non-ignored files, `rejected_uploads`, case-colliding newcomers, nested
+    /// `LeaveAlone` `RelPath`-excluded local items, or non-builtin ignored/symlink files still
+    /// present on disk). Active nested `OnlineOnly` carve-outs are skipped lexically without
+    /// touching their FUSE mounts.
     pub fn find_dirty_local_paths_for_subtree(
         &self,
         root: &SyncRoot,
         rel_path_prefix: &str,
+    ) -> Result<Vec<String>, ReconcileError> {
+        self.find_dirty_local_paths_for_subtree_inner(root, rel_path_prefix, true)
+    }
+
+    /// Pre-deselect dirty scan for a subtree (`deselect_subtree(..., AbortIfDirty)`): skips active
+    /// nested `OnlineOnly` mounts lexically (and returns empty if `rel_path_prefix` itself is an
+    /// active `OnlineOnly` mount) while honoring `.boxignore` build rules.
+    pub fn find_dirty_local_paths_for_deselect_subtree(
+        &self,
+        root: &SyncRoot,
+        rel_path_prefix: &str,
+    ) -> Result<Vec<String>, ReconcileError> {
+        self.find_dirty_local_paths_for_subtree_inner(root, rel_path_prefix, false)
+    }
+
+    fn find_dirty_local_paths_for_subtree_inner(
+        &self,
+        root: &SyncRoot,
+        rel_path_prefix: &str,
+        protect_non_builtin_ignored: bool,
     ) -> Result<Vec<String>, ReconcileError> {
         let trimmed = normalize_rel_path(rel_path_prefix);
         if trimmed.is_empty() {
@@ -4376,6 +4547,20 @@ impl SyncEngine {
             return Ok(Vec::new());
         }
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+
+        let nested_online_rels = self.collect_nested_online_only_rel_prefixes(root, &root_dir)?;
+        let is_under_nested_online = |rel: &str| -> bool {
+            nested_online_rels.iter().any(|p| {
+                rel == p.as_str()
+                    || rel
+                        .strip_prefix(p.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+        // Never issue synchronous VFS calls into an active OnlineOnly FUSE mountpoint itself.
+        if is_under_nested_online(&trimmed) {
+            return Ok(Vec::new());
+        }
 
         let tracked = self
             .store
@@ -4405,47 +4590,66 @@ impl SyncEngine {
         let mut seen_dirty: HashSet<String> = HashSet::new();
 
         for t in &tracked {
-            if t.sync_state != SyncState::Synced && seen_dirty.insert(t.rel_path.clone()) {
+            if t.sync_state != SyncState::Synced
+                && !is_under_nested_online(&t.rel_path)
+                && seen_dirty.insert(t.rel_path.clone())
+            {
                 dirty_paths.push(t.rel_path.clone());
             }
         }
 
-        for rej in self
-            .store
-            .list_rejected_uploads_by_prefix(root.id, &trimmed)?
-        {
-            if seen_dirty.insert(rej.rel_path.clone()) {
-                dirty_paths.push(rej.rel_path);
+        if protect_non_builtin_ignored {
+            for rej in self
+                .store
+                .list_rejected_uploads_by_prefix(root.id, &trimmed)?
+            {
+                if !is_under_nested_online(&rej.rel_path) && seen_dirty.insert(rej.rel_path.clone())
+                {
+                    dirty_paths.push(rej.rel_path);
+                }
             }
         }
 
         let all_exclusions = self.store.list_exclusion_rules(root.id)?;
         // Any user `LeaveAlone` / `RelPath`-excluded local file strictly inside `trimmed` that
-        // still exists on disk is NOT synced to Box and would be destroyed by dehydration.
-        for ex in &all_exclusions {
-            if ex.rule_type == ExclusionRuleType::RelPath {
-                let ex_norm = normalize_rel_path(&ex.pattern);
-                if ex_norm
-                    .strip_prefix(&trimmed)
-                    .is_some_and(|rest| rest.starts_with('/'))
-                    && root_dir.join(&ex_norm).exists()
-                    && seen_dirty.insert(ex_norm.clone())
-                {
-                    dirty_paths.push(ex_norm);
+        // still exists on disk (and is NOT an active nested OnlineOnly FUSE mountpoint!) is NOT
+        // synced to Box and would be destroyed by dehydration.
+        if protect_non_builtin_ignored {
+            for ex in &all_exclusions {
+                if ex.rule_type == ExclusionRuleType::RelPath {
+                    let ex_norm = normalize_rel_path(&ex.pattern);
+                    if !is_under_nested_online(&ex_norm)
+                        && ex_norm
+                            .strip_prefix(&trimmed)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                        && fs::symlink_metadata(root_dir.join(&ex_norm)).is_ok()
+                        && seen_dirty.insert(ex_norm.clone())
+                    {
+                        dirty_paths.push(ex_norm);
+                    }
                 }
             }
         }
 
         let target_path = root_dir.join(&trimmed);
         if let Ok(meta) = fs::symlink_metadata(&target_path) {
-            if meta.is_dir() {
-                let exclusions: Vec<_> = all_exclusions
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let mut exclusions: Vec<_> = all_exclusions
                     .into_iter()
                     .filter(|r| {
                         !(r.rule_type == ExclusionRuleType::RelPath
                             && normalize_rel_path(&r.pattern) == trimmed)
                     })
                     .collect();
+                for nested in &nested_online_rels {
+                    exclusions.push(crate::db::ExclusionRule {
+                        id: 0,
+                        sync_root_id: root.id,
+                        rule_type: ExclusionRuleType::RelPath,
+                        pattern: nested.clone(),
+                        created_at: String::new(),
+                    });
+                }
                 let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
                 let scan_out = scan_local_subtree_checked(
                     &root_dir,
@@ -4476,6 +4680,24 @@ impl SyncEngine {
                         dirty_paths.push(col_rel);
                     }
                 }
+                if protect_non_builtin_ignored {
+                    let glob_exclusions: Vec<_> = exclusions
+                        .iter()
+                        .filter(|r| r.rule_type == ExclusionRuleType::Glob)
+                        .cloned()
+                        .collect();
+                    for ignored_rel in collect_non_builtin_ignored_local_paths(
+                        &root_dir,
+                        &trimmed,
+                        &nested_online_rels,
+                        &glob_exclusions,
+                        false,
+                    )? {
+                        if seen_dirty.insert(ignored_rel.clone()) {
+                            dirty_paths.push(ignored_rel);
+                        }
+                    }
+                }
             }
         }
 
@@ -4487,7 +4709,8 @@ impl SyncEngine {
     /// parent root prior to mounting a carved-out nested `OnlineOnly` FUSE root at that path:
     /// 1. Re-verifies `.openboxsync-root` and zero dirty local files in `rel_path_prefix`.
     /// 2. Directly unlinks all clean local files/subdirectories inside `root_dir/rel_path_prefix`
-    ///    (never Trash, never touching Box), keeping the empty directory itself as mountpoint.
+    ///    (never Trash, never touching Box, never crossing FUSE mounts), keeping the empty
+    ///    directory itself as mountpoint.
     /// 3. Removes `tracked_items`, `transfer_sessions`, and `rejected_uploads` under `rel_path_prefix`
     ///    and reclaims SQLite pages via `PRAGMA incremental_vacuum`.
     pub fn dehydrate_clean_subtree_for_online_only(
@@ -4510,13 +4733,7 @@ impl SyncEngine {
         if target_dir.is_dir() {
             for entry in fs::read_dir(&target_dir)? {
                 let entry = entry?;
-                let child_path = entry.path();
-                let meta = fs::symlink_metadata(&child_path)?;
-                if meta.file_type().is_symlink() || meta.is_file() {
-                    fs::remove_file(&child_path)?;
-                } else if meta.is_dir() {
-                    fs::remove_dir_all(&child_path)?;
-                }
+                unlink_local_path(&entry.path())?;
             }
         } else {
             fs::create_dir_all(&target_dir)?;
@@ -5404,18 +5621,210 @@ pub(crate) fn path_depth(rel_path: &str) -> usize {
     rel_path.split('/').filter(|s| !s.is_empty()).count()
 }
 
-/// Directly unlinks a file or folder from Linux disk (NEVER moves to `$HOME/.local/share/Trash`).
-pub(crate) fn unlink_local_path(target: &Path) -> io::Result<()> {
+/// Directly unlinks a file or folder from Linux disk (NEVER moves to `$HOME/.local/share/Trash`),
+/// strictly refusing to cross into any active virtual FUSE mountpoint (`fuse`, `fuse.*`, `fusectl`)
+/// so remote folder deletes/moves can never invoke FUSE `op_unlink` -> Box `DELETE`.
+pub fn unlink_local_path(target: &Path) -> io::Result<()> {
+    let live_mounts = MountTable::from_proc_mountinfo().ok();
+    if live_mounts
+        .as_ref()
+        .is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(target))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to unlink path inside active virtual FUSE mount: {}",
+                target.display()
+            ),
+        ));
+    }
     let meta = match fs::symlink_metadata(target) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(target)
+        #[cfg(unix)]
+        let root_dev = Some(meta.dev());
+        #[cfg(not(unix))]
+        let root_dev = None;
+        remove_dir_mount_safe(target, root_dev, live_mounts.as_ref())
     } else {
         fs::remove_file(target)
     }
+}
+
+fn remove_dir_mount_safe(
+    dir: &Path,
+    expected_dev: Option<u64>,
+    live_mounts: Option<&MountTable>,
+) -> io::Result<()> {
+    if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(dir)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to recurse into active virtual FUSE mount during delete: {}",
+                dir.display()
+            ),
+        ));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let child = entry.path();
+        if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(&child)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to unlink active virtual FUSE mountpoint: {}",
+                    child.display()
+                ),
+            ));
+        }
+        let meta = match fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            if let Some(root_dev) = expected_dev {
+                if meta.dev() != root_dev {
+                    let fresh_mt = MountTable::from_proc_mountinfo().ok();
+                    let mt_ref = fresh_mt.as_ref().or(live_mounts);
+                    let is_virtual_fuse_or_unknown = match mt_ref {
+                        Some(mt) => {
+                            mt.is_under_virtual_fuse_mount_lexical(&child)
+                                || mt.fstype_for(&child).is_none_or(is_virtual_fuse_fstype)
+                        }
+                        None => true,
+                    };
+                    if is_virtual_fuse_or_unknown {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing to cross mount boundary into FUSE mount during delete: {}",
+                                child.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+            remove_dir_mount_safe(&child, expected_dev, live_mounts)?;
+        } else {
+            fs::remove_file(&child)?;
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+/// Scans `root_dir/rel_prefix` for any local symlinks or non-built-in ignored files (e.g.,
+/// `.boxignore`d user files like `.env`, `ExclusionRuleType::Glob` files, or non-UTF-8 files)
+/// that would be silently destroyed by `dehydrate_clean_*_for_online_only`. Active nested
+/// `OnlineOnly` mountpoints and built-in junk (`desktop.ini`, `thumbs.db`, `.DS_Store`, `~$*`,
+/// `.openboxsync-root`, `.boxsync-root`, `*.boxpart`, `.noindex`) are skipped safely.
+fn collect_non_builtin_ignored_local_paths(
+    root_dir: &Path,
+    rel_prefix: &str,
+    nested_online_rels: &[String],
+    glob_exclusions: &[crate::db::ExclusionRule],
+    preserve_root_boxignore: bool,
+) -> io::Result<Vec<String>> {
+    let start_dir = if rel_prefix.is_empty() {
+        root_dir.to_path_buf()
+    } else {
+        root_dir.join(rel_prefix)
+    };
+    if !start_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    // Load `.boxignore` and `Glob` exclusion rules from root and any ancestor directories above `rel_prefix`.
+    let mut boxignore_only = IgnoreFilter::load_from_root(root_dir, glob_exclusions);
+    if !rel_prefix.is_empty() {
+        let mut cur_rel = String::new();
+        for seg in rel_prefix.split('/').filter(|s| !s.is_empty()) {
+            if !cur_rel.is_empty() {
+                cur_rel.push('/');
+            }
+            cur_rel.push_str(seg);
+            let sub_bi = root_dir.join(&cur_rel).join(BOXIGNORE_FILENAME);
+            if let Ok(content) = fs::read_to_string(&sub_bi) {
+                boxignore_only.add_boxignore_file(&cur_rel, &content);
+            }
+        }
+    }
+
+    let is_under_nested_online = |rel: &str| -> bool {
+        nested_online_rels.iter().any(|p| {
+            rel == p.as_str()
+                || rel
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+
+    let mut found = Vec::new();
+    let mut stack = vec![(start_dir, rel_prefix.to_string(), boxignore_only)];
+
+    while let Some((dir, cur_rel, mut filter)) = stack.pop() {
+        if !cur_rel.is_empty() {
+            let sub_bi = dir.join(BOXIGNORE_FILENAME);
+            if let Ok(content) = fs::read_to_string(&sub_bi) {
+                filter.add_boxignore_file(&cur_rel, &content);
+            }
+        }
+        let rd = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for entry in rd {
+            let entry = entry?;
+            let fname_os = entry.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                let display_rel = if cur_rel.is_empty() {
+                    fname_os.to_string_lossy().into_owned()
+                } else {
+                    format!("{cur_rel}/{}", fname_os.to_string_lossy())
+                };
+                found.push(display_rel);
+                continue;
+            };
+            let child_rel = if cur_rel.is_empty() {
+                fname.to_string()
+            } else {
+                format!("{cur_rel}/{fname}")
+            };
+            if is_under_nested_online(&child_rel) {
+                continue;
+            }
+            if is_builtin_local_ignored_name(fname) {
+                continue;
+            }
+            if preserve_root_boxignore && cur_rel.is_empty() && fname == BOXIGNORE_FILENAME {
+                continue;
+            }
+            let child_path = entry.path();
+            let meta = match fs::symlink_metadata(&child_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                found.push(child_rel);
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            if filter.should_ignore_local(&child_rel, is_dir) {
+                // Non-builtin ignored file or directory (e.g. `.boxignore`d `.env` or user folder).
+                found.push(child_rel);
+                continue;
+            }
+            if is_dir {
+                stack.push((child_path, child_rel, filter.clone()));
+            }
+        }
+    }
+
+    Ok(found)
 }
 
 pub(crate) fn remote_snapshot_from_entry(

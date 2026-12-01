@@ -1608,3 +1608,280 @@ async fn test_per_item_overrides_403_readonly_fallback_leave_alone_and_mass_dele
         .unwrap();
     assert_eq!(confirmed_rep.remote_deletes, 51);
 }
+
+#[tokio::test]
+async fn test_adoption_regression_guards_case_remap_ignored_delete_413_baseline_and_partial_enable()
+{
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store) = make_state(&tmp);
+    let adopt_dir = tmp.path().join("HardenedAdopt");
+    fs::create_dir_all(&adopt_dir).unwrap();
+
+    let ts = "2025-10-01T10:00:00Z";
+    let newer_ts = "2025-10-02T10:00:00Z";
+
+    // `.boxignore` hides `*.secret` inside a local-only folder that will receive `DeleteLocal`.
+    fs::write(adopt_dir.join(".boxignore"), "*.secret\n").unwrap();
+    write_file_with_mtime(&adopt_dir.join("ToDelete/visible.txt"), b"remove-me", ts);
+    write_file_with_mtime(
+        &adopt_dir.join("ToDelete/keep.secret"),
+        b"precious-ignored",
+        ts,
+    );
+
+    // Case-only folder rename (`docs` locally vs `Docs` on Box) with child file inside!
+    let child_bytes = b"child-under-case-renamed-dir";
+    write_file_with_mtime(&adopt_dir.join("docs/child.txt"), child_bytes, ts);
+
+    // Modified file whose `UseLocal` upload hits HTTP 413 (`file_size_limit_exceeded`).
+    let remote_big = b"remote-v1-body";
+    let local_oversized = b"local-oversized-v2-body-longer";
+    write_file_with_mtime(&adopt_dir.join("huge.bin"), local_oversized, newer_ts);
+
+    // Type mismatch: local folder `Mixed` vs remote file `Mixed`.
+    fs::create_dir_all(adopt_dir.join("Mixed")).unwrap();
+    write_file_with_mtime(&adopt_dir.join("Mixed/inside.txt"), b"keep-folder", ts);
+    let remote_mixed_bytes = b"remote-file-named-mixed";
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/700/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 3,
+            "entries": [
+                box_folder_json("fld-docs", "700", "Docs", "0", ts),
+                box_file_json("f-huge", "700", "huge.bin", remote_big, "1", ts),
+                box_file_json("f-mixed", "700", "Mixed", remote_mixed_bytes, "1", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-docs/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [
+                box_file_json("f-child", "fld-docs", "child.txt", child_bytes, "1", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server);
+    let mounts = MountTable::from_mount_points(["/"]);
+    let preview = AdoptionScanner::scan(
+        &client,
+        &adopt_dir,
+        "700",
+        &[],
+        &mounts,
+        AdoptionScanOptions {
+            exclude_absent_top_folders: false,
+            ..AdoptionScanOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Verify `compact_for_ipc` keeps all non-exact items and reports `exact_matches_omitted`.
+    let compacted = preview.compact_for_ipc(1);
+    assert!(compacted
+        .items
+        .iter()
+        .all(|it| !it.match_kind.is_zero_transfer_match()
+            || matches!(
+                it.match_kind,
+                openboxsync_core::adopt::AdoptionMatchKind::CaseRenameMatch
+                    | openboxsync_core::adopt::AdoptionMatchKind::MovedMatch
+            )));
+
+    // 1. Verify partial failure leaves `sync_roots.enabled == false`!
+    Mock::given(method("PUT"))
+        .and(path("/2.0/folders/fld-docs"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+            "type": "error",
+            "status": 500,
+            "message": "transient server failure"
+        })))
+        .mount(&server)
+        .await;
+
+    let exec = make_adopt_executor(
+        &server,
+        Arc::clone(&store),
+        app_paths.clone(),
+        mounts.clone(),
+    );
+    let plan = AdoptionPlan::new(AdoptionPolicyPreset::SmartRecommended)
+        .with_override(".boxignore", AdoptionAction::LeaveAlone)
+        .with_override("Docs", AdoptionAction::UseLocal)
+        .with_override("ToDelete", AdoptionAction::DeleteLocal)
+        .with_override("ToDelete/visible.txt", AdoptionAction::DeleteLocal)
+        .with_override("huge.bin", AdoptionAction::UseLocal)
+        .with_override("Mixed", AdoptionAction::KeepBoth)
+        .with_override("Mixed/inside.txt", AdoptionAction::LeaveAlone);
+
+    let fail_res = exec
+        .execute(
+            &preview,
+            &AdoptionExecuteRequest {
+                box_folder_id: "700".to_string(),
+                root_name: "Hardened".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: adopt_dir.clone(),
+                local_override_path: None,
+                plan: plan.clone(),
+            },
+        )
+        .await;
+    assert!(fail_res.is_err());
+    let partial_root = store
+        .get_sync_root_by_box_folder_id("700")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !partial_root.enabled,
+        "partial adoption failure must keep sync_root disabled until all steps succeed"
+    );
+
+    // 2. Now succeed: PUT /2.0/folders/fld-docs succeeds, huge.bin returns 413, Mixed downloads.
+    server.reset().await;
+    Mock::given(method("PUT"))
+        .and(path("/2.0/folders/fld-docs"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(box_folder_json("fld-docs", "700", "docs", "1", newer_ts)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-huge/content"))
+        .respond_with(ResponseTemplate::new(413).set_body_json(serde_json::json!({
+            "type": "error",
+            "status": 413,
+            "code": "file_size_limit_exceeded",
+            "message": "File exceeds plan limit"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-mixed/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_mixed_bytes))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let rep = exec
+        .execute(
+            &preview,
+            &AdoptionExecuteRequest {
+                box_folder_id: "700".to_string(),
+                root_name: "Hardened".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: adopt_dir.clone(),
+                local_override_path: None,
+                plan,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        rep.sync_root.enabled,
+        "completed adoption must enable sync_root"
+    );
+    assert_eq!(rep.remote_moves_applied, 1);
+
+    // CaseRenameMatch folder UseLocal remapped child `docs/child.txt` cleanly!
+    let tracked_child = store
+        .get_tracked_item_by_box_id("f-child")
+        .unwrap()
+        .expect("child under case-renamed folder should be tracked");
+    assert_eq!(tracked_child.rel_path, "docs/child.txt");
+
+    // DeleteLocal on `ToDelete` deleted `visible.txt` ONLY and preserved `.boxignore`d `keep.secret`!
+    assert!(!adopt_dir.join("ToDelete/visible.txt").exists());
+    assert_eq!(
+        fs::read(adopt_dir.join("ToDelete/keep.secret")).unwrap(),
+        b"precious-ignored"
+    );
+
+    // Type mismatch `Mixed` (local folder vs remote file) with `KeepBoth` preserved local folder as
+    // conflict copy and downloaded the remote file at `Mixed`!
+    assert_eq!(
+        fs::read(adopt_dir.join("Mixed")).unwrap(),
+        remote_mixed_bytes
+    );
+    let conflict_dir = adopt_dir.join("Mixed (conflicted copy 2026-11-30 testbox)");
+    assert!(conflict_dir.is_dir());
+    assert_eq!(
+        fs::read(conflict_dir.join("inside.txt")).unwrap(),
+        b"keep-folder"
+    );
+
+    // Rejected 413 `huge.bin` has a remote-only baseline (`local_mtime_ns == None`, `Synced`)
+    // plus a `rejected_uploads` row so follow-up reconcile emits ZERO actions (no ResolveSmallConflict!).
+    let huge_tracked = store
+        .get_tracked_item_by_box_id("f-huge")
+        .unwrap()
+        .expect("413 rejected modified file must retain remote baseline");
+    assert_eq!(huge_tracked.sync_state, SyncState::Synced);
+    assert!(huge_tracked.local_mtime_ns.is_none());
+    let rej_rows = store
+        .list_rejected_uploads_for_root(rep.sync_root.id)
+        .unwrap();
+    assert!(rej_rows.iter().any(|r| {
+        r.rel_path == "huge.bin" && r.reason == UploadRejectionReason::FileSizeLimitExceeded
+    }));
+
+    // Verify follow-up `SyncEngine::reconcile_and_sync_root` emits ZERO conflict/upload actions for `huge.bin`!
+    // (Exclude `ToDelete` & `Mixed (conflict ...)` only if needed — `Mixed (conflict ...)` would be a new local dir,
+    //  so let's remove the conflict dir before testing `huge.bin` specifically.)
+    fs::remove_dir_all(&conflict_dir).unwrap();
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/700/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 3,
+            "entries": [
+                box_folder_json("fld-docs", "700", "docs", "1", newer_ts),
+                box_file_json("f-huge", "700", "huge.bin", remote_big, "1", ts),
+                box_file_json("f-mixed", "700", "Mixed", remote_mixed_bytes, "1", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-docs/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [
+                box_file_json("f-child", "fld-docs", "child.txt", child_bytes, "1", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // Exclude the preserved empty/ignored `ToDelete` folder so we isolate `docs/child.txt`, `Mixed`, and `huge.bin`.
+    store
+        .add_exclusion_rule(rep.sync_root.id, ExclusionRuleType::RelPath, "ToDelete")
+        .unwrap();
+
+    let engine = make_sync_engine(&server, Arc::clone(&store), mounts);
+    let follow_rep = engine
+        .reconcile_and_sync_root(&rep.sync_root, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        follow_rep,
+        SyncRunReport::empty_completed(),
+        "follow-up reconcile must suppress 413 rejected update without triggering ResolveSmallConflict"
+    );
+    assert_eq!(
+        fs::read(adopt_dir.join("huge.bin")).unwrap(),
+        local_oversized,
+        "local oversized edits must remain untouched on disk"
+    );
+}

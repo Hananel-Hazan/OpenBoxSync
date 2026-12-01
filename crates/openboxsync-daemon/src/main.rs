@@ -53,6 +53,9 @@ struct Cli {
     folders: bool,
 
     #[arg(long, global = true)]
+    adopt: bool,
+
+    #[arg(long, global = true)]
     conflicts: bool,
 
     #[arg(long, global = true)]
@@ -542,6 +545,8 @@ fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
         "--recovery"
     } else if cli.conflicts {
         "--conflicts"
+    } else if cli.adopt {
+        "--adopt"
     } else if cli.folders {
         "--folders"
     } else {
@@ -1265,7 +1270,7 @@ async fn run_adopt_command(paths: &AppPaths, args: AdoptArgs) -> Result<()> {
         let mut plan = AdoptionPlan::new(args.policy.into())
             .with_confirm_mass_remote_delete(args.confirm_mass_remote_delete);
         for spec in &args.overrides {
-            let Some((raw_key, raw_action)) = spec.split_once('=') else {
+            let Some((raw_key, raw_action)) = spec.rsplit_once('=') else {
                 bail!("invalid --override '{spec}': expected KEY=ACTION");
             };
             let action = AdoptionAction::parse(raw_action).with_context(|| {
@@ -1509,7 +1514,7 @@ fn print_adoption_report(report: &AdoptionReport) {
         report.sync_root.name,
         report.sync_root.id,
         report.sync_root.sync_mode,
-        report.sync_root.local_path
+        openboxsync_core::startup::effective_sync_root_path(&report.sync_root).display()
     );
     println!(
         "  Zero-Transfer:       {} adopted, {} case-renamed, {} local moves, {} remote moves",

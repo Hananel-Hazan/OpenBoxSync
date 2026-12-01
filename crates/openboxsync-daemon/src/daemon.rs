@@ -41,8 +41,8 @@ use openboxsync_core::ipc::{
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
-    is_low_freq_scan_due, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy, SyncEngine,
-    SyncRunReport,
+    is_low_freq_scan_due, unlink_local_path, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
+    RemoteEventsCycleOutcome, SyncEngine, SyncRunReport,
 };
 use openboxsync_core::startup::{
     capture_mount_and_device, effective_sync_root_path, find_enclosing_disk_root, is_path_inside,
@@ -50,9 +50,9 @@ use openboxsync_core::startup::{
     normalize_lexical_path, probe_fuse_available, read_root_marker,
     refresh_healthy_roots_for_new_machine, relative_subpath_str, relink_or_recreate_root_marker,
     set_autostart_enabled, set_desktop_shortcut_enabled, sweep_orphaned_fuse_mounts,
-    sync_root_paths_conflict, write_root_marker, AuthHealth, AutostartAction, MountTable,
-    RecoveryIssue, RootMarker, StartupEnvironment, StartupMode, StartupValidator,
-    LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
+    sync_root_paths_conflict, unmount_fuse_mountpoint, write_root_marker, AuthHealth,
+    AutostartAction, MountTable, RecoveryIssue, RootMarker, StartupEnvironment, StartupMode,
+    StartupValidator, LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
 };
 use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
 use std::collections::HashMap;
@@ -166,6 +166,9 @@ struct RuntimeState {
     last_error: Option<String>,
 }
 
+const ADOPTION_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_IPC_ADOPTION_PREVIEW_ITEMS: usize = 8_000;
+
 pub struct DaemonController {
     paths: AppPaths,
     env: StartupEnvironment,
@@ -188,7 +191,7 @@ pub struct DaemonController {
     started_at: Instant,
     reconcile_policy: ReconcilePolicy,
     hydration_config: HydrationConfig,
-    last_adoption_preview: Arc<Mutex<Option<AdoptionPreview>>>,
+    last_adoption_preview: Arc<Mutex<Option<(Instant, AdoptionPreview)>>>,
 }
 
 pub struct DaemonHandle {
@@ -598,6 +601,16 @@ impl DaemonController {
     }
 
     async fn run_hydration_maintenance_tick(&self) {
+        // Sweep any stale cached adoption preview so multi-MB dry-run tables never pin daemon RAM.
+        {
+            let mut guard = self.last_adoption_preview.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|(ts, _)| ts.elapsed() > ADOPTION_PREVIEW_CACHE_TTL)
+            {
+                *guard = None;
+            }
+        }
         let Some(hyd) = self.current_hydration().await else {
             return;
         };
@@ -614,6 +627,46 @@ impl DaemonController {
                 }
             }
         }
+    }
+
+    async fn ensure_unmounted_root(
+        &self,
+        root_id: i64,
+        mountpoint: &Path,
+    ) -> Result<(), (&'static str, String)> {
+        if let Err(err) = self.mount_manager.unmount_root(root_id).await {
+            tracing::warn!(
+                root_id,
+                mountpoint = %mountpoint.display(),
+                error = %err,
+                "mount_manager.unmount_root returned error; verifying mount table"
+            );
+        }
+        if let Ok(mt) = MountTable::from_proc_mountinfo() {
+            if mt.has_openboxsync_fuse_mount_at(mountpoint) {
+                if let Err(err) = unmount_fuse_mountpoint(mountpoint) {
+                    return Err((
+                        "unmount_failed",
+                        format!(
+                            "Failed to detach FUSE mount at '{}': {err}",
+                            mountpoint.display()
+                        ),
+                    ));
+                }
+                if MountTable::from_proc_mountinfo()
+                    .is_ok_and(|mt2| mt2.has_openboxsync_fuse_mount_at(mountpoint))
+                {
+                    return Err((
+                        "unmount_failed",
+                        format!(
+                            "FUSE mount at '{}' is still active after unmount; close open files and retry",
+                            mountpoint.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn current_auth(&self) -> Option<Arc<dyn AuthProvider>> {
@@ -1441,6 +1494,10 @@ impl DaemonController {
         (Option<String>, Option<String>, Option<String>, DaemonStatus),
         (&'static str, String),
     > {
+        {
+            let mut preview_guard = self.last_adoption_preview.lock().await;
+            *preview_guard = None;
+        }
         let auth_opt: Option<Arc<dyn AuthProvider>> = self
             .auth_override
             .clone()
@@ -1786,6 +1843,22 @@ impl DaemonController {
             ));
         }
 
+        // Creating a NEW carved-out OnlineOnly subfolder strictly inside a local disk root MUST
+        // go through `MakeSubtreeOnlineOnly` so dirty checks, dehydration, and parent exclusions run.
+        if existing_same.is_none() && sync_mode == SyncMode::OnlineOnly {
+            if let Some(enc) = find_enclosing_disk_root(&existing_roots, desired_eff) {
+                return Err((
+                    "use_make_online_only",
+                    format!(
+                        "Path {} is inside local sync root '{}' ({}); use Make Online-Only (0 B) (`make-online-only`) to safely dehydrate and carve out subfolders",
+                        desired_eff.display(),
+                        enc.name,
+                        effective_sync_root_path(&enc).display()
+                    ),
+                ));
+            }
+        }
+
         if sync_mode == SyncMode::OnlineOnly && !probe_fuse_available() {
             return Err((
                 "fuse_unavailable",
@@ -1878,7 +1951,8 @@ impl DaemonController {
                 // Unmount & remove now-redundant nested carved-out OnlineOnly children deepest-first.
                 let parent_eff = effective_sync_root_path(&existing).to_path_buf();
                 for child in &nested_children {
-                    let _ = self.mount_manager.unmount_root(child.id).await;
+                    self.ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                        .await?;
                     self.cleanup_pinned_disk_files_for_root(child.id, None);
                     self.cleanup_staging_disk_files_for_root(child.id, None);
                     if let Some(rel) =
@@ -1934,7 +2008,8 @@ impl DaemonController {
                     ));
                 }
 
-                let _ = self.mount_manager.unmount_root(existing.id).await;
+                self.ensure_unmounted_root(existing.id, effective_sync_root_path(&existing))
+                    .await?;
                 self.cleanup_pinned_disk_files_for_root(existing.id, None);
                 let _ = self.store.delete_pinned_items_by_prefix(existing.id, "");
                 let _ = self.store.reclaim_space();
@@ -1952,7 +2027,35 @@ impl DaemonController {
                         ));
                     }
                 }
-                let _ = self.mount_manager.unmount_root(existing.id).await;
+                self.ensure_unmounted_root(existing.id, effective_sync_root_path(&existing))
+                    .await?;
+            }
+
+            // If relocating a disk root via UpsertSyncRoot, verify zero open writers and unmount
+            // any nested carved-out OnlineOnly children deepest-first BEFORE moving local files!
+            let moving_disk_root = old_mode != SyncMode::OnlineOnly
+                && sync_mode != SyncMode::OnlineOnly
+                && normalize_lexical_path(effective_sync_root_path(&existing))
+                    != normalize_lexical_path(Path::new(new_eff));
+            if moving_disk_root {
+                let nested_children = nested_online_only_children(&existing_roots, &existing);
+                if let Some(hyd) = self.current_hydration().await {
+                    for child in &nested_children {
+                        if hyd.has_open_writers_for_root(child.id) {
+                            return Err((
+                                "busy",
+                                format!(
+                                    "Cannot move '{}' while Online-Only subfolder '{}' has files open for writing",
+                                    existing.name, child.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+                for child in &nested_children {
+                    self.ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                        .await?;
+                }
             }
 
             if !existing.enabled {
@@ -1965,7 +2068,7 @@ impl DaemonController {
                 .update_sync_root_mode(existing.id, sync_mode)
                 .map_err(|e| ("db_error", e.to_string()))?;
             if effective_sync_root_path(&updated_mode) != Path::new(new_eff) {
-                move_sync_root_local_dir(
+                match move_sync_root_local_dir(
                     &self.store,
                     &mount_table,
                     &self.paths,
@@ -1973,8 +2076,13 @@ impl DaemonController {
                     Path::new(new_eff),
                     local_override_path.is_some(),
                     old_mode != SyncMode::OnlineOnly,
-                )
-                .map_err(|e| ("root_update_failed", e.to_string()))?
+                ) {
+                    Ok(moved) => moved,
+                    Err(e) => {
+                        let _ = self.sync_online_only_mounts().await;
+                        return Err(("root_update_failed", e.to_string()));
+                    }
+                }
             } else {
                 updated_mode
             }
@@ -2128,10 +2236,22 @@ impl DaemonController {
 
         // Unmount nested carved-out OnlineOnly child roots deepest-first, then `existing` if OnlineOnly.
         for child in &nested_children {
-            let _ = self.mount_manager.unmount_root(child.id).await;
+            if let Err(err) = self
+                .ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                .await
+            {
+                let _ = self.sync_online_only_mounts().await;
+                return Err(err);
+            }
         }
         if existing.sync_mode == SyncMode::OnlineOnly {
-            let _ = self.mount_manager.unmount_root(root_id).await;
+            if let Err(err) = self
+                .ensure_unmounted_root(root_id, effective_sync_root_path(&existing))
+                .await
+            {
+                let _ = self.sync_online_only_mounts().await;
+                return Err(err);
+            }
         }
 
         let mount_table = self.current_mount_table();
@@ -2192,7 +2312,8 @@ impl DaemonController {
             {
                 return Ok(outcome);
             }
-            let _ = self.mount_manager.unmount_root(root_id).await;
+            self.ensure_unmounted_root(root_id, effective_sync_root_path(&root))
+                .await?;
             self.cleanup_pinned_disk_files_for_root(root_id, None);
             self.cleanup_staging_disk_files_for_root(root_id, None);
 
@@ -2201,8 +2322,7 @@ impl DaemonController {
                 if root_dir.is_dir() {
                     if let Ok(meta) = std::fs::symlink_metadata(root_dir) {
                         if !meta.file_type().is_symlink() {
-                            std::fs::remove_dir_all(root_dir)
-                                .map_err(|e| ("io_error", e.to_string()))?;
+                            unlink_local_path(root_dir).map_err(|e| ("io_error", e.to_string()))?;
                         }
                     }
                 }
@@ -2253,7 +2373,7 @@ impl DaemonController {
         if delete_local_files && dirty_policy == DeselectDirtyPolicy::AbortIfDirty {
             if let Some(engine) = self.current_engine().await {
                 let dirty_parent = engine
-                    .find_dirty_local_paths_for_root(&root)
+                    .find_dirty_local_paths_for_deselect_root(&root)
                     .map_err(|e| ("deselect_failed", e.to_string()))?;
                 if !dirty_parent.is_empty() {
                     return Ok(DeselectIpcOutcome::DirtyBlocked {
@@ -2264,13 +2384,17 @@ impl DaemonController {
             }
         }
 
-        // Unmount and clean up nested carved-out OnlineOnly children deepest-first so `remove_dir_all`
-        // on the enclosing parent succeeds without `EBUSY`.
+        // Unmount nested carved-out OnlineOnly children deepest-first BEFORE `deselect_root_strict`
+        // deletes the parent directory — but keep their SQLite rows intact until parent deselect
+        // succeeds so any upload/marker failure can cleanly remount them!
         for child in &nested_children {
-            let _ = self.mount_manager.unmount_root(child.id).await;
-            self.cleanup_pinned_disk_files_for_root(child.id, None);
-            self.cleanup_staging_disk_files_for_root(child.id, None);
-            let _ = self.store.deselect_sync_root(child.id);
+            if let Err(err) = self
+                .ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                .await
+            {
+                let _ = self.sync_online_only_mounts().await;
+                return Err(err);
+            }
         }
 
         let report = if let Some(engine) = self.current_engine().await {
@@ -2283,12 +2407,16 @@ impl DaemonController {
                     rel_path_prefix,
                     dirty_paths,
                 }) => {
+                    let _ = self.sync_online_only_mounts().await;
                     return Ok(DeselectIpcOutcome::DirtyBlocked {
                         rel_path_prefix,
                         dirty_paths,
                     });
                 }
-                Err(err) => return Err(("deselect_failed", err.to_string())),
+                Err(err) => {
+                    let _ = self.sync_online_only_mounts().await;
+                    return Err(("deselect_failed", err.to_string()));
+                }
             }
         } else {
             if delete_local_files {
@@ -2296,16 +2424,29 @@ impl DaemonController {
                 if root_dir.is_dir() {
                     if let Ok(meta) = std::fs::symlink_metadata(root_dir) {
                         if !meta.file_type().is_symlink() {
-                            std::fs::remove_dir_all(root_dir)
-                                .map_err(|e| ("io_error", e.to_string()))?;
+                            if let Err(e) = unlink_local_path(root_dir) {
+                                let _ = self.sync_online_only_mounts().await;
+                                return Err(("io_error", e.to_string()));
+                            }
                         }
                     }
                 }
             }
-            self.store
-                .deselect_sync_root(root_id)
-                .map_err(|e| ("db_error", e.to_string()))?
+            match self.store.deselect_sync_root(root_id) {
+                Ok(rep) => rep,
+                Err(e) => {
+                    let _ = self.sync_online_only_mounts().await;
+                    return Err(("db_error", e.to_string()));
+                }
+            }
         };
+
+        // Now that the parent root deselect succeeded, remove nested child SQLite rows & cache files.
+        for child in &nested_children {
+            self.cleanup_pinned_disk_files_for_root(child.id, None);
+            self.cleanup_staging_disk_files_for_root(child.id, None);
+            let _ = self.store.deselect_sync_root(child.id);
+        }
 
         self.sync_watcher_from_store();
         let _ = self.sync_online_only_mounts().await;
@@ -2366,17 +2507,17 @@ impl DaemonController {
 
         // Unmount & remove any nested carved-out OnlineOnly roots inside `rel_path_prefix` deepest-first.
         let trimmed = normalize_rel_path(rel_path_prefix);
+        let mut nested_under_subtree: Vec<SyncRoot> = Vec::new();
         if !trimmed.is_empty() {
             let target_dir = effective_sync_root_path(&root).join(&trimmed);
             let all_roots = self
                 .store
                 .list_sync_roots()
                 .map_err(|e| ("db_error", e.to_string()))?;
-            let nested_under_subtree: Vec<SyncRoot> =
-                nested_online_only_children(&all_roots, &root)
-                    .into_iter()
-                    .filter(|child| is_path_inside(effective_sync_root_path(child), &target_dir))
-                    .collect();
+            nested_under_subtree = nested_online_only_children(&all_roots, &root)
+                .into_iter()
+                .filter(|child| is_path_inside(effective_sync_root_path(child), &target_dir))
+                .collect();
 
             if !nested_under_subtree.is_empty() {
                 if let Some(hyd) = self.current_hydration().await {
@@ -2407,7 +2548,7 @@ impl DaemonController {
                 }
                 if dirty_policy == DeselectDirtyPolicy::AbortIfDirty {
                     let dirty_sub = engine
-                        .find_dirty_local_paths_for_subtree(&root, &trimmed)
+                        .find_dirty_local_paths_for_deselect_subtree(&root, &trimmed)
                         .map_err(|e| ("deselect_failed", e.to_string()))?;
                     if !dirty_sub.is_empty() {
                         return Ok(DeselectIpcOutcome::DirtyBlocked {
@@ -2417,19 +2558,46 @@ impl DaemonController {
                     }
                 }
                 for child in &nested_under_subtree {
-                    let _ = self.mount_manager.unmount_root(child.id).await;
-                    self.cleanup_pinned_disk_files_for_root(child.id, None);
-                    self.cleanup_staging_disk_files_for_root(child.id, None);
-                    let _ = self.store.deselect_sync_root(child.id);
+                    if let Err(err) = self
+                        .ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                        .await
+                    {
+                        let _ = self.sync_online_only_mounts().await;
+                        return Err(err);
+                    }
                 }
             }
         }
 
+        let parent_eff = effective_sync_root_path(&root).to_path_buf();
         match engine
             .deselect_subtree_strict(&root, rel_path_prefix, dirty_policy)
             .await
         {
             Ok(rep) => {
+                // Clean up nested child OnlineOnly SQLite rows, cache files, and stale child exclusions.
+                for child in &nested_under_subtree {
+                    self.cleanup_pinned_disk_files_for_root(child.id, None);
+                    self.cleanup_staging_disk_files_for_root(child.id, None);
+                    if let Some(child_rel) =
+                        relative_subpath_str(&parent_eff, effective_sync_root_path(child))
+                    {
+                        let child_rel_norm = normalize_rel_path(&child_rel);
+                        if child_rel_norm != trimmed {
+                            let _ = self.store.remove_exclusion_rule_by_key(
+                                root.id,
+                                ExclusionRuleType::RelPath,
+                                &child_rel_norm,
+                            );
+                        }
+                    }
+                    let _ = self.store.remove_exclusion_rule_by_key(
+                        root.id,
+                        ExclusionRuleType::BoxItemId,
+                        &child.box_folder_id,
+                    );
+                    let _ = self.store.deselect_sync_root(child.id);
+                }
                 self.sync_watcher_from_store();
                 self.refresh_tray().await;
                 Ok(DeselectIpcOutcome::Done(format!(
@@ -2440,11 +2608,17 @@ impl DaemonController {
             Err(ReconcileError::DirtyLocalEdits {
                 rel_path_prefix,
                 dirty_paths,
-            }) => Ok(DeselectIpcOutcome::DirtyBlocked {
-                rel_path_prefix,
-                dirty_paths,
-            }),
-            Err(err) => Err(("deselect_failed", err.to_string())),
+            }) => {
+                let _ = self.sync_online_only_mounts().await;
+                Ok(DeselectIpcOutcome::DirtyBlocked {
+                    rel_path_prefix,
+                    dirty_paths,
+                })
+            }
+            Err(err) => {
+                let _ = self.sync_online_only_mounts().await;
+                Err(("deselect_failed", err.to_string()))
+            }
         }
     }
 
@@ -2732,18 +2906,12 @@ impl DaemonController {
         }
 
         if root_id.is_none() {
-            match engine.consume_remote_events(&targets).await {
-                Ok(outcome) => {
-                    if !outcome.events.is_empty() {
-                        total_actions += self
-                            .heal_remote_renamed_online_only_roots(&engine, &outcome.events)
-                            .await;
-                    }
-                    if !outcome.events.is_empty() || outcome.full_invalidation {
-                        self.mount_manager
-                            .apply_remote_events(&outcome.events, outcome.full_invalidation)
-                            .await;
-                    }
+            match self
+                .consume_remote_events_with_fuse_safety(&engine, &targets)
+                .await
+            {
+                Ok((outcome, healed_count)) => {
+                    total_actions += healed_count;
                     if !outcome.reports.is_empty() {
                         for (rid, rep) in outcome.reports {
                             total_actions += self.process_sync_report(rid, rep).await;
@@ -2976,17 +3144,11 @@ impl DaemonController {
         }
 
         self.set_syncing_phase(true).await;
-        match engine.consume_remote_events(&enabled).await {
-            Ok(outcome) => {
-                if !outcome.events.is_empty() {
-                    self.heal_remote_renamed_online_only_roots(&engine, &outcome.events)
-                        .await;
-                }
-                if !outcome.events.is_empty() || outcome.full_invalidation {
-                    self.mount_manager
-                        .apply_remote_events(&outcome.events, outcome.full_invalidation)
-                        .await;
-                }
+        match self
+            .consume_remote_events_with_fuse_safety(&engine, &enabled)
+            .await
+        {
+            Ok((outcome, _healed)) => {
                 for (rid, rep) in outcome.reports {
                     self.process_sync_report(rid, rep).await;
                 }
@@ -2995,6 +3157,116 @@ impl DaemonController {
             Err(err) => {
                 tracing::warn!(error = %err, "event stream sync failed");
                 self.record_sync_error(err.to_string()).await;
+            }
+        }
+    }
+
+    /// Consumes `/2.0/events` safely in the presence of carved-out nested `OnlineOnly` FUSE
+    /// mounts:
+    /// 1. Fetches the raw `/2.0/events` batch before mutating any disk root.
+    /// 2. If any remote folder rename/move/trash/delete could affect an ancestor of a mounted
+    ///    carved-out `OnlineOnly` child, unmounts affected nested children deepest-first BEFORE
+    ///    disk-root `DeleteLocal` / `LocalMoveRename` runs (deferring disk roots whose nested
+    ///    child currently has open writers so live FUSE mounts are never corrupted or deleted).
+    /// 3. Applies the fetched events to safe roots, heals renamed/moved/trashed `OnlineOnly`
+    ///    roots, invalidates FUSE caches, and remounts any temporarily detached `OnlineOnly` roots.
+    async fn consume_remote_events_with_fuse_safety(
+        &self,
+        engine: &SyncEngine,
+        targets: &[SyncRoot],
+    ) -> Result<(RemoteEventsCycleOutcome, usize), ReconcileError> {
+        let fetched = engine.fetch_remote_events_batch().await?;
+        let has_folder_tree_mutation = fetched.hit_page_cap
+            || fetched.events.iter().any(|ev| {
+                matches!(
+                    ev.event_type.as_str(),
+                    "ITEM_RENAME"
+                        | "ITEM_MOVE"
+                        | "ITEM_TRASH"
+                        | "ITEM_DELETE"
+                        | "ITEM_UNDELETE_VIA_TRASH"
+                ) && ev
+                    .source
+                    .as_ref()
+                    .is_none_or(|src| src.item_type == "folder")
+            });
+
+        let mut safe_targets = targets.to_vec();
+        let mut deferred_any_disk_root = false;
+        let mut pre_unmounted_any = false;
+
+        if has_folder_tree_mutation {
+            let all_roots = self.store.list_sync_roots().unwrap_or_default();
+            let hyd_opt = self.current_hydration().await;
+            let mut deferred_disk_root_ids = std::collections::HashSet::new();
+
+            for disk_root in targets
+                .iter()
+                .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
+            {
+                let nested = nested_online_only_children(&all_roots, disk_root);
+                if nested.is_empty() {
+                    continue;
+                }
+                let any_open_writer = hyd_opt
+                    .as_ref()
+                    .is_some_and(|h| nested.iter().any(|c| h.has_open_writers_for_root(c.id)));
+                if any_open_writer {
+                    tracing::warn!(
+                        parent_root_id = disk_root.id,
+                        "deferring disk-root remote folder events while nested Online-Only child has open writers"
+                    );
+                    deferred_disk_root_ids.insert(disk_root.id);
+                    deferred_any_disk_root = true;
+                    continue;
+                }
+                for child in &nested {
+                    if self
+                        .ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                        .await
+                        .is_ok()
+                    {
+                        pre_unmounted_any = true;
+                    } else {
+                        deferred_disk_root_ids.insert(disk_root.id);
+                        deferred_any_disk_root = true;
+                        break;
+                    }
+                }
+            }
+
+            if !deferred_disk_root_ids.is_empty() {
+                safe_targets.retain(|r| !deferred_disk_root_ids.contains(&r.id));
+            }
+        }
+
+        let outcome = engine
+            .apply_fetched_remote_events(&safe_targets, fetched, !deferred_any_disk_root)
+            .await;
+
+        match outcome {
+            Ok(out) => {
+                let mut healed = 0usize;
+                if !out.events.is_empty() {
+                    healed += self
+                        .heal_remote_renamed_online_only_roots(engine, &out.events)
+                        .await;
+                }
+                if pre_unmounted_any {
+                    let _ = self.sync_online_only_mounts().await;
+                }
+                if !out.events.is_empty() || out.full_invalidation {
+                    self.mount_manager
+                        .apply_remote_events(&out.events, out.full_invalidation)
+                        .await;
+                }
+                Ok((out, healed))
+            }
+            Err(err) => {
+                if pre_unmounted_any {
+                    let _ = self.sync_online_only_mounts().await;
+                }
+                Err(err)
             }
         }
     }
@@ -3672,7 +3944,7 @@ impl DaemonController {
         }
 
         // `ActiveTwoWay` or `LowFreqClone` disk sync root:
-        self.query_disk_root_badge(raw_path, &root, &rel_path, &ignore, roots)
+        self.query_disk_root_badge(raw_path, &root, &rel_path, &ignore, roots, engine, hyd)
             .await
     }
 
@@ -3967,6 +4239,7 @@ impl DaemonController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn query_disk_root_badge(
         &self,
         raw_path: &str,
@@ -3974,6 +4247,8 @@ impl DaemonController {
         rel_path: &str,
         ignore: &IgnoreFilter,
         all_roots: &[SyncRoot],
+        engine: Option<&SyncEngine>,
+        hyd: Option<&HydrationCacheManager>,
     ) -> PathBadgeEntry {
         let norm_rel = rel_path.trim_matches('/');
         let root_dir = effective_sync_root_path(root);
@@ -4186,6 +4461,53 @@ impl DaemonController {
             }
         }
 
+        // Inspect nested carved-out `OnlineOnly` child roots strictly inside `full_path` BEFORE
+        // returning `Error` so `Syncing > Error` precedence is preserved across mixed parent/child trees.
+        let nested_online: Vec<&SyncRoot> = all_roots
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && r.id != root.id
+                    && r.sync_mode == SyncMode::OnlineOnly
+                    && is_strict_subpath(effective_sync_root_path(r), &full_path)
+            })
+            .collect();
+        let mut nested_statuses: Vec<(PathBadgeStatus, Option<String>)> =
+            Vec::with_capacity(nested_online.len());
+        for child in &nested_online {
+            let (child_status, child_detail) = if let Some(Ok((st, _, _, det))) =
+                self.mount_manager.query_rel_path_badge(child.id, "").await
+            {
+                (st, det)
+            } else {
+                let child_ignore = self.load_root_ignore_filter(child);
+                let child_path_str = effective_sync_root_path(child).to_string_lossy();
+                let headless = self
+                    .query_online_only_badge_headless(
+                        &child_path_str,
+                        child,
+                        "",
+                        &child_ignore,
+                        engine,
+                        hyd,
+                    )
+                    .await;
+                (headless.status, headless.detail)
+            };
+            if child_status == PathBadgeStatus::Syncing {
+                return PathBadgeEntry {
+                    path: raw_path.to_string(),
+                    status: PathBadgeStatus::Syncing,
+                    pinned: false,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: true,
+                    detail: None,
+                };
+            }
+            nested_statuses.push((child_status, child_detail));
+        }
+
         if tracked_under.iter().any(|t| {
             matches!(
                 t.sync_state,
@@ -4218,6 +4540,21 @@ impl DaemonController {
                 sync_root_id: Some(root.id),
                 is_dir: true,
                 detail: Some(first_rej.message),
+            };
+        }
+
+        if let Some((_, err_det)) = nested_statuses
+            .iter()
+            .find(|(st, _)| *st == PathBadgeStatus::Error)
+        {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Error,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: err_det.clone(),
             };
         }
 
@@ -4256,30 +4593,17 @@ impl DaemonController {
             }
         }
 
-        // Roll up any nested carved-out `OnlineOnly` child roots strictly inside `full_path`.
-        let nested_online: Vec<&SyncRoot> = all_roots
-            .iter()
-            .filter(|r| {
-                r.enabled
-                    && r.id != root.id
-                    && r.sync_mode == SyncMode::OnlineOnly
-                    && is_strict_subpath(effective_sync_root_path(r), &full_path)
-            })
-            .collect();
-        if !nested_online.is_empty() {
-            let mut statuses = Vec::with_capacity(nested_online.len() + 1);
-            if !tracked_under.is_empty() {
+        if !nested_statuses.is_empty() {
+            let mut statuses = Vec::with_capacity(nested_statuses.len() + 1);
+            // Count local offline content ONLY when tracked files (or non-ancestor child items)
+            // exist locally — not merely the queried ancestor folder's own tracked row!
+            let has_local_offline_files =
+                tracked_under.iter().any(|t| t.item_type == ItemType::File);
+            if has_local_offline_files {
                 statuses.push(PathBadgeStatus::Offline);
             }
-            for child in nested_online {
-                let child_status = if let Some(Ok((st, _, _, _))) =
-                    self.mount_manager.query_rel_path_badge(child.id, "").await
-                {
-                    st
-                } else {
-                    PathBadgeStatus::OnlineOnly
-                };
-                statuses.push(child_status);
+            for (st, _) in nested_statuses {
+                statuses.push(st);
             }
             let combined = PathBadgeStatus::combine_children(statuses, false);
             return PathBadgeEntry {
@@ -4306,6 +4630,143 @@ impl DaemonController {
 
     // --- In-Place Adoption, Subfolder Online-Only Carve-Outs & Smart Rename ---
 
+    #[allow(clippy::type_complexity)]
+    fn validate_adoption_target_and_exclusions(
+        &self,
+        target_dir: &Path,
+        box_folder_id: &str,
+        sync_mode: SyncMode,
+        mount_table: &MountTable,
+    ) -> Result<(Vec<SyncRoot>, Vec<ExclusionRule>), (&'static str, String)> {
+        if is_path_inside(target_dir, self.paths.root()) {
+            return Err((
+                "invalid_path",
+                format!(
+                    "Target directory '{}' cannot be inside OpenBoxSync state directory '{}'",
+                    target_dir.display(),
+                    self.paths.root().display()
+                ),
+            ));
+        }
+        if let Ok(Some(custom_cache)) = self.store.custom_hydration_cache_dir() {
+            if openboxsync_core::startup::paths_overlap(target_dir, &custom_cache) {
+                return Err((
+                    "invalid_path",
+                    format!(
+                        "Target directory '{}' cannot overlap hydration cache directory '{}'",
+                        target_dir.display(),
+                        custom_cache.display()
+                    ),
+                ));
+            }
+        }
+        if mount_table.is_under_virtual_fuse_mount_lexical(target_dir) {
+            return Err((
+                "invalid_path",
+                format!(
+                    "Target directory '{}' is inside an active FUSE virtual mount and cannot be adopted",
+                    target_dir.display()
+                ),
+            ));
+        }
+        if let Some(mp) = mount_table
+            .virtual_fuse_mount_points()
+            .into_iter()
+            .find(|mp| is_path_inside(mp, target_dir))
+        {
+            return Err((
+                "invalid_path",
+                format!(
+                    "Target directory '{}' encloses active FUSE virtual mount '{}'; unmount or move it before adopting",
+                    target_dir.display(),
+                    mp.display()
+                ),
+            ));
+        }
+
+        let existing_roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+
+        if let Some(existing) = existing_roots
+            .iter()
+            .find(|r| r.box_folder_id == box_folder_id)
+        {
+            if existing.sync_mode == SyncMode::OnlineOnly {
+                return Err((
+                    "already_online_only",
+                    format!(
+                        "Box folder '{}' ({box_folder_id}) is already registered as an Online-Only mount at '{}'; switch its mode or restore it locally instead of adopting",
+                        existing.name,
+                        effective_sync_root_path(existing).display()
+                    ),
+                ));
+            }
+            if existing.enabled
+                && self
+                    .store
+                    .count_tracked_items_for_root(existing.id)
+                    .unwrap_or(0)
+                    > 0
+            {
+                return Err((
+                    "already_synced",
+                    format!(
+                        "Box folder '{}' ({box_folder_id}) is already actively synced at '{}'",
+                        existing.name,
+                        effective_sync_root_path(existing).display()
+                    ),
+                ));
+            }
+        }
+
+        if let Some(other) = existing_roots.iter().find(|other| {
+            other.box_folder_id != box_folder_id
+                && sync_root_paths_conflict(
+                    sync_mode,
+                    target_dir,
+                    other.sync_mode,
+                    effective_sync_root_path(other),
+                )
+        }) {
+            return Err((
+                "invalid_path",
+                format!(
+                    "Target directory '{}' overlaps existing sync root '{}' ({})",
+                    target_dir.display(),
+                    other.name,
+                    effective_sync_root_path(other).display()
+                ),
+            ));
+        }
+
+        let mut exclusions: Vec<ExclusionRule> = Vec::new();
+        if let Some(existing) = existing_roots
+            .iter()
+            .find(|r| r.box_folder_id == box_folder_id)
+        {
+            if let Ok(rules) = self.store.list_exclusion_rules(existing.id) {
+                exclusions.extend(rules);
+            }
+        }
+        if box_folder_id == "0" {
+            for other in &existing_roots {
+                if other.box_folder_id != "0" {
+                    exclusions.push(ExclusionRule {
+                        id: 0,
+                        sync_root_id: 0,
+                        rule_type: ExclusionRuleType::BoxItemId,
+                        pattern: other.box_folder_id.clone(),
+                        created_at: String::new(),
+                    });
+                }
+            }
+        }
+
+        Ok((existing_roots, exclusions))
+    }
+
     async fn scan_adoption(
         &self,
         local_dir: &str,
@@ -4325,11 +4786,18 @@ impl DaemonController {
             "Box authentication is required before scanning a folder for adoption".to_string(),
         ))?;
         let mount_table = self.current_mount_table();
+        let target_dir = Path::new(trimmed_dir);
+        let (_existing_roots, scan_exclusions) = self.validate_adoption_target_and_exclusions(
+            target_dir,
+            trimmed_fid,
+            SyncMode::ActiveTwoWay,
+            &mount_table,
+        )?;
         let preview = AdoptionScanner::scan(
             &engine.client,
-            Path::new(trimmed_dir),
+            target_dir,
             trimmed_fid,
-            &[],
+            &scan_exclusions,
             &mount_table,
             options,
         )
@@ -4338,9 +4806,9 @@ impl DaemonController {
 
         {
             let mut guard = self.last_adoption_preview.lock().await;
-            *guard = Some(preview.clone());
+            *guard = Some((Instant::now(), preview.clone()));
         }
-        Ok(preview)
+        Ok(preview.compact_for_ipc(MAX_IPC_ADOPTION_PREVIEW_ITEMS))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4356,6 +4824,21 @@ impl DaemonController {
         reuse_cached_preview: bool,
     ) -> Result<AdoptionReport, (&'static str, String)> {
         let _sync_guard = self.sync_lock.lock().await;
+        {
+            let st = self.state.lock().await;
+            if !st.recovery_issues.is_empty() {
+                return Err((
+                    "recovery_required",
+                    "Resolve startup recovery issues before adopting a folder".to_string(),
+                ));
+            }
+            if st.paused {
+                return Err((
+                    "paused",
+                    "Sync is currently paused; resume before adopting a folder".to_string(),
+                ));
+            }
+        }
         if sync_mode == SyncMode::OnlineOnly {
             return Err((
                 "unsupported_mode",
@@ -4381,16 +4864,28 @@ impl DaemonController {
             "Box authentication is required before adopting a folder".to_string(),
         ))?;
         let mount_table = self.current_mount_table();
+        let (existing_roots, scan_exclusions) = self.validate_adoption_target_and_exclusions(
+            &effective_path,
+            trimmed_fid,
+            sync_mode,
+            &mount_table,
+        )?;
 
         let preview = {
             let cached = if reuse_cached_preview {
-                let guard = self.last_adoption_preview.lock().await;
-                guard.clone().filter(|p| {
-                    p.box_folder_id == trimmed_fid
+                let mut guard = self.last_adoption_preview.lock().await;
+                let matched = guard.as_ref().is_some_and(|(ts, p)| {
+                    ts.elapsed() <= ADOPTION_PREVIEW_CACHE_TTL
+                        && p.box_folder_id == trimmed_fid
                         && normalize_lexical_path(&p.local_dir)
                             == normalize_lexical_path(&effective_path)
                         && p.options == options
-                })
+                });
+                if matched {
+                    guard.take().map(|(_, p)| p)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -4400,7 +4895,7 @@ impl DaemonController {
                     &engine.client,
                     &effective_path,
                     trimmed_fid,
-                    &[],
+                    &scan_exclusions,
                     &mount_table,
                     options,
                 )
@@ -4422,11 +4917,6 @@ impl DaemonController {
                     .to_string(),
             },
         };
-
-        let existing_roots = self
-            .store
-            .list_sync_roots()
-            .map_err(|e| ("db_error", e.to_string()))?;
 
         let executor = AdoptionExecutor::new(
             engine.client.clone(),
@@ -4471,13 +4961,34 @@ impl DaemonController {
                 }
             }
         } else {
+            let tracked_in_ancestor = self
+                .store
+                .get_tracked_item_by_box_id(trimmed_fid)
+                .ok()
+                .flatten();
             for other in &existing_roots {
-                if other.id != report.sync_root.id && other.box_folder_id == "0" {
+                if other.id == report.sync_root.id {
+                    continue;
+                }
+                let is_box_root = other.box_folder_id == "0";
+                let tracked_rel_in_other = tracked_in_ancestor
+                    .as_ref()
+                    .filter(|t| t.sync_root_id == other.id)
+                    .map(|t| t.rel_path.as_str());
+                if is_box_root || tracked_rel_in_other.is_some() {
                     let _ = self.store.add_exclusion_rule(
                         other.id,
                         ExclusionRuleType::BoxItemId,
                         trimmed_fid,
                     );
+                    if let Some(rel_pfx) = tracked_rel_in_other {
+                        let _ = self.store.add_exclusion_rule(
+                            other.id,
+                            ExclusionRuleType::RelPath,
+                            rel_pfx,
+                        );
+                        let _ = self.store.deselect_subtree(other.id, rel_pfx);
+                    }
                 }
             }
         }
@@ -4523,11 +5034,7 @@ impl DaemonController {
                 "Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)".to_string(),
             ));
         }
-        let engine = self.current_engine().await.ok_or((
-            "auth_missing",
-            "Box authentication is required before converting a subfolder to Online-Only"
-                .to_string(),
-        ))?;
+        let engine = self.ensure_sync_allowed().await?;
         if self.current_hydration().await.is_none() {
             return Err((
                 "auth_missing",
@@ -4581,6 +5088,28 @@ impl DaemonController {
         }
 
         let target_dir = effective_sync_root_path(&parent_root).join(&rel_path);
+        if is_path_inside(&target_dir, self.paths.root()) {
+            return Err((
+                "invalid_path",
+                format!(
+                    "Target '{}' cannot be inside OpenBoxSync state directory '{}'",
+                    target_dir.display(),
+                    self.paths.root().display()
+                ),
+            ));
+        }
+        if let Ok(Some(custom_cache)) = self.store.custom_hydration_cache_dir() {
+            if openboxsync_core::startup::paths_overlap(&target_dir, &custom_cache) {
+                return Err((
+                    "invalid_path",
+                    format!(
+                        "Target '{}' cannot overlap hydration cache directory '{}'",
+                        target_dir.display(),
+                        custom_cache.display()
+                    ),
+                ));
+            }
+        }
         if let Ok(meta) = std::fs::symlink_metadata(&target_dir) {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err((
@@ -4681,12 +5210,36 @@ impl DaemonController {
         }
 
         // 2. Register parent `ExclusionRule` (`BoxItemId` + `RelPath`) BEFORE touching disk.
-        self.store
-            .add_exclusion_rule(parent_root.id, ExclusionRuleType::BoxItemId, &box_folder_id)
+        let existing_parent_rules = self
+            .store
+            .list_exclusion_rules(parent_root.id)
             .map_err(|e| ("db_error", e.to_string()))?;
-        self.store
-            .add_exclusion_rule(parent_root.id, ExclusionRuleType::RelPath, &rel_path)
-            .map_err(|e| ("db_error", e.to_string()))?;
+        let had_box_id_rule = existing_parent_rules
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == box_folder_id);
+        let had_rel_path_rule = existing_parent_rules.iter().any(|r| {
+            r.rule_type == ExclusionRuleType::RelPath && normalize_rel_path(&r.pattern) == rel_path
+        });
+        if !had_box_id_rule {
+            self.store
+                .add_exclusion_rule(parent_root.id, ExclusionRuleType::BoxItemId, &box_folder_id)
+                .map_err(|e| ("db_error", e.to_string()))?;
+        }
+        if !had_rel_path_rule {
+            if let Err(e) =
+                self.store
+                    .add_exclusion_rule(parent_root.id, ExclusionRuleType::RelPath, &rel_path)
+            {
+                if !had_box_id_rule {
+                    let _ = self.store.remove_exclusion_rule_by_key(
+                        parent_root.id,
+                        ExclusionRuleType::BoxItemId,
+                        &box_folder_id,
+                    );
+                }
+                return Err(("db_error", e.to_string()));
+            }
+        }
 
         // 3. Immediately detach parent `inotify` watches from the subtree & suppress parent briefly.
         self.sync_watcher_from_store();
@@ -4696,13 +5249,17 @@ impl DaemonController {
         }
 
         // 4. Unlink clean local copies directly + remove SQLite rows + `PRAGMA incremental_vacuum`.
+        //    Note: if this fails mid-way, keep parent exclusions intact so partial unlinks can never
+        //    propagate accidental deletions to Box.
         let dehydrate_report = engine
             .dehydrate_clean_subtree_for_online_only(&parent_root, &rel_path)
             .map_err(|e| ("make_online_only_failed", e.to_string()))?;
 
         // 5. Register carved-out nested `OnlineOnly` `SyncRoot` and mount `fuse.openboxsync`.
+        //    Step 4 already removed SQLite tracked rows for the subtree, so rolling back newly added
+        //    exclusions on Step 5 failure is safe (parent will simply re-hydrate on next sync).
         let mount_table = self.current_mount_table();
-        let child_root = openboxsync_core::startup::initialize_sync_root(
+        let child_root = match openboxsync_core::startup::initialize_sync_root(
             &self.store,
             &mount_table,
             &box_folder_id,
@@ -4710,13 +5267,51 @@ impl DaemonController {
             SyncMode::OnlineOnly,
             &target_dir,
             None,
-        )
-        .map_err(|e| ("root_init_failed", e.to_string()))?;
+        ) {
+            Ok(root) => root,
+            Err(e) => {
+                if !had_rel_path_rule {
+                    let _ = self.store.remove_exclusion_rule_by_key(
+                        parent_root.id,
+                        ExclusionRuleType::RelPath,
+                        &rel_path,
+                    );
+                }
+                if !had_box_id_rule {
+                    let _ = self.store.remove_exclusion_rule_by_key(
+                        parent_root.id,
+                        ExclusionRuleType::BoxItemId,
+                        &box_folder_id,
+                    );
+                }
+                self.sync_watcher_from_store();
+                return Err(("root_init_failed", e.to_string()));
+            }
+        };
 
         self.sync_watcher_from_store();
-        self.sync_online_only_mounts()
-            .await
-            .map_err(|e| ("fuse_mount_failed", e.to_string()))?;
+        if let Err(e) = self.sync_online_only_mounts().await {
+            let _ = self.mount_manager.unmount_root(child_root.id).await;
+            let _ = self.store.deselect_sync_root(child_root.id);
+            let _ = std::fs::remove_file(target_dir.join(ROOT_MARKER_FILENAME));
+            let _ = std::fs::remove_file(target_dir.join(LEGACY_ROOT_MARKER_FILENAME));
+            if !had_rel_path_rule {
+                let _ = self.store.remove_exclusion_rule_by_key(
+                    parent_root.id,
+                    ExclusionRuleType::RelPath,
+                    &rel_path,
+                );
+            }
+            if !had_box_id_rule {
+                let _ = self.store.remove_exclusion_rule_by_key(
+                    parent_root.id,
+                    ExclusionRuleType::BoxItemId,
+                    &box_folder_id,
+                );
+            }
+            self.sync_watcher_from_store();
+            return Err(("fuse_mount_failed", e.to_string()));
+        }
 
         let _ = self.store.log_activity(&NewActivityEntry {
             level: ActivityLevel::Info,
@@ -4752,10 +5347,7 @@ impl DaemonController {
                 "Target subfolder path cannot be empty".to_string(),
             ));
         }
-        let engine = self.current_engine().await.ok_or((
-            "auth_missing",
-            "Box authentication is required before restoring a folder to local sync".to_string(),
-        ))?;
+        let engine = self.ensure_sync_allowed().await?;
 
         let target_path = Path::new(trimmed);
         let all_roots = self
@@ -4838,12 +5430,13 @@ impl DaemonController {
             });
         }
 
-        // 2. Suppress parent watcher briefly & unmount FUSE cleanly.
+        // 2. Suppress parent watcher briefly & verify FUSE unmount succeeded before touching markers/DB.
         {
             let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             guard.suppress_root(parent_root.id, Duration::from_secs(3));
         }
-        let _ = self.mount_manager.unmount_root(child_root.id).await;
+        self.ensure_unmounted_root(child_root.id, &child_eff)
+            .await?;
 
         // 3. Clean up child's pinned disk copies and remove child's `.openboxsync-root` marker.
         self.cleanup_pinned_disk_files_for_root(child_root.id, None);
@@ -4870,6 +5463,10 @@ impl DaemonController {
             }
         }
 
+        // Sync watcher immediately so even if hydration below fails transiently, the parent watch
+        // state already reflects the removed child root and exclusions.
+        self.sync_watcher_from_store();
+
         // 5. Hydrate restored subfolder back into the enclosing parent root.
         let scan_local = parent_root.sync_mode == SyncMode::ActiveTwoWay;
         let rep = engine
@@ -4878,7 +5475,7 @@ impl DaemonController {
             .map_err(|e| ("hydrate_failed", e.to_string()))?;
         self.process_sync_report(parent_root.id, rep).await;
 
-        // 6. Re-sync `inotify` watches so the restored folder & its real subdirectories are watched.
+        // 6. Re-sync `inotify` watches so the restored folder & its newly hydrated subdirectories are watched.
         self.sync_watcher_from_store();
         let _ = self.store.log_activity(&NewActivityEntry {
             level: ActivityLevel::Info,
@@ -4915,10 +5512,7 @@ impl DaemonController {
     ) -> Result<RootStatusSummary, (&'static str, String)> {
         let _sync_guard = self.sync_lock.lock().await;
         let clean_name = validate_folder_basename(new_name)?;
-        let engine = self.current_engine().await.ok_or((
-            "auth_missing",
-            "Box authentication is required to rename an Online-Only folder".to_string(),
-        ))?;
+        let engine = self.ensure_sync_allowed().await?;
 
         let all_roots = self
             .store
@@ -5034,12 +5628,12 @@ impl DaemonController {
             }
         }
 
-        // 1. Suppress enclosing parent watcher(s) & unmount FUSE mount cleanly.
+        // 1. Suppress enclosing parent watcher(s) & verify FUSE unmount cleanly.
         for p in old_parent_root.iter().chain(new_parent_root.iter()) {
             let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             guard.suppress_root(p.id, Duration::from_secs(3));
         }
-        let _ = self.mount_manager.unmount_root(root.id).await;
+        self.ensure_unmounted_root(root.id, &old_dir).await?;
 
         // 2. Rename/move remotely on Box FIRST; rollback by remounting at old_dir on API error.
         if let Err(err) = engine
@@ -5056,6 +5650,13 @@ impl DaemonController {
             return Err(("box_api_error", err.to_string()));
         }
 
+        // Only remove `BoxItemId` exclusion from `old_parent_root` when the folder actually moved
+        // to a different Box parent subtree AND `old_parent_root` is NOT Box Root `"0"`.
+        let moved_out_of_old_box_subtree = new_parent_box_id.is_some()
+            && old_parent_root.as_ref().is_some_and(|op| {
+                op.box_folder_id != "0" && new_parent_root.as_ref().is_none_or(|np| np.id != op.id)
+            });
+
         // 3. Rename local mountpoint, update parent `ExclusionRule` + SQLite, and remount.
         let updated = match self
             .relocate_unmounted_online_only_root(
@@ -5064,6 +5665,7 @@ impl DaemonController {
                 &new_dir,
                 old_parent_root.as_ref(),
                 new_parent_root.as_ref(),
+                moved_out_of_old_box_subtree,
             )
             .await
         {
@@ -5167,6 +5769,7 @@ impl DaemonController {
         new_dir: &Path,
         old_parent_root: Option<&SyncRoot>,
         new_parent_root: Option<&SyncRoot>,
+        moved_out_of_old_box_subtree: bool,
     ) -> Result<SyncRoot, (&'static str, String)> {
         let old_dir = effective_sync_root_path(root).to_path_buf();
         let old_rel_in_parent = old_parent_root
@@ -5175,75 +5778,126 @@ impl DaemonController {
             .and_then(|p| relative_subpath_str(effective_sync_root_path(p), new_dir));
 
         // 1. Add new parent ExclusionRule BEFORE renaming on disk so parent watcher/reconciler
-        //    immediately ignore the destination path.
+        //    immediately ignore the destination path; remember newly added rules for rollback.
+        let mut added_new_parent_box_id = false;
+        let mut added_new_parent_rel = false;
         if let Some(new_p) = new_parent_root {
-            let _ = self.store.add_exclusion_rule(
-                new_p.id,
-                ExclusionRuleType::BoxItemId,
-                &root.box_folder_id,
-            );
+            let existing_new_rules = self
+                .store
+                .list_exclusion_rules(new_p.id)
+                .unwrap_or_default();
+            let had_box_id = existing_new_rules.iter().any(|r| {
+                r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == root.box_folder_id
+            });
+            if !had_box_id
+                && self
+                    .store
+                    .add_exclusion_rule(new_p.id, ExclusionRuleType::BoxItemId, &root.box_folder_id)
+                    .is_ok()
+            {
+                added_new_parent_box_id = true;
+            }
             if let Some(ref new_rel) = new_rel_in_parent {
-                let _ =
-                    self.store
-                        .add_exclusion_rule(new_p.id, ExclusionRuleType::RelPath, new_rel);
+                let norm_new_rel = normalize_rel_path(new_rel);
+                let had_rel = existing_new_rules.iter().any(|r| {
+                    r.rule_type == ExclusionRuleType::RelPath
+                        && normalize_rel_path(&r.pattern) == norm_new_rel
+                });
+                if !had_rel
+                    && self
+                        .store
+                        .add_exclusion_rule(new_p.id, ExclusionRuleType::RelPath, &norm_new_rel)
+                        .is_ok()
+                {
+                    added_new_parent_rel = true;
+                }
             }
             self.sync_watcher_from_store();
             let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             guard.suppress_root(new_p.id, Duration::from_secs(3));
         }
 
-        // 2. Rename/move local mountpoint directory (2-step safe on case-only renames).
-        if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
-            if let Some(parent) = new_dir.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| ("io_error", e.to_string()))?;
-            }
-            let is_case_only_same_parent = old_dir.parent() == new_dir.parent()
-                && old_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .zip(new_dir.file_name().and_then(|n| n.to_str()))
-                    .is_some_and(|(a, b)| a != b && a.to_lowercase() == b.to_lowercase());
-
-            if old_dir.is_dir() {
-                if is_case_only_same_parent {
-                    let parent = old_dir.parent().unwrap();
-                    let old_base = old_dir.file_name().and_then(|n| n.to_str()).unwrap();
-                    let new_base = new_dir.file_name().and_then(|n| n.to_str()).unwrap();
-                    rename_case_two_step(parent, old_base, new_base)
-                        .map_err(|e| ("io_error", e.to_string()))?;
-                } else {
-                    match std::fs::rename(&old_dir, new_dir) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                            std::fs::create_dir_all(new_dir)
-                                .map_err(|e| ("io_error", e.to_string()))?;
-                            let _ = std::fs::remove_dir_all(&old_dir);
-                        }
-                        Err(err) => return Err(("io_error", err.to_string())),
+        let rollback_new_parent_rules = || {
+            if let Some(new_p) = new_parent_root {
+                if added_new_parent_rel {
+                    if let Some(ref new_rel) = new_rel_in_parent {
+                        let _ = self.store.remove_exclusion_rule_by_key(
+                            new_p.id,
+                            ExclusionRuleType::RelPath,
+                            &normalize_rel_path(new_rel),
+                        );
                     }
+                }
+                if added_new_parent_box_id {
+                    let _ = self.store.remove_exclusion_rule_by_key(
+                        new_p.id,
+                        ExclusionRuleType::BoxItemId,
+                        &root.box_folder_id,
+                    );
+                }
+                self.sync_watcher_from_store();
+            }
+        };
+
+        // 2. Rename/move local mountpoint directory (2-step safe on case-only renames).
+        let rename_res: Result<(), (&'static str, String)> = (|| {
+            if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
+                if let Some(parent) = new_dir.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| ("io_error", e.to_string()))?;
+                }
+                let is_case_only_same_parent = old_dir.parent() == new_dir.parent()
+                    && old_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .zip(new_dir.file_name().and_then(|n| n.to_str()))
+                        .is_some_and(|(a, b)| a != b && a.to_lowercase() == b.to_lowercase());
+
+                if old_dir.is_dir() {
+                    if is_case_only_same_parent {
+                        let parent = old_dir.parent().unwrap();
+                        let old_base = old_dir.file_name().and_then(|n| n.to_str()).unwrap();
+                        let new_base = new_dir.file_name().and_then(|n| n.to_str()).unwrap();
+                        rename_case_two_step(parent, old_base, new_base)
+                            .map_err(|e| ("io_error", e.to_string()))?;
+                    } else {
+                        match std::fs::rename(&old_dir, new_dir) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+                                std::fs::create_dir_all(new_dir)
+                                    .map_err(|e| ("io_error", e.to_string()))?;
+                                let _ = unlink_local_path(&old_dir);
+                            }
+                            Err(err) => return Err(("io_error", err.to_string())),
+                        }
+                    }
+                } else {
+                    std::fs::create_dir_all(new_dir).map_err(|e| ("io_error", e.to_string()))?;
                 }
             } else {
                 std::fs::create_dir_all(new_dir).map_err(|e| ("io_error", e.to_string()))?;
             }
-        } else {
-            std::fs::create_dir_all(new_dir).map_err(|e| ("io_error", e.to_string()))?;
-        }
 
-        // Preserve `.openboxsync-root` UUID marker in `new_dir`.
-        match read_root_marker(new_dir) {
-            Ok(m) if m.uuid == root.root_marker_uuid => {}
-            _ => {
-                let marker = RootMarker {
-                    version: 1,
-                    uuid: root.root_marker_uuid.clone(),
-                    box_folder_id: root.box_folder_id.clone(),
-                    created_at: format_utc(Utc::now()),
-                };
-                write_root_marker(new_dir, &marker).map_err(|e| ("io_error", e.to_string()))?;
+            // Preserve `.openboxsync-root` UUID marker in `new_dir`.
+            match read_root_marker(new_dir) {
+                Ok(m) if m.uuid == root.root_marker_uuid => {}
+                _ => {
+                    let marker = RootMarker {
+                        version: 1,
+                        uuid: root.root_marker_uuid.clone(),
+                        box_folder_id: root.box_folder_id.clone(),
+                        created_at: format_utc(Utc::now()),
+                    };
+                    write_root_marker(new_dir, &marker).map_err(|e| ("io_error", e.to_string()))?;
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = rename_res {
+            rollback_new_parent_rules();
+            return Err(err);
         }
 
-        // 3. Remove stale old `RelPath` (and `BoxItemId` if moved out of `old_parent_root`).
+        // 3. Remove stale old `RelPath` (and `BoxItemId` ONLY when moved out of a non-"0" Box parent subtree).
         if let Some(old_p) = old_parent_root {
             let stayed_in_same_parent = new_parent_root.is_some_and(|np| np.id == old_p.id);
             if let Some(ref old_rel) = old_rel_in_parent {
@@ -5257,7 +5911,8 @@ impl DaemonController {
                     );
                 }
             }
-            if !stayed_in_same_parent {
+            if moved_out_of_old_box_subtree && !stayed_in_same_parent && old_p.box_folder_id != "0"
+            {
                 let _ = self.store.remove_exclusion_rule_by_key(
                     old_p.id,
                     ExclusionRuleType::BoxItemId,
@@ -5306,20 +5961,104 @@ impl DaemonController {
         Ok(updated)
     }
 
-    /// Inspects incoming `/2.0/events` for remote folder renames/moves targeting any enabled
+    async fn handle_remotely_deleted_online_only_root(
+        &self,
+        online_root: &SyncRoot,
+        old_parent_root: Option<&SyncRoot>,
+    ) -> bool {
+        if let Some(hyd) = self.current_hydration().await {
+            if hyd.has_open_writers_for_root(online_root.id) {
+                tracing::warn!(
+                    root_id = online_root.id,
+                    "deferring unmount of remotely deleted Online-Only root while files are open for writing"
+                );
+                return false;
+            }
+        }
+        let has_dirty = self
+            .store
+            .list_dirty_staging_for_root(online_root.id)
+            .map(|rows| !rows.is_empty())
+            .unwrap_or(false);
+        if has_dirty {
+            tracing::warn!(
+                root_id = online_root.id,
+                "preserving remotely deleted Online-Only root while unsynced staged edits remain"
+            );
+            return false;
+        }
+
+        let old_dir = effective_sync_root_path(online_root).to_path_buf();
+        if let Some(p) = old_parent_root {
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            guard.suppress_root(p.id, Duration::from_secs(3));
+        }
+        if let Err((_, msg)) = self.ensure_unmounted_root(online_root.id, &old_dir).await {
+            tracing::warn!(
+                root_id = online_root.id,
+                error = %msg,
+                "failed unmounting remotely deleted Online-Only root"
+            );
+            return false;
+        }
+
+        self.cleanup_pinned_disk_files_for_root(online_root.id, None);
+        self.cleanup_staging_disk_files_for_root(online_root.id, None);
+
+        if let Some(parent) = old_parent_root {
+            if let Some(old_rel) = relative_subpath_str(effective_sync_root_path(parent), &old_dir)
+            {
+                let _ = self.store.remove_exclusion_rule_by_key(
+                    parent.id,
+                    ExclusionRuleType::RelPath,
+                    &normalize_rel_path(&old_rel),
+                );
+            }
+            let _ = self.store.remove_exclusion_rule_by_key(
+                parent.id,
+                ExclusionRuleType::BoxItemId,
+                &online_root.box_folder_id,
+            );
+            let _ = std::fs::remove_file(old_dir.join(ROOT_MARKER_FILENAME));
+            let _ = std::fs::remove_file(old_dir.join(LEGACY_ROOT_MARKER_FILENAME));
+            let _ = std::fs::remove_dir(&old_dir);
+            let _ = self.store.deselect_sync_root(online_root.id);
+        } else {
+            let _ = self.store.set_sync_root_enabled(online_root.id, false);
+        }
+
+        let _ = self.store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Warn,
+            category: "online_only_remote_deleted".to_string(),
+            sync_root_id: Some(online_root.id),
+            box_id: Some(online_root.box_folder_id.clone()),
+            rel_path: None,
+            message: format!(
+                "Unmounted Online-Only folder '{}' because it was trashed or deleted on Box",
+                online_root.name
+            ),
+            details_json: None,
+        });
+        self.sync_watcher_from_store();
+        true
+    }
+
+    /// Inspects incoming `/2.0/events` for remote folder renames/moves/deletes targeting any enabled
     /// `OnlineOnly` `SyncRoot` (or an ancestor folder of a carved-out `OnlineOnly` root) and
     /// heals them automatically via atomic unmount -> local rename/move & parent `ExclusionRule`
-    /// update -> remount.
+    /// update -> remount (or safe unmount on remote trash/delete).
     async fn heal_remote_renamed_online_only_roots(
         &self,
         engine: &SyncEngine,
         events: &[BoxEvent],
     ) -> usize {
         let mut healed = 0usize;
-        let mut saw_other_folder_rename_or_move = false;
+        let mut saw_other_folder_structural_event = false;
 
         for ev in events {
-            if !matches!(ev.event_type.as_str(), "ITEM_RENAME" | "ITEM_MOVE") {
+            let is_rename_or_move = matches!(ev.event_type.as_str(), "ITEM_RENAME" | "ITEM_MOVE");
+            let is_trash_or_delete = matches!(ev.event_type.as_str(), "ITEM_TRASH" | "ITEM_DELETE");
+            if !is_rename_or_move && !is_trash_or_delete {
                 continue;
             }
             let Some(src) = ev.source.as_ref() else {
@@ -5335,15 +6074,26 @@ impl DaemonController {
             let Some(online_root) = all_roots.iter().find(|r| {
                 r.enabled && r.sync_mode == SyncMode::OnlineOnly && r.box_folder_id == src.id
             }) else {
-                saw_other_folder_rename_or_move = true;
+                saw_other_folder_structural_event = true;
                 continue;
             };
+
+            let old_dir = effective_sync_root_path(online_root).to_path_buf();
+            let old_parent_root = find_enclosing_disk_root(&all_roots, &old_dir);
+
+            if is_trash_or_delete {
+                if self
+                    .handle_remotely_deleted_online_only_root(online_root, old_parent_root.as_ref())
+                    .await
+                {
+                    healed += 1;
+                }
+                continue;
+            }
 
             let Ok(clean_name) = validate_folder_basename(&src.name) else {
                 continue;
             };
-            let old_dir = effective_sync_root_path(online_root).to_path_buf();
-            let old_parent_root = find_enclosing_disk_root(&all_roots, &old_dir);
 
             let (desired_dir, new_parent_root) = self
                 .compute_remote_online_only_destination(
@@ -5408,7 +6158,18 @@ impl DaemonController {
                 let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                 guard.suppress_root(p.id, Duration::from_secs(3));
             }
-            let _ = self.mount_manager.unmount_root(online_root.id).await;
+            if let Err((_, msg)) = self.ensure_unmounted_root(online_root.id, &old_dir).await {
+                tracing::warn!(
+                    root_id = online_root.id,
+                    error = %msg,
+                    "skipping remote Online-Only rename heal because unmount failed"
+                );
+                continue;
+            }
+
+            let moved_out_of_old_box_subtree = old_parent_root.as_ref().is_some_and(|op| {
+                op.box_folder_id != "0" && new_parent_root.as_ref().is_none_or(|np| np.id != op.id)
+            });
 
             match self
                 .relocate_unmounted_online_only_root(
@@ -5417,6 +6178,7 @@ impl DaemonController {
                     &desired_dir,
                     old_parent_root.as_ref(),
                     new_parent_root.as_ref(),
+                    moved_out_of_old_box_subtree,
                 )
                 .await
             {
@@ -5448,9 +6210,9 @@ impl DaemonController {
             }
         }
 
-        // Also heal carved-out OnlineOnly children whose enclosing Box ancestor subfolder was renamed
-        // remotely (causing the parent root's local directory to move on disk).
-        if saw_other_folder_rename_or_move {
+        // Also heal carved-out OnlineOnly children whose enclosing Box ancestor subfolder was renamed,
+        // moved, or trashed/deleted remotely (BEFORE parent events touch the local tree).
+        if saw_other_folder_structural_event {
             if let Ok(all_roots) = self.store.list_sync_roots() {
                 for online_root in all_roots.iter().filter(|r| {
                     r.enabled && r.sync_mode == SyncMode::OnlineOnly && r.box_folder_id != "0"
@@ -5460,22 +6222,84 @@ impl DaemonController {
                     else {
                         continue;
                     };
-                    let Ok(info) = engine
+                    let info = match engine
                         .client
                         .get_folder_info(&online_root.box_folder_id)
                         .await
-                    else {
-                        continue;
+                    {
+                        Ok(info) => info,
+                        Err(openboxsync_core::box_api::BoxApiError::NotFound(_)) => {
+                            if self
+                                .handle_remotely_deleted_online_only_root(
+                                    online_root,
+                                    Some(&old_parent_root),
+                                )
+                                .await
+                            {
+                                healed += 1;
+                            }
+                            continue;
+                        }
+                        Err(_) => continue,
                     };
+
+                    if matches!(info.item_status.as_deref(), Some("trashed" | "deleted")) {
+                        if self
+                            .handle_remotely_deleted_online_only_root(
+                                online_root,
+                                Some(&old_parent_root),
+                            )
+                            .await
+                        {
+                            healed += 1;
+                        }
+                        continue;
+                    }
+
                     let Ok(clean_name) = validate_folder_basename(&info.name) else {
                         continue;
                     };
-                    let Some(new_rel) =
-                        rel_path_from_box_entry_in_parent(&self.store, &old_parent_root, &info)
+
+                    let resolved_dest: Option<(PathBuf, Option<SyncRoot>, bool)> =
+                        if let Some(new_rel) =
+                            rel_path_from_box_entry_in_parent(&self.store, &old_parent_root, &info)
+                        {
+                            Some((
+                                effective_sync_root_path(&old_parent_root).join(&new_rel),
+                                Some(old_parent_root.clone()),
+                                false,
+                            ))
+                        } else {
+                            // Check if ancestor move relocated this folder into a DIFFERENT enclosing disk root.
+                            all_roots
+                                .iter()
+                                .filter(|r| {
+                                    r.enabled
+                                        && r.sync_mode != SyncMode::OnlineOnly
+                                        && r.id != old_parent_root.id
+                                })
+                                .find_map(|other_disk| {
+                                    rel_path_from_box_entry_in_parent(
+                                        &self.store,
+                                        other_disk,
+                                        &info,
+                                    )
+                                    .map(|rel| {
+                                        (
+                                            effective_sync_root_path(other_disk).join(&rel),
+                                            Some(other_disk.clone()),
+                                            old_parent_root.box_folder_id != "0",
+                                        )
+                                    })
+                                })
+                        };
+
+                    let Some((desired_dir, new_parent_root, moved_out_of_old_box_subtree)) =
+                        resolved_dest
                     else {
                         continue;
                     };
-                    let desired_dir = effective_sync_root_path(&old_parent_root).join(&new_rel);
+
                     if normalize_lexical_path(&old_dir) == normalize_lexical_path(&desired_dir)
                         && online_root.name == clean_name
                     {
@@ -5486,7 +6310,30 @@ impl DaemonController {
                             continue;
                         }
                     }
-                    let _ = self.mount_manager.unmount_root(online_root.id).await;
+                    if let Err((_, msg)) = self.validate_online_only_rename_destination(
+                        &all_roots,
+                        online_root,
+                        &old_dir,
+                        &desired_dir,
+                    ) {
+                        tracing::warn!(
+                            root_id = online_root.id,
+                            desired = %desired_dir.display(),
+                            reason = %msg,
+                            "skipping ancestor-triggered Online-Only heal due to path conflict"
+                        );
+                        continue;
+                    }
+                    if let Err((_, msg)) =
+                        self.ensure_unmounted_root(online_root.id, &old_dir).await
+                    {
+                        tracing::warn!(
+                            root_id = online_root.id,
+                            error = %msg,
+                            "skipping ancestor-triggered Online-Only heal because unmount failed"
+                        );
+                        continue;
+                    }
                     if MountTable::from_proc_mountinfo()
                         .is_ok_and(|mt| mt.has_openboxsync_fuse_mount_at(&desired_dir))
                     {
@@ -5498,7 +6345,8 @@ impl DaemonController {
                             &clean_name,
                             &desired_dir,
                             Some(&old_parent_root),
-                            Some(&old_parent_root),
+                            new_parent_root.as_ref(),
+                            moved_out_of_old_box_subtree,
                         )
                         .await
                         .is_ok()
@@ -5737,7 +6585,7 @@ fn match_path_to_sync_root(target: &Path, roots: &[SyncRoot]) -> Option<(SyncRoo
     use openboxsync_core::startup::{normalize_lexical_path, resolve_existing_prefix};
 
     let lex_target = normalize_lexical_path(target);
-    let mut best: Option<(usize, SyncRoot, String)> = None;
+    let mut best: Option<((usize, bool, usize), SyncRoot, String)> = None;
 
     for root in roots.iter().filter(|r| r.enabled) {
         let eff = effective_sync_root_path(root);
@@ -5774,9 +6622,30 @@ fn match_path_to_sync_root(target: &Path, roots: &[SyncRoot]) -> Option<(SyncRoo
             continue;
         };
 
-        let depth = lex_eff.components().count();
-        if best.as_ref().is_none_or(|(d, _, _)| depth > *d) {
-            best = Some((depth, root.clone(), rel));
+        let rel_components = if rel.is_empty() {
+            0
+        } else {
+            rel.split('/').count()
+        };
+        let is_online_only = root.sync_mode == SyncMode::OnlineOnly;
+        let eff_depth = lex_eff.components().count();
+        // Prefer the closest matching root (fewest relative components), breaking ties in favor of
+        // OnlineOnly carve-outs and then deeper lexical mount paths.
+        let better = match best.as_ref() {
+            None => true,
+            Some(((best_rel_comp, best_online, best_depth), _, _)) => {
+                rel_components < *best_rel_comp
+                    || (rel_components == *best_rel_comp
+                        && (is_online_only && !*best_online
+                            || (is_online_only == *best_online && eff_depth > *best_depth)))
+            }
+        };
+        if better {
+            best = Some((
+                (rel_components, is_online_only, eff_depth),
+                root.clone(),
+                rel,
+            ));
         }
     }
     best.map(|(_, r, rel)| (r, rel))

@@ -1836,3 +1836,371 @@ async fn test_cli_adopt_make_online_only_rename_root_and_restore_local_end_to_en
     assert!(out_quit.status.success());
     daemon.wait().await;
 }
+
+/// 7. Regression tests for safety & edge-case guards:
+/// - `MakeSubtreeOnlineOnly`, `RestoreSubtreeLocal`, and `RenameOnlineOnlyRoot` are blocked when Paused;
+/// - empty ancestor folder enclosing only an `OnlineOnly` carve-out reports `OnlineOnly` badge (not `PartialOffline`);
+/// - moving a carved-out `OnlineOnly` root out of Box Root `"0"` via `--new-parent` preserves `BoxItemId`
+///   exclusion on Root `"0"` while cleaning stale `RelPath`;
+/// - `DeselectSubtree(..., AbortIfDirty)` on a parent prefix enclosing an active `OnlineOnly` carve-out
+///   succeeds without self-FUSE deadlocking or false dirty-blocking, unmounting the child cleanly;
+/// - remote `ITEM_TRASH` on a carved-out `OnlineOnly` root unmounts & cleans it safely without issuing Box `DELETE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_regression_deselect_subtree_enclosing_online_only_remote_trash_and_pause_guards() {
+    if !probe_fuse_available() {
+        eprintln!("skipping FUSE regression test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("reg.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("reg-safety-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let deep_bytes = Arc::new(deterministic_bytes(16 * 1024, 0x33));
+    let trash_bytes = Arc::new(deterministic_bytes(16 * 1024, 0x44));
+    let move_bytes = Arc::new(deterministic_bytes(16 * 1024, 0x55));
+    let mtime = "2026-10-01T12:00:00Z";
+
+    let mock = MockServer::start().await;
+    let events_queue = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let fallback_pos = Arc::new(Mutex::new("200".to_string()));
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(SequencedEventsResponder {
+            queue: Arc::clone(&events_queue),
+            fallback_pos: Arc::clone(&fallback_pos),
+        })
+        .mount(&mock)
+        .await;
+
+    let root_items_body = Arc::new(Mutex::new(json!({
+        "entries": [
+            folder_entry("300", "Projects", "0"),
+            folder_entry("400", "TrashMe", "0"),
+            folder_entry("500", "MoveOut", "0")
+        ],
+        "total_count": 3
+    })));
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(DynamicJsonResponder {
+            body: Arc::clone(&root_items_body),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/300/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [folder_entry("301", "DeepMedia", "300")],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/301/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("302", "clip.bin", "301", &deep_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/400/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("401", "old.bin", "400", &trash_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/500/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("501", "ext.bin", "500", &move_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/302/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&deep_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/401/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&trash_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/501/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&move_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/2.0/folders/500"))
+        .respond_with(RecordingRenameFolderResponder {
+            folder_id: "500".to_string(),
+            parent_id: Arc::new(Mutex::new("0".to_string())),
+            current_name: Arc::new(Mutex::new("MoveOut".to_string())),
+            recorded_bodies: Arc::new(Mutex::new(Vec::new())),
+        })
+        .mount(&mock)
+        .await;
+
+    // Ensure ZERO Box DELETE requests are ever emitted during deselect or remote trash heal!
+    let box_delete_calls = Arc::new(AtomicUsize::new(0));
+    let bdc = Arc::clone(&box_delete_calls);
+    Mock::given(method("DELETE"))
+        .and(path_regex("^/2\\.0/(files|folders)/.*"))
+        .respond_with(move |_req: &Request| {
+            bdc.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(204)
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "reg-safety-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    let deep_dir = box_dir.join("Projects/DeepMedia");
+    let trash_dir = box_dir.join("TrashMe");
+    let move_dir = box_dir.join("MoveOut");
+
+    // 1. Pause guard: MakeSubtreeOnlineOnly must reject while paused!
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::Pause).await.unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    let paused_err = IpcClient::send(
+        &sock,
+        &IpcRequest::MakeSubtreeOnlineOnly {
+            path: deep_dir.display().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        paused_err,
+        IpcResponse::Error { ref code, .. } if code == "paused"
+    ));
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::Resume).await.unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    // Carve out all three subfolders as OnlineOnly.
+    for p in [&deep_dir, &trash_dir, &move_dir] {
+        assert!(matches!(
+            IpcClient::send(
+                &sock,
+                &IpcRequest::MakeSubtreeOnlineOnly {
+                    path: p.display().to_string(),
+                }
+            )
+            .await
+            .unwrap(),
+            IpcResponse::Ok(IpcPayload::RootUpdated { .. })
+        ));
+        assert!(wait_for_mount(p, true).await);
+    }
+
+    // Pause guard also applies to RestoreSubtreeLocal and RenameOnlineOnlyRoot!
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::Pause).await.unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    assert!(matches!(
+        IpcClient::send(
+            &sock,
+            &IpcRequest::RestoreSubtreeLocal {
+                path: deep_dir.display().to_string(),
+            }
+        )
+        .await
+        .unwrap(),
+        IpcResponse::Error { ref code, .. } if code == "paused"
+    ));
+    assert!(matches!(
+        IpcClient::send(
+            &sock,
+            &IpcRequest::RenameOnlineOnlyRoot {
+                root_or_path: move_dir.display().to_string(),
+                new_name: "MovedExternal".to_string(),
+                new_parent_path: None,
+            }
+        )
+        .await
+        .unwrap(),
+        IpcResponse::Error { ref code, .. } if code == "paused"
+    ));
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::Resume).await.unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    // 2. Empty ancestor directory `Projects` containing ONLY OnlineOnly `DeepMedia` must report `OnlineOnly`!
+    let IpcResponse::Ok(IpcPayload::PathBadges(proj_badges)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![box_dir.join("Projects").display().to_string()],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    assert_eq!(proj_badges[0].status, PathBadgeStatus::OnlineOnly);
+
+    // 3. Move `MoveOut` OUT of Box Root `"0"` via `--new-parent`: `RelPath` removed, `BoxItemId` PRESERVED!
+    let external_parent = tmp.path().join("ExternalMounts");
+    fs::create_dir_all(&external_parent).unwrap();
+    let moved_ext = IpcClient::send(
+        &sock,
+        &IpcRequest::RenameOnlineOnlyRoot {
+            root_or_path: move_dir.display().to_string(),
+            new_name: "ExternalArchive".to_string(),
+            new_parent_path: Some(external_parent.display().to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        moved_ext,
+        IpcResponse::Ok(IpcPayload::RootUpdated { .. })
+    ));
+    let ext_dir = external_parent.join("ExternalArchive");
+    assert!(wait_for_mount(&move_dir, false).await);
+    assert!(wait_for_mount(&ext_dir, true).await);
+
+    let store_check = StateStore::open_in_app_paths(&app_paths).unwrap();
+    let rules_after_move = store_check.list_exclusion_rules(parent_root.id).unwrap();
+    assert!(
+        rules_after_move
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == "500"),
+        "Box Root '0' must retain BoxItemId exclusion when child OnlineOnly root moves outside ~/Box"
+    );
+    assert!(
+        !rules_after_move
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "MoveOut"),
+        "stale RelPath exclusion should be removed when moved outside ~/Box"
+    );
+
+    // 4. `DeselectSubtree(..., AbortIfDirty)` on `Projects` (enclosing active `Projects/DeepMedia`)
+    //    must succeed cleanly without deadlocking or falsely reporting dirty!
+    let deselect_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::DeselectSubtree {
+            root_id: parent_root.id,
+            rel_path_prefix: "Projects".to_string(),
+            dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(deselect_resp, IpcResponse::Ok(IpcPayload::Ack { .. })),
+        "expected clean DeselectSubtree Ack, got {deselect_resp:?}"
+    );
+    assert!(wait_for_mount(&deep_dir, false).await);
+    assert!(!box_dir.join("Projects").exists());
+    assert!(store_check
+        .get_sync_root_by_box_folder_id("301")
+        .unwrap()
+        .is_none());
+
+    // 5. Remote `ITEM_TRASH` on `TrashMe` unmounts & removes the carved-out OnlineOnly root cleanly!
+    *root_items_body.lock().unwrap() = json!({
+        "entries": [
+            folder_entry("300", "Projects", "0"),
+            folder_entry("500", "ExternalArchive", "0")
+        ],
+        "total_count": 2
+    });
+    events_queue.lock().unwrap().push(json!({
+        "chunk_size": 1,
+        "next_stream_position": "201",
+        "entries": [{
+            "event_id": "ev-trash-400",
+            "event_type": "ITEM_TRASH",
+            "source": {
+                "id": "400",
+                "type": "folder",
+                "name": "TrashMe",
+                "parent": { "id": "0", "type": "folder", "name": "All Files" }
+            }
+        }]
+    }));
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    assert!(wait_for_mount(&trash_dir, false).await);
+    assert!(store_check
+        .get_sync_root_by_box_folder_id("400")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        box_delete_calls.load(Ordering::SeqCst),
+        0,
+        "must never issue Box DELETE calls during deselect or remote trash unmount"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+    assert!(wait_for_mount(&ext_dir, false).await);
+}

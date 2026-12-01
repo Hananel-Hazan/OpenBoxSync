@@ -726,6 +726,30 @@ pub fn move_sync_root_local_dir(
         .collect();
     let nested_child_ids: HashSet<i64> = nested_children.iter().map(|(c, _)| c.id).collect();
 
+    // Guard OnlineOnly roots from moving into an enclosing disk root (which requires coordinating
+    // Box parent + parent ExclusionRules via `RenameOnlineOnlyRoot`), and track any old parent
+    // whose stale `RelPath` exclusion must be cleaned when moving out to a standalone location.
+    let old_enclosing_for_online_only = if root.sync_mode == SyncMode::OnlineOnly {
+        find_enclosing_disk_root(&all_roots, &old_dir)
+    } else {
+        None
+    };
+    if root.sync_mode == SyncMode::OnlineOnly
+        && normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir)
+    {
+        if let Some(new_enc) = find_enclosing_disk_root(&all_roots, new_dir) {
+            return Err(StartupError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot move Online-Only root '{}' inside local sync root '{}' ({}) via MoveSyncRoot; use rename-root instead so parent exclusions and Box folder stay synchronized",
+                    root.name,
+                    new_enc.name,
+                    effective_sync_root_path(&new_enc).display()
+                ),
+            )));
+        }
+    }
+
     if let Some(other) = all_roots.iter().find(|other| {
         other.id != root.id
             && !nested_child_ids.contains(&other.id)
@@ -867,6 +891,22 @@ pub fn move_sync_root_local_dir(
     };
     refresh_root_tracked_inodes(store, mount_table, updated.id, crossed_devices)?;
 
+    // If a carved-out OnlineOnly root was moved outside its old enclosing disk root, drop the
+    // stale `RelPath` exclusion while keeping `BoxItemId` intact (Box parent did not change).
+    if let Some(old_enc) = old_enclosing_for_online_only {
+        if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
+            if let Some(old_rel) =
+                relative_subpath_str(effective_sync_root_path(&old_enc), &old_dir)
+            {
+                let _ = store.remove_exclusion_rule_by_key(
+                    old_enc.id,
+                    crate::db::ExclusionRuleType::RelPath,
+                    &old_rel,
+                );
+            }
+        }
+    }
+
     // Relocate nested carved-out OnlineOnly child roots alongside their parent.
     for (child, rel) in nested_children {
         let new_child_dir = new_dir.join(&rel);
@@ -933,6 +973,28 @@ pub fn relink_or_recreate_root_marker(
     let target_dir = new_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| effective_sync_root_path(&root).to_path_buf());
+    let old_dir_for_relink = effective_sync_root_path(&root).to_path_buf();
+    let old_enclosing_for_relink = if root.sync_mode == SyncMode::OnlineOnly {
+        find_enclosing_disk_root(&all_roots, &old_dir_for_relink)
+    } else {
+        None
+    };
+    if root.sync_mode == SyncMode::OnlineOnly
+        && new_path.is_some()
+        && normalize_lexical_path(&old_dir_for_relink) != normalize_lexical_path(&target_dir)
+    {
+        if let Some(new_enc) = find_enclosing_disk_root(&all_roots, &target_dir) {
+            return Err(StartupError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot relink Online-Only root '{}' inside local sync root '{}' ({})",
+                    root.name,
+                    new_enc.name,
+                    effective_sync_root_path(&new_enc).display()
+                ),
+            )));
+        }
+    }
     if let Some(other) = all_roots.iter().find(|other| {
         other.id != root.id
             && !(new_path.is_none() && own_child_ids.contains(&other.id))
@@ -1000,6 +1062,21 @@ pub fn relink_or_recreate_root_marker(
         expected_device_id,
     )?;
     refresh_root_tracked_inodes(store, mount_table, updated.id, false)?;
+    if let Some(old_enc) = old_enclosing_for_relink {
+        if new_path.is_some()
+            && normalize_lexical_path(&old_dir_for_relink) != normalize_lexical_path(&target_dir)
+        {
+            if let Some(old_rel) =
+                relative_subpath_str(effective_sync_root_path(&old_enc), &old_dir_for_relink)
+            {
+                let _ = store.remove_exclusion_rule_by_key(
+                    old_enc.id,
+                    crate::db::ExclusionRuleType::RelPath,
+                    &old_rel,
+                );
+            }
+        }
+    }
     Ok(updated)
 }
 
@@ -1070,6 +1147,13 @@ pub struct MountEntry {
 pub fn is_fuse_fstype(fstype: &str) -> bool {
     let lc = fstype.trim().to_ascii_lowercase();
     lc == "fuse" || lc == "fuseblk" || lc == "fusectl" || lc.starts_with("fuse.")
+}
+
+/// Returns `true` for virtual/network Linux FUSE filesystem types (`fuse`, `fusectl`, `fuse.*`),
+/// excluding block-backed `fuseblk` mounts (such as `ntfs-3g` or `fuse-exfat` local drives).
+pub fn is_virtual_fuse_fstype(fstype: &str) -> bool {
+    let lc = fstype.trim().to_ascii_lowercase();
+    lc == "fuse" || lc == "fusectl" || lc.starts_with("fuse.")
 }
 
 /// Returns `false` for filesystems that synthesize or recycle transient inode numbers (`exFAT`,
@@ -1269,17 +1353,42 @@ impl MountTable {
             .collect()
     }
 
-    /// Zero-syscall lexical check returning `true` when `path` equals or lies inside any `fuse*`
-    /// mountpoint recorded in this `MountTable` (safe to call on Tokio threads without triggering
-    /// self-FUSE re-entrancy).
-    pub fn is_under_fuse_mount_lexical(&self, path: &Path) -> bool {
+    /// Returns all normalized mount points whose `fstype` is a virtual Linux FUSE filesystem
+    /// (`fuse`, `fusectl`, `fuse.*`), excluding block-backed `fuseblk` (`ntfs-3g` / `fuse-exfat`).
+    pub fn virtual_fuse_mount_points(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|e| e.fstype.as_deref().is_some_and(is_virtual_fuse_fstype))
+            .map(|e| normalize_lexical_path(&e.mount_point))
+            .collect()
+    }
+
+    fn deepest_lexical_entry_for(&self, path: &Path) -> Option<&MountEntry> {
         let norm = normalize_lexical_path(path);
-        self.entries.iter().any(|e| {
-            e.fstype.as_deref().is_some_and(is_fuse_fstype) && {
+        self.entries
+            .iter()
+            .filter(|e| {
                 let mp = normalize_lexical_path(&e.mount_point);
                 norm == mp || norm.starts_with(&mp)
-            }
-        })
+            })
+            .max_by_key(|e| normalize_lexical_path(&e.mount_point).as_os_str().len())
+    }
+
+    /// Zero-syscall lexical check returning `true` when `path`'s deepest lexical mountpoint
+    /// recorded in this `MountTable` has a `fuse*` `fstype` (safe to call on Tokio threads without
+    /// triggering self-FUSE re-entrancy, and accurate when non-FUSE mounts sit beneath a FUSE `/`).
+    pub fn is_under_fuse_mount_lexical(&self, path: &Path) -> bool {
+        self.deepest_lexical_entry_for(path)
+            .and_then(|e| e.fstype.as_deref())
+            .is_some_and(is_fuse_fstype)
+    }
+
+    /// Zero-syscall lexical check returning `true` when `path`'s deepest lexical mountpoint has
+    /// a virtual FUSE `fstype` (`fuse`, `fusectl`, `fuse.*`, excluding `fuseblk` like `ntfs-3g`).
+    pub fn is_under_virtual_fuse_mount_lexical(&self, path: &Path) -> bool {
+        self.deepest_lexical_entry_for(path)
+            .and_then(|e| e.fstype.as_deref())
+            .is_some_and(is_virtual_fuse_fstype)
     }
 }
 
@@ -1992,7 +2101,7 @@ impl StartupValidator {
 
         let mut healthy_roots = Vec::new();
         let mut healthy_root_dirs = Vec::new();
-        let mut skip_boxpart_dirs: Vec<PathBuf> = env.mount_table.fuse_mount_points();
+        let mut skip_boxpart_dirs: Vec<PathBuf> = env.mount_table.virtual_fuse_mount_points();
         for root in &enabled_roots {
             if root.sync_mode == SyncMode::OnlineOnly {
                 skip_boxpart_dirs.push(effective_sync_root_path(root).to_path_buf());
@@ -3030,5 +3139,36 @@ mod tests {
 
         // Relinking parent marker in-place must succeed even with nested OnlineOnly children.
         relink_or_recreate_root_marker(&store, &mounts, &app_paths, moved_parent.id, None).unwrap();
+    }
+
+    #[test]
+    fn test_mount_table_deepest_lexical_entry_and_virtual_fuse_vs_fuseblk() {
+        let mountinfo = "\
+10 1 0:20 / / rw,relatime - fuse.overlayfs overlay rw
+11 10 8:1 / /home rw,relatime - ext4 /dev/sda1 rw
+12 10 8:2 / /mnt/win rw,relatime - fuseblk /dev/sdb1 rw
+13 11 0:42 / /home/alice/Box/Archive rw,nosuid,nodev - fuse.openboxsync openboxsync rw
+";
+        let mt = MountTable::parse(mountinfo);
+
+        // Deepest mount for `/home/alice/Box` is `/home` (ext4), NOT `/` (fuse.overlayfs)!
+        assert!(!mt.is_under_fuse_mount_lexical(Path::new("/home/alice/Box")));
+        assert!(!mt.is_under_virtual_fuse_mount_lexical(Path::new("/home/alice/Box")));
+
+        // `ntfs-3g` / `fuseblk` is a real block device, NOT a virtual FUSE mount!
+        assert!(mt.is_under_fuse_mount_lexical(Path::new("/mnt/win/Box")));
+        assert!(!mt.is_under_virtual_fuse_mount_lexical(Path::new("/mnt/win/Box")));
+
+        // Active `fuse.openboxsync` mount IS a virtual FUSE mount.
+        assert!(mt.is_under_fuse_mount_lexical(Path::new("/home/alice/Box/Archive")));
+        assert!(
+            mt.is_under_virtual_fuse_mount_lexical(Path::new("/home/alice/Box/Archive/doc.pdf"))
+        );
+        assert!(mt.has_openboxsync_fuse_mount_at(Path::new("/home/alice/Box/Archive")));
+
+        // Virtual FUSE mount points exclude `fuseblk` but include `fuse.overlayfs` & `fuse.openboxsync`.
+        let v_mps = mt.virtual_fuse_mount_points();
+        assert!(v_mps.contains(&PathBuf::from("/home/alice/Box/Archive")));
+        assert!(!v_mps.contains(&PathBuf::from("/mnt/win")));
     }
 }

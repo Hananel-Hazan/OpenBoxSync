@@ -1,7 +1,8 @@
 use crate::box_api::{BoxApiClient, BoxApiError};
 use crate::db::{
-    ActivityLevel, DbError, ExclusionRule, ExclusionRuleType, ItemType, NewActivityEntry,
-    NewRejectedUpload, NewSyncRoot, StateStore, SyncMode, SyncRoot, UploadRejectionReason,
+    format_utc, ActivityLevel, DbError, ExclusionRule, ExclusionRuleType, ItemType,
+    NewActivityEntry, NewRejectedUpload, NewSyncRoot, StateStore, SyncMode, SyncRoot, SyncState,
+    TrackedItem, UploadRejectionReason,
 };
 use crate::ignore::{normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME};
 use crate::paths::AppPaths;
@@ -16,8 +17,8 @@ use crate::reconciler::{
 };
 use crate::startup::{
     capture_mount_and_device, effective_sync_root_path, ensure_path_outside_custom_cache_dir,
-    ensure_path_outside_state_root, normalize_lexical_path, paths_overlap, read_root_marker,
-    write_root_marker, MountTable, RootMarker, StartupError,
+    ensure_path_outside_state_root, normalize_lexical_path, read_root_marker,
+    sync_root_paths_conflict, write_root_marker, MountTable, RootMarker, StartupError,
 };
 use crate::transfers::{
     download_file_resumable, format_mtime_ns_rfc3339, parse_rfc3339_to_system_time,
@@ -550,6 +551,43 @@ pub struct AdoptionPreview {
     pub case_collisions: Vec<AdoptionCaseCollision>,
     pub subfolder_summaries: Vec<SubfolderDiskSummary>,
     pub items: Vec<AdoptionItem>,
+    /// Number of `ExactMatch` items omitted from `items` when compacted for IPC transport
+    /// (counts remain fully represented in `summary.exact_matches` and daemon-side cache).
+    #[serde(default)]
+    pub exact_matches_omitted: usize,
+}
+
+impl AdoptionPreview {
+    /// Returns a compact copy safe for Unix-socket IPC transport when `items` exceeds `max_items`,
+    /// omitting `ExactMatch` rows (already counted in `summary`) while preserving all differences,
+    /// case renames, moves, subfolder summaries, and anomaly metadata.
+    pub fn compact_for_ipc(&self, max_items: usize) -> Self {
+        if self.items.len() <= max_items {
+            return self.clone();
+        }
+        let mut kept = Vec::new();
+        let mut omitted = self.exact_matches_omitted;
+        for item in &self.items {
+            if item.match_kind == AdoptionMatchKind::ExactMatch {
+                omitted += 1;
+            } else {
+                kept.push(item.clone());
+            }
+        }
+        Self {
+            local_dir: self.local_dir.clone(),
+            box_folder_id: self.box_folder_id.clone(),
+            options: self.options.clone(),
+            trust_posix_inodes: self.trust_posix_inodes,
+            summary: self.summary.clone(),
+            bulk_copy_anomaly: self.bulk_copy_anomaly.clone(),
+            excluded_absent_top_folders: self.excluded_absent_top_folders.clone(),
+            case_collisions: self.case_collisions.clone(),
+            subfolder_summaries: self.subfolder_summaries.clone(),
+            items: kept,
+            exact_matches_omitted: omitted,
+        }
+    }
 }
 
 /// Filesystem abstraction for 2-step case-only directory entry renames so both real `ext4`/`NTFS`/`exFAT`
@@ -623,6 +661,18 @@ pub fn rename_case_two_step_with_fs<F: CaseRenameFs>(
         return Ok(false);
     }
 
+    // Never silently overwrite an already-existing distinct sibling entry (e.g. a case-colliding
+    // file on case-sensitive Linux filesystems where both `Report.PDF` and `report.pdf` exist!).
+    if entries.iter().any(|n| n == to_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "refusing 2-step case rename `{actual_from}` -> `{to_name}` inside {} because `{to_name}` already exists as a distinct sibling",
+                dir.display()
+            ),
+        ));
+    }
+
     let tmp_name = loop {
         let candidate = format!("{CASE_RENAME_TEMP_PREFIX}{}", Uuid::new_v4());
         if !entries
@@ -675,21 +725,31 @@ impl AdoptionScanner {
         }
 
         let trust_posix_inodes = mount_table.supports_reliable_posix_inodes(local_dir);
-        let base_ignore = IgnoreFilter::load_from_root(local_dir, existing_exclusions);
-        let local_scan =
-            scan_local_tree_checked(local_dir, &base_ignore, None, trust_posix_inodes)?;
+        let local_dir_owned = local_dir.to_path_buf();
+        let existing_exclusions_owned = existing_exclusions.to_vec();
+        let (local_scan, remote_ignore) = tokio::task::spawn_blocking(move || {
+            let base_ignore =
+                IgnoreFilter::load_from_root(&local_dir_owned, &existing_exclusions_owned);
+            let local_scan =
+                scan_local_tree_checked(&local_dir_owned, &base_ignore, None, trust_posix_inodes)?;
 
-        // Collect nested `.boxignore` rules discovered inside local subdirectories so remote
-        // filtering honors subdirectory `.boxignore` files identically to `scan_local_tree_checked`.
-        let mut remote_ignore = base_ignore.clone();
-        for entry in &local_scan.entries {
-            if entry.item_type == ItemType::Folder {
-                let sub_boxignore = local_dir.join(&entry.rel_path).join(BOXIGNORE_FILENAME);
-                if let Ok(content) = fs::read_to_string(&sub_boxignore) {
-                    remote_ignore.add_boxignore_file(&entry.rel_path, &content);
+            // Collect nested `.boxignore` rules discovered inside local subdirectories so remote
+            // filtering honors subdirectory `.boxignore` files identically to `scan_local_tree_checked`.
+            let mut remote_ignore = base_ignore;
+            for entry in &local_scan.entries {
+                if entry.item_type == ItemType::Folder {
+                    let sub_boxignore = local_dir_owned
+                        .join(&entry.rel_path)
+                        .join(BOXIGNORE_FILENAME);
+                    if let Ok(content) = fs::read_to_string(&sub_boxignore) {
+                        remote_ignore.add_boxignore_file(&entry.rel_path, &content);
+                    }
                 }
             }
-        }
+            Ok::<_, ReconcileError>((local_scan, remote_ignore))
+        })
+        .await
+        .map_err(|e| AdoptionError::Io(io::Error::other(format!("scan task failed: {e}"))))??;
 
         let local_top_folders_lower: HashSet<String> = local_scan
             .entries
@@ -778,16 +838,23 @@ impl AdoptionScanner {
         remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         excluded_absent_top_folders.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-        build_adoption_preview(
-            local_dir,
-            box_folder_id,
-            trust_posix_inodes,
-            local_scan,
-            remote_entries,
-            excluded_absent_top_folders,
-            options,
-            |rel_path| compute_sha1_hex_sync(&local_dir.join(rel_path)),
-        )
+        let local_dir_for_build = local_dir.to_path_buf();
+        let box_folder_id_owned = box_folder_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let hash_root = local_dir_for_build.clone();
+            build_adoption_preview(
+                &local_dir_for_build,
+                &box_folder_id_owned,
+                trust_posix_inodes,
+                local_scan,
+                remote_entries,
+                excluded_absent_top_folders,
+                options,
+                move |rel_path| compute_sha1_hex_sync(&hash_root.join(rel_path)),
+            )
+        })
+        .await
+        .map_err(|e| AdoptionError::Io(io::Error::other(format!("preview task failed: {e}"))))?
     }
 }
 
@@ -1037,6 +1104,8 @@ where
     // Evaluate bulk `cp -r` copy-timestamp reset anomaly across all `SHA-1`-identical matched files:
     // if `> bulk_copy_anomaly_ratio_pct%` of comparable identical files have `local_mtime` newer
     // than Box's `content_modified_at` beyond `mtime_tolerance_secs`, suppress `UseLocal` auto-recommendations.
+    let mtime_tolerance_secs = options.mtime_tolerance_secs.max(0);
+    let anomaly_ratio_pct = options.bulk_copy_anomaly_ratio_pct.min(100);
     let mut identical_files_checked = 0usize;
     let mut local_newer_identical_files = 0usize;
     for cand in &raw_candidates {
@@ -1044,7 +1113,7 @@ where
             if let (Some(l), Some(r)) = (&cand.local, &cand.remote) {
                 if let (Some(l_ts), Some(r_ts)) = (l.mtime_secs, r.effective_mtime_secs) {
                     identical_files_checked += 1;
-                    if l_ts - r_ts > options.mtime_tolerance_secs {
+                    if l_ts - r_ts > mtime_tolerance_secs {
                         local_newer_identical_files += 1;
                     }
                 }
@@ -1053,7 +1122,7 @@ where
     }
     let anomaly_detected = identical_files_checked >= options.bulk_copy_anomaly_min_samples
         && (local_newer_identical_files as u64) * 100
-            > (identical_files_checked as u64) * (options.bulk_copy_anomaly_ratio_pct as u64);
+            > (identical_files_checked as u64) * (anomaly_ratio_pct as u64);
     let bulk_copy_anomaly = BulkCopyAnomalyInfo {
         detected: anomaly_detected,
         identical_files_checked,
@@ -1111,8 +1180,8 @@ where
         };
 
         let timestamp_relation = match delta_time_secs {
-            Some(dt) if dt > options.mtime_tolerance_secs => TimestampRelation::LocalNewer,
-            Some(dt) if dt < -options.mtime_tolerance_secs => TimestampRelation::CloudNewer,
+            Some(dt) if dt > mtime_tolerance_secs => TimestampRelation::LocalNewer,
+            Some(dt) if dt < -mtime_tolerance_secs => TimestampRelation::CloudNewer,
             Some(_) => TimestampRelation::WithinTolerance,
             None => TimestampRelation::Unknown,
         };
@@ -1121,7 +1190,8 @@ where
             (Some(l), Some(r))
                 if l.item_type == ItemType::File && r.item_type == ItemType::File =>
             {
-                Some((l.size as i64).saturating_sub(r.size as i64))
+                let diff = (l.size as i128) - (r.size as i128);
+                Some(diff.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
             }
             _ => None,
         };
@@ -1193,6 +1263,7 @@ where
         case_collisions,
         subfolder_summaries,
         items,
+        exact_matches_omitted: 0,
     })
 }
 
@@ -1204,16 +1275,18 @@ fn check_size_gated_sha1_match<F>(
 where
     F: FnMut(&LocalSnapshotEntry) -> Result<String, AdoptionError>,
 {
+    const EMPTY_SHA1: &str = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
     if local.size != remote.size {
         return Ok((false, None));
     }
+    if local.size == 0 && remote.size == 0 {
+        let matches = match remote.sha1.as_deref() {
+            None | Some("") => true,
+            Some(r_sha) => r_sha.eq_ignore_ascii_case(EMPTY_SHA1),
+        };
+        return Ok((matches, Some(EMPTY_SHA1.to_string())));
+    }
     let Some(ref r_sha) = remote.sha1 else {
-        if local.size == 0 && remote.size == 0 {
-            return Ok((
-                true,
-                Some("da39a3ee5e6b4b0d3255bfef95601890afd80709".to_string()),
-            ));
-        }
         return Ok((false, None));
     };
     if r_sha.is_empty() {
@@ -1427,6 +1500,9 @@ pub fn compute_subfolder_disk_summaries(
     store: &StateStore,
     root: &SyncRoot,
 ) -> Result<Vec<SubfolderDiskSummary>, AdoptionError> {
+    if root.sync_mode == SyncMode::OnlineOnly {
+        return Ok(Vec::new());
+    }
     let root_dir = effective_sync_root_path(root);
     if !root_dir.is_dir() {
         return Ok(Vec::new());
@@ -1545,20 +1621,17 @@ impl AdoptionPlan {
         &self,
         item: &AdoptionItem,
     ) -> Result<(AdoptionAction, bool), AdoptionError> {
-        let explicit = self
-            .overrides
-            .get(&item.item_key)
-            .copied()
-            .or_else(|| {
-                item.local
-                    .as_ref()
-                    .and_then(|l| self.overrides.get(&l.rel_path).copied())
+        let lookup = |needle: &str| -> Option<AdoptionAction> {
+            self.overrides.get(needle).copied().or_else(|| {
+                let norm_needle = normalize_rel_path(needle);
+                self.overrides.iter().find_map(|(k, &v)| {
+                    (!k.starts_with("box:") && normalize_rel_path(k) == norm_needle).then_some(v)
+                })
             })
-            .or_else(|| {
-                item.remote
-                    .as_ref()
-                    .and_then(|r| self.overrides.get(&r.rel_path).copied())
-            })
+        };
+        let explicit = lookup(&item.item_key)
+            .or_else(|| item.local.as_ref().and_then(|l| lookup(&l.rel_path)))
+            .or_else(|| item.remote.as_ref().and_then(|r| lookup(&r.rel_path)))
             .or_else(|| {
                 item.remote
                     .as_ref()
@@ -1658,6 +1731,16 @@ impl AdoptionExecutor {
             .local_override_path
             .as_deref()
             .unwrap_or(req.local_path.as_path());
+        if req.local_path.to_str().is_none()
+            || req
+                .local_override_path
+                .as_ref()
+                .is_some_and(|p| p.to_str().is_none())
+        {
+            return Err(AdoptionError::InvalidDirectory(
+                "adoption directory path must be valid UTF-8".to_string(),
+            ));
+        }
         if normalize_lexical_path(effective_dir) != normalize_lexical_path(&preview.local_dir) {
             return Err(AdoptionError::InvalidDirectory(format!(
                 "execution path {} does not match scanned preview directory {}",
@@ -1671,9 +1754,15 @@ impl AdoptionExecutor {
                 req.box_folder_id, preview.box_folder_id
             )));
         }
-        if !effective_dir.is_dir() {
+        let dir_meta = fs::symlink_metadata(effective_dir).map_err(|e| {
+            AdoptionError::InvalidDirectory(format!(
+                "target adoption directory {} cannot be inspected: {e}",
+                effective_dir.display()
+            ))
+        })?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             return Err(AdoptionError::InvalidDirectory(format!(
-                "target adoption directory {} does not exist",
+                "target adoption directory {} must be an existing non-symlink directory",
                 effective_dir.display()
             )));
         }
@@ -1682,9 +1771,42 @@ impl AdoptionExecutor {
         ensure_path_outside_custom_cache_dir(effective_dir, &self.store)?;
 
         let existing_roots = self.store.list_sync_roots()?;
+        if let Some(existing_same) = existing_roots
+            .iter()
+            .find(|r| r.box_folder_id == req.box_folder_id)
+        {
+            if existing_same.sync_mode == SyncMode::OnlineOnly {
+                return Err(AdoptionError::InvalidDirectory(format!(
+                    "Box folder '{}' ({}) is already registered in Online-Only mode at {}; switch or deselect it before adopting a local folder",
+                    existing_same.name,
+                    existing_same.box_folder_id,
+                    effective_sync_root_path(existing_same).display()
+                )));
+            }
+            if normalize_lexical_path(effective_sync_root_path(existing_same))
+                != normalize_lexical_path(effective_dir)
+                && !self
+                    .store
+                    .list_tracked_items_for_root(existing_same.id)?
+                    .is_empty()
+            {
+                return Err(AdoptionError::InvalidDirectory(format!(
+                    "Box folder '{}' ({}) is already actively synced at {}; deselect or move it before adopting {}",
+                    existing_same.name,
+                    existing_same.box_folder_id,
+                    effective_sync_root_path(existing_same).display(),
+                    effective_dir.display()
+                )));
+            }
+        }
         if let Some(other) = existing_roots.iter().find(|other| {
             other.box_folder_id != req.box_folder_id
-                && paths_overlap(effective_sync_root_path(other), effective_dir)
+                && sync_root_paths_conflict(
+                    req.sync_mode,
+                    effective_dir,
+                    other.sync_mode,
+                    effective_sync_root_path(other),
+                )
         }) {
             return Err(AdoptionError::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -1705,7 +1827,8 @@ impl AdoptionExecutor {
             resolved.push((item, act, is_explicit));
         }
 
-        // Enforce `>50` remote file deletion confirmation guard BEFORE any side effects.
+        // Enforce `>50` remote file deletion confirmation guard BEFORE any side effects
+        // (counting both `CloudOnly` files and `MovedMatch` files whose remote ancestor is deleted).
         let explicit_delete_remote_folders: Vec<String> = resolved
             .iter()
             .filter_map(|(it, act, _)| {
@@ -1723,14 +1846,17 @@ impl AdoptionExecutor {
         let delete_remote_file_paths: Vec<String> = resolved
             .iter()
             .filter_map(|(it, act, _)| {
-                if it.match_kind != AdoptionMatchKind::CloudOnly || it.item_type != ItemType::File {
+                if it.item_type != ItemType::File {
                     return None;
                 }
                 let r = it.remote.as_ref()?;
                 let under_deleted_folder = explicit_delete_remote_folders
                     .iter()
                     .any(|pfx| is_strict_descendant(&r.rel_path, pfx));
-                if *act == AdoptionAction::DeleteFromBox || under_deleted_folder {
+                if (it.match_kind == AdoptionMatchKind::CloudOnly
+                    && *act == AdoptionAction::DeleteFromBox)
+                    || under_deleted_folder
+                {
                     Some(r.rel_path.clone())
                 } else {
                     None
@@ -1749,7 +1875,16 @@ impl AdoptionExecutor {
             });
         }
 
-        // 2. Initialize or update the `SyncRoot` + `.openboxsync-root` marker in SQLite & disk.
+        // Capture initial Box event stream cursor BEFORE mutating Box on a fresh database so the
+        // first post-adoption event poll does not trigger an unnecessary full 500K re-crawl.
+        let initial_event_cursor = if self.store.event_stream_position()?.is_none() {
+            self.client.get_current_stream_position().await.ok()
+        } else {
+            None
+        };
+
+        // 2. Initialize or update the `SyncRoot` (kept disabled until exclusions & transfers succeed!)
+        //    plus `.openboxsync-root` marker on disk.
         let root = self.ensure_adopted_sync_root(req, effective_dir)?;
         let trust_inodes = self
             .mount_table
@@ -1801,11 +1936,15 @@ impl AdoptionExecutor {
         }
 
         // 4. Compute hierarchical folder dependencies so explicitly overridden child items work cleanly.
-        let explicit_leave_alone_local_folders: Vec<String> = resolved
+        let mut explicit_leave_alone_local_folders: Vec<String> = resolved
             .iter()
             .filter_map(|(it, act, is_exp)| {
-                if it.item_type == ItemType::Folder && *is_exp && *act == AdoptionAction::LeaveAlone
-                {
+                let is_folder_side = it.item_type == ItemType::Folder
+                    || it
+                        .local
+                        .as_ref()
+                        .is_some_and(|l| l.item_type == ItemType::Folder);
+                if is_folder_side && *is_exp && *act == AdoptionAction::LeaveAlone {
                     it.local.as_ref().map(|l| l.rel_path.clone())
                 } else {
                     None
@@ -1865,10 +2004,23 @@ impl AdoptionExecutor {
                     AdoptionMatchKind::MovedMatch,
                     AdoptionAction::UseLocal | AdoptionAction::KeepBoth,
                 ) => {
-                    if let Some(ref l) = it.local {
-                        collect_ancestor_prefixes(&l.rel_path, &mut needed_local_folder_prefixes);
+                    let local_blocked = it.local.as_ref().is_some_and(|l| {
+                        under_any(&l.rel_path, &explicit_leave_alone_local_folders)
+                            || under_any(&l.rel_path, &explicit_delete_local_folders)
+                    });
+                    let remote_blocked = it.remote.as_ref().is_some_and(|r| {
+                        under_any(&r.rel_path, &explicit_delete_remote_folders)
+                            || under_any(&r.rel_path, &explicit_exclude_cloud_folders)
+                    });
+                    if !local_blocked {
+                        if let Some(ref l) = it.local {
+                            collect_ancestor_prefixes(
+                                &l.rel_path,
+                                &mut needed_local_folder_prefixes,
+                            );
+                        }
                     }
-                    if *act == AdoptionAction::KeepBoth {
+                    if *act == AdoptionAction::KeepBoth && !remote_blocked {
                         if let Some(ref r) = it.remote {
                             collect_ancestor_prefixes(
                                 &r.rel_path,
@@ -1882,7 +2034,18 @@ impl AdoptionExecutor {
                     AdoptionAction::AdoptMatched | AdoptionAction::UseCloud,
                 ) => {
                     if let Some(ref r) = it.remote {
-                        collect_ancestor_prefixes(&r.rel_path, &mut needed_cloud_folder_prefixes);
+                        let local_blocked = it.local.as_ref().is_some_and(|l| {
+                            under_any(&l.rel_path, &explicit_leave_alone_local_folders)
+                        });
+                        if !local_blocked
+                            && !under_any(&r.rel_path, &explicit_exclude_cloud_folders)
+                            && !under_any(&r.rel_path, &explicit_delete_remote_folders)
+                        {
+                            collect_ancestor_prefixes(
+                                &r.rel_path,
+                                &mut needed_cloud_folder_prefixes,
+                            );
+                        }
                     }
                 }
                 (AdoptionMatchKind::CloudOnly, AdoptionAction::DownloadFromBox) => {
@@ -1906,38 +2069,58 @@ impl AdoptionExecutor {
             folder_id_map.insert(existing_folder.rel_path, existing_folder.box_id);
         }
         let mut folder_renames: Vec<(String, String)> = Vec::new();
+        let mut remote_folder_renames: Vec<(String, String)> = Vec::new();
+        let mut transfer_jobs: Vec<QueuedAdoptTransfer> = Vec::new();
 
-        // 5. Stage 1 — Align matched folders (`ExactMatch` & `CaseRenameMatch`) and materialize
-        //    needed `CloudOnly` folders locally in ascending path depth.
+        // 5. Stage 1 — Align matched folders (`ExactMatch` & `CaseRenameMatch`), resolve rare
+        //    file-vs-folder type mismatches before Stage 3, and materialize needed `CloudOnly`
+        //    folders locally in ascending path depth.
         let mut folder_phase1: Vec<(&AdoptionItem, AdoptionAction, bool)> = resolved
             .iter()
             .copied()
             .filter(|(it, _, _)| {
-                it.item_type == ItemType::Folder
+                (it.item_type == ItemType::Folder
                     && matches!(
                         it.match_kind,
                         AdoptionMatchKind::ExactMatch
                             | AdoptionMatchKind::CaseRenameMatch
                             | AdoptionMatchKind::CloudOnly
-                    )
+                    ))
+                    || (it.match_kind == AdoptionMatchKind::Modified
+                        && it
+                            .local
+                            .as_ref()
+                            .zip(it.remote.as_ref())
+                            .is_some_and(|(l, r)| l.item_type != r.item_type))
             })
             .collect();
         folder_phase1.sort_by_key(|(it, _, _)| path_depth(&it.item_key));
 
-        for (item, act, is_explicit) in folder_phase1 {
+        for (item, act, _is_explicit) in folder_phase1 {
             match item.match_kind {
                 AdoptionMatchKind::ExactMatch => {
                     let (Some(l), Some(r)) = (&item.local, &item.remote) else {
                         continue;
                     };
+                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                        continue;
+                    }
+                    let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
+                    let eff_remote_rel =
+                        remap_rel_after_folder_renames(&r.rel_path, &remote_folder_renames);
                     if act == AdoptionAction::LeaveAlone {
-                        let cur_local =
-                            remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
                         self.store.add_exclusion_rule(
                             root.id,
                             ExclusionRuleType::RelPath,
                             &cur_local,
                         )?;
+                        if cur_local != eff_remote_rel {
+                            self.store.add_exclusion_rule(
+                                root.id,
+                                ExclusionRuleType::RelPath,
+                                &eff_remote_rel,
+                            )?;
+                        }
                         self.store.add_exclusion_rule(
                             root.id,
                             ExclusionRuleType::BoxItemId,
@@ -1946,20 +2129,27 @@ impl AdoptionExecutor {
                         report.left_alone_excluded += 1;
                         continue;
                     }
-                    let dir_path = effective_dir.join(&r.rel_path);
+                    let dir_path = effective_dir.join(&eff_remote_rel);
                     fs::create_dir_all(&dir_path)?;
-                    let r_snap = r.to_snapshot();
+                    let mut r_snap = r.to_snapshot();
+                    r_snap.rel_path = eff_remote_rel.clone();
+                    r_snap.name = leaf_name(&eff_remote_rel).to_string();
                     let tracked =
                         tracked_from_remote_and_path(&r_snap, root.id, &dir_path, trust_inodes)?;
                     self.store.upsert_tracked_item(&tracked)?;
-                    folder_id_map.insert(r.rel_path.clone(), r.box_id.clone());
+                    folder_id_map.insert(eff_remote_rel, r.box_id.clone());
                     report.adopted_matched += 1;
                 }
                 AdoptionMatchKind::CaseRenameMatch => {
                     let (Some(l), Some(r)) = (&item.local, &item.remote) else {
                         continue;
                     };
+                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                        continue;
+                    }
                     let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
+                    let eff_remote_rel =
+                        remap_rel_after_folder_renames(&r.rel_path, &remote_folder_renames);
                     match act {
                         AdoptionAction::LeaveAlone => {
                             self.store.add_exclusion_rule(
@@ -1967,6 +2157,13 @@ impl AdoptionExecutor {
                                 ExclusionRuleType::RelPath,
                                 &cur_local,
                             )?;
+                            if cur_local != eff_remote_rel {
+                                self.store.add_exclusion_rule(
+                                    root.id,
+                                    ExclusionRuleType::RelPath,
+                                    &eff_remote_rel,
+                                )?;
+                            }
                             self.store.add_exclusion_rule(
                                 root.id,
                                 ExclusionRuleType::BoxItemId,
@@ -1975,16 +2172,25 @@ impl AdoptionExecutor {
                             report.left_alone_excluded += 1;
                         }
                         AdoptionAction::AdoptMatched | AdoptionAction::UseCloud => {
-                            let renamed =
-                                rename_rel_leaf_two_step(effective_dir, &cur_local, &r.rel_path)?;
+                            let renamed = rename_rel_leaf_two_step(
+                                effective_dir,
+                                &cur_local,
+                                &eff_remote_rel,
+                            )?;
                             if renamed {
                                 report.case_renames_applied += 1;
                             }
-                            if cur_local != r.rel_path {
-                                record_folder_rename(&mut folder_renames, &l.rel_path, &r.rel_path);
+                            if cur_local != eff_remote_rel {
+                                record_folder_rename(
+                                    &mut folder_renames,
+                                    &l.rel_path,
+                                    &eff_remote_rel,
+                                );
                             }
-                            let dst_path = effective_dir.join(&r.rel_path);
-                            let r_snap = r.to_snapshot();
+                            let dst_path = effective_dir.join(&eff_remote_rel);
+                            let mut r_snap = r.to_snapshot();
+                            r_snap.rel_path = eff_remote_rel.clone();
+                            r_snap.name = leaf_name(&eff_remote_rel).to_string();
                             let tracked = tracked_from_remote_and_path(
                                 &r_snap,
                                 root.id,
@@ -1992,12 +2198,13 @@ impl AdoptionExecutor {
                                 trust_inodes,
                             )?;
                             self.store.upsert_tracked_item(&tracked)?;
-                            folder_id_map.insert(r.rel_path.clone(), r.box_id.clone());
+                            folder_id_map.insert(eff_remote_rel, r.box_id.clone());
                             report.adopted_matched += 1;
                         }
                         AdoptionAction::UseLocal => {
                             let local_leaf = leaf_name(&cur_local);
-                            let res = if local_leaf != r.name {
+                            let remote_leaf = leaf_name(&eff_remote_rel);
+                            let res = if local_leaf != remote_leaf {
                                 self.client
                                     .move_or_rename_folder(
                                         &r.box_id,
@@ -2011,8 +2218,15 @@ impl AdoptionExecutor {
                             };
                             match res {
                                 Ok(updated_entry) => {
-                                    if local_leaf != r.name {
+                                    if local_leaf != remote_leaf {
                                         report.remote_moves_applied += 1;
+                                    }
+                                    if cur_local != eff_remote_rel {
+                                        record_folder_rename(
+                                            &mut remote_folder_renames,
+                                            &r.rel_path,
+                                            &cur_local,
+                                        );
                                     }
                                     let local_path = effective_dir.join(&cur_local);
                                     let l_snap = snapshot_single_local_with_inodes(
@@ -2043,20 +2257,22 @@ impl AdoptionExecutor {
                                     let renamed = rename_rel_leaf_two_step(
                                         effective_dir,
                                         &cur_local,
-                                        &r.rel_path,
+                                        &eff_remote_rel,
                                     )?;
                                     if renamed {
                                         report.case_renames_applied += 1;
                                     }
-                                    if cur_local != r.rel_path {
+                                    if cur_local != eff_remote_rel {
                                         record_folder_rename(
                                             &mut folder_renames,
                                             &l.rel_path,
-                                            &r.rel_path,
+                                            &eff_remote_rel,
                                         );
                                     }
-                                    let dst_path = effective_dir.join(&r.rel_path);
-                                    let r_snap = r.to_snapshot();
+                                    let dst_path = effective_dir.join(&eff_remote_rel);
+                                    let mut r_snap = r.to_snapshot();
+                                    r_snap.rel_path = eff_remote_rel.clone();
+                                    r_snap.name = leaf_name(&eff_remote_rel).to_string();
                                     let tracked = tracked_from_remote_and_path(
                                         &r_snap,
                                         root.id,
@@ -2064,7 +2280,7 @@ impl AdoptionExecutor {
                                         trust_inodes,
                                     )?;
                                     self.store.upsert_tracked_item(&tracked)?;
-                                    folder_id_map.insert(r.rel_path.clone(), r.box_id.clone());
+                                    folder_id_map.insert(eff_remote_rel, r.box_id.clone());
                                     report.adopted_matched += 1;
                                 }
                                 Err(err) => return Err(AdoptionError::Api(err)),
@@ -2073,18 +2289,106 @@ impl AdoptionExecutor {
                         _ => {}
                     }
                 }
+                AdoptionMatchKind::Modified => {
+                    let (Some(l), Some(r)) = (&item.local, &item.remote) else {
+                        continue;
+                    };
+                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                        continue;
+                    }
+                    let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
+                    let eff_remote_rel =
+                        remap_rel_after_folder_renames(&r.rel_path, &remote_folder_renames);
+                    match act {
+                        AdoptionAction::LeaveAlone => {
+                            self.store.add_exclusion_rule(
+                                root.id,
+                                ExclusionRuleType::RelPath,
+                                &cur_local,
+                            )?;
+                            if cur_local != eff_remote_rel {
+                                self.store.add_exclusion_rule(
+                                    root.id,
+                                    ExclusionRuleType::RelPath,
+                                    &eff_remote_rel,
+                                )?;
+                            }
+                            self.store.add_exclusion_rule(
+                                root.id,
+                                ExclusionRuleType::BoxItemId,
+                                &r.box_id,
+                            )?;
+                            if l.item_type == ItemType::Folder {
+                                explicit_leave_alone_local_folders.push(l.rel_path.clone());
+                            }
+                            report.left_alone_excluded += 1;
+                        }
+                        _ => {
+                            if l.item_type == ItemType::File && r.item_type == ItemType::Folder {
+                                let conflict_rel = unique_conflict_rel_path(
+                                    effective_dir,
+                                    &self.store,
+                                    root.id,
+                                    &cur_local,
+                                    self.policy.effective_date(),
+                                    &self.policy.hostname,
+                                );
+                                fs::rename(
+                                    effective_dir.join(&cur_local),
+                                    effective_dir.join(&conflict_rel),
+                                )?;
+                                let dir_path = effective_dir.join(&eff_remote_rel);
+                                fs::create_dir_all(&dir_path)?;
+                                let mut r_snap = r.to_snapshot();
+                                r_snap.rel_path = eff_remote_rel.clone();
+                                r_snap.name = leaf_name(&eff_remote_rel).to_string();
+                                let tracked = tracked_from_remote_and_path(
+                                    &r_snap,
+                                    root.id,
+                                    &dir_path,
+                                    trust_inodes,
+                                )?;
+                                self.store.upsert_tracked_item(&tracked)?;
+                                folder_id_map.insert(eff_remote_rel, r.box_id.clone());
+                                report.conflicts_kept_both += 1;
+                            } else if l.item_type == ItemType::Folder
+                                && r.item_type == ItemType::File
+                            {
+                                // Preserve local folder under a unique conflicted directory name,
+                                // remap local descendants, and download Box's file cleanly.
+                                let conflict_dir_rel = unique_conflict_rel_path(
+                                    effective_dir,
+                                    &self.store,
+                                    root.id,
+                                    &cur_local,
+                                    self.policy.effective_date(),
+                                    &self.policy.hostname,
+                                );
+                                fs::rename(
+                                    effective_dir.join(&cur_local),
+                                    effective_dir.join(&conflict_dir_rel),
+                                )?;
+                                record_folder_rename(
+                                    &mut folder_renames,
+                                    &l.rel_path,
+                                    &conflict_dir_rel,
+                                );
+                                let mut r_snap = r.to_snapshot();
+                                r_snap.rel_path = eff_remote_rel.clone();
+                                r_snap.name = leaf_name(&eff_remote_rel).to_string();
+                                transfer_jobs
+                                    .push(QueuedAdoptTransfer::DownloadCloud { remote: r_snap });
+                                report.conflicts_kept_both += 1;
+                            }
+                        }
+                    }
+                }
                 AdoptionMatchKind::CloudOnly => {
                     let Some(ref r) = item.remote else {
                         continue;
                     };
                     if under_any(&r.rel_path, &explicit_delete_remote_folders)
                         || (act == AdoptionAction::DeleteFromBox)
-                    {
-                        continue;
-                    }
-                    if is_explicit
-                        && act == AdoptionAction::Exclude
-                        && !needed_cloud_folder_prefixes.contains(&r.rel_path)
                     {
                         continue;
                     }
@@ -2099,13 +2403,17 @@ impl AdoptionExecutor {
                         continue;
                     }
 
-                    let dir_path = effective_dir.join(&r.rel_path);
+                    let eff_remote_rel =
+                        remap_rel_after_folder_renames(&r.rel_path, &remote_folder_renames);
+                    let dir_path = effective_dir.join(&eff_remote_rel);
                     fs::create_dir_all(&dir_path)?;
-                    let r_snap = r.to_snapshot();
+                    let mut r_snap = r.to_snapshot();
+                    r_snap.rel_path = eff_remote_rel.clone();
+                    r_snap.name = leaf_name(&eff_remote_rel).to_string();
                     let tracked =
                         tracked_from_remote_and_path(&r_snap, root.id, &dir_path, trust_inodes)?;
                     self.store.upsert_tracked_item(&tracked)?;
-                    folder_id_map.insert(r.rel_path.clone(), r.box_id.clone());
+                    folder_id_map.insert(eff_remote_rel, r.box_id.clone());
                 }
                 _ => {}
             }
@@ -2169,17 +2477,23 @@ impl AdoptionExecutor {
             }
 
             let folder_name = leaf_name(&cur_rel).to_string();
-            let parent_id = ensure_remote_parents_exist(
-                &self.client,
-                &self.store,
-                root.id,
-                &root.box_folder_id,
-                effective_dir,
-                &cur_rel,
-                trust_inodes,
-                &mut folder_id_map,
-            )
-            .await?;
+            let Some(parent_id) = self
+                .ensure_remote_parents_or_reject(
+                    &root,
+                    effective_dir,
+                    &cur_rel,
+                    ItemType::Folder,
+                    0,
+                    l.mtime_ns,
+                    trust_inodes,
+                    &mut folder_id_map,
+                    &mut rejected_remote_folder_prefixes,
+                    &mut report,
+                )
+                .await?
+            else {
+                continue;
+            };
 
             match self.client.create_folder(&parent_id, &folder_name).await {
                 Ok(entry) => {
@@ -2291,8 +2605,6 @@ impl AdoptionExecutor {
         }
 
         // 7. Stage 3 — Zero-transfer matched files (`ExactMatch`, `CaseRenameMatch`, `MovedMatch`).
-        let mut transfer_jobs: Vec<QueuedAdoptTransfer> = Vec::new();
-
         for &(item, act, _) in &resolved {
             if item.item_type != ItemType::File || !item.match_kind.is_zero_transfer_match() {
                 continue;
@@ -2300,7 +2612,31 @@ impl AdoptionExecutor {
             let (Some(ref l), Some(ref r)) = (&item.local, &item.remote) else {
                 continue;
             };
+            if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                continue;
+            }
             let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
+            let eff_remote_rel =
+                remap_rel_after_folder_renames(&r.rel_path, &remote_folder_renames);
+            let mut r_snap = r.to_snapshot();
+            r_snap.rel_path = eff_remote_rel.clone();
+            r_snap.name = leaf_name(&eff_remote_rel).to_string();
+
+            if item.match_kind == AdoptionMatchKind::MovedMatch {
+                if under_any(&r.rel_path, &explicit_delete_remote_folders) {
+                    continue;
+                }
+                if matches!(act, AdoptionAction::AdoptMatched | AdoptionAction::UseCloud)
+                    && under_any(&r.rel_path, &explicit_exclude_cloud_folders)
+                {
+                    continue;
+                }
+                if matches!(act, AdoptionAction::UseLocal | AdoptionAction::KeepBoth)
+                    && under_any(&l.rel_path, &explicit_delete_local_folders)
+                {
+                    continue;
+                }
+            }
 
             match (item.match_kind, act) {
                 (_, AdoptionAction::LeaveAlone) => {
@@ -2309,11 +2645,11 @@ impl AdoptionExecutor {
                         ExclusionRuleType::RelPath,
                         &cur_local,
                     )?;
-                    if cur_local != r.rel_path {
+                    if cur_local != eff_remote_rel {
                         self.store.add_exclusion_rule(
                             root.id,
                             ExclusionRuleType::RelPath,
-                            &r.rel_path,
+                            &eff_remote_rel,
                         )?;
                     }
                     self.store.add_exclusion_rule(
@@ -2324,11 +2660,14 @@ impl AdoptionExecutor {
                     report.left_alone_excluded += 1;
                 }
                 (AdoptionMatchKind::ExactMatch, AdoptionAction::AdoptMatched) => {
-                    let full_path = effective_dir.join(&r.rel_path);
-                    let fresh_snap =
-                        snapshot_single_local_with_inodes(&full_path, &r.rel_path, trust_inodes)
-                            .unwrap_or_else(|_| l.to_snapshot());
-                    let r_snap = r.to_snapshot();
+                    let full_path = effective_dir.join(&eff_remote_rel);
+                    let mut fresh_snap = snapshot_single_local_with_inodes(
+                        &full_path,
+                        &eff_remote_rel,
+                        trust_inodes,
+                    )
+                    .unwrap_or_else(|_| l.to_snapshot());
+                    preserve_verified_mtime(&mut fresh_snap, l);
                     self.store
                         .upsert_tracked_item(&tracked_from_remote_and_local(
                             root.id,
@@ -2341,15 +2680,19 @@ impl AdoptionExecutor {
                     AdoptionMatchKind::CaseRenameMatch,
                     AdoptionAction::AdoptMatched | AdoptionAction::UseCloud,
                 ) => {
-                    let renamed = rename_rel_leaf_two_step(effective_dir, &cur_local, &r.rel_path)?;
+                    let renamed =
+                        rename_rel_leaf_two_step(effective_dir, &cur_local, &eff_remote_rel)?;
                     if renamed {
                         report.case_renames_applied += 1;
                     }
-                    let dst_path = effective_dir.join(&r.rel_path);
-                    let mut fresh_snap =
-                        snapshot_single_local_with_inodes(&dst_path, &r.rel_path, trust_inodes)?;
+                    let dst_path = effective_dir.join(&eff_remote_rel);
+                    let mut fresh_snap = snapshot_single_local_with_inodes(
+                        &dst_path,
+                        &eff_remote_rel,
+                        trust_inodes,
+                    )?;
+                    preserve_verified_mtime(&mut fresh_snap, l);
                     fresh_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
-                    let r_snap = r.to_snapshot();
                     self.store
                         .upsert_tracked_item(&tracked_from_remote_and_local(
                             root.id,
@@ -2360,7 +2703,8 @@ impl AdoptionExecutor {
                 }
                 (AdoptionMatchKind::CaseRenameMatch, AdoptionAction::UseLocal) => {
                     let local_leaf = leaf_name(&cur_local);
-                    let res = if local_leaf != r.name {
+                    let remote_leaf = leaf_name(&eff_remote_rel);
+                    let res = if local_leaf != remote_leaf {
                         self.client
                             .move_or_rename_file(
                                 &r.box_id,
@@ -2374,7 +2718,7 @@ impl AdoptionExecutor {
                     };
                     match res {
                         Ok(updated_entry) => {
-                            if local_leaf != r.name {
+                            if local_leaf != remote_leaf {
                                 report.remote_moves_applied += 1;
                             }
                             let full_path = effective_dir.join(&cur_local);
@@ -2383,6 +2727,7 @@ impl AdoptionExecutor {
                                 &cur_local,
                                 trust_inodes,
                             )?;
+                            preserve_verified_mtime(&mut fresh_snap, l);
                             fresh_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
                             let parent_id = resolve_parent_box_id(
                                 &cur_local,
@@ -2402,19 +2747,22 @@ impl AdoptionExecutor {
                         }
                         Err(BoxApiError::Forbidden { .. }) => {
                             // Read-only fallback: 2-step rename local file to match Box casing.
-                            let renamed =
-                                rename_rel_leaf_two_step(effective_dir, &cur_local, &r.rel_path)?;
+                            let renamed = rename_rel_leaf_two_step(
+                                effective_dir,
+                                &cur_local,
+                                &eff_remote_rel,
+                            )?;
                             if renamed {
                                 report.case_renames_applied += 1;
                             }
-                            let dst_path = effective_dir.join(&r.rel_path);
+                            let dst_path = effective_dir.join(&eff_remote_rel);
                             let mut fresh_snap = snapshot_single_local_with_inodes(
                                 &dst_path,
-                                &r.rel_path,
+                                &eff_remote_rel,
                                 trust_inodes,
                             )?;
+                            preserve_verified_mtime(&mut fresh_snap, l);
                             fresh_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
-                            let r_snap = r.to_snapshot();
                             self.store
                                 .upsert_tracked_item(&tracked_from_remote_and_local(
                                     root.id,
@@ -2431,8 +2779,17 @@ impl AdoptionExecutor {
                     AdoptionAction::AdoptMatched | AdoptionAction::UseCloud,
                 ) => {
                     let src = effective_dir.join(&cur_local);
-                    let dst = effective_dir.join(&r.rel_path);
-                    if cur_local != r.rel_path {
+                    let dst = effective_dir.join(&eff_remote_rel);
+                    if cur_local != eff_remote_rel {
+                        if fs::symlink_metadata(&dst).is_ok() {
+                            return Err(AdoptionError::Io(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "refusing to move '{}' -> '{}' because destination already exists on disk",
+                                    cur_local, eff_remote_rel
+                                ),
+                            )));
+                        }
                         if let Some(parent) = dst.parent() {
                             fs::create_dir_all(parent)?;
                         }
@@ -2440,9 +2797,9 @@ impl AdoptionExecutor {
                         report.local_moves_applied += 1;
                     }
                     let mut fresh_snap =
-                        snapshot_single_local_with_inodes(&dst, &r.rel_path, trust_inodes)?;
+                        snapshot_single_local_with_inodes(&dst, &eff_remote_rel, trust_inodes)?;
+                    preserve_verified_mtime(&mut fresh_snap, l);
                     fresh_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
-                    let r_snap = r.to_snapshot();
                     self.store
                         .upsert_tracked_item(&tracked_from_remote_and_local(
                             root.id,
@@ -2452,17 +2809,44 @@ impl AdoptionExecutor {
                     report.adopted_matched += 1;
                 }
                 (AdoptionMatchKind::MovedMatch, AdoptionAction::UseLocal) => {
-                    let new_parent_id = ensure_remote_parents_exist(
-                        &self.client,
-                        &self.store,
-                        root.id,
-                        &root.box_folder_id,
-                        effective_dir,
-                        &cur_local,
-                        trust_inodes,
-                        &mut folder_id_map,
-                    )
-                    .await?;
+                    let parent_opt = self
+                        .ensure_remote_parents_or_reject(
+                            &root,
+                            effective_dir,
+                            &cur_local,
+                            ItemType::File,
+                            l.size,
+                            l.mtime_ns,
+                            trust_inodes,
+                            &mut folder_id_map,
+                            &mut rejected_remote_folder_prefixes,
+                            &mut report,
+                        )
+                        .await?;
+                    let Some(new_parent_id) = parent_opt else {
+                        // Parent creation was rejected (e.g. 403/409/507): materialize Box's copy
+                        // from verified local bytes while keeping local copy untouched.
+                        let src = effective_dir.join(&cur_local);
+                        let dst = effective_dir.join(&eff_remote_rel);
+                        if cur_local != eff_remote_rel && fs::symlink_metadata(&dst).is_err() {
+                            if let Some(parent) = dst.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            fs::copy(&src, &dst)?;
+                            apply_remote_mtime_best_effort(&dst, r);
+                        }
+                        if let Ok(mut dst_snap) =
+                            snapshot_single_local_with_inodes(&dst, &eff_remote_rel, trust_inodes)
+                        {
+                            dst_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
+                            self.store
+                                .upsert_tracked_item(&tracked_from_remote_and_local(
+                                    root.id, &r_snap, &dst_snap,
+                                ))?;
+                            report.adopted_matched += 1;
+                        }
+                        continue;
+                    };
                     let local_leaf = leaf_name(&cur_local);
                     match self
                         .client
@@ -2481,6 +2865,7 @@ impl AdoptionExecutor {
                                 &cur_local,
                                 trust_inodes,
                             )?;
+                            preserve_verified_mtime(&mut fresh_snap, l);
                             fresh_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
                             self.store.upsert_tracked_item(&tracked_from_box_entry(
                                 root.id,
@@ -2497,12 +2882,14 @@ impl AdoptionExecutor {
                             // Read-only fallback: preserve local moved copy (suppressing upload loop)
                             // and materialize Box's path from the already-verified local bytes (`0 B` download!).
                             let src = effective_dir.join(&cur_local);
-                            let dst = effective_dir.join(&r.rel_path);
-                            if let Some(parent) = dst.parent() {
-                                fs::create_dir_all(parent)?;
+                            let dst = effective_dir.join(&eff_remote_rel);
+                            if cur_local != eff_remote_rel && fs::symlink_metadata(&dst).is_err() {
+                                if let Some(parent) = dst.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                fs::copy(&src, &dst)?;
+                                apply_remote_mtime_best_effort(&dst, r);
                             }
-                            fs::copy(&src, &dst)?;
-                            apply_remote_mtime_best_effort(&dst, r);
 
                             if let Ok(local_copy_snap) =
                                 snapshot_single_local_with_inodes(&src, &cur_local, trust_inodes)
@@ -2518,21 +2905,58 @@ impl AdoptionExecutor {
                                     "read_only_preserved",
                                     &format!(
                                         "Cannot move Box file '{}' -> '{cur_local}' in read-only folder (HTTP 403: {message}); kept '{cur_local}' locally and linked Box copy at '{}'",
-                                        r.rel_path, r.rel_path
+                                        eff_remote_rel, eff_remote_rel
                                     ),
                                 )?;
                             }
 
-                            let mut dst_snap =
-                                snapshot_single_local_with_inodes(&dst, &r.rel_path, trust_inodes)?;
+                            let mut dst_snap = snapshot_single_local_with_inodes(
+                                &dst,
+                                &eff_remote_rel,
+                                trust_inodes,
+                            )?;
                             dst_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
-                            let r_snap = r.to_snapshot();
                             self.store
                                 .upsert_tracked_item(&tracked_from_remote_and_local(
                                     root.id, &r_snap, &dst_snap,
                                 ))?;
                             report.read_only_preserved += 1;
                             report.adopted_matched += 1;
+                        }
+                        Err(
+                            BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. },
+                        ) => {
+                            // Concurrent remote move/conflict: materialize Box's copy locally and upload local copy safely.
+                            let src = effective_dir.join(&cur_local);
+                            let dst = effective_dir.join(&eff_remote_rel);
+                            if cur_local != eff_remote_rel && fs::symlink_metadata(&dst).is_err() {
+                                if let Some(parent) = dst.parent() {
+                                    fs::create_dir_all(parent)?;
+                                }
+                                fs::copy(&src, &dst)?;
+                                apply_remote_mtime_best_effort(&dst, r);
+                            }
+                            let mut dst_snap = snapshot_single_local_with_inodes(
+                                &dst,
+                                &eff_remote_rel,
+                                trust_inodes,
+                            )?;
+                            dst_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
+                            self.store
+                                .upsert_tracked_item(&tracked_from_remote_and_local(
+                                    root.id, &r_snap, &dst_snap,
+                                ))?;
+                            report.adopted_matched += 1;
+                            report.conflicts_kept_both += 1;
+
+                            let mut local_snap = l.to_snapshot();
+                            local_snap.rel_path = cur_local.clone();
+                            local_snap.name = leaf_name(&cur_local).to_string();
+                            transfer_jobs.push(QueuedAdoptTransfer::UploadNew {
+                                rel_path: cur_local,
+                                parent_id: new_parent_id,
+                                local: local_snap,
+                            });
                         }
                         Err(err) => return Err(AdoptionError::Api(err)),
                     }
@@ -2541,8 +2965,8 @@ impl AdoptionExecutor {
                     // Materialize Box's copy directly from verified local bytes (`0 B` download)
                     // and queue upload of `cur_local` as a separate new file!
                     let src = effective_dir.join(&cur_local);
-                    let dst = effective_dir.join(&r.rel_path);
-                    if cur_local != r.rel_path {
+                    let dst = effective_dir.join(&eff_remote_rel);
+                    if cur_local != eff_remote_rel && fs::symlink_metadata(&dst).is_err() {
                         if let Some(parent) = dst.parent() {
                             fs::create_dir_all(parent)?;
                         }
@@ -2550,34 +2974,39 @@ impl AdoptionExecutor {
                         apply_remote_mtime_best_effort(&dst, r);
                     }
                     let mut dst_snap =
-                        snapshot_single_local_with_inodes(&dst, &r.rel_path, trust_inodes)?;
+                        snapshot_single_local_with_inodes(&dst, &eff_remote_rel, trust_inodes)?;
                     dst_snap.sha1 = l.sha1.clone().or_else(|| r.sha1.clone());
-                    let r_snap = r.to_snapshot();
                     self.store
                         .upsert_tracked_item(&tracked_from_remote_and_local(
                             root.id, &r_snap, &dst_snap,
                         ))?;
                     report.adopted_matched += 1;
+                    report.conflicts_kept_both += 1;
 
-                    let parent_id = ensure_remote_parents_exist(
-                        &self.client,
-                        &self.store,
-                        root.id,
-                        &root.box_folder_id,
-                        effective_dir,
-                        &cur_local,
-                        trust_inodes,
-                        &mut folder_id_map,
-                    )
-                    .await?;
-                    let mut local_snap = l.to_snapshot();
-                    local_snap.rel_path = cur_local.clone();
-                    local_snap.name = leaf_name(&cur_local).to_string();
-                    transfer_jobs.push(QueuedAdoptTransfer::UploadNew {
-                        rel_path: cur_local,
-                        parent_id,
-                        local: local_snap,
-                    });
+                    if let Some(parent_id) = self
+                        .ensure_remote_parents_or_reject(
+                            &root,
+                            effective_dir,
+                            &cur_local,
+                            ItemType::File,
+                            l.size,
+                            l.mtime_ns,
+                            trust_inodes,
+                            &mut folder_id_map,
+                            &mut rejected_remote_folder_prefixes,
+                            &mut report,
+                        )
+                        .await?
+                    {
+                        let mut local_snap = l.to_snapshot();
+                        local_snap.rel_path = cur_local.clone();
+                        local_snap.name = leaf_name(&cur_local).to_string();
+                        transfer_jobs.push(QueuedAdoptTransfer::UploadNew {
+                            rel_path: cur_local,
+                            parent_id,
+                            local: local_snap,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -2585,7 +3014,8 @@ impl AdoptionExecutor {
 
         // 8. Stage 4 — Prepare & dispatch transfers for `Modified`, `LocalOnly`, and `CloudOnly` items
         //    plus collect exclusions and deletions.
-        let mut local_delete_paths: Vec<String> = Vec::new();
+        let mut local_delete_files: Vec<String> = Vec::new();
+        let mut local_delete_dirs: Vec<String> = Vec::new();
         let mut remote_delete_folders: Vec<AdoptionRemoteMeta> = Vec::new();
         let mut remote_delete_files: Vec<AdoptionRemoteMeta> = Vec::new();
 
@@ -2599,56 +3029,19 @@ impl AdoptionExecutor {
                     let (Some(ref l), Some(ref r)) = (&item.local, &item.remote) else {
                         continue;
                     };
-                    let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
-
-                    // Handle rare file-vs-folder type mismatch safely without losing files.
+                    // Rare file-vs-folder type mismatches were already handled in Stage 1.
                     if l.item_type != ItemType::File || r.item_type != ItemType::File {
-                        match act {
-                            AdoptionAction::LeaveAlone => {
-                                self.store.add_exclusion_rule(
-                                    root.id,
-                                    ExclusionRuleType::RelPath,
-                                    &cur_local,
-                                )?;
-                                self.store.add_exclusion_rule(
-                                    root.id,
-                                    ExclusionRuleType::BoxItemId,
-                                    &r.box_id,
-                                )?;
-                                report.left_alone_excluded += 1;
-                            }
-                            _ => {
-                                if l.item_type == ItemType::File && r.item_type == ItemType::Folder
-                                {
-                                    let conflict_rel = unique_conflict_rel_path(
-                                        effective_dir,
-                                        &self.store,
-                                        root.id,
-                                        &cur_local,
-                                        self.policy.effective_date(),
-                                        &self.policy.hostname,
-                                    );
-                                    fs::rename(
-                                        effective_dir.join(&cur_local),
-                                        effective_dir.join(&conflict_rel),
-                                    )?;
-                                    let dir_path = effective_dir.join(&r.rel_path);
-                                    fs::create_dir_all(&dir_path)?;
-                                    let r_snap = r.to_snapshot();
-                                    let tracked = tracked_from_remote_and_path(
-                                        &r_snap,
-                                        root.id,
-                                        &dir_path,
-                                        trust_inodes,
-                                    )?;
-                                    self.store.upsert_tracked_item(&tracked)?;
-                                    folder_id_map.insert(r.rel_path.clone(), r.box_id.clone());
-                                    report.conflicts_kept_both += 1;
-                                }
-                            }
-                        }
                         continue;
                     }
+                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                        continue;
+                    }
+                    let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
+                    let eff_remote_rel =
+                        remap_rel_after_folder_renames(&r.rel_path, &remote_folder_renames);
+                    let mut r_snap = r.to_snapshot();
+                    r_snap.rel_path = eff_remote_rel.clone();
+                    r_snap.name = leaf_name(&eff_remote_rel).to_string();
 
                     match act {
                         AdoptionAction::LeaveAlone => {
@@ -2657,11 +3050,11 @@ impl AdoptionExecutor {
                                 ExclusionRuleType::RelPath,
                                 &cur_local,
                             )?;
-                            if cur_local != r.rel_path {
+                            if cur_local != eff_remote_rel {
                                 self.store.add_exclusion_rule(
                                     root.id,
                                     ExclusionRuleType::RelPath,
-                                    &r.rel_path,
+                                    &eff_remote_rel,
                                 )?;
                             }
                             self.store.add_exclusion_rule(
@@ -2674,15 +3067,15 @@ impl AdoptionExecutor {
                         AdoptionAction::UseCloud => {
                             transfer_jobs.push(QueuedAdoptTransfer::ModifiedUseCloud {
                                 cur_local_rel: cur_local,
-                                remote: r.to_snapshot(),
+                                remote: r_snap,
                             });
                         }
                         AdoptionAction::UseLocal => {
-                            if cur_local != r.rel_path {
+                            if cur_local != eff_remote_rel {
                                 let renamed = rename_rel_leaf_two_step(
                                     effective_dir,
                                     &cur_local,
-                                    &r.rel_path,
+                                    &eff_remote_rel,
                                 )?;
                                 if renamed {
                                     report.case_renames_applied += 1;
@@ -2693,7 +3086,7 @@ impl AdoptionExecutor {
                                 .clone()
                                 .or_else(|| {
                                     resolve_parent_box_id(
-                                        &r.rel_path,
+                                        &eff_remote_rel,
                                         &root.box_folder_id,
                                         &folder_id_map,
                                     )
@@ -2701,12 +3094,12 @@ impl AdoptionExecutor {
                                 })
                                 .unwrap_or_else(|| root.box_folder_id.clone());
                             let mut local_snap = l.to_snapshot();
-                            local_snap.rel_path = r.rel_path.clone();
-                            local_snap.name = r.name.clone();
+                            local_snap.rel_path = eff_remote_rel.clone();
+                            local_snap.name = leaf_name(&eff_remote_rel).to_string();
                             transfer_jobs.push(QueuedAdoptTransfer::ModifiedUseLocal {
                                 parent_id,
                                 local: local_snap,
-                                remote: r.to_snapshot(),
+                                remote: r_snap,
                             });
                         }
                         AdoptionAction::KeepBoth => {
@@ -2715,7 +3108,7 @@ impl AdoptionExecutor {
                                 .clone()
                                 .or_else(|| {
                                     resolve_parent_box_id(
-                                        &r.rel_path,
+                                        &eff_remote_rel,
                                         &root.box_folder_id,
                                         &folder_id_map,
                                     )
@@ -2725,7 +3118,7 @@ impl AdoptionExecutor {
                             transfer_jobs.push(QueuedAdoptTransfer::ModifiedKeepBoth {
                                 cur_local_rel: cur_local,
                                 parent_id,
-                                remote: r.to_snapshot(),
+                                remote: r_snap,
                             });
                         }
                         _ => {}
@@ -2738,17 +3131,26 @@ impl AdoptionExecutor {
                     };
                     let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
 
-                    // Skip descendants already covered by an ancestor folder's explicit DeleteLocal or LeaveAlone.
-                    if explicit_delete_local_folders
+                    if explicit_leave_alone_local_folders
                         .iter()
                         .any(|pfx| is_strict_descendant(&l.rel_path, pfx))
                     {
                         continue;
                     }
-                    if explicit_leave_alone_local_folders
+
+                    // For descendants of an explicit `DeleteLocal` folder, record each explicitly
+                    // scanned `LocalOnly` file/subfolder individually so Stage 5 unlinks ONLY
+                    // previewed items (never calling `fs::remove_dir_all` over unshown `.boxignore`d
+                    // files, symlinks, non-UTF-8 files, or `MovedMatch` kept files).
+                    if explicit_delete_local_folders
                         .iter()
                         .any(|pfx| is_strict_descendant(&l.rel_path, pfx))
                     {
+                        if l.item_type == ItemType::Folder {
+                            local_delete_dirs.push(cur_local);
+                        } else {
+                            local_delete_files.push(cur_local);
+                        }
                         continue;
                     }
 
@@ -2761,8 +3163,6 @@ impl AdoptionExecutor {
                                 // do NOT add a folder-wide RelPath exclusion that would hide the synced child!
                                 continue;
                             }
-                            // If an ancestor LocalOnly folder was ALSO LeaveAlone (and not materialized on Box),
-                            // the ancestor's RelPath rule already covers descendants without DB rule bloat.
                             let covered_by_uncreated_ancestor =
                                 resolved.iter().any(|(other, o_act, _)| {
                                     other.match_kind == AdoptionMatchKind::LocalOnly
@@ -2783,49 +3183,37 @@ impl AdoptionExecutor {
                             report.left_alone_excluded += 1;
                         }
                         AdoptionAction::DeleteLocal => {
-                            local_delete_paths.push(cur_local);
+                            if l.item_type == ItemType::Folder {
+                                local_delete_dirs.push(cur_local);
+                            } else {
+                                local_delete_files.push(cur_local);
+                            }
                         }
                         AdoptionAction::UploadToBox if l.item_type == ItemType::File => {
-                            if let Some((anc_pfx, anc_reason)) = rejected_remote_folder_prefixes
-                                .iter()
-                                .find(|(pfx, _)| is_strict_descendant(&cur_local, pfx))
+                            if let Some(parent_id) = self
+                                .ensure_remote_parents_or_reject(
+                                    &root,
+                                    effective_dir,
+                                    &cur_local,
+                                    ItemType::File,
+                                    l.size,
+                                    l.mtime_ns,
+                                    trust_inodes,
+                                    &mut folder_id_map,
+                                    &mut rejected_remote_folder_prefixes,
+                                    &mut report,
+                                )
+                                .await?
                             {
-                                let msg = format!(
-                                    "Skipped uploading '{cur_local}' because parent folder '{anc_pfx}' was rejected ({})",
-                                    anc_reason.short_label()
-                                );
-                                self.store.upsert_rejected_upload(&NewRejectedUpload {
-                                    sync_root_id: root.id,
+                                let mut local_snap = l.to_snapshot();
+                                local_snap.rel_path = cur_local.clone();
+                                local_snap.name = leaf_name(&cur_local).to_string();
+                                transfer_jobs.push(QueuedAdoptTransfer::UploadNew {
                                     rel_path: cur_local,
-                                    item_type: ItemType::File,
-                                    size: l.size,
-                                    mtime_ns: l.mtime_ns,
-                                    reason: *anc_reason,
-                                    message: msg,
-                                })?;
-                                report.uploads_rejected += 1;
-                                continue;
+                                    parent_id,
+                                    local: local_snap,
+                                });
                             }
-
-                            let parent_id = ensure_remote_parents_exist(
-                                &self.client,
-                                &self.store,
-                                root.id,
-                                &root.box_folder_id,
-                                effective_dir,
-                                &cur_local,
-                                trust_inodes,
-                                &mut folder_id_map,
-                            )
-                            .await?;
-                            let mut local_snap = l.to_snapshot();
-                            local_snap.rel_path = cur_local.clone();
-                            local_snap.name = leaf_name(&cur_local).to_string();
-                            transfer_jobs.push(QueuedAdoptTransfer::UploadNew {
-                                rel_path: cur_local,
-                                parent_id,
-                                local: local_snap,
-                            });
                         }
                         _ => {}
                     }
@@ -2848,6 +3236,12 @@ impl AdoptionExecutor {
                     {
                         continue;
                     }
+
+                    let eff_remote_rel =
+                        remap_rel_after_folder_renames(&r.rel_path, &remote_folder_renames);
+                    let mut r_meta = r.clone();
+                    r_meta.rel_path = eff_remote_rel.clone();
+                    r_meta.name = leaf_name(&eff_remote_rel).to_string();
 
                     match act {
                         AdoptionAction::Exclude => {
@@ -2879,21 +3273,21 @@ impl AdoptionExecutor {
                                 self.store.add_exclusion_rule(
                                     root.id,
                                     ExclusionRuleType::RelPath,
-                                    &r.rel_path,
+                                    &eff_remote_rel,
                                 )?;
                             }
                             report.cloud_excluded += 1;
                         }
                         AdoptionAction::DeleteFromBox => {
                             if r.item_type == ItemType::Folder {
-                                remote_delete_folders.push(r.clone());
+                                remote_delete_folders.push(r_meta);
                             } else {
-                                remote_delete_files.push(r.clone());
+                                remote_delete_files.push(r_meta);
                             }
                         }
                         AdoptionAction::DownloadFromBox if r.item_type == ItemType::File => {
                             transfer_jobs.push(QueuedAdoptTransfer::DownloadCloud {
-                                remote: r.to_snapshot(),
+                                remote: r_meta.to_snapshot(),
                             });
                         }
                         _ => {}
@@ -2966,11 +3360,42 @@ impl AdoptionExecutor {
         }
 
         // 9. Stage 5 — Execute explicit local & remote deletions safely.
-        // Local deletes: deepest paths first, direct POSIX unlink (NEVER `$HOME/.local/share/Trash`).
-        local_delete_paths.sort_by(|a, b| path_depth(b).cmp(&path_depth(a)).then_with(|| b.cmp(a)));
-        for rel in local_delete_paths {
-            unlink_local_path(&effective_dir.join(&rel))?;
-            report.local_deletes += 1;
+        // Local deletes: remove explicitly previewed files directly (`fs::remove_file`, NEVER Trash),
+        // then remove explicitly previewed directories deepest-first using non-recursive `fs::remove_dir`
+        // so unshown `.boxignore`d files, symlinks, non-UTF-8 files, case collisions, or kept files
+        // inside a folder are never silently wiped!
+        local_delete_files.sort();
+        local_delete_files.dedup();
+        for rel in local_delete_files {
+            let full = effective_dir.join(&rel);
+            match fs::symlink_metadata(&full) {
+                Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                    fs::remove_file(&full)?;
+                    report.local_deletes += 1;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(AdoptionError::Io(e)),
+            }
+        }
+        local_delete_dirs.sort_by(|a, b| path_depth(b).cmp(&path_depth(a)).then_with(|| b.cmp(a)));
+        local_delete_dirs.dedup();
+        for rel in local_delete_dirs {
+            let full = effective_dir.join(&rel);
+            match fs::remove_dir(&full) {
+                Ok(()) => {
+                    report.local_deletes += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                    // Preserves unshown `.boxignore`d/symlink/case-collision/kept files safely.
+                    tracing::debug!(
+                        rel_path = %rel,
+                        "kept non-empty directory during adoption DeleteLocal to preserve unshown local files"
+                    );
+                }
+                Err(e) => return Err(AdoptionError::Io(e)),
+            }
         }
 
         // Remote deletes: re-verify `.openboxsync-root` UUID marker immediately before issuing any Box `DELETE`!
@@ -3074,7 +3499,15 @@ impl AdoptionExecutor {
             }
         }
 
-        // 10. Update `last_full_scan_at`, log adoption activity, and compute post-adoption subfolder summaries.
+        // 10. Persist initial event stream cursor (if fresh DB), activate the adopted sync root
+        //     now that all exclusions & transfers succeeded, update `last_full_scan_at`, log activity,
+        //     and compute post-adoption subfolder summaries.
+        if let Some(ref cursor) = initial_event_cursor {
+            if self.store.event_stream_position()?.is_none() {
+                let _ = self.store.set_event_stream_position(cursor);
+            }
+        }
+        self.store.set_sync_root_enabled(root.id, true)?;
         self.store
             .update_sync_root_last_full_scan(root.id, Utc::now())?;
         let updated_root = self.store.get_sync_root(root.id)?.unwrap_or(root);
@@ -3101,6 +3534,134 @@ impl AdoptionExecutor {
         report.subfolder_summaries = compute_subfolder_disk_summaries(&self.store, &updated_root)?;
         report.sync_root = updated_root;
         Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_remote_parents_or_reject(
+        &self,
+        root: &SyncRoot,
+        effective_dir: &Path,
+        cur_rel: &str,
+        item_type: ItemType,
+        size: u64,
+        mtime_ns: i64,
+        trust_inodes: bool,
+        folder_id_map: &mut HashMap<String, String>,
+        rejected_remote_folder_prefixes: &mut Vec<(String, UploadRejectionReason)>,
+        report: &mut AdoptionReport,
+    ) -> Result<Option<String>, AdoptionError> {
+        if let Some((anc_pfx, anc_reason)) = rejected_remote_folder_prefixes
+            .iter()
+            .find(|(pfx, _)| is_strict_descendant(cur_rel, pfx))
+        {
+            let msg = format!(
+                "Skipped '{}' because parent folder '{}' was rejected ({})",
+                cur_rel,
+                anc_pfx,
+                anc_reason.short_label()
+            );
+            self.store.upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: cur_rel.to_string(),
+                item_type,
+                size,
+                mtime_ns,
+                reason: *anc_reason,
+                message: msg,
+            })?;
+            report.uploads_rejected += 1;
+            return Ok(None);
+        }
+
+        match ensure_remote_parents_exist(
+            &self.client,
+            &self.store,
+            root.id,
+            &root.box_folder_id,
+            effective_dir,
+            cur_rel,
+            trust_inodes,
+            folder_id_map,
+        )
+        .await
+        {
+            Ok(pid) => Ok(Some(pid)),
+            Err(ReconcileError::Api(BoxApiError::Forbidden { message, .. })) => {
+                let parent_rel = cur_rel
+                    .rsplit_once('/')
+                    .map(|(p, _)| p.to_string())
+                    .unwrap_or_else(|| cur_rel.to_string());
+                let warn_msg = format!(
+                    "Cannot create parent folder for '{cur_rel}': Box folder is read-only (HTTP 403: {message})"
+                );
+                record_upload_rejection(
+                    &self.store,
+                    root.id,
+                    cur_rel,
+                    item_type,
+                    size,
+                    mtime_ns,
+                    UploadRejectionReason::Forbidden,
+                    "upload_rejected",
+                    &warn_msg,
+                )?;
+                rejected_remote_folder_prefixes
+                    .push((parent_rel, UploadRejectionReason::Forbidden));
+                report.uploads_rejected += 1;
+                Ok(None)
+            }
+            Err(ReconcileError::Api(BoxApiError::Conflict { message, .. })) => {
+                let parent_rel = cur_rel
+                    .rsplit_once('/')
+                    .map(|(p, _)| p.to_string())
+                    .unwrap_or_else(|| cur_rel.to_string());
+                let warn_msg = format!(
+                    "Cannot create parent folder for '{cur_rel}': name conflicts on Box (HTTP 409: {message})"
+                );
+                record_upload_rejection(
+                    &self.store,
+                    root.id,
+                    cur_rel,
+                    item_type,
+                    size,
+                    mtime_ns,
+                    UploadRejectionReason::NameConflict,
+                    "name_conflict",
+                    &warn_msg,
+                )?;
+                rejected_remote_folder_prefixes
+                    .push((parent_rel, UploadRejectionReason::NameConflict));
+                report.uploads_rejected += 1;
+                Ok(None)
+            }
+            Err(ReconcileError::Api(BoxApiError::StorageQuotaExceeded {
+                status, message, ..
+            })) => {
+                let parent_rel = cur_rel
+                    .rsplit_once('/')
+                    .map(|(p, _)| p.to_string())
+                    .unwrap_or_else(|| cur_rel.to_string());
+                let warn_msg = format!(
+                    "Cannot create parent folder for '{cur_rel}': Box storage quota full (HTTP {status}: {message})"
+                );
+                record_upload_rejection(
+                    &self.store,
+                    root.id,
+                    cur_rel,
+                    item_type,
+                    size,
+                    mtime_ns,
+                    UploadRejectionReason::StorageQuotaExceeded,
+                    "upload_rejected",
+                    &warn_msg,
+                )?;
+                rejected_remote_folder_prefixes
+                    .push((parent_rel, UploadRejectionReason::StorageQuotaExceeded));
+                report.uploads_rejected += 1;
+                Ok(None)
+            }
+            Err(err) => Err(AdoptionError::Reconcile(err)),
+        }
     }
 
     fn ensure_adopted_sync_root(
@@ -3131,6 +3692,10 @@ impl AdoptionExecutor {
             .store
             .get_sync_root_by_box_folder_id(&req.box_folder_id)?
         {
+            if existing.name != req.root_name {
+                self.store
+                    .update_sync_root_name(existing.id, &req.root_name)?;
+            }
             if existing.sync_mode != req.sync_mode {
                 self.store
                     .update_sync_root_mode(existing.id, req.sync_mode)?;
@@ -3148,7 +3713,8 @@ impl AdoptionExecutor {
                 expected_mount_point.as_deref(),
                 expected_device_id,
             )?;
-            self.store.set_sync_root_enabled(updated.id, true)?;
+            // Keep disabled until all adoption exclusions & transfers complete.
+            self.store.set_sync_root_enabled(updated.id, false)?;
             return Ok(self.store.get_sync_root(updated.id)?.unwrap_or(updated));
         }
 
@@ -3161,7 +3727,7 @@ impl AdoptionExecutor {
             root_marker_uuid: marker_uuid,
             expected_mount_point,
             expected_device_id,
-            enabled: true,
+            enabled: false,
         })?;
         Ok(created)
     }
@@ -3241,8 +3807,42 @@ async fn execute_adopt_transfer_job(
                     },
                 )
                 .await?;
-                let _ = unlink_local_path(&root_dir.join(&cur_local_rel));
-                fs::rename(&stage_path, &final_target)?;
+                let old_path = root_dir.join(&cur_local_rel);
+                // Guard against silently overwriting a distinct sibling entry on case-sensitive FS
+                // (e.g. a case-colliding local file already present at `final_target`).
+                if let (Ok(old_meta), Ok(dst_meta)) = (
+                    fs::symlink_metadata(&old_path),
+                    fs::symlink_metadata(&final_target),
+                ) {
+                    #[cfg(unix)]
+                    let is_distinct = {
+                        use std::os::unix::fs::MetadataExt;
+                        old_meta.dev() != dst_meta.dev() || old_meta.ino() != dst_meta.ino()
+                    };
+                    #[cfg(not(unix))]
+                    let is_distinct = {
+                        let _ = (&old_meta, &dst_meta);
+                        false
+                    };
+                    if is_distinct {
+                        let _ = fs::remove_file(&stage_path);
+                        return Err(AdoptionError::Io(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "refusing to overwrite distinct sibling `{}` while replacing `{cur_local_rel}` with Box version",
+                                remote.rel_path
+                            ),
+                        )));
+                    }
+                }
+                if let Err(err) = unlink_local_path(&old_path) {
+                    let _ = fs::remove_file(&stage_path);
+                    return Err(AdoptionError::Io(err));
+                }
+                if let Err(err) = fs::rename(&stage_path, &final_target) {
+                    let _ = fs::remove_file(&stage_path);
+                    return Err(AdoptionError::Io(err));
+                }
                 let fresh_snap = snapshot_single_local_with_inodes(
                     &final_target,
                     &remote.rel_path,
@@ -3462,6 +4062,12 @@ async fn execute_adopt_transfer_job(
                         trust_inodes,
                     )
                     .unwrap_or(local);
+                    // Persist Box's current remote baseline (`local_mtime_ns: None`) alongside the
+                    // rejection so subsequent reconciles classify this as `UploadFileVersion`
+                    // (cleanly suppressed until local edits) instead of `ResolveSmallConflict`!
+                    upsert_remote_only_baseline_for_rejected_update(
+                        store, root_id, &parent_id, &remote,
+                    )?;
                     let warn_msg = format!(
                         "Cannot upload local version of '{}' ({} bytes): exceeds Box file size limit (HTTP {status}: {message}). Local file kept untouched.",
                         remote.rel_path, snap.size
@@ -3490,6 +4096,9 @@ async fn execute_adopt_transfer_job(
                         trust_inodes,
                     )
                     .unwrap_or(local);
+                    upsert_remote_only_baseline_for_rejected_update(
+                        store, root_id, &parent_id, &remote,
+                    )?;
                     let warn_msg = format!(
                         "Cannot upload local version of '{}': Box storage quota full (HTTP {status}: {message}). Local file kept untouched.",
                         remote.rel_path
@@ -3647,30 +4256,40 @@ async fn execute_adopt_transfer_job(
                         .iter()
                         .find(|c| c.item_type == "file" && !c.id.is_empty())
                     {
-                        let remote_entry = client.get_file_info(&conflict_file.id).await?;
-                        if remote_entry.name == local.name {
-                            let same_content = remote_entry.size == Some(local.size)
-                                && remote_entry.sha1.as_deref().is_some_and(|r_sha| {
-                                    compute_sha1_hex_sync(&local_path)
-                                        .ok()
-                                        .is_some_and(|l_sha| l_sha.eq_ignore_ascii_case(r_sha))
-                                });
-                            if same_content {
-                                let fresh_local = snapshot_single_local_with_inodes(
-                                    &local_path,
-                                    &rel_path,
-                                    trust_inodes,
-                                )
-                                .unwrap_or(local);
-                                store.upsert_tracked_item(&tracked_from_box_entry(
-                                    root_id,
-                                    &remote_entry,
-                                    &rel_path,
-                                    Some(&fresh_local),
-                                    remote_entry.sha1.clone(),
-                                    Some(&parent_id),
-                                ))?;
-                                return Ok(AdoptTransferResult::AdoptedIdenticalRace);
+                        if let Ok(remote_entry) = client.get_file_info(&conflict_file.id).await {
+                            if remote_entry.name == local.name
+                                && remote_entry.size == Some(local.size)
+                            {
+                                let hash_path = local_path.clone();
+                                let local_sha_opt = tokio::task::spawn_blocking(move || {
+                                    compute_sha1_hex_sync(&hash_path).ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                let same_content =
+                                    remote_entry.sha1.as_deref().is_some_and(|r_sha| {
+                                        local_sha_opt
+                                            .as_deref()
+                                            .is_some_and(|l_sha| l_sha.eq_ignore_ascii_case(r_sha))
+                                    });
+                                if same_content {
+                                    let fresh_local = snapshot_single_local_with_inodes(
+                                        &local_path,
+                                        &rel_path,
+                                        trust_inodes,
+                                    )
+                                    .unwrap_or(local);
+                                    store.upsert_tracked_item(&tracked_from_box_entry(
+                                        root_id,
+                                        &remote_entry,
+                                        &rel_path,
+                                        Some(&fresh_local),
+                                        remote_entry.sha1.clone(),
+                                        Some(&parent_id),
+                                    ))?;
+                                    return Ok(AdoptTransferResult::AdoptedIdenticalRace);
+                                }
                             }
                         }
                     }
@@ -3889,6 +4508,44 @@ async fn execute_keep_both_transfer(
         }
         Err(err) => Err(AdoptionError::Transfer(err)),
     }
+}
+
+/// Preserves the scan-verified `mtime_ns` (and `size`) when persisting a zero-transfer matched
+/// file into `tracked_items` so any post-scan in-place edit keeping the same byte size is still
+/// detected as dirty by the next reconcile instead of being silently swallowed.
+fn preserve_verified_mtime(fresh_snap: &mut LocalSnapshotEntry, scanned: &AdoptionLocalMeta) {
+    fresh_snap.mtime_ns = scanned.mtime_ns;
+    fresh_snap.size = scanned.size;
+}
+
+fn upsert_remote_only_baseline_for_rejected_update(
+    store: &StateStore,
+    root_id: i64,
+    parent_id: &str,
+    remote: &RemoteSnapshotEntry,
+) -> Result<(), AdoptionError> {
+    store.upsert_tracked_item(&TrackedItem {
+        box_id: remote.box_id.clone(),
+        sync_root_id: root_id,
+        parent_box_id: remote
+            .parent_box_id
+            .clone()
+            .or_else(|| Some(parent_id.to_string())),
+        item_type: ItemType::File,
+        rel_path: remote.rel_path.clone(),
+        name: remote.name.clone(),
+        size: remote.size as i64,
+        sha1: remote.sha1.clone(),
+        etag: remote.etag.clone(),
+        remote_modified_at: remote.effective_modified_at().map(str::to_string),
+        local_mtime_ns: None,
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(format_utc(Utc::now())),
+        updated_at: format_utc(Utc::now()),
+    })?;
+    Ok(())
 }
 
 fn parse_rfc3339_unix_secs(raw: &str) -> Option<i64> {
