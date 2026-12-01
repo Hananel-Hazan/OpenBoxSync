@@ -315,7 +315,7 @@ pub fn render_kde_service_menu(
          X-KDE-ServiceTypes=KonqPopupMenu/Plugin\n\
          X-KDE-Submenu=OpenBoxSync\n\
          Icon={icon_val}\n\
-         Actions=KeepOffline;MakeOnlineOnly;SyncNow;OpenFoldersUi;\n\
+         Actions=KeepOffline;MakeOnlineOnly;MakeSubfolderOnlineOnly;RestoreSubfolderLocal;SyncNow;OpenFoldersUi;\n\
          \n\
          [Desktop Action KeepOffline]\n\
          Name=Always Keep Offline (Pin)\n\
@@ -326,6 +326,16 @@ pub fn render_kde_service_menu(
          Name=Make Online-Only (Free Local Space)\n\
          Icon=emblem-openboxsync-online-only\n\
          Exec={cli} unpin %F\n\
+         \n\
+         [Desktop Action MakeSubfolderOnlineOnly]\n\
+         Name=Convert Subfolder to Online-Only (0 B)\n\
+         Icon=emblem-openboxsync-online-only\n\
+         Exec={cli} make-online-only %f\n\
+         \n\
+         [Desktop Action RestoreSubfolderLocal]\n\
+         Name=Restore Subfolder to Local Sync\n\
+         Icon=emblem-openboxsync-offline\n\
+         Exec={cli} restore-local %f\n\
          \n\
          [Desktop Action SyncNow]\n\
          Name=Sync Now\n\
@@ -370,6 +380,12 @@ fn render_thunar_action_blocks(
     let refresh_cmd = xml_escape(&format!(
         "python3 {helper_q} --socket {sock_q} --apply-gio-emblems %F"
     ));
+    let make_folder_oo_cmd = xml_escape(&format!(
+        "{cli} make-online-only %f && python3 {helper_q} --socket {sock_q} --apply-gio-emblems %f"
+    ));
+    let restore_folder_local_cmd = xml_escape(&format!(
+        "{cli} restore-local %f && python3 {helper_q} --socket {sock_q} --apply-gio-emblems %f"
+    ));
 
     format!(
         "<action>\n\
@@ -403,6 +419,28 @@ fn render_thunar_action_blocks(
          \t<other-files/>\n\
          \t<text-files/>\n\
          \t<video-files/>\n\
+         </action>\n\
+         <action>\n\
+         \t<icon>emblem-openboxsync-online-only</icon>\n\
+         \t<name>OpenBoxSync: Convert Subfolder to Online-Only (0 B)</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-make-subfolder-online-only</unique-id>\n\
+         \t<command>{make_folder_oo_cmd}</command>\n\
+         \t<description>Carve out a synced subfolder into a 0 B Online-Only FUSE mount</description>\n\
+         \t<range>1</range>\n\
+         \t<patterns>*</patterns>\n\
+         \t<directories/>\n\
+         </action>\n\
+         <action>\n\
+         \t<icon>emblem-openboxsync-offline</icon>\n\
+         \t<name>OpenBoxSync: Restore Subfolder to Local Sync</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-restore-subfolder-local</unique-id>\n\
+         \t<command>{restore_folder_local_cmd}</command>\n\
+         \t<description>Unmount an Online-Only subfolder carve-out and restore native local sync</description>\n\
+         \t<range>1</range>\n\
+         \t<patterns>*</patterns>\n\
+         \t<directories/>\n\
          </action>\n\
          <action>\n\
          \t<icon>emblem-openboxsync-syncing</icon>\n\
@@ -1110,6 +1148,8 @@ mod tests {
         let merged = upsert_openboxsync_thunar_actions(Some(user_xml), &blocks);
         assert!(merged.contains("<unique-id>openboxsync-keep-offline</unique-id>"));
         assert!(merged.contains("<unique-id>openboxsync-make-online-only</unique-id>"));
+        assert!(merged.contains("<unique-id>openboxsync-make-subfolder-online-only</unique-id>"));
+        assert!(merged.contains("<unique-id>openboxsync-restore-subfolder-local</unique-id>"));
         assert!(merged.contains("<unique-id>openboxsync-refresh-badges</unique-id>"));
         assert!(merged.contains("Open Terminal Here"));
         assert!(merged.contains("1700000000000000-1"));
@@ -1130,7 +1170,7 @@ mod tests {
         assert!(remerged.contains("/opt/Moved/OpenBoxSync.AppImage"));
 
         let (stripped, count) = strip_openboxsync_thunar_actions(&remerged);
-        assert_eq!(count, 3);
+        assert_eq!(count, 5);
         assert!(!stripped.contains("openboxsync-"));
         assert_eq!(stripped, user_xml);
     }

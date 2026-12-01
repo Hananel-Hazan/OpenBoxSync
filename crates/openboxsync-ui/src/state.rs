@@ -1,5 +1,9 @@
 use crate::ipc_bridge::DirPickTarget;
 use crate::views::dir_picker::DirPickerModalState;
+use openboxsync_core::adopt::{
+    AdoptionAction, AdoptionItem, AdoptionMatchKind, AdoptionPlan, AdoptionPolicyPreset,
+    AdoptionPreview, AdoptionReport, AdoptionScanOptions, RecommendationReason,
+};
 use openboxsync_core::auth::oauth2::{
     resolve_compile_time_default_credentials, sanitize_oauth_input, OAuth2ClientConfig,
     DEFAULT_REDIRECT_URI,
@@ -8,15 +12,20 @@ use openboxsync_core::auth::{
     explain_auth_error, AuthModeConfig, BoxCloudEndpoints, BoxCloudPreset, OAuthErrorHint,
 };
 use openboxsync_core::db::{
-    ActivityEntry, SyncMode, DEFAULT_HYDRATION_IDLE_EVICT_SECS, DEFAULT_HYDRATION_MAX_CACHE_BYTES,
+    ActivityEntry, ItemType, SyncMode, DEFAULT_HYDRATION_IDLE_EVICT_SECS,
+    DEFAULT_HYDRATION_MAX_CACHE_BYTES,
 };
+use openboxsync_core::ignore::is_builtin_local_ignored_name;
 use openboxsync_core::ipc::{
     BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonStatus,
     HydrationStatusDto, PathBadgeEntry, RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS,
 };
 use openboxsync_core::paths::AppPaths;
-use openboxsync_core::startup::{is_path_inside, paths_overlap, RecoveryIssue};
-use std::collections::{HashMap, HashSet};
+use openboxsync_core::startup::{
+    is_path_inside, is_strict_subpath, paths_overlap, sync_root_paths_conflict, RecoveryIssue,
+    LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -137,7 +146,9 @@ pub struct DirtyDeselectModal {
 #[derive(Debug, Clone)]
 pub struct MoveRootModal {
     pub root_id: i64,
+    pub box_folder_id: String,
     pub root_name: String,
+    pub sync_mode: SyncMode,
     pub current_path: String,
     pub new_path: String,
     pub as_override: bool,
@@ -152,6 +163,325 @@ pub struct CustomSelectModal {
     pub local_path: String,
     pub override_path: String,
     pub use_override: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionWizardStep {
+    Configure,
+    ReviewDiff,
+    PostAdoptSubfolders,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionDiffFilter {
+    DifferencesOnly,
+    All,
+    Modified,
+    LocalOnly,
+    CloudOnly,
+    ZeroTransfer,
+}
+
+impl AdoptionDiffFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DifferencesOnly => "Differences",
+            Self::All => "All Items",
+            Self::Modified => "Modified",
+            Self::LocalOnly => "Local Only",
+            Self::CloudOnly => "Cloud Only",
+            Self::ZeroTransfer => "Matched (0 B)",
+        }
+    }
+
+    pub fn matches(self, kind: AdoptionMatchKind) -> bool {
+        match self {
+            Self::DifferencesOnly => !kind.is_zero_transfer_match(),
+            Self::All => true,
+            Self::Modified => kind == AdoptionMatchKind::Modified,
+            Self::LocalOnly => kind == AdoptionMatchKind::LocalOnly,
+            Self::CloudOnly => kind == AdoptionMatchKind::CloudOnly,
+            Self::ZeroTransfer => kind.is_zero_transfer_match(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdoptionPlanCounts {
+    pub zero_transfer_links: usize,
+    pub uploads: usize,
+    pub downloads: usize,
+    pub keep_both: usize,
+    pub left_alone_or_excluded: usize,
+    pub local_deletes: usize,
+    pub remote_deletes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdoptionModalState {
+    pub step: AdoptionWizardStep,
+    pub local_dir: String,
+    pub box_folder_id: String,
+    pub root_name: String,
+    pub sync_mode: SyncMode,
+    pub local_override_path: Option<String>,
+    pub exclude_absent_top_folders: bool,
+    pub preview: Option<AdoptionPreview>,
+    pub selected_preset: AdoptionPolicyPreset,
+    pub overrides: BTreeMap<String, AdoptionAction>,
+    pub confirm_mass_remote_delete: bool,
+    pub filter: AdoptionDiffFilter,
+    pub search_query: String,
+    pub busy_label: Option<String>,
+    pub last_error: Option<String>,
+    pub completed_report: Option<AdoptionReport>,
+    pub converted_subfolders: HashSet<String>,
+    pub pending_subfolder_paths: HashSet<String>,
+}
+
+impl AdoptionModalState {
+    pub fn open(
+        local_dir: String,
+        box_folder_id: String,
+        root_name: String,
+        sync_mode: SyncMode,
+    ) -> Self {
+        let safe_mode = if sync_mode == SyncMode::OnlineOnly {
+            SyncMode::ActiveTwoWay
+        } else {
+            sync_mode
+        };
+        Self {
+            step: AdoptionWizardStep::Configure,
+            local_dir,
+            box_folder_id,
+            root_name,
+            sync_mode: safe_mode,
+            local_override_path: None,
+            exclude_absent_top_folders: true,
+            preview: None,
+            selected_preset: AdoptionPolicyPreset::SmartRecommended,
+            overrides: BTreeMap::new(),
+            confirm_mass_remote_delete: false,
+            filter: AdoptionDiffFilter::DifferencesOnly,
+            search_query: String::new(),
+            busy_label: None,
+            last_error: None,
+            completed_report: None,
+            converted_subfolders: HashSet::new(),
+            pending_subfolder_paths: HashSet::new(),
+        }
+    }
+
+    pub fn scan_options(&self) -> AdoptionScanOptions {
+        AdoptionScanOptions {
+            exclude_absent_top_folders: self.exclude_absent_top_folders,
+            ..AdoptionScanOptions::default()
+        }
+    }
+
+    pub fn apply_preview(&mut self, preview: AdoptionPreview) {
+        self.busy_label = None;
+        self.last_error = None;
+        self.overrides.clear();
+        self.confirm_mass_remote_delete = false;
+        self.selected_preset = AdoptionPolicyPreset::SmartRecommended;
+        self.filter = if preview
+            .items
+            .iter()
+            .any(|it| !it.match_kind.is_zero_transfer_match())
+        {
+            AdoptionDiffFilter::DifferencesOnly
+        } else {
+            AdoptionDiffFilter::All
+        };
+        self.preview = Some(preview);
+        self.step = AdoptionWizardStep::ReviewDiff;
+    }
+
+    pub fn apply_report(&mut self, report: AdoptionReport) {
+        self.busy_label = None;
+        self.last_error = None;
+        self.completed_report = Some(report);
+        self.converted_subfolders.clear();
+        self.pending_subfolder_paths.clear();
+        self.step = AdoptionWizardStep::PostAdoptSubfolders;
+    }
+
+    pub fn effective_action(&self, item: &AdoptionItem) -> AdoptionAction {
+        if let Some(&ov) = self.overrides.get(&item.item_key) {
+            if ov.is_valid_for(item.match_kind) {
+                return ov;
+            }
+        }
+        self.selected_preset.action_for_item(item)
+    }
+
+    pub fn set_override(&mut self, item: &AdoptionItem, action: AdoptionAction) {
+        if !action.is_valid_for(item.match_kind) {
+            return;
+        }
+        let default_act = self.selected_preset.action_for_item(item);
+        if action == default_act {
+            self.overrides.remove(&item.item_key);
+        } else {
+            self.overrides.insert(item.item_key.clone(), action);
+        }
+        if self.count_planned_remote_file_deletes() <= 50 {
+            self.confirm_mass_remote_delete = false;
+        }
+    }
+
+    pub fn apply_preset(&mut self, preset: AdoptionPolicyPreset) {
+        self.selected_preset = preset;
+        self.overrides.clear();
+        self.confirm_mass_remote_delete = false;
+    }
+
+    pub fn build_plan(&self) -> AdoptionPlan {
+        let mut plan = AdoptionPlan::new(self.selected_preset)
+            .with_confirm_mass_remote_delete(self.confirm_mass_remote_delete);
+        for (k, v) in &self.overrides {
+            plan = plan.with_override(k.clone(), *v);
+        }
+        plan
+    }
+
+    pub fn count_planned_remote_file_deletes(&self) -> usize {
+        let Some(ref preview) = self.preview else {
+            return 0;
+        };
+        let mut deleted_remote_folders: Vec<String> = Vec::new();
+        for item in &preview.items {
+            if item.match_kind == AdoptionMatchKind::CloudOnly
+                && item.item_type == ItemType::Folder
+                && self.effective_action(item) == AdoptionAction::DeleteFromBox
+            {
+                if let Some(ref r) = item.remote {
+                    deleted_remote_folders.push(r.rel_path.clone());
+                }
+            }
+        }
+        let under_deleted_folder = |rel: &str| -> bool {
+            deleted_remote_folders.iter().any(|dir| {
+                rel == dir
+                    || rel
+                        .strip_prefix(dir.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+        let mut count = 0usize;
+        for item in &preview.items {
+            if item.item_type != ItemType::File {
+                continue;
+            }
+            let act = self.effective_action(item);
+            match item.match_kind {
+                AdoptionMatchKind::CloudOnly => {
+                    if act == AdoptionAction::DeleteFromBox
+                        || item
+                            .remote
+                            .as_ref()
+                            .is_some_and(|r| under_deleted_folder(&r.rel_path))
+                    {
+                        count += 1;
+                    }
+                }
+                AdoptionMatchKind::MovedMatch
+                    if item
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| under_deleted_folder(&r.rel_path)) =>
+                {
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        count
+    }
+
+    pub fn needs_mass_remote_delete_confirmation(&self) -> bool {
+        self.count_planned_remote_file_deletes() > 50 && !self.confirm_mass_remote_delete
+    }
+
+    pub fn plan_summary_counts(&self) -> AdoptionPlanCounts {
+        let Some(ref preview) = self.preview else {
+            return AdoptionPlanCounts::default();
+        };
+        let mut counts = AdoptionPlanCounts {
+            zero_transfer_links: preview.exact_matches_omitted,
+            ..AdoptionPlanCounts::default()
+        };
+        for item in &preview.items {
+            let act = self.effective_action(item);
+            match (item.match_kind, act) {
+                (
+                    AdoptionMatchKind::ExactMatch
+                    | AdoptionMatchKind::CaseRenameMatch
+                    | AdoptionMatchKind::MovedMatch,
+                    AdoptionAction::AdoptMatched
+                    | AdoptionAction::UseCloud
+                    | AdoptionAction::UseLocal,
+                ) => counts.zero_transfer_links += 1,
+                (AdoptionMatchKind::Modified, AdoptionAction::UseLocal)
+                | (AdoptionMatchKind::LocalOnly, AdoptionAction::UploadToBox) => {
+                    counts.uploads += 1;
+                }
+                (AdoptionMatchKind::Modified, AdoptionAction::UseCloud)
+                | (AdoptionMatchKind::CloudOnly, AdoptionAction::DownloadFromBox) => {
+                    counts.downloads += 1;
+                }
+                (_, AdoptionAction::KeepBoth) => counts.keep_both += 1,
+                (_, AdoptionAction::LeaveAlone | AdoptionAction::Exclude) => {
+                    counts.left_alone_or_excluded += 1;
+                }
+                (_, AdoptionAction::DeleteLocal) => counts.local_deletes += 1,
+                (_, AdoptionAction::DeleteFromBox) => counts.remote_deletes += 1,
+                _ => {}
+            }
+        }
+        counts
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenameOnlineOnlyModal {
+    pub root_id: i64,
+    pub current_name: String,
+    pub current_path: String,
+    pub new_name: String,
+    pub move_parent: bool,
+    pub new_parent_path: String,
+    pub busy: bool,
+    pub last_error: Option<String>,
+}
+
+impl RenameOnlineOnlyModal {
+    pub fn open(root: &RootStatusSummary) -> Self {
+        let parent = Path::new(&root.effective_path)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        Self {
+            root_id: root.id,
+            current_name: root.name.clone(),
+            current_path: root.effective_path.clone(),
+            new_name: root.name.clone(),
+            move_parent: false,
+            new_parent_path: parent,
+            busy: false,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SubtreeDirtyModal {
+    pub path: String,
+    pub rel_path_prefix: String,
+    pub is_restore: bool,
+    pub dirty_paths: Vec<String>,
 }
 
 const MAX_CLI_OUTPUT_LINES: usize = 200;
@@ -448,6 +778,9 @@ pub struct UiAppState {
     pub dirty_modal: Option<DirtyDeselectModal>,
     pub move_modal: Option<MoveRootModal>,
     pub custom_select_modal: Option<CustomSelectModal>,
+    pub adoption_modal: Option<AdoptionModalState>,
+    pub rename_online_only_modal: Option<RenameOnlineOnlyModal>,
+    pub subtree_dirty_modal: Option<SubtreeDirtyModal>,
     pub dir_picker_modal: Option<DirPickerModalState>,
     pub banner: Option<(bool, String)>,
     pub last_ipc_error: Option<String>,
@@ -477,6 +810,9 @@ impl UiAppState {
             dirty_modal: None,
             move_modal: None,
             custom_select_modal: None,
+            adoption_modal: None,
+            rename_online_only_modal: None,
+            subtree_dirty_modal: None,
             dir_picker_modal: None,
             banner: None,
             last_ipc_error: None,
@@ -506,6 +842,19 @@ impl UiAppState {
             }
             DirPickTarget::RecoveryRelink(root_id) => {
                 self.relink_inputs.insert(root_id, s);
+            }
+            DirPickTarget::AdoptLocalDir => {
+                if let Some(ref mut modal) = self.adoption_modal {
+                    modal.local_dir = s;
+                    modal.last_error = None;
+                }
+            }
+            DirPickTarget::RenameOnlineOnlyParent => {
+                if let Some(ref mut modal) = self.rename_online_only_modal {
+                    modal.new_parent_path = s;
+                    modal.move_parent = true;
+                    modal.last_error = None;
+                }
             }
         }
     }
@@ -771,6 +1120,175 @@ pub fn describe_recovery_issue(issue: &RecoveryIssue) -> (&'static str, String) 
     }
 }
 
+/// Fast bounded check for whether a local directory already exists and contains at least one
+/// non-ignored user file or folder (ignoring root markers and Windows/OS/Office clutter).
+pub fn dir_has_non_ignored_entries(path: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return false;
+    };
+    for entry in rd.take(64).flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return true;
+        };
+        if name_str == ROOT_MARKER_FILENAME
+            || name_str == LEGACY_ROOT_MARKER_FILENAME
+            || is_builtin_local_ignored_name(name_str)
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Finds the enclosing local disk root (`ActiveTwoWay` or `LowFreqClone`) for a carved-out
+/// `OnlineOnly` root summary, if any.
+pub fn find_enclosing_disk_root_summary<'a>(
+    roots: &'a [RootStatusSummary],
+    child: &RootStatusSummary,
+) -> Option<&'a RootStatusSummary> {
+    if child.sync_mode != SyncMode::OnlineOnly {
+        return None;
+    }
+    let child_path = Path::new(&child.effective_path);
+    roots
+        .iter()
+        .filter(|r| {
+            r.id != child.id
+                && r.sync_mode != SyncMode::OnlineOnly
+                && is_strict_subpath(child_path, Path::new(&r.effective_path))
+        })
+        .max_by_key(|r| Path::new(&r.effective_path).components().count())
+}
+
+/// Validates that `candidate` does not illegally overlap other configured roots for `sync_mode`,
+/// allowing carved-out `OnlineOnly` roots nested inside their parent disk root (and ignoring a
+/// parent disk root's own nested `OnlineOnly` children when relocating the parent).
+pub fn validate_sync_path_no_root_overlap_for_mode(
+    candidate: &str,
+    sync_mode: SyncMode,
+    roots: &[RootStatusSummary],
+    self_root_id: Option<i64>,
+    self_box_folder_id: Option<&str>,
+) -> Result<(), String> {
+    let trimmed = candidate.trim();
+    let cand_path = Path::new(trimmed);
+
+    let self_root = self_root_id
+        .and_then(|rid| roots.iter().find(|r| r.id == rid))
+        .or_else(|| {
+            self_box_folder_id.and_then(|fid| roots.iter().find(|r| r.box_folder_id == fid))
+        });
+
+    let own_nested_online_child_ids: HashSet<i64> = self_root
+        .filter(|sr| sr.sync_mode != SyncMode::OnlineOnly)
+        .map(|sr| {
+            let sr_path = Path::new(&sr.effective_path);
+            roots
+                .iter()
+                .filter(|other| {
+                    other.id != sr.id
+                        && other.sync_mode == SyncMode::OnlineOnly
+                        && is_strict_subpath(Path::new(&other.effective_path), sr_path)
+                })
+                .map(|c| c.id)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for root in roots {
+        if self_root_id == Some(root.id) {
+            continue;
+        }
+        if self_box_folder_id.is_some_and(|fid| fid == root.box_folder_id) {
+            continue;
+        }
+        if own_nested_online_child_ids.contains(&root.id) {
+            continue;
+        }
+        let other_path = Path::new(&root.effective_path);
+        if sync_root_paths_conflict(sync_mode, cand_path, root.sync_mode, other_path) {
+            return Err(format!(
+                "Path overlaps existing sync root `{}` ({}). Choose a separate non-overlapping directory.",
+                root.name, root.effective_path
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn format_delta_time_secs(delta_secs: Option<i64>) -> String {
+    let Some(secs) = delta_secs else {
+        return "—".to_string();
+    };
+    let abs = secs.unsigned_abs();
+    if abs <= 2 {
+        return "Same (±2s)".to_string();
+    }
+    let span = if abs < 60 {
+        format!("{abs}s")
+    } else if abs < 3600 {
+        format!("{}m {}s", abs / 60, abs % 60)
+    } else if abs < 86_400 {
+        format!("{}h {}m", abs / 3600, (abs % 3600) / 60)
+    } else {
+        format!("{}d {}h", abs / 86_400, (abs % 86_400) / 3600)
+    };
+    if secs > 0 {
+        format!("Local +{span} newer")
+    } else {
+        format!("Cloud +{span} newer")
+    }
+}
+
+pub fn format_delta_size_bytes(delta_bytes: Option<i64>) -> String {
+    let Some(bytes) = delta_bytes else {
+        return "—".to_string();
+    };
+    if bytes == 0 {
+        return "Same size".to_string();
+    }
+    let abs_fmt = format_bytes(bytes.saturating_abs());
+    if bytes > 0 {
+        format!("+{abs_fmt} local")
+    } else {
+        format!("-{abs_fmt} local")
+    }
+}
+
+pub fn describe_recommendation_reason(reason: RecommendationReason) -> &'static str {
+    match reason {
+        RecommendationReason::IdenticalContentZeroTransfer => {
+            "SHA-1 content matches Box identically — links cleanly with 0 B network transfer."
+        }
+        RecommendationReason::ZeroByteLocalTruncationGuard => {
+            "0-byte truncation guard: local file is 0 B while Box has non-empty data; recommends Cloud version."
+        }
+        RecommendationReason::ZeroByteCloudTruncationGuard => {
+            "0-byte truncation guard: Box file is 0 B while local file has non-empty data; recommends Local version."
+        }
+        RecommendationReason::BulkCopyTimestampAnomalyKeepBoth => {
+            "Bulk copy timestamp reset detected (`cp -r` / extracted archive): local timestamps are unreliable, so Keep Both is recommended."
+        }
+        RecommendationReason::LocalNewerTimestamp => {
+            "Local file timestamp is strictly newer than Box (> ±2s tolerance)."
+        }
+        RecommendationReason::CloudNewerTimestamp => {
+            "Box cloud timestamp is strictly newer than local disk (> ±2s tolerance)."
+        }
+        RecommendationReason::AmbiguousTimestampKeepBoth => {
+            "Timestamps match within ±2s tolerance or cannot be compared; Keep Both preserves both copies safely."
+        }
+        RecommendationReason::LocalOnlyUploadDefault => {
+            "Item exists only locally; default uploads to Box (or choose Leave Alone to keep purely local)."
+        }
+        RecommendationReason::CloudOnlyDownloadDefault => {
+            "Item exists only on Box; default downloads locally (or choose Exclude to skip)."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,7 +1457,9 @@ mod tests {
         // Verify fallback picker & apply_picked_directory across all 4 targets
         app.move_modal = Some(MoveRootModal {
             root_id: 2,
+            box_folder_id: "22".to_string(),
             root_name: "Data".to_string(),
+            sync_mode: SyncMode::LowFreqClone,
             current_path: "/old".to_string(),
             new_path: "/old".to_string(),
             as_override: true,
@@ -1266,5 +1786,298 @@ mod tests {
                 .map(|b| b.status),
             Some(PathBadgeStatus::OnlineOnly)
         );
+    }
+
+    #[test]
+    fn test_adoption_modal_presets_overrides_mass_delete_guard_and_formatting() {
+        use openboxsync_core::adopt::{
+            AdoptionLocalMeta, AdoptionRemoteMeta, AdoptionSummary, BulkCopyAnomalyInfo,
+            TimestampRelation,
+        };
+
+        let mut modal = AdoptionModalState::open(
+            "/home/alice/OldBox".to_string(),
+            "0".to_string(),
+            "Box".to_string(),
+            SyncMode::OnlineOnly, // coerces to ActiveTwoWay
+        );
+        assert_eq!(modal.sync_mode, SyncMode::ActiveTwoWay);
+        assert_eq!(modal.step, AdoptionWizardStep::Configure);
+
+        // Build synthetic preview with 1 Modified, 1 LocalOnly, and 51 CloudOnly files + 10 omitted exact matches.
+        let mut items = vec![
+            AdoptionItem {
+                item_key: "notes.txt".to_string(),
+                item_type: ItemType::File,
+                match_kind: AdoptionMatchKind::Modified,
+                local: Some(AdoptionLocalMeta {
+                    rel_path: "notes.txt".to_string(),
+                    name: "notes.txt".to_string(),
+                    item_type: ItemType::File,
+                    size: 2048,
+                    mtime_ns: 1_700_000_500_000_000_000,
+                    mtime_secs: Some(1_700_000_500),
+                    dev: None,
+                    ino: None,
+                    sha1: None,
+                }),
+                remote: Some(AdoptionRemoteMeta {
+                    box_id: "f1".to_string(),
+                    parent_box_id: Some("0".to_string()),
+                    rel_path: "notes.txt".to_string(),
+                    name: "notes.txt".to_string(),
+                    item_type: ItemType::File,
+                    size: 1024,
+                    sha1: None,
+                    etag: Some("1".to_string()),
+                    modified_at: None,
+                    content_modified_at: None,
+                    effective_mtime_secs: Some(1_700_000_000),
+                }),
+                delta_time_secs: Some(500),
+                delta_size_bytes: Some(1024),
+                timestamp_relation: TimestampRelation::LocalNewer,
+                zero_byte_truncation_guard_triggered: false,
+                recommended_action: AdoptionAction::UseLocal,
+                recommendation_reason: RecommendationReason::LocalNewerTimestamp,
+            },
+            AdoptionItem {
+                item_key: "local_only.txt".to_string(),
+                item_type: ItemType::File,
+                match_kind: AdoptionMatchKind::LocalOnly,
+                local: Some(AdoptionLocalMeta {
+                    rel_path: "local_only.txt".to_string(),
+                    name: "local_only.txt".to_string(),
+                    item_type: ItemType::File,
+                    size: 128,
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    mtime_secs: Some(1_700_000_000),
+                    dev: None,
+                    ino: None,
+                    sha1: None,
+                }),
+                remote: None,
+                delta_time_secs: None,
+                delta_size_bytes: None,
+                timestamp_relation: TimestampRelation::Unknown,
+                zero_byte_truncation_guard_triggered: false,
+                recommended_action: AdoptionAction::UploadToBox,
+                recommendation_reason: RecommendationReason::LocalOnlyUploadDefault,
+            },
+            AdoptionItem {
+                item_key: "CloudDir".to_string(),
+                item_type: ItemType::Folder,
+                match_kind: AdoptionMatchKind::CloudOnly,
+                local: None,
+                remote: Some(AdoptionRemoteMeta {
+                    box_id: "d1".to_string(),
+                    parent_box_id: Some("0".to_string()),
+                    rel_path: "CloudDir".to_string(),
+                    name: "CloudDir".to_string(),
+                    item_type: ItemType::Folder,
+                    size: 0,
+                    sha1: None,
+                    etag: Some("0".to_string()),
+                    modified_at: None,
+                    content_modified_at: None,
+                    effective_mtime_secs: None,
+                }),
+                delta_time_secs: None,
+                delta_size_bytes: None,
+                timestamp_relation: TimestampRelation::Unknown,
+                zero_byte_truncation_guard_triggered: false,
+                recommended_action: AdoptionAction::DownloadFromBox,
+                recommendation_reason: RecommendationReason::CloudOnlyDownloadDefault,
+            },
+        ];
+        for i in 0..51 {
+            items.push(AdoptionItem {
+                item_key: format!("CloudDir/c_{i}.txt"),
+                item_type: ItemType::File,
+                match_kind: AdoptionMatchKind::CloudOnly,
+                local: None,
+                remote: Some(AdoptionRemoteMeta {
+                    box_id: format!("fc_{i}"),
+                    parent_box_id: Some("d1".to_string()),
+                    rel_path: format!("CloudDir/c_{i}.txt"),
+                    name: format!("c_{i}.txt"),
+                    item_type: ItemType::File,
+                    size: 64,
+                    sha1: None,
+                    etag: Some("0".to_string()),
+                    modified_at: None,
+                    content_modified_at: None,
+                    effective_mtime_secs: None,
+                }),
+                delta_time_secs: None,
+                delta_size_bytes: None,
+                timestamp_relation: TimestampRelation::Unknown,
+                zero_byte_truncation_guard_triggered: false,
+                recommended_action: AdoptionAction::DownloadFromBox,
+                recommendation_reason: RecommendationReason::CloudOnlyDownloadDefault,
+            });
+        }
+
+        let preview = AdoptionPreview {
+            local_dir: PathBuf::from("/home/alice/OldBox"),
+            box_folder_id: "0".to_string(),
+            options: AdoptionScanOptions::default(),
+            trust_posix_inodes: true,
+            summary: AdoptionSummary::default(),
+            bulk_copy_anomaly: BulkCopyAnomalyInfo::default(),
+            excluded_absent_top_folders: Vec::new(),
+            subfolder_summaries: Vec::new(),
+            case_collisions: Vec::new(),
+            exact_matches_omitted: 10,
+            items,
+        };
+        modal.apply_preview(preview);
+        assert_eq!(modal.step, AdoptionWizardStep::ReviewDiff);
+        assert_eq!(modal.filter, AdoptionDiffFilter::DifferencesOnly);
+
+        // SmartRecommended defaults: 10 omitted links, 2 uploads (notes.txt + local_only.txt), 52 downloads.
+        let counts = modal.plan_summary_counts();
+        assert_eq!(counts.zero_transfer_links, 10);
+        assert_eq!(counts.uploads, 2);
+        assert_eq!(counts.downloads, 52);
+        assert!(!modal.needs_mass_remote_delete_confirmation());
+
+        // Switching to CloudAuthoritative flips notes.txt -> UseCloud and local_only.txt -> LeaveAlone.
+        modal.apply_preset(AdoptionPolicyPreset::CloudAuthoritative);
+        let preview_ref = modal.preview.as_ref().unwrap();
+        assert_eq!(
+            modal.effective_action(&preview_ref.items[0]),
+            AdoptionAction::UseCloud
+        );
+        assert_eq!(
+            modal.effective_action(&preview_ref.items[1]),
+            AdoptionAction::LeaveAlone
+        );
+
+        // Overriding CloudDir to DeleteFromBox cascades to all 51 CloudOnly child files -> triggers >50 guard!
+        let cloud_dir_item = preview_ref.items[2].clone();
+        modal.set_override(&cloud_dir_item, AdoptionAction::DeleteFromBox);
+        assert_eq!(modal.count_planned_remote_file_deletes(), 51);
+        assert!(modal.needs_mass_remote_delete_confirmation());
+        modal.confirm_mass_remote_delete = true;
+        assert!(!modal.needs_mass_remote_delete_confirmation());
+
+        let plan = modal.build_plan();
+        assert_eq!(plan.preset, AdoptionPolicyPreset::CloudAuthoritative);
+        assert!(plan.confirm_mass_remote_delete);
+        assert_eq!(
+            plan.overrides.get("CloudDir"),
+            Some(&AdoptionAction::DeleteFromBox)
+        );
+
+        // Delta formatting & recommendation helpers
+        assert_eq!(format_delta_time_secs(None), "—");
+        assert_eq!(format_delta_time_secs(Some(2)), "Same (±2s)");
+        assert_eq!(format_delta_time_secs(Some(125)), "Local +2m 5s newer");
+        assert_eq!(format_delta_time_secs(Some(-90_000)), "Cloud +1d 1h newer");
+        assert_eq!(format_delta_size_bytes(Some(0)), "Same size");
+        assert_eq!(format_delta_size_bytes(Some(2048)), "+2.00 KB local");
+        assert_eq!(format_delta_size_bytes(Some(-512)), "-512 B local");
+        assert!(
+            describe_recommendation_reason(RecommendationReason::ZeroByteLocalTruncationGuard)
+                .contains("0-byte")
+        );
+    }
+
+    #[test]
+    fn test_overlap_validation_with_nested_online_only_carve_out_and_non_empty_detection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("AdoptTarget");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!dir_has_non_ignored_entries(&dir));
+
+        // Ignored Windows/marker clutter alone does NOT mark a directory as non-empty.
+        std::fs::write(dir.join("desktop.ini"), b"ignored").unwrap();
+        std::fs::write(dir.join(ROOT_MARKER_FILENAME), b"{}").unwrap();
+        assert!(!dir_has_non_ignored_entries(&dir));
+
+        // Adding a real user file marks it non-empty.
+        std::fs::write(dir.join("report.docx"), b"real content").unwrap();
+        assert!(dir_has_non_ignored_entries(&dir));
+
+        let parent = RootStatusSummary {
+            id: 1,
+            box_folder_id: "0".to_string(),
+            name: "Box".to_string(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            effective_path: "/home/alice/Box".to_string(),
+            enabled: true,
+            tracked_items: 50,
+            watched_by_inotify: true,
+            last_full_scan_at: None,
+        };
+        let nested_oo = RootStatusSummary {
+            id: 2,
+            box_folder_id: "200".to_string(),
+            name: "Archive".to_string(),
+            sync_mode: SyncMode::OnlineOnly,
+            effective_path: "/home/alice/Box/Archive".to_string(),
+            enabled: true,
+            tracked_items: 0,
+            watched_by_inotify: false,
+            last_full_scan_at: None,
+        };
+        let roots = vec![parent.clone(), nested_oo.clone()];
+
+        assert_eq!(
+            find_enclosing_disk_root_summary(&roots, &nested_oo).map(|r| r.id),
+            Some(1)
+        );
+        assert!(find_enclosing_disk_root_summary(&roots, &parent).is_none());
+
+        // Moving parent root `Box` is NOT blocked by its own nested `OnlineOnly` child `Archive`!
+        assert!(validate_sync_path_no_root_overlap_for_mode(
+            "/home/alice/Box",
+            SyncMode::ActiveTwoWay,
+            &roots,
+            Some(1),
+            Some("0"),
+        )
+        .is_ok());
+
+        // Creating a disk-vs-disk nested root inside `Box` IS rejected!
+        assert!(validate_sync_path_no_root_overlap_for_mode(
+            "/home/alice/Box/Work",
+            SyncMode::LowFreqClone,
+            &roots,
+            None,
+            Some("100"),
+        )
+        .is_err());
+
+        // Test DirPickTarget::AdoptLocalDir and RenameOnlineOnlyParent
+        let mut app = UiAppState::new(
+            AppPaths::from_root(tmp.path().join("state")),
+            ActiveTab::Folders,
+        );
+        app.adoption_modal = Some(AdoptionModalState::open(
+            "/old".to_string(),
+            "0".to_string(),
+            "Box".to_string(),
+            SyncMode::ActiveTwoWay,
+        ));
+        app.rename_online_only_modal = Some(RenameOnlineOnlyModal::open(&nested_oo));
+        app.apply_picked_directory(DirPickTarget::AdoptLocalDir, PathBuf::from("/mnt/old-box"));
+        app.apply_picked_directory(
+            DirPickTarget::RenameOnlineOnlyParent,
+            PathBuf::from("/mnt/ext"),
+        );
+        assert_eq!(
+            app.adoption_modal.as_ref().unwrap().local_dir,
+            "/mnt/old-box"
+        );
+        assert_eq!(
+            app.rename_online_only_modal
+                .as_ref()
+                .unwrap()
+                .new_parent_path,
+            "/mnt/ext"
+        );
+        assert!(app.rename_online_only_modal.as_ref().unwrap().move_parent);
     }
 }

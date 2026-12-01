@@ -1,15 +1,16 @@
 use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 use crate::state::{
-    format_bytes, validate_hydration_cache_ui_path, validate_sync_path_not_in_state_root,
-    CustomSelectModal, FolderChildrenState, MoveRootModal, UiAppState,
+    dir_has_non_ignored_entries, find_enclosing_disk_root_summary, format_bytes,
+    validate_hydration_cache_ui_path, validate_sync_path_no_root_overlap_for_mode,
+    validate_sync_path_not_in_state_root, AdoptionModalState, CustomSelectModal,
+    FolderChildrenState, MoveRootModal, RenameOnlineOnlyModal, UiAppState,
 };
 use openboxsync_core::db::SyncMode;
 use openboxsync_core::ipc::{
     BoxFolderItemDto, DaemonPhase, DeselectDirtyPolicyDto, PathBadgeEntry, PathBadgeStatus,
     RootStatusSummary,
 };
-use openboxsync_core::startup::paths_overlap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
@@ -128,6 +129,25 @@ fn render_inner(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
             {
                 bridge.scan_now(None);
             }
+            let auth_ok = state
+                .daemon_status
+                .as_ref()
+                .is_some_and(|s| s.auth_configured);
+            if ui
+                .add_enabled(auth_ok, egui::Button::new("Adopt Existing Folder..."))
+                .on_hover_text(
+                    "Link a pre-existing local directory (e.g. migrated from Windows Box Sync / Box Drive) in place with a read-only pre-flight dry-run diff and 0 B transfer for identical files.",
+                )
+                .clicked()
+            {
+                let default_dir = state.effective_default_sync_root();
+                state.adoption_modal = Some(AdoptionModalState::open(
+                    default_dir,
+                    "0".to_string(),
+                    "Box".to_string(),
+                    SyncMode::ActiveTwoWay,
+                ));
+            }
             if let Some(ref st) = state.daemon_status {
                 ui.separator();
                 let mut autostart = st.autostart_enabled;
@@ -163,8 +183,8 @@ fn render_inner(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
         if roots.is_empty() {
             ui.label("No Box folders selected yet. Expand \"All Files\" below to pick folders.");
         } else {
-            for root in roots {
-                render_configured_root_row(ui, state, bridge, &root, fuse_available);
+            for root in &roots {
+                render_configured_root_row(ui, state, bridge, root, &roots, fuse_available);
                 ui.separator();
             }
         }
@@ -203,14 +223,25 @@ fn render_configured_root_row(
     state: &mut UiAppState,
     bridge: &IpcBridge,
     root: &RootStatusSummary,
+    all_roots: &[RootStatusSummary],
     fuse_available: bool,
 ) {
     let badge_opt = state.badge_for_path(&root.effective_path).cloned();
+    let enclosing_parent = find_enclosing_disk_root_summary(all_roots, root);
 
     ui.horizontal_wrapped(|ui| {
         ui.strong(bidi_display(&root.name).as_ref());
         if let Some(ref b) = badge_opt {
             render_inline_badge_pill(ui, b);
+        }
+        if let Some(parent) = enclosing_parent {
+            ui.colored_label(
+                egui::Color32::from_rgb(56, 189, 248),
+                format!("[Carved out in {}]", bidi_display(&parent.name)),
+            )
+            .on_hover_text(
+                "This subfolder is mounted as an Online-Only (0 B) FUSE carve-out inside a locally synced parent folder.",
+            );
         }
         ui.monospace(format!("(Box ID: {})", root.box_folder_id));
         ui.label("|");
@@ -237,60 +268,73 @@ fn render_configured_root_row(
         let is_clone = root.sync_mode == SyncMode::LowFreqClone;
         let is_online = root.sync_mode == SyncMode::OnlineOnly;
 
-        if ui
-            .selectable_label(is_active, "Active Two-Way")
-            .on_hover_text(
-                "Real-time two-way sync: keeps full local copies on disk and watches local edits continuously via Linux inotify.",
-            )
-            .clicked()
-            && !is_active
-        {
-            bridge.upsert_sync_root(
-                root.box_folder_id.clone(),
-                root.name.clone(),
-                SyncMode::ActiveTwoWay,
-                root.effective_path.clone(),
-                None,
-            );
-        }
-        if ui
-            .selectable_label(is_clone, "Low-Freq Clone (24h)")
-            .on_hover_text(
-                "Archive / secondary-drive mode: keeps local copies updated from Box live, scanning local disk once per 24h (zero inotify watches).",
-            )
-            .clicked()
-            && !is_clone
-        {
-            bridge.upsert_sync_root(
-                root.box_folder_id.clone(),
-                root.name.clone(),
-                SyncMode::LowFreqClone,
-                root.effective_path.clone(),
-                None,
-            );
-        }
-
-        let online_tip = if fuse_available {
-            "On-Demand Virtual Files (/dev/fuse): shows real cloud file names & sizes at 0 B local disk usage, streams blocks into a bounded cache on open, and sweeps unused blocks back to 0 B when idle."
+        if let Some(parent) = enclosing_parent {
+            if ui
+                .button("Restore Local Sync")
+                .on_hover_text(format!(
+                    "Unmounts this Online-Only carve-out, removes its exclusion from `{}`, and hydrates files back onto native Linux disk.",
+                    parent.name
+                ))
+                .clicked()
+            {
+                bridge.restore_subtree_local(root.effective_path.clone());
+            }
         } else {
-            "Unavailable: install Linux fuse3 (/dev/fuse + fusermount3) to enable Online-Only virtual mounts."
-        };
-        if ui
-            .add_enabled(
-                fuse_available || is_online,
-                egui::SelectableLabel::new(is_online, "Online-Only (On-Demand)"),
-            )
-            .on_hover_text(online_tip)
-            .clicked()
-            && !is_online
-        {
-            bridge.upsert_sync_root(
-                root.box_folder_id.clone(),
-                root.name.clone(),
-                SyncMode::OnlineOnly,
-                root.effective_path.clone(),
-                None,
-            );
+            if ui
+                .selectable_label(is_active, "Active Two-Way")
+                .on_hover_text(
+                    "Real-time two-way sync: keeps full local copies on disk and watches local edits continuously via Linux inotify.",
+                )
+                .clicked()
+                && !is_active
+            {
+                bridge.upsert_sync_root(
+                    root.box_folder_id.clone(),
+                    root.name.clone(),
+                    SyncMode::ActiveTwoWay,
+                    root.effective_path.clone(),
+                    None,
+                );
+            }
+            if ui
+                .selectable_label(is_clone, "Low-Freq Clone (24h)")
+                .on_hover_text(
+                    "Archive / secondary-drive mode: keeps local copies updated from Box live, scanning local disk once per 24h (zero inotify watches).",
+                )
+                .clicked()
+                && !is_clone
+            {
+                bridge.upsert_sync_root(
+                    root.box_folder_id.clone(),
+                    root.name.clone(),
+                    SyncMode::LowFreqClone,
+                    root.effective_path.clone(),
+                    None,
+                );
+            }
+
+            let online_tip = if fuse_available {
+                "On-Demand Virtual Files (/dev/fuse): shows real cloud file names & sizes at 0 B local disk usage, streams blocks into a bounded cache on open, and sweeps unused blocks back to 0 B when idle."
+            } else {
+                "Unavailable: install Linux fuse3 (/dev/fuse + fusermount3) to enable Online-Only virtual mounts."
+            };
+            if ui
+                .add_enabled(
+                    fuse_available || is_online,
+                    egui::SelectableLabel::new(is_online, "Online-Only (On-Demand)"),
+                )
+                .on_hover_text(online_tip)
+                .clicked()
+                && !is_online
+            {
+                bridge.upsert_sync_root(
+                    root.box_folder_id.clone(),
+                    root.name.clone(),
+                    SyncMode::OnlineOnly,
+                    root.effective_path.clone(),
+                    None,
+                );
+            }
         }
 
         if is_online {
@@ -314,6 +358,17 @@ fn render_configured_root_row(
             {
                 bridge.set_path_pinned(root.effective_path.clone(), true);
             }
+
+            if root.box_folder_id != "0"
+                && ui
+                    .button("Rename / Move...")
+                    .on_hover_text(
+                        "Atomically unmounts, renames or moves this Online-Only folder on Box and locally, updates parent exclusions, and remounts.",
+                    )
+                    .clicked()
+            {
+                state.rename_online_only_modal = Some(RenameOnlineOnlyModal::open(root));
+            }
         } else if ui
             .button("Scan Now")
             .on_hover_text(
@@ -324,16 +379,19 @@ fn render_configured_root_row(
             bridge.scan_now(Some(root.id));
         }
 
-        if ui
-            .button("Move / Remap Path...")
-            .on_hover_text(
-                "Moves or re-maps this synced folder to another Linux directory or external drive while preserving its .openboxsync-root UUID safety marker.",
-            )
-            .clicked()
+        if enclosing_parent.is_none()
+            && ui
+                .button("Move / Remap Path...")
+                .on_hover_text(
+                    "Moves or re-maps this synced folder to another Linux directory or external drive while preserving its .openboxsync-root UUID safety marker.",
+                )
+                .clicked()
         {
             state.move_modal = Some(MoveRootModal {
                 root_id: root.id,
+                box_folder_id: root.box_folder_id.clone(),
                 root_name: root.name.clone(),
+                sync_mode: root.sync_mode,
                 current_path: root.effective_path.clone(),
                 new_path: root.effective_path.clone(),
                 as_override: root.box_folder_id != "0",
@@ -994,6 +1052,33 @@ fn render_child_folder_row(
                             bridge.set_path_pinned(dir_path.clone(), true);
                         }
                     }
+                    if let Some(ref sel_root) = matched_selected_root {
+                        let is_carved_out = state
+                            .daemon_status
+                            .as_ref()
+                            .is_some_and(|st| find_enclosing_disk_root_summary(&st.roots, sel_root).is_some());
+                        if is_carved_out
+                            && ui
+                                .small_button("Restore Local Sync")
+                                .on_hover_text(
+                                    "Unmounts this Online-Only carve-out and restores full native local sync inside its parent folder.",
+                                )
+                                .clicked()
+                        {
+                            bridge.restore_subtree_local(sel_root.effective_path.clone());
+                        }
+                        if sel_root.box_folder_id != "0"
+                            && ui
+                                .small_button("Rename...")
+                                .on_hover_text(
+                                    "Atomically renames or moves this Online-Only folder on Box and locally.",
+                                )
+                                .clicked()
+                        {
+                            state.rename_online_only_modal =
+                                Some(RenameOnlineOnlyModal::open(sel_root));
+                        }
+                    }
                 }
 
                 if ui
@@ -1043,6 +1128,21 @@ fn render_child_folder_row(
                             {
                                 bridge.set_path_pinned(dir_path.clone(), true);
                             }
+                        }
+                    } else if let Some(ref dir_path) = folder_local_path {
+                        if ui
+                            .add_enabled(
+                                fuse_available,
+                                egui::Button::new("Make Online-Only (0 B)").small(),
+                            )
+                            .on_hover_text(if fuse_available {
+                                "Carves out this subfolder as a 0 B Online-Only FUSE mount inside its synced parent folder (requires zero unsynced edits)."
+                            } else {
+                                "Requires /dev/fuse + fusermount3 (`fuse3` package) on the host."
+                            })
+                            .clicked()
+                        {
+                            bridge.make_subtree_online_only(dir_path.clone());
                         }
                     }
 
@@ -1142,9 +1242,23 @@ fn render_child_folder_row(
                                 SyncMode::LowFreqClone
                             },
                             local_path: target_default.clone(),
-                            override_path: target_default,
+                            override_path: target_default.clone(),
                             use_override: true,
                         });
+                    }
+                    if ui
+                        .small_button("Adopt...")
+                        .on_hover_text(
+                            "Link an existing local copy of this Box folder in place with a read-only dry-run diff and 0 B transfer for identical files.",
+                        )
+                        .clicked()
+                    {
+                        state.adoption_modal = Some(AdoptionModalState::open(
+                            target_default,
+                            entry.id.clone(),
+                            entry.name.clone(),
+                            SyncMode::ActiveTwoWay,
+                        ));
                     }
                 }
             }
@@ -1259,17 +1373,53 @@ fn render_move_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBrid
                 "Move existing local files & .openboxsync-root marker to new location",
             );
 
+            let roots_slice = state
+                .daemon_status
+                .as_ref()
+                .map(|s| s.roots.as_slice())
+                .unwrap_or(&[]);
             let check = validate_sync_path_not_in_state_root(&modal.new_path, state.paths.root())
                 .and_then(|_| {
-                    validate_sync_path_no_root_overlap(
+                    validate_sync_path_no_root_overlap_for_mode(
                         &modal.new_path,
-                        state,
+                        modal.sync_mode,
+                        roots_slice,
                         Some(modal.root_id),
-                        None,
+                        Some(&modal.box_folder_id),
                     )
                 });
             if let Err(ref err) = check {
                 ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+            } else if modal.sync_mode != SyncMode::OnlineOnly
+                && Path::new(modal.new_path.trim()) != Path::new(modal.current_path.trim())
+                && dir_has_non_ignored_entries(Path::new(modal.new_path.trim()))
+            {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 158, 11),
+                        "Destination already contains files (Move will refuse to overwrite them).",
+                    );
+                    if ui
+                        .button("Adopt Pre-Existing Directory Instead...")
+                        .on_hover_text(
+                            "Opens the read-only Folder Adoption Wizard so identical files link at 0 B without overwriting local data.",
+                        )
+                        .clicked()
+                    {
+                        let mut adopt = AdoptionModalState::open(
+                            modal.new_path.trim().to_string(),
+                            modal.box_folder_id.clone(),
+                            modal.root_name.clone(),
+                            modal.sync_mode,
+                        );
+                        if modal.as_override {
+                            adopt.local_override_path = Some(modal.new_path.trim().to_string());
+                        }
+                        state.adoption_modal = Some(adopt);
+                        state.move_modal = None;
+                    }
+                });
             }
 
             ui.horizontal(|ui| {
@@ -1345,18 +1495,54 @@ fn render_custom_select_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
                 }
             });
 
+            let roots_slice = state
+                .daemon_status
+                .as_ref()
+                .map(|s| s.roots.as_slice())
+                .unwrap_or(&[]);
             let check =
                 validate_sync_path_not_in_state_root(&modal.override_path, state.paths.root())
                     .and_then(|_| {
-                        validate_sync_path_no_root_overlap(
+                        validate_sync_path_no_root_overlap_for_mode(
                             &modal.override_path,
-                            state,
+                            modal.sync_mode,
+                            roots_slice,
                             None,
                             Some(&modal.box_folder_id),
                         )
                     });
             if let Err(ref err) = check {
                 ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+            } else if modal.sync_mode != SyncMode::OnlineOnly
+                && dir_has_non_ignored_entries(Path::new(modal.override_path.trim()))
+            {
+                ui.add_space(4.0);
+                ui.group(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(56, 189, 248),
+                        "Target directory already contains files. Adopt in-place to match identical files at 0 B without redownloading:",
+                    );
+                    if ui
+                        .button("Adopt Pre-Existing Directory...")
+                        .on_hover_text(
+                            "Opens the read-only Folder Adoption Wizard for this Box folder and local path.",
+                        )
+                        .clicked()
+                    {
+                        let target_path = modal.override_path.trim().to_string();
+                        let mut adopt = AdoptionModalState::open(
+                            target_path.clone(),
+                            modal.box_folder_id.clone(),
+                            modal.name.clone(),
+                            modal.sync_mode,
+                        );
+                        if modal.use_override {
+                            adopt.local_override_path = Some(target_path);
+                        }
+                        state.adoption_modal = Some(adopt);
+                        state.custom_select_modal = None;
+                    }
+                });
             }
 
             ui.horizontal(|ui| {
@@ -1465,33 +1651,4 @@ fn render_dirty_modal(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
     if !keep_open {
         state.dirty_modal = None;
     }
-}
-
-fn validate_sync_path_no_root_overlap(
-    candidate: &str,
-    state: &UiAppState,
-    self_root_id: Option<i64>,
-    self_box_folder_id: Option<&str>,
-) -> Result<(), String> {
-    let trimmed = candidate.trim();
-    let Some(status) = state.daemon_status.as_ref() else {
-        return Ok(());
-    };
-    let cand_path = Path::new(trimmed);
-    for root in &status.roots {
-        if self_root_id == Some(root.id) {
-            continue;
-        }
-        if self_box_folder_id.is_some_and(|fid| fid == root.box_folder_id) {
-            continue;
-        }
-        let other_path = Path::new(&root.effective_path);
-        if paths_overlap(cand_path, other_path) {
-            return Err(format!(
-                "Path overlaps existing sync root `{}` ({}). Choose a separate non-nested directory.",
-                root.name, root.effective_path
-            ));
-        }
-    }
-    Ok(())
 }

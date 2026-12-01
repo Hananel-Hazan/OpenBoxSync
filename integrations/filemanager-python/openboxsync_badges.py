@@ -236,6 +236,27 @@ def set_path_pinned(
     return False, err_msg, None
 
 
+def convert_subtree_mode(
+    socket_path: str,
+    path: str,
+    restore_local: bool,
+    timeout: float = 120.0,
+) -> Tuple[bool, str]:
+    op = "restore_subtree_local" if restore_local else "make_subtree_online_only"
+    resp = send_ipc_request(
+        socket_path,
+        {"op": op, "path": os.path.normpath(path)},
+        timeout=timeout,
+    )
+    if not resp:
+        return False, "OpenBoxSync daemon is not running"
+    if resp.get("status") == "ok" and resp.get("kind") == "root_updated":
+        return True, "Restored folder to local sync" if restore_local else "Converted folder to Online-Only (0 B)"
+    if resp.get("status") == "ok" and resp.get("kind") == "dirty_files_blocked":
+        return False, "Blocked by unsynced local files"
+    return False, str(resp.get("message") or "Operation failed")
+
+
 class BadgeCache:
     """Bounded LRU/TTL cache avoiding repeated socket calls during folder scrolling."""
 
@@ -458,50 +479,108 @@ if _GOBJECT is not None and _FM is not None:
                 )
 
             online_only_items: List[Tuple[str, object, Dict[str, object]]] = []
+            disk_sync_dirs: List[Tuple[str, object, Dict[str, object]]] = []
             for p, fobj in selected_paths:
                 info = _CACHE.get(p)
-                if info and info.get("sync_mode") == "online_only":
+                if not info:
+                    continue
+                if info.get("sync_mode") == "online_only":
                     online_only_items.append((p, fobj, info))
-
-            if not online_only_items:
-                return []
-
-            any_unpinned = any(not bool(i.get("pinned")) for _, _, i in online_only_items)
-            any_pinned = any(bool(i.get("pinned")) for _, _, i in online_only_items)
-            all_dirs = all(bool(i.get("is_dir")) for _, _, i in online_only_items)
+                elif (
+                    info.get("sync_mode") in ("active_two_way", "low_freq_clone")
+                    and bool(info.get("is_dir"))
+                ):
+                    disk_sync_dirs.append((p, fobj, info))
 
             items = []
-            if any_unpinned or all_dirs:
-                keep_item = _FM.MenuItem(
-                    name="OpenBoxSync::KeepOffline",
-                    label="OpenBoxSync: Always Keep Offline",
-                    tip="Download and keep selected Box item(s) available offline",
-                    icon="emblem-openboxsync-offline",
-                )
-                keep_item.connect(
-                    "activate",
-                    self._on_set_pinned,
-                    [(p, fobj) for p, fobj, _ in online_only_items],
-                    True,
-                )
-                items.append(keep_item)
+            if online_only_items:
+                any_unpinned = any(not bool(i.get("pinned")) for _, _, i in online_only_items)
+                any_pinned = any(bool(i.get("pinned")) for _, _, i in online_only_items)
+                all_dirs = all(bool(i.get("is_dir")) for _, _, i in online_only_items)
 
-            if any_pinned or all_dirs:
-                free_item = _FM.MenuItem(
-                    name="OpenBoxSync::MakeOnlineOnly",
-                    label="OpenBoxSync: Make Online-Only",
-                    tip="Remove clean offline copy to free local disk space while keeping file on Box",
+                if any_unpinned or all_dirs:
+                    keep_item = _FM.MenuItem(
+                        name="OpenBoxSync::KeepOffline",
+                        label="OpenBoxSync: Always Keep Offline",
+                        tip="Download and keep selected Box item(s) available offline",
+                        icon="emblem-openboxsync-offline",
+                    )
+                    keep_item.connect(
+                        "activate",
+                        self._on_set_pinned,
+                        [(p, fobj) for p, fobj, _ in online_only_items],
+                        True,
+                    )
+                    items.append(keep_item)
+
+                if any_pinned or all_dirs:
+                    free_item = _FM.MenuItem(
+                        name="OpenBoxSync::MakeOnlineOnly",
+                        label="OpenBoxSync: Make Online-Only",
+                        tip="Remove clean offline copy to free local disk space while keeping file on Box",
+                        icon="emblem-openboxsync-online-only",
+                    )
+                    free_item.connect(
+                        "activate",
+                        self._on_set_pinned,
+                        [(p, fobj) for p, fobj, _ in online_only_items],
+                        False,
+                    )
+                    items.append(free_item)
+
+                if len(online_only_items) == 1 and all_dirs:
+                    oo_path, oo_fobj, _ = online_only_items[0]
+                    restore_item = _FM.MenuItem(
+                        name="OpenBoxSync::RestoreSubtreeLocal",
+                        label="OpenBoxSync: Restore Subfolder to Local Sync",
+                        tip="Unmount Online-Only subfolder carve-out and restore full local sync inside its parent root",
+                        icon="emblem-openboxsync-offline",
+                    )
+                    restore_item.connect(
+                        "activate",
+                        self._on_convert_subtree,
+                        oo_path,
+                        oo_fobj,
+                        True,
+                    )
+                    items.append(restore_item)
+
+            if len(selected_paths) == 1 and len(disk_sync_dirs) == 1:
+                sub_path, sub_fobj, _ = disk_sync_dirs[0]
+                carve_item = _FM.MenuItem(
+                    name="OpenBoxSync::MakeSubtreeOnlineOnly",
+                    label="OpenBoxSync: Convert Subfolder to Online-Only (0 B)",
+                    tip="Dehydrate clean local files and mount this subfolder on demand via /dev/fuse at 0 B",
                     icon="emblem-openboxsync-online-only",
                 )
-                free_item.connect(
+                carve_item.connect(
                     "activate",
-                    self._on_set_pinned,
-                    [(p, fobj) for p, fobj, _ in online_only_items],
+                    self._on_convert_subtree,
+                    sub_path,
+                    sub_fobj,
                     False,
                 )
-                items.append(free_item)
+                items.append(carve_item)
 
             return items
+
+        def _on_convert_subtree(
+            self,
+            _menu_item,
+            path: str,
+            fobj: object,
+            restore_local: bool,
+        ) -> None:
+            def _worker() -> None:
+                cfg = resolve_runtime_config()
+                convert_subtree_mode(cfg["socket_path"], path, restore_local, timeout=120.0)
+                _CACHE.invalidate(path)
+                try:
+                    fobj.invalidate_extension_info()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def _on_set_pinned(
             self,

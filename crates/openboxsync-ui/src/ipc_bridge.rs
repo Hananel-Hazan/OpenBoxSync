@@ -1,3 +1,4 @@
+use openboxsync_core::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig, CliLoginEvent};
 use openboxsync_core::auth::oauth2::{
     parse_loopback_callback_target, sanitize_oauth_input, NativeOAuth2Provider, OAuth2ClientConfig,
@@ -39,6 +40,15 @@ pub enum DeselectUiOutcome {
     DirtyBlocked { dirty_paths: Vec<String> },
 }
 
+#[derive(Debug, Clone)]
+pub enum SubtreeUiOutcome {
+    Updated(Box<RootStatusSummary>, Box<DaemonStatus>),
+    DirtyBlocked {
+        rel_path_prefix: String,
+        dirty_paths: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirPickTarget {
     SetupDefaultRoot,
@@ -46,6 +56,8 @@ pub enum DirPickTarget {
     CustomSelectOverride,
     HydrationCacheDir,
     RecoveryRelink(i64),
+    AdoptLocalDir,
+    RenameOnlineOnlyParent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,12 +103,22 @@ pub enum UiEvent {
     PathBadgesUpdated(Result<Vec<PathBadgeEntry>, String>),
     BadgesStatusUpdated(Result<BadgesStatusDto, String>),
     BadgesToggled(Result<(bool, BadgesStatusDto), String>),
+    AdoptionPreviewLoaded(Result<Box<AdoptionPreview>, String>),
+    AdoptionCompleted(Result<(Box<AdoptionReport>, Box<DaemonStatus>), String>),
+    SubtreeOnlineOnlyResult {
+        path: String,
+        is_restore: bool,
+        result: Result<SubtreeUiOutcome, String>,
+    },
+    OnlineOnlyRootRenamed(Result<(RootStatusSummary, DaemonStatus), String>),
     DirectoryPicked {
         target: DirPickTarget,
         outcome: NativeDirPickOutcome,
         initial_dir: PathBuf,
     },
 }
+
+const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
 
 type AuthCancelSlot = Arc<StdMutex<Option<(u64, watch::Sender<bool>)>>>;
 
@@ -170,6 +192,28 @@ impl IpcBridge {
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
             let res = match IpcClient::send(&sock, &req).await {
+                Ok(IpcResponse::Ok(payload)) => Ok(payload),
+                Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(map(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_ipc_with_timeout(
+        &self,
+        req: IpcRequest,
+        timeout: Duration,
+        map: impl FnOnce(Result<IpcPayload, String>) -> UiEvent + Send + 'static,
+    ) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send_with_timeout(&sock, &req, timeout).await {
                 Ok(IpcResponse::Ok(payload)) => Ok(payload),
                 Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
                 Err(err) => Err(err.to_string()),
@@ -786,6 +830,111 @@ impl IpcBridge {
         });
     }
 
+    pub fn scan_adoption(
+        &self,
+        local_dir: String,
+        box_folder_id: String,
+        options: AdoptionScanOptions,
+    ) {
+        self.spawn_ipc_with_timeout(
+            IpcRequest::ScanAdoption {
+                local_dir,
+                box_folder_id,
+                options,
+            },
+            LONG_IPC_TIMEOUT,
+            |res| {
+                UiEvent::AdoptionPreviewLoaded(res.and_then(|p| match p {
+                    IpcPayload::AdoptionPreview(preview) => Ok(preview),
+                    other => Err(format!("unexpected adoption_preview payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_adoption(
+        &self,
+        local_dir: String,
+        box_folder_id: String,
+        root_name: Option<String>,
+        sync_mode: SyncMode,
+        local_override_path: Option<String>,
+        options: AdoptionScanOptions,
+        plan: AdoptionPlan,
+        reuse_cached_preview: bool,
+    ) {
+        self.spawn_ipc_with_timeout(
+            IpcRequest::ExecuteAdoption {
+                local_dir,
+                box_folder_id,
+                root_name,
+                sync_mode,
+                local_override_path,
+                options,
+                plan,
+                reuse_cached_preview,
+            },
+            LONG_IPC_TIMEOUT,
+            |res| {
+                UiEvent::AdoptionCompleted(res.and_then(|p| match p {
+                    IpcPayload::AdoptionCompleted { report, status } => {
+                        Ok((report, Box::new(status)))
+                    }
+                    other => Err(format!("unexpected adoption_completed payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
+    pub fn make_subtree_online_only(&self, path: String) {
+        let p_ev = path.clone();
+        self.spawn_ipc_with_timeout(
+            IpcRequest::MakeSubtreeOnlineOnly { path },
+            LONG_IPC_TIMEOUT,
+            move |res| UiEvent::SubtreeOnlineOnlyResult {
+                path: p_ev,
+                is_restore: false,
+                result: map_subtree_payload(res),
+            },
+        );
+    }
+
+    pub fn restore_subtree_local(&self, path: String) {
+        let p_ev = path.clone();
+        self.spawn_ipc_with_timeout(
+            IpcRequest::RestoreSubtreeLocal { path },
+            LONG_IPC_TIMEOUT,
+            move |res| UiEvent::SubtreeOnlineOnlyResult {
+                path: p_ev,
+                is_restore: true,
+                result: map_subtree_payload(res),
+            },
+        );
+    }
+
+    pub fn rename_online_only_root(
+        &self,
+        root_or_path: String,
+        new_name: String,
+        new_parent_path: Option<String>,
+    ) {
+        self.spawn_ipc_with_timeout(
+            IpcRequest::RenameOnlineOnlyRoot {
+                root_or_path,
+                new_name,
+                new_parent_path,
+            },
+            LONG_IPC_TIMEOUT,
+            |res| {
+                UiEvent::OnlineOnlyRootRenamed(res.and_then(|p| match p {
+                    IpcPayload::RootUpdated { root, status } => Ok((root, status)),
+                    other => Err(format!("unexpected root_updated payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
     pub fn pick_directory(&self, target: DirPickTarget, initial_dir: PathBuf) {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
@@ -813,6 +962,22 @@ fn map_deselect_payload(res: Result<IpcPayload, String>) -> Result<DeselectUiOut
             Ok(DeselectUiOutcome::DirtyBlocked { dirty_paths })
         }
         other => Err(format!("unexpected deselect payload: {other:?}")),
+    })
+}
+
+fn map_subtree_payload(res: Result<IpcPayload, String>) -> Result<SubtreeUiOutcome, String> {
+    res.and_then(|p| match p {
+        IpcPayload::RootUpdated { root, status } => {
+            Ok(SubtreeUiOutcome::Updated(Box::new(root), Box::new(status)))
+        }
+        IpcPayload::DirtyFilesBlocked {
+            rel_path_prefix,
+            dirty_paths,
+        } => Ok(SubtreeUiOutcome::DirtyBlocked {
+            rel_path_prefix,
+            dirty_paths,
+        }),
+        other => Err(format!("unexpected subtree payload: {other:?}")),
     })
 }
 

@@ -1,11 +1,21 @@
 # OpenBoxSync Roadmap
 
+[← Back to README](README.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+
 > **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.  
 > **Provided "AS IS" without warranty** under `AGPL-3.0-or-later` (see [`LICENSE`](LICENSE)).
 
 ---
 
-## Released / Current Baseline — `v0.3.1` (Passive System Tray Auto-Tuck & 3D HiDPI Icons)
+## Released / Current Baseline — `v0.4.0` (In-Place Folder Adoption & Subfolder `Online-Only` Carve-Outs)
+
+- [x] **In-Place Folder Adoption & Interactive Difference Resolver:** Connect an existing populated local directory (such as a migrated Windows Box Sync / Box Drive folder or existing `~/Box` backup) via a strictly read-only pre-flight dry-run scan (`openboxsync adopt --dry-run` or `--ui --adopt`), size-gated SHA-1 `0 B` linking for identical, case-renamed (two-step temp rename), and moved files, smart recommendations (`±2s` tolerance, `0 B` truncation guard, `cp -r` bulk timestamp-reset anomaly detection), 4 one-click policy presets + per-item overrides, `> 50` remote-delete confirmation guard, and built-in Windows/Microsoft Office metadata & lock-file ignores (`desktop.ini`, `Thumbs.db`, `ehthumbs.db`, `$RECYCLE.BIN`, `System Volume Information`, `~$*.doc*/xls*/ppt*/vsd*`).
+- [x] **Subfolder `Online-Only (0 B)` Carve-Outs & Native Offline Siblings:** Convert individual heavy subfolders inside an `ActiveTwoWay` or `LowFreqClone` root into `0 B` `/dev/fuse` `OnlineOnly` mounts (`make-online-only`, `--ui --folders`, post-adoption disk-space breakdown, or file-manager right-click menus) while keeping sibling working folders as plain offline Linux files; restore back to native local sync (`restore-local`) cleanly at any time.
+- [x] **Mount-Boundary-Safe `NonRecursive` `inotify`, Smart Rename & Remote Auto-Heal:** Per-directory `NonRecursive` `inotify` watching skips `ExclusionRule` prefixes and virtual `fuse.*` mountpoints without crawling FUSE; parent moves and deselections unmount nested `OnlineOnly` carve-outs deepest-first; `rename-root` (and `--ui` *Rename / Move...*) atomically unmounts, renames/moves on Box & locally, updates parent exclusions, and remounts; and remote `/2.0/events` folder renames, moves, and deletions auto-heal live without crossing mount boundaries.
+
+---
+
+## Previous Milestone — `v0.3.1` (Passive System Tray Auto-Tuck & 3D HiDPI Icons)
 
 - [x] **Passive `StatusNotifierItem` Auto-Tuck & Panel Pin Override:** Reports `ksni::Status::Passive` during normal `Idle`, `Syncing`, and `Paused` states so the tray icon tucks cleanly inside the desktop's *Status and Notifications* overflow popup without taskbar jitter on background `/2.0/events` polls, while escalating to `Active` for first-run setup, `NeedsAttention` for conflicts/errors/recovery, or `Active` when **Pin Icon to Panel** is toggled in the tray menu.
 - [x] **HiDPI 3D Kraft-Cardboard Open-Box Icons:** Pure-Rust `4×4`-supersampled `32×32` and `64×64` `ARGB32` 3D isometric open-box icons in a warm kraft-cardboard brown palette (distinct from blue/white cloud icons) with state-specific vector badges (`✓`, `⇄`, `‖`, `+`, `!`), unified across the system tray, `openboxsync-ui` window icon, and embedded `openboxsync.svg` launcher icon.
@@ -47,8 +57,9 @@
 
 ---
 
-## Future Exploration (`v0.4.0+`)
+## Upcoming & Future Exploration (`v0.5.0+`)
 
+- [ ] **Real-Hardware ARM64 (`aarch64`) Validation:** Community testing and polish on Raspberry Pi, Asahi Linux, and ARM64 laptops/SBCs.
 - [ ] Community compatibility feedback & distro-specific polish for GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`) emblem/context-menu extensions.
 - [ ] Optional Box Enterprise Server Authentication (JWT / Client Credentials Grant) for unattended headless Linux servers.
 - [ ] Optional per-lane upload/download bandwidth rate limiting.

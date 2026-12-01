@@ -1,6 +1,8 @@
 # Contributing Protocol
 
-Thank you for contributing to **OpenBoxSync**!
+[← Back to README](README.md) · [Building from Source](docs/BUILDING.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md)
+
+Thank you for contributing to **OpenBoxSync**! Suggestions, bug reports, real-hardware ARM64 (`aarch64`) and non-KDE file-manager test reports, and pull requests are all very welcome.
 
 > **Unofficial — not affiliated with Box, Inc.** "Box" is a trademark of Box, Inc.  
 > **Provided "AS IS" without warranty** of any kind under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** (see [`LICENSE`](LICENSE)).
@@ -23,11 +25,11 @@ rustup toolchain install stable
 rustup component add clippy rustfmt
 ```
 
-On Ubuntu / Debian Linux, install the system headers and packaging tools required to compile `openboxsync-ui` (`eframe`/`egui`) and build the portable `.AppImage`:
+On Ubuntu / Debian Linux, install the system headers, `fuse3` test support, and packaging tools required to build, test, and package the portable `.AppImage` (see [`docs/BUILDING.md`](docs/BUILDING.md) for optional KF6 Dolphin plugin and `aarch64` cross-compile dependencies):
 
 ```shell
 sudo apt-get update && sudo apt-get install -y \
-  binutils pkg-config squashfs-tools curl \
+  binutils cmake fuse3 pkg-config python3 squashfs-tools curl \
   libgl1-mesa-dev libwayland-dev libxkbcommon-dev \
   libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 ```
@@ -91,22 +93,34 @@ Every pull request is reviewed and gated against OpenBoxSync's core invariants (
 1. **Strict Regression Discipline (Never Weaken Existing Tests):**
    - **Never delete, disable, or weaken existing unit or integration tests** to make a change pass.
    - Every bug fix or new feature must include deterministic unit tests or `wiremock` integration tests reproducing the scenario.
-2. **Zero GUI / GPU Bloat in the Daemon (`openboxsync`):**
-   - Never link Wayland, X11, OpenGL, Vulkan, GTK, Qt, `libdbus`, or OpenSSL into `openboxsync`. All GUI code lives strictly inside the short-lived `openboxsync-ui` helper binary so closing the window releases 100% of GUI/GPU RAM.
+2. **Zero GUI / GPU / `libfuse` Bloat in the Daemon (`openboxsync`):**
+   - Never link Wayland, X11, OpenGL, Vulkan, GTK, Qt, `libdbus`, OpenSSL, or `libfuse` into `openboxsync`. All GUI code lives strictly inside the short-lived `openboxsync-ui` helper binary so closing the window releases 100% of GUI/GPU RAM, and `OnlineOnly` mounts speak `/dev/fuse` natively in Rust.
    - `./scripts/build-appimage.sh` enforces this invariant automatically via `readelf -d` (and native `ldd`).
-3. **Zero Unselected SQLite Bloat:**
-   - Never store unselected remote Box folders or files in SQLite.
+3. **Zero Unselected & Unpinned SQLite Bloat:**
+   - Never store unselected remote Box folders/files or unpinned clean `OnlineOnly` items in SQLite.
    - Preserve `journal_mode = WAL`, `auto_vacuum = INCREMENTAL`, the 1,000-row `activity_log` ring-buffer trigger, `PRAGMA incremental_vacuum` on deselect, and the `2 × 5 MB` rotating log cap.
-4. **Strict `.AppImage.home` & Host Subprocess Isolation:**
-   - All config, auth tokens (`0600`), SQLite DB, Unix socket (`run.sock`, `0600`), temp files, and logs live inside the configured state directory (`.AppImage.home` in portable mode or `~/.local/share/openboxsync` in standard mode).
-   - Always resolve the real OS user home via `/etc/passwd` (`RealUserHome::resolve()`) for default `~/Box` sync paths, strictly opt-in `.desktop` files, and `sanitize_host_command_env` when spawning host desktop utilities (`xdg-open`, `kdialog`, `zenity`).
-5. **Data & Deletion Safety:**
+4. **Strict `.AppImage.home`, Host Subprocess & Opt-In Badge Isolation:**
+   - All config, auth tokens (`0600`), SQLite DB, Unix socket (`run.sock`, `0600`), default hydration cache, temp files, and logs live inside the configured state directory (`.AppImage.home` in portable mode or `~/.local/share/openboxsync` in standard mode).
+   - Always resolve the real OS user home via `/etc/passwd` (`RealUserHome::resolve()`) for default `~/Box` sync paths, strictly opt-in `.desktop` and file-manager badge files, and `sanitize_host_command_env` when spawning host desktop utilities (`xdg-open`, `kdialog`, `zenity`, `fusermount3`).
+5. **Data, Read-Only & Deletion Safety:**
    - Never move remotely-deleted files to `$HOME/.local/share/Trash`; unlink clean synced copies directly on Linux.
-   - Always preserve `/etc/machine-id`, mount presence, `.openboxsync-root` (and legacy `.boxsync-root`) UUID marker checks, and the `> 50` local delete circuit breaker before propagating deletions to Box.
+   - Always preserve `/etc/machine-id`, mount presence, `.openboxsync-root` (and legacy `.boxsync-root`) UUID marker checks, the `> 50` local delete circuit breaker, and non-destructive `403` read-only local copy preservation.
+   - Never evict dirty unsynced `OnlineOnly` edits from hydration staging before Box confirms upload.
    - Never log or print raw OAuth `client_secret`, `access_token`, or `refresh_token` values.
 
 ---
 
-## 4. Licensing
+## 4. AI-Assisted Contributions
+
+LLM and AI-assisted improvements of all kinds are welcome—**provided there is a human behind the wheel**:
+
+- **Read, understand, and own the diff:** You must understand what every changed line does, why it is safe for users' files, and be able to explain and maintain it during review. Unreviewed drive-by AI PRs will be closed.
+- **Run the real gates locally:** Verify `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `./scripts/build-appimage.sh` yourself before opening the PR.
+- **Be transparent:** Mention in your PR description that an AI tool assisted (commit trailers like `Co-Authored-By:` are welcome). Disclosure is helpful review context, not a penalty.
+- **Point your tool at the invariants:** Have your coding assistant read [`ARCHITECTURE.md`](ARCHITECTURE.md) and Section 3 above before editing code.
+
+---
+
+## 5. Licensing
 
 By submitting a contribution to OpenBoxSync, you agree that your contribution will be licensed under the project's license: **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** (see [`LICENSE`](LICENSE)).

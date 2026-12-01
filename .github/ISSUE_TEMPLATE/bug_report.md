@@ -6,7 +6,7 @@ labels: ["bug"]
 assignees: ""
 ---
 
-> **Security & Privacy Reminder:** Never paste contents of `oauth_client.json`, `oauth2_tokens.json`, or unredacted Bearer tokens into public issues. For security vulnerabilities, see [`SECURITY.md`](../../SECURITY.md).
+> **Security & Privacy Reminder:** Never paste contents of `oauth_client.json`, `oauth2_tokens.json`, or unredacted Bearer tokens into public issues. For security vulnerabilities, see [`SECURITY.md`](https://github.com/Hananel-Hazan/OpenBoxSync/blob/main/SECURITY.md).
 
 ## Describe the Bug
 
@@ -28,7 +28,8 @@ assignees: ""
 
 ## Environment
 
-- **OpenBoxSync Version / Commit:** (e.g., `openboxsync --version` / `v0.3.1`)
+- **OpenBoxSync Version / Commit:** (e.g., `openboxsync --version` / `v0.4.0`)
+- **CPU Architecture:** (e.g., `x86_64` / `aarch64` — include device model if ARM64, e.g., Raspberry Pi 5, Asahi Linux)
 - **Packaging Mode:** Portable `.AppImage` + `.AppImage.home/` / Standard `.AppImage` (`~/.local/share/openboxsync`) / Built from source
 - **Linux Distribution & Kernel:** (e.g., Ubuntu 24.04 / 26.04 LTS, Fedora 41, Arch Linux)
 - **Desktop Environment & Session:** (e.g., KDE Plasma 6 Wayland, GNOME Wayland, Cinnamon, MATE, XFCE, Sway)

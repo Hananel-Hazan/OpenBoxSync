@@ -1,10 +1,13 @@
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
-use crate::state::{validate_sync_path_not_in_state_root, AuthMethodTab, UiAppState};
+use crate::state::{
+    dir_has_non_ignored_entries, validate_sync_path_not_in_state_root, AdoptionModalState,
+    AuthMethodTab, UiAppState,
+};
 use openboxsync_core::auth::{probe_loopback_redirect_uri, BoxCloudPreset};
 use openboxsync_core::db::SyncMode;
 use openboxsync_core::paths::open_url_on_host;
 use openboxsync_core::startup::AuthHealth;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     ui.heading("OpenBoxSync Setup Wizard");
@@ -735,6 +738,41 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
         validate_sync_path_not_in_state_root(&state.setup.default_root_path, state.paths.root());
     if let Err(ref err) = path_validation {
         ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+    } else if dir_has_non_ignored_entries(Path::new(state.setup.default_root_path.trim())) {
+        ui.add_space(4.0);
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(56, 189, 248),
+                    "Pre-existing non-empty folder detected:",
+                );
+                ui.label(
+                    "Link identical files with 0 B network transfer and review any differences before syncing.",
+                );
+                let auth_ok = state
+                    .daemon_status
+                    .as_ref()
+                    .is_some_and(|s| s.auth_configured);
+                if ui
+                    .add_enabled(
+                        auth_ok,
+                        egui::Button::new("Adopt Existing Folder (Zero-Transfer Link)..."),
+                    )
+                    .on_hover_text(
+                        "Runs a strictly read-only pre-flight SHA-1 comparison against Box before touching any file.",
+                    )
+                    .clicked()
+                {
+                    let dir = state.effective_default_sync_root();
+                    state.adoption_modal = Some(AdoptionModalState::open(
+                        dir,
+                        "0".to_string(),
+                        "Box".to_string(),
+                        SyncMode::ActiveTwoWay,
+                    ));
+                }
+            });
+        });
     }
 
     if ui
@@ -815,6 +853,20 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
                     root_path.clone(),
                     None,
                 );
+            }
+            if ui
+                .button("Adopt Existing Folder...")
+                .on_hover_text(
+                    "Migrating from Windows Box Sync / Box Drive or an existing ~/Box folder? Runs a read-only dry-run SHA-1 scan so identical files link with 0 B transfer.",
+                )
+                .clicked()
+            {
+                state.adoption_modal = Some(AdoptionModalState::open(
+                    root_path.clone(),
+                    "0".to_string(),
+                    "Box".to_string(),
+                    SyncMode::ActiveTwoWay,
+                ));
             }
             if ui.button("Load Top-Level Folders").clicked() {
                 state.folder_cache.set_loading("0");

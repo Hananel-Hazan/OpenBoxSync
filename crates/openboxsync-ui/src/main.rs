@@ -5,11 +5,16 @@ mod views;
 
 use crate::fonts::{bidi_display, configure_unicode_fonts};
 
-use crate::ipc_bridge::{DeselectUiOutcome, IpcBridge, NativeDirPickOutcome, UiEvent};
-use crate::state::{ActiveTab, DirtyDeselectModal, UiAppState};
+use crate::ipc_bridge::{
+    DeselectUiOutcome, IpcBridge, NativeDirPickOutcome, SubtreeUiOutcome, UiEvent,
+};
+use crate::state::{
+    ActiveTab, AdoptionModalState, DirtyDeselectModal, SubtreeDirtyModal, UiAppState,
+};
 use anyhow::Result;
 use clap::Parser;
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
+use openboxsync_core::db::SyncMode;
 use openboxsync_core::ipc::DaemonPhase;
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::UNOFFICIAL_NOTICE;
@@ -31,6 +36,8 @@ struct UiArgs {
     #[arg(long)]
     folders: bool,
     #[arg(long)]
+    adopt: bool,
+    #[arg(long)]
     conflicts: bool,
     #[arg(long)]
     recovery: bool,
@@ -51,11 +58,12 @@ fn main() -> Result<()> {
         ActiveTab::Recovery
     } else if args.conflicts {
         ActiveTab::Conflicts
-    } else if args.folders {
+    } else if args.folders || args.adopt {
         ActiveTab::Folders
     } else {
         ActiveTab::Setup
     };
+    let open_adopt_on_start = args.adopt;
 
     if args.smoke_check {
         println!(
@@ -88,8 +96,18 @@ fn main() -> Result<()> {
         Box::new(move |cc| {
             configure_unicode_fonts(&cc.egui_ctx);
             bridge.bind_egui_ctx(&cc.egui_ctx);
+            let mut state = UiAppState::new(paths, initial_tab);
+            if open_adopt_on_start {
+                let default_dir = state.effective_default_sync_root();
+                state.adoption_modal = Some(AdoptionModalState::open(
+                    default_dir,
+                    "0".to_string(),
+                    "Box".to_string(),
+                    SyncMode::ActiveTwoWay,
+                ));
+            }
             Ok(Box::new(OpenBoxSyncUiApp {
-                state: UiAppState::new(paths, initial_tab),
+                state,
                 bridge,
                 last_poll: Instant::now(),
                 auto_close_at,
@@ -134,6 +152,11 @@ impl OpenBoxSyncUiApp {
                     {
                         self.state.setup.default_root_path = info.default_sync_root.clone();
                         self.state.setup.default_root_initialized_from_sys = true;
+                    }
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        if modal.local_dir == "~/Box" || modal.local_dir.trim().is_empty() {
+                            modal.local_dir = info.default_sync_root.clone();
+                        }
                     }
                     self.state.system_info = Some(info);
                 }
@@ -324,6 +347,125 @@ impl OpenBoxSyncUiApp {
                 UiEvent::BadgesToggled(Err(err)) => {
                     self.state.banner =
                         Some((true, format!("File manager badges update failed: {err}")));
+                }
+                UiEvent::AdoptionPreviewLoaded(Ok(preview)) => {
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        modal.apply_preview(*preview);
+                    }
+                }
+                UiEvent::AdoptionPreviewLoaded(Err(err)) => {
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        modal.busy_label = None;
+                        modal.last_error = Some(err.clone());
+                    }
+                    self.state.banner = Some((true, format!("Adoption scan failed: {err}")));
+                }
+                UiEvent::AdoptionCompleted(Ok((report, status))) => {
+                    let msg = format!(
+                        "Adopted `{}` ({} zero-transfer linked, {} uploaded, {} downloaded).",
+                        report.sync_root.name,
+                        report.adopted_matched,
+                        report.uploads,
+                        report.downloads
+                    );
+                    self.state.folder_cache.sync_root_assignments(&status.roots);
+                    self.state.setup.enable_autostart = status.autostart_enabled;
+                    self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
+                    self.state.daemon_status = Some(*status);
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        modal.apply_report(*report);
+                    }
+                    self.state.banner = Some((false, msg));
+                    self.bridge.refresh_hydration_status();
+                    let visible = self.state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        self.bridge.query_path_badges(visible);
+                    }
+                }
+                UiEvent::AdoptionCompleted(Err(err)) => {
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        modal.busy_label = None;
+                        modal.last_error = Some(err.clone());
+                    }
+                    self.state.banner = Some((true, format!("Folder adoption failed: {err}")));
+                }
+                UiEvent::SubtreeOnlineOnlyResult {
+                    path,
+                    is_restore,
+                    result,
+                } => {
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        modal.pending_subfolder_paths.remove(&path);
+                    }
+                    match result {
+                        Ok(SubtreeUiOutcome::Updated(root, status)) => {
+                            self.state.folder_cache.sync_root_assignments(&status.roots);
+                            self.state.daemon_status = Some(*status);
+                            if !is_restore {
+                                if let Some(ref mut modal) = self.state.adoption_modal {
+                                    modal.converted_subfolders.insert(path.clone());
+                                }
+                            }
+                            let msg = if is_restore {
+                                format!("Restored `{path}` to local sync inside `{}`.", root.name)
+                            } else {
+                                format!("Converted `{}` to Online-Only (0 B).", root.effective_path)
+                            };
+                            self.state.banner = Some((false, msg));
+                            self.bridge.refresh_hydration_status();
+                            let visible = self.state.collect_visible_badge_query_paths();
+                            if !visible.is_empty() {
+                                self.bridge.query_path_badges(visible);
+                            }
+                        }
+                        Ok(SubtreeUiOutcome::DirtyBlocked {
+                            rel_path_prefix,
+                            dirty_paths,
+                        }) => {
+                            self.state.subtree_dirty_modal = Some(SubtreeDirtyModal {
+                                path,
+                                rel_path_prefix,
+                                is_restore,
+                                dirty_paths,
+                            });
+                        }
+                        Err(err) => {
+                            if let Some(ref mut modal) = self.state.adoption_modal {
+                                modal.last_error = Some(err.clone());
+                            }
+                            let verb = if is_restore {
+                                "Restore to local sync"
+                            } else {
+                                "Convert to Online-Only"
+                            };
+                            self.state.banner = Some((true, format!("{verb} failed: {err}")));
+                        }
+                    }
+                }
+                UiEvent::OnlineOnlyRootRenamed(Ok((root, status))) => {
+                    self.state.rename_online_only_modal = None;
+                    self.state.folder_cache.sync_root_assignments(&status.roots);
+                    self.state.daemon_status = Some(status);
+                    self.state.banner = Some((
+                        false,
+                        format!(
+                            "Renamed Online-Only folder to `{}` ({}).",
+                            root.name, root.effective_path
+                        ),
+                    ));
+                    self.bridge.refresh_hydration_status();
+                    let visible = self.state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        self.bridge.query_path_badges(visible);
+                    }
+                }
+                UiEvent::OnlineOnlyRootRenamed(Err(err)) => {
+                    if let Some(ref mut modal) = self.state.rename_online_only_modal {
+                        modal.busy = false;
+                        modal.last_error = Some(err.clone());
+                    }
+                    self.state.banner =
+                        Some((true, format!("Rename Online-Only folder failed: {err}")));
                 }
                 UiEvent::DirectoryPicked {
                     target,
@@ -532,6 +674,7 @@ impl eframe::App for OpenBoxSyncUiApp {
             }
         });
 
+        views::adopt::render(ctx, &mut self.state, &self.bridge);
         views::dir_picker::render(ctx, &mut self.state);
     }
 }
