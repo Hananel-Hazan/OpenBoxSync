@@ -133,6 +133,137 @@ pub fn paths_overlap(a: &Path, b: &Path) -> bool {
     is_path_inside(a, b) || is_path_inside(b, a)
 }
 
+/// Returns `true` when `child` is strictly nested inside `parent` (never equal to `parent`).
+pub fn is_strict_subpath(child: &Path, parent: &Path) -> bool {
+    let lex_child = normalize_lexical_path(child);
+    let lex_parent = normalize_lexical_path(parent);
+    if lex_child == lex_parent {
+        return false;
+    }
+    if lex_child.starts_with(&lex_parent) {
+        return true;
+    }
+    let res_child = resolve_existing_prefix(child);
+    let res_parent = resolve_existing_prefix(parent);
+    res_child != res_parent && res_child.starts_with(&res_parent)
+}
+
+/// Returns `true` when registering or placing a `SyncRoot` with `(candidate_mode, candidate_path)`
+/// conflicts with an existing `SyncRoot` `(other_mode, other_path)`.
+///
+/// Policy:
+/// - Identical paths always conflict.
+/// - Disk-vs-disk (`ActiveTwoWay`/`LowFreqClone`) overlap is ALWAYS forbidden.
+/// - `OnlineOnly`-vs-`OnlineOnly` overlap is ALWAYS forbidden (no FUSE-inside-FUSE).
+/// - A disk root inside an `OnlineOnly` root is ALWAYS forbidden.
+/// - A new disk root enclosing an unrelated existing `OnlineOnly` root is forbidden.
+/// - ONLY a strict child `OnlineOnly` carve-out nested inside an `ActiveTwoWay` or `LowFreqClone`
+///   parent root is permitted.
+pub fn sync_root_paths_conflict(
+    candidate_mode: SyncMode,
+    candidate_path: &Path,
+    other_mode: SyncMode,
+    other_path: &Path,
+) -> bool {
+    if !paths_overlap(candidate_path, other_path) {
+        return false;
+    }
+    let same_lex = normalize_lexical_path(candidate_path) == normalize_lexical_path(other_path);
+    let same_res = resolve_existing_prefix(candidate_path) == resolve_existing_prefix(other_path);
+    if same_lex || same_res {
+        return true;
+    }
+
+    let candidate_is_carved_child = candidate_mode == SyncMode::OnlineOnly
+        && other_mode != SyncMode::OnlineOnly
+        && is_strict_subpath(candidate_path, other_path);
+    !candidate_is_carved_child
+}
+
+fn path_depth_key(path: &Path) -> (usize, usize) {
+    let norm = normalize_lexical_path(path);
+    (norm.components().count(), norm.as_os_str().len())
+}
+
+/// Sorts `SyncRoot`s **deepest-first** (most path components first, then longest path) so nested
+/// child mounts are always unmounted or inspected before enclosing parent directories.
+pub fn sort_roots_deepest_first(roots: &mut [SyncRoot]) {
+    roots.sort_by(|a, b| {
+        let ka = path_depth_key(effective_sync_root_path(a));
+        let kb = path_depth_key(effective_sync_root_path(b));
+        kb.cmp(&ka).then_with(|| b.id.cmp(&a.id))
+    });
+}
+
+/// Returns all `OnlineOnly` `SyncRoot`s strictly nested inside `parent_root`'s effective path,
+/// ordered **deepest-first**.
+pub fn nested_online_only_children(roots: &[SyncRoot], parent_root: &SyncRoot) -> Vec<SyncRoot> {
+    if parent_root.sync_mode == SyncMode::OnlineOnly {
+        return Vec::new();
+    }
+    let parent_eff = effective_sync_root_path(parent_root);
+    let mut children: Vec<SyncRoot> = roots
+        .iter()
+        .filter(|r| {
+            r.id != parent_root.id
+                && r.sync_mode == SyncMode::OnlineOnly
+                && is_strict_subpath(effective_sync_root_path(r), parent_eff)
+        })
+        .cloned()
+        .collect();
+    sort_roots_deepest_first(&mut children);
+    children
+}
+
+/// Finds the deepest enclosing disk (`ActiveTwoWay` or `LowFreqClone`) `SyncRoot` strictly
+/// containing `child_path`, if any.
+pub fn find_enclosing_disk_root(roots: &[SyncRoot], child_path: &Path) -> Option<SyncRoot> {
+    roots
+        .iter()
+        .filter(|r| {
+            r.sync_mode != SyncMode::OnlineOnly
+                && is_strict_subpath(child_path, effective_sync_root_path(r))
+        })
+        .max_by_key(|r| path_depth_key(effective_sync_root_path(r)))
+        .cloned()
+}
+
+/// Computes the clean relative path from `parent_dir` to strictly-nested `child_dir`
+/// without calling `fs::canonicalize` inside active FUSE mounts.
+pub fn relative_subpath_str(parent_dir: &Path, child_dir: &Path) -> Option<String> {
+    let lex_parent = normalize_lexical_path(parent_dir);
+    let lex_child = normalize_lexical_path(child_dir);
+    let rel = lex_child.strip_prefix(&lex_parent).ok().or_else(|| {
+        let res_parent = resolve_existing_prefix(parent_dir);
+        let res_child = resolve_existing_prefix(child_dir);
+        res_child.strip_prefix(&res_parent).ok().map(|_| {
+            // Recompute below cleanly if lexical didn't match.
+            Path::new("")
+        })
+    });
+    let rel_path = if let Ok(r) = lex_child.strip_prefix(&lex_parent) {
+        r.to_path_buf()
+    } else if rel.is_some() {
+        let res_parent = resolve_existing_prefix(parent_dir);
+        let res_child = resolve_existing_prefix(child_dir);
+        res_child.strip_prefix(&res_parent).ok()?.to_path_buf()
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str(),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
 pub(crate) fn ensure_path_outside_state_root(
     candidate: &Path,
     app_paths: &AppPaths,
@@ -279,7 +410,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn capture_mount_and_device(
+pub fn capture_mount_and_device(
     mount_table: &MountTable,
     dir: &Path,
 ) -> io::Result<(Option<String>, Option<i64>)> {
@@ -415,18 +546,20 @@ pub fn unmount_fuse_mountpoint(mountpoint: &Path) -> io::Result<()> {
     }
 }
 
-/// Sweeps orphaned (`ENOTCONN`) or leftover `fuse.openboxsync` mounts across `roots`, returning
-/// the paths that were unmounted. When `force_unmount_openboxsync_fuse` is `true` (used at daemon
-/// startup after acquiring the exclusive `run.sock` lock, or on daemon shutdown), any active or
+/// Sweeps orphaned (`ENOTCONN`) or leftover `fuse.openboxsync` mounts across `roots` **deepest-first**,
+/// returning the paths that were unmounted. When `force_unmount_openboxsync_fuse` is `true` (used at
+/// daemon startup after acquiring the exclusive `run.sock` lock, or on daemon shutdown), any active or
 /// stale `fuse.openboxsync` mount at a configured root is cleanly detached.
 pub fn sweep_orphaned_fuse_mounts(
     roots: &[SyncRoot],
     force_unmount_openboxsync_fuse: bool,
 ) -> Vec<PathBuf> {
     let live_mt = MountTable::from_proc_mountinfo().ok();
+    let mut ordered = roots.to_vec();
+    sort_roots_deepest_first(&mut ordered);
     let mut unmounted = Vec::new();
 
-    for root in roots {
+    for root in &ordered {
         let eff = effective_sync_root_path(root);
         let stat_enotconn = fs::symlink_metadata(eff)
             .err()
@@ -561,7 +694,10 @@ pub fn refresh_healthy_roots_for_new_machine(
 
 /// Moves or re-maps a sync root directory (e.g., to a secondary drive) while preserving its
 /// `.openboxsync-root` (or legacy `.boxsync-root`) UUID marker and updating mount/device/inode
-/// expectations in SQLite.
+/// expectations in SQLite. When moving a parent disk root (`ActiveTwoWay` / `LowFreqClone`) that
+/// contains carved-out nested `OnlineOnly` child roots (which the caller must have unmounted
+/// deepest-first), those child roots' SQLite paths and `.openboxsync-root` markers are relocated
+/// alongside the parent automatically.
 pub fn move_sync_root_local_dir(
     store: &StateStore,
     mount_table: &MountTable,
@@ -577,8 +713,28 @@ pub fn move_sync_root_local_dir(
     let root = store
         .get_sync_root(root_id)?
         .ok_or_else(|| DbError::NotFound(format!("sync_root {root_id}")))?;
-    if let Some(other) = store.list_sync_roots()?.into_iter().find(|other| {
-        other.id != root.id && paths_overlap(effective_sync_root_path(other), new_dir)
+    let all_roots = store.list_sync_roots()?;
+    let old_dir = effective_sync_root_path(&root).to_path_buf();
+
+    // Identify nested carved-out OnlineOnly children that travel with this parent root.
+    let nested_children: Vec<(SyncRoot, String)> = nested_online_only_children(&all_roots, &root)
+        .into_iter()
+        .filter_map(|child| {
+            let rel = relative_subpath_str(&old_dir, effective_sync_root_path(&child))?;
+            Some((child, rel))
+        })
+        .collect();
+    let nested_child_ids: HashSet<i64> = nested_children.iter().map(|(c, _)| c.id).collect();
+
+    if let Some(other) = all_roots.iter().find(|other| {
+        other.id != root.id
+            && !nested_child_ids.contains(&other.id)
+            && sync_root_paths_conflict(
+                root.sync_mode,
+                new_dir,
+                other.sync_mode,
+                effective_sync_root_path(other),
+            )
     }) {
         return Err(StartupError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -586,11 +742,37 @@ pub fn move_sync_root_local_dir(
                 "sync root path {} overlaps existing sync root '{}' ({})",
                 new_dir.display(),
                 other.name,
-                effective_sync_root_path(&other).display()
+                effective_sync_root_path(other).display()
             ),
         )));
     }
-    let old_dir = effective_sync_root_path(&root).to_path_buf();
+    // Verify relocated nested OnlineOnly child destinations also remain outside cache/state and other roots.
+    for (_child, rel) in &nested_children {
+        let new_child_dir = new_dir.join(rel);
+        ensure_path_outside_state_root(&new_child_dir, app_paths)?;
+        ensure_path_outside_custom_cache_dir(&new_child_dir, store)?;
+        if let Some(other) = all_roots.iter().find(|other| {
+            other.id != root.id
+                && !nested_child_ids.contains(&other.id)
+                && sync_root_paths_conflict(
+                    SyncMode::OnlineOnly,
+                    &new_child_dir,
+                    other.sync_mode,
+                    effective_sync_root_path(other),
+                )
+        }) {
+            return Err(StartupError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "relocated Online-Only child path {} overlaps existing sync root '{}' ({})",
+                    new_child_dir.display(),
+                    other.name,
+                    effective_sync_root_path(other).display()
+                ),
+            )));
+        }
+    }
+
     let mut crossed_devices = false;
 
     if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
@@ -684,6 +866,44 @@ pub fn move_sync_root_local_dir(
         )?
     };
     refresh_root_tracked_inodes(store, mount_table, updated.id, crossed_devices)?;
+
+    // Relocate nested carved-out OnlineOnly child roots alongside their parent.
+    for (child, rel) in nested_children {
+        let new_child_dir = new_dir.join(&rel);
+        fs::create_dir_all(&new_child_dir)?;
+        match read_root_marker(&new_child_dir) {
+            Ok(m) if m.uuid == child.root_marker_uuid => {}
+            _ => {
+                let marker = RootMarker {
+                    version: 1,
+                    uuid: child.root_marker_uuid.clone(),
+                    box_folder_id: child.box_folder_id.clone(),
+                    created_at: format_utc(Utc::now()),
+                };
+                write_root_marker(&new_child_dir, &marker)?;
+            }
+        }
+        let (child_mp, child_dev) = capture_mount_and_device(mount_table, &new_child_dir)?;
+        let child_dir_str = new_child_dir.to_string_lossy().into_owned();
+        if child.local_override_path.is_some() {
+            store.update_sync_root_paths(
+                child.id,
+                &child.local_path,
+                Some(&child_dir_str),
+                child_mp.as_deref(),
+                child_dev,
+            )?;
+        } else {
+            store.update_sync_root_paths(
+                child.id,
+                &child_dir_str,
+                None,
+                child_mp.as_deref(),
+                child_dev,
+            )?;
+        }
+    }
+
     Ok(updated)
 }
 
@@ -704,12 +924,24 @@ pub fn relink_or_recreate_root_marker(
     let root = store
         .get_sync_root(root_id)?
         .ok_or_else(|| DbError::NotFound(format!("sync_root {root_id}")))?;
+    let all_roots = store.list_sync_roots()?;
+    let own_child_ids: HashSet<i64> = nested_online_only_children(&all_roots, &root)
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
 
     let target_dir = new_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| effective_sync_root_path(&root).to_path_buf());
-    if let Some(other) = store.list_sync_roots()?.into_iter().find(|other| {
-        other.id != root.id && paths_overlap(effective_sync_root_path(other), &target_dir)
+    if let Some(other) = all_roots.iter().find(|other| {
+        other.id != root.id
+            && !(new_path.is_none() && own_child_ids.contains(&other.id))
+            && sync_root_paths_conflict(
+                root.sync_mode,
+                &target_dir,
+                other.sync_mode,
+                effective_sync_root_path(other),
+            )
     }) {
         return Err(StartupError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -717,7 +949,7 @@ pub fn relink_or_recreate_root_marker(
                 "sync root path {} overlaps existing sync root '{}' ({})",
                 target_dir.display(),
                 other.name,
-                effective_sync_root_path(&other).display()
+                effective_sync_root_path(other).display()
             ),
         )));
     }
@@ -772,7 +1004,8 @@ pub fn relink_or_recreate_root_marker(
 }
 
 /// Creates a sync root directory on disk, writes `.openboxsync-root`, captures mount/device metadata,
-/// and registers it in SQLite (rejecting any path that overlaps an existing sync root).
+/// and registers it in SQLite (rejecting any conflicting path overlap while permitting carved-out
+/// nested `OnlineOnly` roots strictly inside an `ActiveTwoWay` or `LowFreqClone` parent root).
 pub fn initialize_sync_root(
     store: &StateStore,
     mount_table: &MountTable,
@@ -786,7 +1019,12 @@ pub fn initialize_sync_root(
     ensure_path_outside_custom_cache_dir(effective_dir, store)?;
     if let Some(other) = store.list_sync_roots()?.into_iter().find(|other| {
         other.box_folder_id != box_folder_id
-            && paths_overlap(effective_sync_root_path(other), effective_dir)
+            && sync_root_paths_conflict(
+                sync_mode,
+                effective_dir,
+                other.sync_mode,
+                effective_sync_root_path(other),
+            )
     }) {
         return Err(StartupError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -826,6 +1064,12 @@ pub fn initialize_sync_root(
 pub struct MountEntry {
     pub mount_point: PathBuf,
     pub fstype: Option<String>,
+}
+
+/// Returns `true` for any Linux FUSE filesystem type (`fuse`, `fuseblk`, `fusectl`, `fuse.*`).
+pub fn is_fuse_fstype(fstype: &str) -> bool {
+    let lc = fstype.trim().to_ascii_lowercase();
+    lc == "fuse" || lc == "fuseblk" || lc == "fusectl" || lc.starts_with("fuse.")
 }
 
 /// Returns `false` for filesystems that synthesize or recycle transient inode numbers (`exFAT`,
@@ -1014,6 +1258,28 @@ impl MountTable {
     pub fn supports_reliable_posix_inodes(&self, path: &Path) -> bool {
         self.fstype_for(path)
             .is_none_or(fstype_has_reliable_posix_inodes)
+    }
+
+    /// Returns all normalized mount points whose `fstype` is a Linux FUSE filesystem (`fuse*`).
+    pub fn fuse_mount_points(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|e| e.fstype.as_deref().is_some_and(is_fuse_fstype))
+            .map(|e| normalize_lexical_path(&e.mount_point))
+            .collect()
+    }
+
+    /// Zero-syscall lexical check returning `true` when `path` equals or lies inside any `fuse*`
+    /// mountpoint recorded in this `MountTable` (safe to call on Tokio threads without triggering
+    /// self-FUSE re-entrancy).
+    pub fn is_under_fuse_mount_lexical(&self, path: &Path) -> bool {
+        let norm = normalize_lexical_path(path);
+        self.entries.iter().any(|e| {
+            e.fstype.as_deref().is_some_and(is_fuse_fstype) && {
+                let mp = normalize_lexical_path(&e.mount_point);
+                norm == mp || norm.starts_with(&mp)
+            }
+        })
     }
 }
 
@@ -1421,13 +1687,40 @@ pub fn sweep_stale_boxparts(
     now: SystemTime,
     max_age: Duration,
 ) -> SweepFilesResult {
+    sweep_stale_boxparts_skipping(scan_dirs, &[], active_temp_paths, now, max_age)
+}
+
+/// Deletes stale `.boxpart` temporary files older than `max_age` directly via `unlink`,
+/// strictly skipping `skip_dirs` (such as nested `OnlineOnly` or `fuse*` mountpoints), symlinks,
+/// and any path referenced by an active transfer session.
+pub fn sweep_stale_boxparts_skipping(
+    scan_dirs: &[PathBuf],
+    skip_dirs: &[PathBuf],
+    active_temp_paths: &HashSet<PathBuf>,
+    now: SystemTime,
+    max_age: Duration,
+) -> SweepFilesResult {
     let normalized_active: HashSet<PathBuf> = active_temp_paths
         .iter()
         .map(|p| normalize_lexical_path(p))
         .collect();
+    let normalized_skips: Vec<PathBuf> = skip_dirs
+        .iter()
+        .map(|p| normalize_lexical_path(p))
+        .collect();
+    let is_skipped_dir = |p: &Path| {
+        let lp = normalize_lexical_path(p);
+        normalized_skips
+            .iter()
+            .any(|sk| lp == *sk || lp.starts_with(sk))
+    };
 
     let mut result = SweepFilesResult::default();
-    let mut stack: Vec<PathBuf> = scan_dirs.to_vec();
+    let mut stack: Vec<PathBuf> = scan_dirs
+        .iter()
+        .filter(|d| !is_skipped_dir(d))
+        .cloned()
+        .collect();
 
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -1452,8 +1745,12 @@ pub fn sweep_stale_boxparts(
                 }
             };
             let path = entry.path();
+            if is_skipped_dir(&path) {
+                continue;
+            }
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
+                Err(e) if is_enotconn_error(&e) => continue,
                 Err(e) => {
                     result
                         .errors
@@ -1672,24 +1969,38 @@ impl StartupValidator {
             }),
         }
 
-        // 2. Sync root existence, mount check, device check, and .boxsync-root UUID verification
-        let roots = store.list_sync_roots()?;
-        let mut healthy_roots = Vec::new();
-        let mut healthy_root_dirs = Vec::new();
+        // 2. Sync root existence, mount check, device check, and .openboxsync-root UUID verification.
+        // Recover orphaned FUSE `ENOTCONN` endpoints deepest-first BEFORE validating enclosing parents.
+        let mut enabled_roots: Vec<SyncRoot> = store
+            .list_sync_roots()?
+            .into_iter()
+            .filter(|r| r.enabled)
+            .collect();
         let mut unmounted_stale_fuse_roots = Vec::new();
-
-        for root in roots.into_iter().filter(|r| r.enabled) {
-            let effective_path = effective_sync_root_path(&root).to_path_buf();
-
-            // Auto-recover orphaned FUSE `ENOTCONN` endpoints left behind by an earlier crash
-            // before inspecting the underlying sync root directory and marker.
+        let mut ordered_for_enotconn = enabled_roots.clone();
+        sort_roots_deepest_first(&mut ordered_for_enotconn);
+        for root in &ordered_for_enotconn {
+            let effective_path = effective_sync_root_path(root).to_path_buf();
             if fs::symlink_metadata(&effective_path)
                 .err()
                 .is_some_and(|e| is_enotconn_error(&e))
                 && unmount_fuse_mountpoint(&effective_path).is_ok()
             {
-                unmounted_stale_fuse_roots.push(effective_path.clone());
+                unmounted_stale_fuse_roots.push(effective_path);
             }
+        }
+
+        let mut healthy_roots = Vec::new();
+        let mut healthy_root_dirs = Vec::new();
+        let mut skip_boxpart_dirs: Vec<PathBuf> = env.mount_table.fuse_mount_points();
+        for root in &enabled_roots {
+            if root.sync_mode == SyncMode::OnlineOnly {
+                skip_boxpart_dirs.push(effective_sync_root_path(root).to_path_buf());
+            }
+        }
+
+        for root in enabled_roots.drain(..) {
+            let effective_path = effective_sync_root_path(&root).to_path_buf();
 
             let mount_missing = root.expected_mount_point.as_deref().is_some_and(|mp| {
                 let mp_path = Path::new(mp);
@@ -1829,8 +2140,9 @@ impl StartupValidator {
 
         let mut scan_dirs = vec![env.app_paths.tmp_dir()];
         scan_dirs.extend(healthy_root_dirs);
-        let boxpart_sweep = sweep_stale_boxparts(
+        let boxpart_sweep = sweep_stale_boxparts_skipping(
             &scan_dirs,
+            &skip_boxpart_dirs,
             &active_temp_paths,
             env.now_system,
             env.stale_boxpart_age,
@@ -2588,5 +2900,135 @@ mod tests {
             Some(other_fuse.as_path())
         );
         assert!(!mt.supports_reliable_posix_inodes(&fuse_root));
+        assert!(mt.is_under_fuse_mount_lexical(&fuse_root.join("sub/a.bin")));
+        assert!(mt.is_under_fuse_mount_lexical(&other_fuse));
+        assert!(!mt.is_under_fuse_mount_lexical(&ssd_mount));
+    }
+
+    #[test]
+    fn test_carved_out_online_only_overlap_policy_and_parent_move_relocation() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+        app_paths.ensure_dirs().unwrap();
+        let mounts = MountTable::from_entries([(PathBuf::from("/"), Some("ext4".to_string()))]);
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+
+        let parent_dir = tmp.path().join("Box");
+        let child_a_dir = parent_dir.join("Archive");
+        let child_b_dir = parent_dir.join("Projects/DeepMedia");
+
+        let parent = initialize_sync_root(
+            &store,
+            &mounts,
+            "0",
+            "Box",
+            SyncMode::ActiveTwoWay,
+            &parent_dir,
+            None,
+        )
+        .unwrap();
+
+        // Disk-vs-disk nested overlap MUST stay forbidden:
+        assert!(initialize_sync_root(
+            &store,
+            &mounts,
+            "100",
+            "Work",
+            SyncMode::LowFreqClone,
+            &parent_dir.join("Work"),
+            None,
+        )
+        .is_err());
+
+        // Strict child OnlineOnly carve-outs inside disk parent ARE permitted:
+        let child_a = initialize_sync_root(
+            &store,
+            &mounts,
+            "200",
+            "Archive",
+            SyncMode::OnlineOnly,
+            &child_a_dir,
+            None,
+        )
+        .unwrap();
+        let child_b = initialize_sync_root(
+            &store,
+            &mounts,
+            "300",
+            "DeepMedia",
+            SyncMode::OnlineOnly,
+            &child_b_dir,
+            None,
+        )
+        .unwrap();
+
+        // OnlineOnly-inside-OnlineOnly and disk-inside-OnlineOnly MUST stay forbidden:
+        assert!(initialize_sync_root(
+            &store,
+            &mounts,
+            "201",
+            "SubArchive",
+            SyncMode::OnlineOnly,
+            &child_a_dir.join("SubArchive"),
+            None,
+        )
+        .is_err());
+        assert!(initialize_sync_root(
+            &store,
+            &mounts,
+            "202",
+            "DiskInFuse",
+            SyncMode::ActiveTwoWay,
+            &child_a_dir.join("DiskInFuse"),
+            None,
+        )
+        .is_err());
+
+        // Deepest-first child ordering: `Projects/DeepMedia` before `Archive`.
+        let roots = store.list_sync_roots().unwrap();
+        let nested = nested_online_only_children(&roots, &parent);
+        assert_eq!(nested.len(), 2);
+        assert_eq!(nested[0].id, child_b.id);
+        assert_eq!(nested[1].id, child_a.id);
+
+        // Moving parent relocates nested OnlineOnly child roots and preserves their UUID markers.
+        let moved_parent_dir = tmp.path().join("MovedBox");
+        let moved_parent = move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            parent.id,
+            &moved_parent_dir,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(effective_sync_root_path(&moved_parent), moved_parent_dir);
+
+        let child_a_after = store.get_sync_root(child_a.id).unwrap().unwrap();
+        let child_b_after = store.get_sync_root(child_b.id).unwrap().unwrap();
+        assert_eq!(
+            effective_sync_root_path(&child_a_after),
+            moved_parent_dir.join("Archive")
+        );
+        assert_eq!(
+            effective_sync_root_path(&child_b_after),
+            moved_parent_dir.join("Projects/DeepMedia")
+        );
+        assert_eq!(
+            read_root_marker(&moved_parent_dir.join("Archive"))
+                .unwrap()
+                .uuid,
+            child_a.root_marker_uuid
+        );
+        assert_eq!(
+            read_root_marker(&moved_parent_dir.join("Projects/DeepMedia"))
+                .unwrap()
+                .uuid,
+            child_b.root_marker_uuid
+        );
+
+        // Relinking parent marker in-place must succeed even with nested OnlineOnly children.
+        relink_or_recreate_root_marker(&store, &mounts, &app_paths, moved_parent.id, None).unwrap();
     }
 }

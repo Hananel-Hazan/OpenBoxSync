@@ -4397,7 +4397,7 @@ impl OnlineOnlyMountManager {
             HashMap::new()
         };
 
-        let to_unmount: Vec<OnlineOnlyMountHandle> = {
+        let mut to_unmount: Vec<OnlineOnlyMountHandle> = {
             let mut guard = self.mounts.lock().await;
             let stale_ids: Vec<i64> = guard
                 .iter()
@@ -4412,6 +4412,19 @@ impl OnlineOnlyMountManager {
                 .filter_map(|rid| guard.remove(&rid))
                 .collect()
         };
+
+        // Always unmount nested child mounts deepest-first.
+        to_unmount.sort_by(|a, b| {
+            let ka = (
+                a.mountpoint().components().count(),
+                a.mountpoint().as_os_str().len(),
+            );
+            let kb = (
+                b.mountpoint().components().count(),
+                b.mountpoint().as_os_str().len(),
+            );
+            kb.cmp(&ka).then_with(|| b.root_id().cmp(&a.root_id()))
+        });
 
         for h in to_unmount {
             let _ = h.unmount().await;
@@ -4428,7 +4441,17 @@ impl OnlineOnlyMountManager {
             return Ok(());
         }
 
-        for (rid, root) in desired {
+        // Mount shallowest-first for deterministic ordering.
+        let mut ordered_desired: Vec<(i64, SyncRoot)> = desired.into_iter().collect();
+        ordered_desired.sort_by(|a, b| {
+            let pa = effective_sync_root_path(&a.1);
+            let pb = effective_sync_root_path(&b.1);
+            let ka = (pa.components().count(), pa.as_os_str().len());
+            let kb = (pb.components().count(), pb.as_os_str().len());
+            ka.cmp(&kb).then_with(|| a.0.cmp(&b.0))
+        });
+
+        for (rid, root) in ordered_desired {
             let already_mounted = self.mounts.lock().await.contains_key(&rid);
             if already_mounted {
                 continue;
@@ -4460,10 +4483,22 @@ impl OnlineOnlyMountManager {
     }
 
     pub async fn unmount_all(&self) {
-        let all: Vec<OnlineOnlyMountHandle> = {
+        let mut all: Vec<OnlineOnlyMountHandle> = {
             let mut guard = self.mounts.lock().await;
             guard.drain().map(|(_, h)| h).collect()
         };
+        // Unmount deepest mountpoints first during daemon shutdown / recovery.
+        all.sort_by(|a, b| {
+            let ka = (
+                a.mountpoint().components().count(),
+                a.mountpoint().as_os_str().len(),
+            );
+            let kb = (
+                b.mountpoint().components().count(),
+                b.mountpoint().as_os_str().len(),
+            );
+            kb.cmp(&ka).then_with(|| b.root_id().cmp(&a.root_id()))
+        });
         for h in all {
             let _ = h.unmount().await;
         }

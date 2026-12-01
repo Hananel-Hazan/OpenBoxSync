@@ -492,6 +492,12 @@ pub fn scan_local_subtree_checked(
         stack.push((root_dir.to_path_buf(), String::new(), base_ignore.clone()));
     } else {
         let start_ignore = ignore_for_rel_prefix(root_dir, &norm_start, base_ignore);
+        if start_ignore.matches_builtin_or_db_exclusion_local(&norm_start) {
+            return Ok(LocalScanOutput {
+                entries,
+                case_collisions,
+            });
+        }
         let full_start = root_dir.join(&norm_start);
         let meta = match fs::symlink_metadata(&full_start) {
             Ok(m) => m,
@@ -684,6 +690,16 @@ fn read_and_filter_dir_children(
         let Some(name) = file_name_os.to_str().map(str::to_string) else {
             continue;
         };
+        let rel_path = if dir_rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{dir_rel}/{name}")
+        };
+        // Skip built-in ignored names and SQLite DB exclusions BEFORE calling `symlink_metadata`
+        // so live nested `fuse.openboxsync` carve-outs never receive synchronous `lstat` calls.
+        if dir_ignore.matches_builtin_or_db_exclusion_local(&rel_path) {
+            continue;
+        }
         let full_path = child.path();
         let meta = match fs::symlink_metadata(&full_path) {
             Ok(m) => m,
@@ -697,11 +713,6 @@ fn read_and_filter_dir_children(
         if !is_dir && !meta.is_file() {
             continue;
         }
-        let rel_path = if dir_rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{dir_rel}/{name}")
-        };
         if dir_ignore.should_ignore_local(&rel_path, is_dir) {
             continue;
         }
@@ -4341,6 +4352,177 @@ impl SyncEngine {
         }
 
         Ok(self.store.clear_tracked_and_sessions_for_root(root.id)?)
+    }
+
+    /// Scans a subfolder (`rel_path_prefix`) inside an `ActiveTwoWay` or `LowFreqClone` root and
+    /// returns any unsynced local file paths (non-`Synced` tracked items, modified tracked files,
+    /// untracked non-ignored files, `rejected_uploads`, case-colliding newcomers, or nested
+    /// `LeaveAlone` `RelPath`-excluded local items still present on disk). Returns an empty `Vec`
+    /// when the subtree is 100% clean and safe to dehydrate for an `OnlineOnly` carve-out.
+    pub fn find_dirty_local_paths_for_subtree(
+        &self,
+        root: &SyncRoot,
+        rel_path_prefix: &str,
+    ) -> Result<Vec<String>, ReconcileError> {
+        let trimmed = normalize_rel_path(rel_path_prefix);
+        if trimmed.is_empty() {
+            return Err(ReconcileError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "subtree prefix cannot be empty",
+            )));
+        }
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        if !root_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+
+        let tracked = self
+            .store
+            .list_tracked_items_under_prefix(root.id, &trimmed)?;
+        let tracked_by_rel: HashMap<&str, &TrackedItem> =
+            tracked.iter().map(|t| (t.rel_path.as_str(), t)).collect();
+        let mut known_tracked_rels: HashSet<String> =
+            tracked.iter().map(|t| t.rel_path.clone()).collect();
+        let parent_rel = parent_rel_of(&trimmed);
+        let parent_box_id = if parent_rel.is_empty() {
+            Some(root.box_folder_id.clone())
+        } else {
+            self.store
+                .get_tracked_item_by_rel_path(root.id, parent_rel)?
+                .map(|t| t.box_id)
+        };
+        if let Some(pid) = parent_box_id {
+            for sib in self
+                .store
+                .list_direct_tracked_children(root.id, &pid, parent_rel)?
+            {
+                known_tracked_rels.insert(sib.rel_path);
+            }
+        }
+
+        let mut dirty_paths: Vec<String> = Vec::new();
+        let mut seen_dirty: HashSet<String> = HashSet::new();
+
+        for t in &tracked {
+            if t.sync_state != SyncState::Synced && seen_dirty.insert(t.rel_path.clone()) {
+                dirty_paths.push(t.rel_path.clone());
+            }
+        }
+
+        for rej in self
+            .store
+            .list_rejected_uploads_by_prefix(root.id, &trimmed)?
+        {
+            if seen_dirty.insert(rej.rel_path.clone()) {
+                dirty_paths.push(rej.rel_path);
+            }
+        }
+
+        let all_exclusions = self.store.list_exclusion_rules(root.id)?;
+        // Any user `LeaveAlone` / `RelPath`-excluded local file strictly inside `trimmed` that
+        // still exists on disk is NOT synced to Box and would be destroyed by dehydration.
+        for ex in &all_exclusions {
+            if ex.rule_type == ExclusionRuleType::RelPath {
+                let ex_norm = normalize_rel_path(&ex.pattern);
+                if ex_norm
+                    .strip_prefix(&trimmed)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                    && root_dir.join(&ex_norm).exists()
+                    && seen_dirty.insert(ex_norm.clone())
+                {
+                    dirty_paths.push(ex_norm);
+                }
+            }
+        }
+
+        let target_path = root_dir.join(&trimmed);
+        if let Ok(meta) = fs::symlink_metadata(&target_path) {
+            if meta.is_dir() {
+                let exclusions: Vec<_> = all_exclusions
+                    .into_iter()
+                    .filter(|r| {
+                        !(r.rule_type == ExclusionRuleType::RelPath
+                            && normalize_rel_path(&r.pattern) == trimmed)
+                    })
+                    .collect();
+                let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+                let scan_out = scan_local_subtree_checked(
+                    &root_dir,
+                    &trimmed,
+                    &ignore,
+                    Some(&known_tracked_rels),
+                    true,
+                )?;
+                for l in scan_out.entries {
+                    if l.item_type != ItemType::File {
+                        continue;
+                    }
+                    let full_path = root_dir.join(&l.rel_path);
+                    let fmeta = fs::symlink_metadata(&full_path)?;
+                    let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
+                    if is_path_dirty_for_deselect(&full_path, &fmeta, base_opt)
+                        && seen_dirty.insert(l.rel_path.clone())
+                    {
+                        dirty_paths.push(l.rel_path);
+                    }
+                }
+                for col_rel in collect_case_collision_dirty_files(
+                    &root_dir,
+                    &ignore,
+                    &scan_out.case_collisions,
+                )? {
+                    if seen_dirty.insert(col_rel.clone()) {
+                        dirty_paths.push(col_rel);
+                    }
+                }
+            }
+        }
+
+        dirty_paths.sort();
+        Ok(dirty_paths)
+    }
+
+    /// Dehydrates a clean subfolder (`rel_path_prefix`) inside an `ActiveTwoWay` or `LowFreqClone`
+    /// parent root prior to mounting a carved-out nested `OnlineOnly` FUSE root at that path:
+    /// 1. Re-verifies `.openboxsync-root` and zero dirty local files in `rel_path_prefix`.
+    /// 2. Directly unlinks all clean local files/subdirectories inside `root_dir/rel_path_prefix`
+    ///    (never Trash, never touching Box), keeping the empty directory itself as mountpoint.
+    /// 3. Removes `tracked_items`, `transfer_sessions`, and `rejected_uploads` under `rel_path_prefix`
+    ///    and reclaims SQLite pages via `PRAGMA incremental_vacuum`.
+    pub fn dehydrate_clean_subtree_for_online_only(
+        &self,
+        root: &SyncRoot,
+        rel_path_prefix: &str,
+    ) -> Result<DeselectReport, ReconcileError> {
+        let trimmed = normalize_rel_path(rel_path_prefix);
+        let dirty_paths = self.find_dirty_local_paths_for_subtree(root, &trimmed)?;
+        if !dirty_paths.is_empty() {
+            return Err(ReconcileError::DirtyLocalEdits {
+                rel_path_prefix: trimmed,
+                dirty_paths,
+            });
+        }
+
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+        let target_dir = root_dir.join(&trimmed);
+        if target_dir.is_dir() {
+            for entry in fs::read_dir(&target_dir)? {
+                let entry = entry?;
+                let child_path = entry.path();
+                let meta = fs::symlink_metadata(&child_path)?;
+                if meta.file_type().is_symlink() || meta.is_file() {
+                    fs::remove_file(&child_path)?;
+                } else if meta.is_dir() {
+                    fs::remove_dir_all(&child_path)?;
+                }
+            }
+        } else {
+            fs::create_dir_all(&target_dir)?;
+        }
+
+        Ok(self.store.deselect_subtree(root.id, &trimmed)?)
     }
 
     async fn upload_dirty_files_before_deselect(

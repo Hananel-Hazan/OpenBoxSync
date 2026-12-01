@@ -87,6 +87,22 @@ impl IgnoreFilter {
         }
     }
 
+    /// Returns true if a local path is matched by built-in ignored names or SQLite
+    /// `exclusion_rules` (`RelPath`/`Glob`), without requiring `is_dir` or issuing any VFS `stat`.
+    /// Callers scanning a disk root can invoke this BEFORE `symlink_metadata()` so excluded
+    /// nested `fuse.openboxsync` mountpoints are skipped with zero FUSE re-entrancy.
+    pub fn matches_builtin_or_db_exclusion_local(&self, rel_path: &str) -> bool {
+        let norm = normalize_rel_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        if norm.split('/').any(is_builtin_local_ignored_name) {
+            return true;
+        }
+        let name = rel_basename(&norm);
+        self.matches_db_exclusions(None, &norm, name)
+    }
+
     /// Returns true if a local path should never be synced (built-in temp/lock, `.boxignore`, or SQLite rules).
     pub fn should_ignore_local(&self, rel_path: &str, is_dir: bool) -> bool {
         let norm = normalize_rel_path(rel_path);
@@ -221,7 +237,7 @@ pub fn is_remote_virtual_item(item_type: &str, name: &str) -> bool {
     item_type == "web_link" || name.to_ascii_lowercase().ends_with(".boxnote")
 }
 
-pub(crate) fn normalize_rel_path(rel: &str) -> String {
+pub fn normalize_rel_path(rel: &str) -> String {
     rel.trim_matches('/').to_string()
 }
 

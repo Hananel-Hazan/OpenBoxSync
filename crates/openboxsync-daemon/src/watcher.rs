@@ -1,8 +1,11 @@
-use notify::event::ModifyKind;
+use notify::event::{CreateKind, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use openboxsync_core::db::{SyncMode, SyncRoot};
-use openboxsync_core::ignore::{is_builtin_local_ignored_name, BOXIGNORE_FILENAME};
-use openboxsync_core::startup::{effective_sync_root_path, MountTable};
+use openboxsync_core::db::{ExclusionRule, SyncMode, SyncRoot};
+use openboxsync_core::ignore::{is_builtin_local_ignored_name, IgnoreFilter, BOXIGNORE_FILENAME};
+use openboxsync_core::startup::{
+    effective_sync_root_path, is_fuse_fstype, is_strict_subpath, normalize_lexical_path,
+    relative_subpath_str, MountTable,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +14,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 pub const DEFAULT_SETTLE_DEBOUNCE: Duration = Duration::from_millis(1500);
 pub const MAX_DIRTY_PREFIXES_PER_TRIGGER: usize = 32;
@@ -35,13 +41,65 @@ struct RawWatchChange {
     force_full: bool,
 }
 
-/// Manages Linux `inotify` watches strictly for enabled `ActiveTwoWay` sync roots
-/// (`LowFreqClone` roots are never watched) and debounces burst writes before triggering sync.
+#[derive(Debug)]
+enum DynamicWatchCmd {
+    EnsureDirTree { root_id: i64, path: PathBuf },
+    RefreshAfterRenameOrRemove { root_id: i64, path: PathBuf },
+    ResyncRootDirs { root_id: i64 },
+}
+
+#[derive(Debug, Clone)]
+struct WatchedRootState {
+    root_dir: PathBuf,
+    root_dev: Option<u64>,
+    ignore_filter: IgnoreFilter,
+    /// Normalized paths of nested non-watched sync roots (e.g. carved-out `OnlineOnly` mounts)
+    /// skipped lexically BEFORE any VFS syscall.
+    skip_paths: Vec<PathBuf>,
+    /// Active per-directory `RecursiveMode::NonRecursive` inotify watch paths for this root.
+    watched_dirs: HashSet<PathBuf>,
+}
+
+impl WatchedRootState {
+    fn is_under_skip_path(&self, path: &Path) -> bool {
+        let norm = normalize_lexical_path(path);
+        self.skip_paths
+            .iter()
+            .any(|sk| norm == *sk || norm.starts_with(sk))
+    }
+
+    fn is_path_excluded_lexical(&self, path: &Path) -> bool {
+        if self.is_under_skip_path(path) {
+            return true;
+        }
+        if let Some(rel) = relative_subpath_str(&self.root_dir, path) {
+            if self
+                .ignore_filter
+                .matches_builtin_or_db_exclusion_local(&rel)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug, Default)]
+struct WatcherState {
+    roots: HashMap<i64, WatchedRootState>,
+}
+
+/// Manages mount-boundary-safe Linux `inotify` per-directory `NonRecursive` watches strictly for
+/// enabled `ActiveTwoWay` sync roots (`LowFreqClone` and `OnlineOnly` roots are never watched),
+/// dynamically watching newly created real subdirectories while strictly skipping `ExclusionRule`
+/// prefixes, nested `OnlineOnly` carve-outs, symlinks, and `fuse*` mounts.
 pub struct ActiveFolderWatcher {
-    watcher: RecommendedWatcher,
-    watched_roots: Arc<Mutex<HashMap<i64, PathBuf>>>,
+    watcher: Arc<Mutex<RecommendedWatcher>>,
+    watch_ops_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<WatcherState>>,
     suppress_until: Arc<Mutex<HashMap<i64, Instant>>>,
     debouncer_task: JoinHandle<()>,
+    dynamic_watch_task: JoinHandle<()>,
 }
 
 impl ActiveFolderWatcher {
@@ -49,15 +107,21 @@ impl ActiveFolderWatcher {
         settle_debounce: Duration,
         trigger_tx: mpsc::UnboundedSender<WatchTrigger>,
     ) -> Result<Self, notify::Error> {
-        let watched_roots: Arc<Mutex<HashMap<i64, PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
+        let state: Arc<Mutex<WatcherState>> = Arc::new(Mutex::new(WatcherState::default()));
         let suppress_until: Arc<Mutex<HashMap<i64, Instant>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let watch_ops_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
 
         let (raw_tx, raw_rx) = mpsc::unbounded_channel::<RawWatchChange>();
+        let (dyn_tx, dyn_rx) = mpsc::unbounded_channel::<DynamicWatchCmd>();
 
-        let roots_for_cb = Arc::clone(&watched_roots);
+        let state_for_cb = Arc::clone(&state);
         let suppress_for_cb = Arc::clone(&suppress_until);
+        let dyn_tx_for_cb = dyn_tx.clone();
 
+        // NOTE: Never call `watcher.watch` / `watcher.unwatch` or issue VFS syscalls into FUSE
+        // mounts from inside `notify`'s event-loop callback; forward dynamic watch updates over
+        // `dyn_tx_for_cb` to `dynamic_watch_task` so no deadlock with `notify`'s EventLoop can occur.
         let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let event = match res {
                 Ok(ev) => ev,
@@ -73,13 +137,19 @@ impl ActiveFolderWatcher {
 
             let need_rescan = event.need_rescan();
             let now = Instant::now();
-            let roots_snapshot: Vec<(i64, PathBuf)> = {
-                let guard = roots_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-                guard.iter().map(|(&id, p)| (id, p.clone())).collect()
-            };
 
             if need_rescan && event.paths.is_empty() {
-                for (root_id, root_dir) in &roots_snapshot {
+                let root_pairs: Vec<(i64, PathBuf)> = {
+                    let guard = state_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .roots
+                        .iter()
+                        .map(|(&id, st)| (id, st.root_dir.clone()))
+                        .collect()
+                };
+                for (root_id, root_dir) in &root_pairs {
+                    let _ =
+                        dyn_tx_for_cb.send(DynamicWatchCmd::ResyncRootDirs { root_id: *root_id });
                     let suppressed = {
                         let guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
                         guard.get(root_id).is_some_and(|until| now < *until)
@@ -105,18 +175,52 @@ impl ActiveFolderWatcher {
                     continue;
                 }
 
-                // Match the deepest watched ActiveTwoWay root containing this path.
-                let matched_root = roots_snapshot
-                    .iter()
-                    .filter(|(_, root_dir)| path == *root_dir || path.starts_with(root_dir))
-                    .max_by_key(|(_, root_dir)| root_dir.as_os_str().len())
-                    .map(|(id, root_dir)| (*id, root_dir.clone()));
-
-                let Some((root_id, root_dir)) = matched_root else {
-                    continue;
+                // Match the deepest watched ActiveTwoWay root containing this path and check
+                // lexical exclusions / carved-out OnlineOnly skip paths BEFORE any VFS syscalls.
+                let matched = {
+                    let guard = state_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .roots
+                        .iter()
+                        .filter(|(_, st)| path == st.root_dir || path.starts_with(&st.root_dir))
+                        .max_by_key(|(_, st)| st.root_dir.as_os_str().len())
+                        .map(|(&id, st)| {
+                            (id, st.root_dir.clone(), st.is_path_excluded_lexical(&path))
+                        })
                 };
 
-                // Ignore root-level `.openboxsync-root` / `.boxsync-root` or self-echoes immediately following local sync writes.
+                let Some((root_id, root_dir, is_excluded)) = matched else {
+                    continue;
+                };
+                if is_excluded {
+                    continue;
+                }
+
+                // Maintain per-directory `NonRecursive` watches even during `suppress_until`
+                // so remote sync downloads creating new subdirectories are immediately watched.
+                if need_rescan {
+                    let _ = dyn_tx_for_cb.send(DynamicWatchCmd::ResyncRootDirs { root_id });
+                } else {
+                    match &event.kind {
+                        EventKind::Create(
+                            CreateKind::Folder | CreateKind::Any | CreateKind::Other,
+                        ) => {
+                            let _ = dyn_tx_for_cb.send(DynamicWatchCmd::EnsureDirTree {
+                                root_id,
+                                path: path.clone(),
+                            });
+                        }
+                        EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_) => {
+                            let _ =
+                                dyn_tx_for_cb.send(DynamicWatchCmd::RefreshAfterRenameOrRemove {
+                                    root_id,
+                                    path: path.clone(),
+                                });
+                        }
+                        _ => {}
+                    }
+                }
+
                 let suppressed = {
                     let guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
                     guard.get(&root_id).is_some_and(|until| now < *until)
@@ -136,41 +240,59 @@ impl ActiveFolderWatcher {
             }
         })?;
 
+        let watcher = Arc::new(Mutex::new(watcher));
         let debouncer_task = tokio::spawn(run_debouncer_loop(
             raw_rx,
             trigger_tx,
             settle_debounce.max(Duration::from_millis(50)),
         ));
+        let dynamic_watch_task = tokio::spawn(run_dynamic_watch_loop(
+            dyn_rx,
+            Arc::clone(&watcher),
+            Arc::clone(&watch_ops_lock),
+            Arc::clone(&state),
+        ));
 
         Ok(Self {
             watcher,
-            watched_roots,
+            watch_ops_lock,
+            state,
             suppress_until,
             debouncer_task,
+            dynamic_watch_task,
         })
     }
 
-    /// Synchronizes `inotify` watches so ONLY enabled `ActiveTwoWay` roots with existing non-FUSE
-    /// directories are watched. `LowFreqClone` and `OnlineOnly` roots (and any `fuse*` virtual mount)
-    /// are explicitly excluded and unwatched if previously active.
+    /// Synchronizes `inotify` per-directory `NonRecursive` watches with no extra SQLite exclusions.
     pub fn sync_roots(&mut self, roots: &[SyncRoot]) -> Result<(), notify::Error> {
+        self.sync_roots_with_exclusions(roots, &HashMap::new())
+    }
+
+    /// Synchronizes mount-boundary-safe `NonRecursive` `inotify` watches so ONLY enabled
+    /// `ActiveTwoWay` roots (and their non-excluded, non-FUSE, non-symlink subdirectories) are
+    /// watched. `LowFreqClone` and `OnlineOnly` roots, `ExclusionRule` prefixes, nested
+    /// `OnlineOnly` carve-outs, and any `fuse*` mounts are strictly skipped and unwatched if
+    /// previously active.
+    pub fn sync_roots_with_exclusions(
+        &mut self,
+        roots: &[SyncRoot],
+        exclusions_by_root: &HashMap<i64, Vec<ExclusionRule>>,
+    ) -> Result<(), notify::Error> {
+        let _ops_guard = self
+            .watch_ops_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let live_mounts = MountTable::from_proc_mountinfo().ok();
-        let mut desired: HashMap<i64, PathBuf> = HashMap::new();
+
+        let mut desired: HashMap<i64, WatchedRootState> = HashMap::new();
         for root in roots {
             if !root.enabled || root.sync_mode != SyncMode::ActiveTwoWay {
                 continue;
             }
             let raw_dir = effective_sync_root_path(root);
-            if !raw_dir.is_dir() {
-                continue;
-            }
             if live_mounts
                 .as_ref()
-                .and_then(|mt| mt.fstype_for(raw_dir))
-                .is_some_and(|fs| {
-                    let lc = fs.to_ascii_lowercase();
-                    lc == "fuse" || lc == "fuseblk" || lc.starts_with("fuse.")
-                })
+                .is_some_and(|mt| is_path_on_fuse_mount(raw_dir, mt))
             {
                 tracing::warn!(
                     root_id = root.id,
@@ -179,69 +301,184 @@ impl ActiveFolderWatcher {
                 );
                 continue;
             }
-            let watch_dir = fs::canonicalize(raw_dir).unwrap_or_else(|_| raw_dir.to_path_buf());
-            desired.insert(root.id, watch_dir);
-        }
-
-        let current = {
-            let guard = self.watched_roots.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-
-        // Unwatch roots removed, disabled, switched to LowFreqClone, or moved.
-        let mut removed_ids = Vec::new();
-        for (root_id, old_path) in &current {
-            let keep = desired.get(root_id).is_some_and(|new_p| new_p == old_path);
-            if !keep {
-                if let Err(err) = self.watcher.unwatch(old_path) {
-                    tracing::debug!(
-                        root_id,
-                        path = %old_path.display(),
-                        error = %err,
-                        "unwatch skipped or failed"
-                    );
-                }
-                removed_ids.push(*root_id);
-            }
-        }
-
-        if !removed_ids.is_empty() {
-            let mut guard = self.watched_roots.lock().unwrap_or_else(|e| e.into_inner());
-            for id in removed_ids {
-                guard.remove(&id);
-            }
-        }
-
-        // Register new ActiveTwoWay roots.
-        for (root_id, watch_dir) in desired {
-            let already_same = current
-                .get(&root_id)
-                .is_some_and(|old_path| old_path == &watch_dir);
-            if already_same {
+            if !raw_dir.is_dir() {
                 continue;
             }
-            self.watcher.watch(&watch_dir, RecursiveMode::Recursive)?;
-            let mut guard = self.watched_roots.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(root_id, watch_dir);
-            tracing::info!(
-                root_id,
-                "registered inotify recursive watch for ActiveTwoWay root"
+            let watch_dir = fs::canonicalize(raw_dir).unwrap_or_else(|_| raw_dir.to_path_buf());
+            if live_mounts
+                .as_ref()
+                .is_some_and(|mt| is_path_on_fuse_mount(&watch_dir, mt))
+            {
+                tracing::warn!(
+                    root_id = root.id,
+                    path = %watch_dir.display(),
+                    "skipping inotify watch on canonical FUSE mount"
+                );
+                continue;
+            }
+
+            #[cfg(unix)]
+            let root_dev = fs::symlink_metadata(&watch_dir).ok().map(|m| m.dev());
+            #[cfg(not(unix))]
+            let root_dev: Option<u64> = None;
+
+            let rules = exclusions_by_root
+                .get(&root.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let ignore_filter = IgnoreFilter::from_exclusion_rules(rules);
+
+            // Collect nested other sync root paths (especially carved-out OnlineOnly mounts) so
+            // they are skipped lexically even before/after FUSE mount transitions.
+            let mut skip_paths: Vec<PathBuf> = Vec::new();
+            for other in roots {
+                if other.id == root.id {
+                    continue;
+                }
+                let other_eff = effective_sync_root_path(other);
+                if is_strict_subpath(other_eff, raw_dir) || is_strict_subpath(other_eff, &watch_dir)
+                {
+                    let norm_other = normalize_lexical_path(other_eff);
+                    if !skip_paths.contains(&norm_other) {
+                        skip_paths.push(norm_other);
+                    }
+                    if let Some(rel) = relative_subpath_str(raw_dir, other_eff) {
+                        let mapped = normalize_lexical_path(&watch_dir.join(&rel));
+                        if !skip_paths.contains(&mapped) {
+                            skip_paths.push(mapped);
+                        }
+                    }
+                }
+            }
+
+            let watched_dirs = collect_watchable_dirs(
+                &watch_dir,
+                &watch_dir,
+                root_dev,
+                &ignore_filter,
+                &skip_paths,
+                live_mounts.as_ref(),
+            );
+
+            desired.insert(
+                root.id,
+                WatchedRootState {
+                    root_dir: watch_dir,
+                    root_dev,
+                    ignore_filter,
+                    skip_paths,
+                    watched_dirs,
+                },
             );
         }
+
+        let current_dirs_by_root: HashMap<i64, HashSet<PathBuf>> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .roots
+                .iter()
+                .map(|(&id, st)| (id, st.watched_dirs.clone()))
+                .collect()
+        };
+
+        let mut all_desired_dirs: HashSet<PathBuf> = HashSet::new();
+        for st in desired.values() {
+            all_desired_dirs.extend(st.watched_dirs.iter().cloned());
+        }
+        let mut all_current_dirs: HashSet<PathBuf> = HashSet::new();
+        for dirs in current_dirs_by_root.values() {
+            all_current_dirs.extend(dirs.iter().cloned());
+        }
+
+        // Unwatch directories removed, disabled, excluded, or switched to OnlineOnly/LowFreqClone.
+        let to_unwatch: Vec<PathBuf> = all_current_dirs
+            .difference(&all_desired_dirs)
+            .cloned()
+            .collect();
+        let to_watch: Vec<PathBuf> = all_desired_dirs
+            .difference(&all_current_dirs)
+            .cloned()
+            .collect();
+
+        let mut successfully_watched: HashSet<PathBuf> = all_current_dirs
+            .intersection(&all_desired_dirs)
+            .cloned()
+            .collect();
+
+        {
+            let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            for old_dir in &to_unwatch {
+                if let Err(err) = w_guard.unwatch(old_dir) {
+                    tracing::debug!(
+                        path = %old_dir.display(),
+                        error = %err,
+                        "non-recursive unwatch skipped or already removed"
+                    );
+                }
+            }
+            for new_dir in &to_watch {
+                match w_guard.watch(new_dir, RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        successfully_watched.insert(new_dir.clone());
+                    }
+                    Err(err) => {
+                        // A directory disappearing concurrently is benign; root-level watch failure propagates.
+                        let is_root_dir = desired.values().any(|st| st.root_dir == *new_dir);
+                        if is_root_dir {
+                            return Err(err);
+                        }
+                        tracing::debug!(
+                            path = %new_dir.display(),
+                            error = %err,
+                            "skipped non-recursive watch on transient subdirectory"
+                        );
+                    }
+                }
+            }
+        }
+
+        for st in desired.values_mut() {
+            st.watched_dirs.retain(|d| successfully_watched.contains(d));
+        }
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.roots = desired;
+        }
+
+        tracing::debug!(
+            unwatched = to_unwatch.len(),
+            newly_watched = to_watch.len(),
+            total_watched_dirs = successfully_watched.len(),
+            "synchronized mount-boundary-safe NonRecursive inotify watches"
+        );
 
         Ok(())
     }
 
     pub fn watched_root_ids(&self) -> Vec<i64> {
-        let guard = self.watched_roots.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ids: Vec<i64> = guard.keys().copied().collect();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids: Vec<i64> = guard.roots.keys().copied().collect();
         ids.sort_unstable();
         ids
     }
 
     pub fn is_watching_root(&self, root_id: i64) -> bool {
-        let guard = self.watched_roots.lock().unwrap_or_else(|e| e.into_inner());
-        guard.contains_key(&root_id)
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.roots.contains_key(&root_id)
+    }
+
+    /// Returns the sorted list of directory paths currently holding `NonRecursive` `inotify`
+    /// watches for `root_id`.
+    pub fn watched_dir_paths(&self, root_id: i64) -> Vec<PathBuf> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut paths: Vec<PathBuf> = guard
+            .roots
+            .get(&root_id)
+            .map(|st| st.watched_dirs.iter().cloned().collect())
+            .unwrap_or_default();
+        paths.sort();
+        paths
     }
 
     /// Suppresses `inotify` triggers for `root_id` during `duration` so local writes made by the
@@ -260,12 +497,314 @@ impl ActiveFolderWatcher {
 
     pub fn shutdown(self) {
         self.debouncer_task.abort();
+        self.dynamic_watch_task.abort();
     }
 }
 
 impl Drop for ActiveFolderWatcher {
     fn drop(&mut self) {
         self.debouncer_task.abort();
+        self.dynamic_watch_task.abort();
+    }
+}
+
+fn is_path_on_fuse_mount(path: &Path, mounts: &MountTable) -> bool {
+    mounts.is_under_fuse_mount_lexical(path) || mounts.fstype_for(path).is_some_and(is_fuse_fstype)
+}
+
+fn is_dir_watchable(
+    dir: &Path,
+    root_dir: &Path,
+    root_dev: Option<u64>,
+    ignore_filter: &IgnoreFilter,
+    skip_paths: &[PathBuf],
+    live_mounts: Option<&MountTable>,
+) -> bool {
+    let norm_dir = normalize_lexical_path(dir);
+    let norm_root = normalize_lexical_path(root_dir);
+
+    if norm_dir != norm_root {
+        let Some(rel) = relative_subpath_str(&norm_root, &norm_dir) else {
+            return false;
+        };
+        if ignore_filter.matches_builtin_or_db_exclusion_local(&rel) {
+            return false;
+        }
+        if skip_paths
+            .iter()
+            .any(|sk| norm_dir == *sk || norm_dir.starts_with(sk))
+        {
+            return false;
+        }
+    }
+
+    // Zero-syscall lexical check against known `fuse*` mountpoints BEFORE `symlink_metadata`.
+    if live_mounts.is_some_and(|mt| mt.is_under_fuse_mount_lexical(&norm_dir)) {
+        return false;
+    }
+
+    let Ok(meta) = fs::symlink_metadata(&norm_dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    if let Some(expected_dev) = root_dev {
+        if meta.dev() != expected_dev {
+            // Crossing a mount boundary (`st_dev` changed): refresh `/proc/self/mountinfo`
+            // without touching the mounted filesystem and skip any `fuse*` (or unknown) mount.
+            let fresh_mt = MountTable::from_proc_mountinfo().ok();
+            let mt_ref = fresh_mt.as_ref().or(live_mounts);
+            let is_fuse_or_unknown = match mt_ref {
+                Some(mt) => {
+                    mt.is_under_fuse_mount_lexical(&norm_dir)
+                        || mt.fstype_for(&norm_dir).is_none_or(is_fuse_fstype)
+                }
+                None => true,
+            };
+            if is_fuse_or_unknown {
+                tracing::debug!(
+                    path = %norm_dir.display(),
+                    root_dev = expected_dev,
+                    dir_dev = meta.dev(),
+                    "skipping inotify watch across FUSE mount boundary"
+                );
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// Iteratively collects all real, non-symlink, non-excluded, non-FUSE directories rooted at
+/// `start_dir` (inside `root_dir`) without ever issuing VFS syscalls into excluded prefixes or
+/// `fuse*` mountpoints.
+fn collect_watchable_dirs(
+    start_dir: &Path,
+    root_dir: &Path,
+    root_dev: Option<u64>,
+    ignore_filter: &IgnoreFilter,
+    skip_paths: &[PathBuf],
+    live_mounts: Option<&MountTable>,
+) -> HashSet<PathBuf> {
+    let mut dirs = HashSet::new();
+    let start_norm = normalize_lexical_path(start_dir);
+    if !is_dir_watchable(
+        &start_norm,
+        root_dir,
+        root_dev,
+        ignore_filter,
+        skip_paths,
+        live_mounts,
+    ) {
+        return dirs;
+    }
+
+    let mut stack = vec![start_norm.clone()];
+    dirs.insert(start_norm);
+
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(is_builtin_local_ignored_name) {
+                continue;
+            }
+            let child_path = normalize_lexical_path(&entry.path());
+            if dirs.contains(&child_path) {
+                continue;
+            }
+            if is_dir_watchable(
+                &child_path,
+                root_dir,
+                root_dev,
+                ignore_filter,
+                skip_paths,
+                live_mounts,
+            ) {
+                dirs.insert(child_path.clone());
+                stack.push(child_path);
+            }
+        }
+    }
+
+    dirs
+}
+
+async fn run_dynamic_watch_loop(
+    mut dyn_rx: mpsc::UnboundedReceiver<DynamicWatchCmd>,
+    watcher: Arc<Mutex<RecommendedWatcher>>,
+    watch_ops_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<WatcherState>>,
+) {
+    while let Some(cmd) = dyn_rx.recv().await {
+        let _ops_guard = watch_ops_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let live_mounts = MountTable::from_proc_mountinfo().ok();
+
+        match cmd {
+            DynamicWatchCmd::EnsureDirTree { root_id, path } => {
+                let snapshot = {
+                    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.roots.get(&root_id).cloned()
+                };
+                let Some(root_st) = snapshot else {
+                    continue;
+                };
+                let discovered = collect_watchable_dirs(
+                    &path,
+                    &root_st.root_dir,
+                    root_st.root_dev,
+                    &root_st.ignore_filter,
+                    &root_st.skip_paths,
+                    live_mounts.as_ref(),
+                );
+                let to_add: Vec<PathBuf> = discovered
+                    .into_iter()
+                    .filter(|d| !root_st.watched_dirs.contains(d))
+                    .collect();
+                if to_add.is_empty() {
+                    continue;
+                }
+                let mut added = Vec::new();
+                {
+                    let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                    for dir in to_add {
+                        if w_guard.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                            added.push(dir);
+                        }
+                    }
+                }
+                if !added.is_empty() {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(live_st) = guard.roots.get_mut(&root_id) {
+                        if live_st.root_dir == root_st.root_dir {
+                            for dir in added {
+                                if !live_st.is_path_excluded_lexical(&dir) {
+                                    live_st.watched_dirs.insert(dir);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            DynamicWatchCmd::RefreshAfterRenameOrRemove { root_id, path } => {
+                let snapshot = {
+                    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.roots.get(&root_id).cloned()
+                };
+                let Some(root_st) = snapshot else {
+                    continue;
+                };
+
+                // 1. Prune stale watch paths that no longer exist on disk (e.g. deleted or renamed-out dirs).
+                let stale: Vec<PathBuf> = root_st
+                    .watched_dirs
+                    .iter()
+                    .filter(|d| {
+                        **d != root_st.root_dir
+                            && (root_st.is_path_excluded_lexical(d)
+                                || !fs::symlink_metadata(d)
+                                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                                    .unwrap_or(false))
+                    })
+                    .cloned()
+                    .collect();
+
+                if !stale.is_empty() {
+                    let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                    for old_dir in &stale {
+                        let _ = w_guard.unwatch(old_dir);
+                    }
+                }
+
+                // 2. If `path` is a newly renamed-in directory, attach `NonRecursive` watches to it
+                //    and all watchable subdirectories underneath it.
+                let discovered = collect_watchable_dirs(
+                    &path,
+                    &root_st.root_dir,
+                    root_st.root_dev,
+                    &root_st.ignore_filter,
+                    &root_st.skip_paths,
+                    live_mounts.as_ref(),
+                );
+                let mut added = Vec::new();
+                if !discovered.is_empty() {
+                    let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                    for dir in discovered {
+                        if (!root_st.watched_dirs.contains(&dir) || stale.iter().any(|s| s == &dir))
+                            && w_guard.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+                        {
+                            added.push(dir);
+                        }
+                    }
+                }
+
+                if !stale.is_empty() || !added.is_empty() {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(live_st) = guard.roots.get_mut(&root_id) {
+                        if live_st.root_dir == root_st.root_dir {
+                            for s in stale {
+                                live_st.watched_dirs.remove(&s);
+                            }
+                            for dir in added {
+                                if !live_st.is_path_excluded_lexical(&dir) {
+                                    live_st.watched_dirs.insert(dir);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            DynamicWatchCmd::ResyncRootDirs { root_id } => {
+                let snapshot = {
+                    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.roots.get(&root_id).cloned()
+                };
+                let Some(root_st) = snapshot else {
+                    continue;
+                };
+                let desired = collect_watchable_dirs(
+                    &root_st.root_dir,
+                    &root_st.root_dir,
+                    root_st.root_dev,
+                    &root_st.ignore_filter,
+                    &root_st.skip_paths,
+                    live_mounts.as_ref(),
+                );
+                let to_unwatch: Vec<PathBuf> =
+                    root_st.watched_dirs.difference(&desired).cloned().collect();
+                let to_watch: Vec<PathBuf> =
+                    desired.difference(&root_st.watched_dirs).cloned().collect();
+                let mut added = Vec::new();
+                {
+                    let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                    for old_dir in &to_unwatch {
+                        let _ = w_guard.unwatch(old_dir);
+                    }
+                    for new_dir in to_watch {
+                        if w_guard.watch(&new_dir, RecursiveMode::NonRecursive).is_ok() {
+                            added.push(new_dir);
+                        }
+                    }
+                }
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(live_st) = guard.roots.get_mut(&root_id) {
+                    if live_st.root_dir == root_st.root_dir {
+                        for s in to_unwatch {
+                            live_st.watched_dirs.remove(&s);
+                        }
+                        for dir in added {
+                            live_st.watched_dirs.insert(dir);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -463,7 +1002,7 @@ async fn run_debouncer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openboxsync_core::db::StateStore;
+    use openboxsync_core::db::{ExclusionRuleType, StateStore};
     use openboxsync_core::startup::{initialize_sync_root, MountTable};
     use tempfile::TempDir;
 
@@ -567,6 +1106,199 @@ mod tests {
         assert!(rename_trigger.full_root_scan);
 
         watcher.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_non_recursive_watcher_dynamically_watches_new_subdirs_and_skips_exclusions() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let mount_table = MountTable::from_mount_points(["/"]);
+
+        let active_dir = tmp.path().join("ActiveRoot");
+        fs::create_dir_all(active_dir.join("Work")).unwrap();
+        fs::create_dir_all(active_dir.join("ExcludedDir/Deep")).unwrap();
+        fs::create_dir_all(active_dir.join("CarvedOnlineOnly/Sub")).unwrap();
+
+        let active_root = initialize_sync_root(
+            &store,
+            &mount_table,
+            "100",
+            "Active",
+            SyncMode::ActiveTwoWay,
+            &active_dir,
+            None,
+        )
+        .unwrap();
+        let _carved_root = initialize_sync_root(
+            &store,
+            &mount_table,
+            "200",
+            "CarvedOnlineOnly",
+            SyncMode::OnlineOnly,
+            &active_dir.join("CarvedOnlineOnly"),
+            None,
+        )
+        .unwrap();
+
+        store
+            .add_exclusion_rule(active_root.id, ExclusionRuleType::RelPath, "ExcludedDir")
+            .unwrap();
+        store
+            .add_exclusion_rule(
+                active_root.id,
+                ExclusionRuleType::RelPath,
+                "CarvedOnlineOnly",
+            )
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(100), tx).unwrap();
+        let roots = store.list_sync_roots().unwrap();
+        let mut ex_map = HashMap::new();
+        ex_map.insert(
+            active_root.id,
+            store.list_exclusion_rules(active_root.id).unwrap(),
+        );
+        watcher.sync_roots_with_exclusions(&roots, &ex_map).unwrap();
+
+        let watched = watcher.watched_dir_paths(active_root.id);
+        let canon_root = fs::canonicalize(&active_dir).unwrap();
+        assert!(watched.contains(&canon_root));
+        assert!(watched.contains(&canon_root.join("Work")));
+        assert!(!watched
+            .iter()
+            .any(|p| p.ends_with("ExcludedDir") || p.ends_with("Deep")));
+        assert!(!watched
+            .iter()
+            .any(|p| p.ends_with("CarvedOnlineOnly") || p.ends_with("Sub")));
+
+        // Writes inside ExcludedDir or CarvedOnlineOnly must produce ZERO triggers.
+        fs::write(active_dir.join("ExcludedDir/Deep/ignored.txt"), b"nope").unwrap();
+        fs::write(
+            active_dir.join("CarvedOnlineOnly/Sub/fuse_like.txt"),
+            b"nope",
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(rx.try_recv().is_err());
+
+        // Dynamically creating a nested real subdirectory attaches NonRecursive watches to it.
+        let deep_new = active_dir.join("Work/Dynamic/Leaf");
+        fs::create_dir_all(&deep_new).unwrap();
+        let _create_trigger = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected create trigger")
+            .expect("channel open");
+
+        // Wait briefly for dynamic_watch_task to register Leaf, then write inside Leaf.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if watcher
+                .watched_dir_paths(active_root.id)
+                .contains(&canon_root.join("Work/Dynamic/Leaf"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(watcher
+            .watched_dir_paths(active_root.id)
+            .contains(&canon_root.join("Work/Dynamic/Leaf")));
+
+        // Drain any trailing event before writing into Leaf.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        while rx.try_recv().is_ok() {}
+
+        fs::write(deep_new.join("hello.txt"), b"dynamic subdir edit").unwrap();
+        let leaf_trigger = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected leaf edit trigger")
+            .expect("channel open");
+        assert_eq!(leaf_trigger.root_id, active_root.id);
+        assert!(!leaf_trigger.full_root_scan);
+        assert_eq!(
+            leaf_trigger.dirty_prefixes,
+            vec!["Work/Dynamic/Leaf".to_string()]
+        );
+
+        // Removing the exclusion rule and re-syncing watcher attaches watches to ExcludedDir/Deep!
+        for r in store.list_exclusion_rules(active_root.id).unwrap() {
+            if r.pattern == "ExcludedDir" {
+                store.remove_exclusion_rule(r.id).unwrap();
+            }
+        }
+        ex_map.insert(
+            active_root.id,
+            store.list_exclusion_rules(active_root.id).unwrap(),
+        );
+        watcher.sync_roots_with_exclusions(&roots, &ex_map).unwrap();
+        let watched_after = watcher.watched_dir_paths(active_root.id);
+        assert!(watched_after.contains(&canon_root.join("ExcludedDir")));
+        assert!(watched_after.contains(&canon_root.join("ExcludedDir/Deep")));
+        assert!(!watched_after
+            .iter()
+            .any(|p| p.ends_with("CarvedOnlineOnly")));
+
+        // Renaming a watched subdirectory updates per-directory NonRecursive watches cleanly.
+        let renamed_dir = active_dir.join("Work/DynamicRenamed");
+        fs::rename(active_dir.join("Work/Dynamic"), &renamed_dir).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        let rename_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < rename_deadline {
+            let paths = watcher.watched_dir_paths(active_root.id);
+            if paths.contains(&canon_root.join("Work/DynamicRenamed/Leaf"))
+                && !paths.contains(&canon_root.join("Work/Dynamic"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let paths_after_mv = watcher.watched_dir_paths(active_root.id);
+        assert!(paths_after_mv.contains(&canon_root.join("Work/DynamicRenamed/Leaf")));
+        assert!(!paths_after_mv.contains(&canon_root.join("Work/Dynamic")));
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        while rx.try_recv().is_ok() {}
+        fs::write(renamed_dir.join("Leaf/after_mv.txt"), b"still watched").unwrap();
+        let after_mv_trigger = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected edit trigger inside renamed subdir")
+            .expect("channel open");
+        assert_eq!(
+            after_mv_trigger.dirty_prefixes,
+            vec!["Work/DynamicRenamed/Leaf".to_string()]
+        );
+
+        watcher.shutdown();
+    }
+
+    #[test]
+    fn test_collect_watchable_dirs_skips_fuse_mount_table_entries() {
+        let tmp = TempDir::new().unwrap();
+        let root_dir = tmp.path().join("Box");
+        let real_sub = root_dir.join("Real");
+        let fake_fuse = root_dir.join("FuseMount");
+        let fake_fuse_child = fake_fuse.join("InsideFuse");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::create_dir_all(&fake_fuse_child).unwrap();
+
+        let mt = MountTable::from_entries([
+            (PathBuf::from("/"), Some("ext4".to_string())),
+            (fake_fuse.clone(), Some("fuse.openboxsync".to_string())),
+        ]);
+
+        let watched = collect_watchable_dirs(
+            &root_dir,
+            &root_dir,
+            None,
+            &IgnoreFilter::empty(),
+            &[],
+            Some(&mt),
+        );
+        assert!(watched.contains(&normalize_lexical_path(&root_dir)));
+        assert!(watched.contains(&normalize_lexical_path(&real_sub)));
+        assert!(!watched.contains(&normalize_lexical_path(&fake_fuse)));
+        assert!(!watched.contains(&normalize_lexical_path(&fake_fuse_child)));
     }
 
     #[test]

@@ -824,6 +824,19 @@ impl StateStore {
         get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
     }
 
+    pub fn update_sync_root_name(&self, id: i64, name: &str) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots SET name = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![name, now, id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
     pub fn update_sync_root_paths(
         &self,
         id: i64,
@@ -1005,6 +1018,21 @@ impl StateStore {
     pub fn remove_exclusion_rule(&self, id: i64) -> Result<bool, DbError> {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM exclusion_rules WHERE id = ?1;", [id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn remove_exclusion_rule_by_key(
+        &self,
+        sync_root_id: i64,
+        rule_type: ExclusionRuleType,
+        pattern: &str,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM exclusion_rules
+             WHERE sync_root_id = ?1 AND rule_type = ?2 AND pattern = ?3;",
+            params![sync_root_id, rule_type.as_str(), pattern],
+        )?;
         Ok(changed > 0)
     }
 

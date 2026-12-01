@@ -1,0 +1,1838 @@
+use async_trait::async_trait;
+use chrono::{NaiveDate, Utc};
+use openboxsync_core::auth::{AuthError, AuthProvider};
+use openboxsync_core::db::{
+    DirtyStagingState, ExclusionRuleType, NewDirtyStagingFile, StateStore, SyncMode,
+};
+use openboxsync_core::hydration::HydrationConfig;
+use openboxsync_core::ipc::{
+    DaemonPhase, DeselectDirtyPolicyDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
+    PathBadgeStatus,
+};
+use openboxsync_core::paths::{AppPaths, RealUserHome};
+use openboxsync_core::reconciler::ReconcilePolicy;
+use openboxsync_core::startup::{
+    effective_sync_root_path, initialize_sync_root, probe_fuse_available, MountTable,
+    StartupEnvironment, DEFAULT_STALE_BOXPART_AGE, ROOT_MARKER_FILENAME,
+};
+use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
+use openboxsync_daemon::fuse_mount::OnlineOnlyMountConfig;
+use openboxsync_daemon::notifications::{NotificationUrgency, Notifier};
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+use tokio::process::Command as TokioCommand;
+use wiremock::matchers::{method, path, path_regex, query_param};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+struct DummyAuth;
+
+#[async_trait]
+impl AuthProvider for DummyAuth {
+    fn provider_name(&self) -> &'static str {
+        "TestBearer"
+    }
+
+    async fn access_token(&self) -> Result<String, AuthError> {
+        Ok("test-bearer-token".to_string())
+    }
+
+    async fn force_refresh(&self) -> Result<String, AuthError> {
+        Ok("test-bearer-token-refreshed".to_string())
+    }
+
+    async fn is_authenticated(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Default)]
+struct NoopTestNotifier;
+
+#[async_trait]
+impl Notifier for NoopTestNotifier {
+    async fn notify(&self, _title: &str, _body: &str, _urgency: NotificationUrgency) {}
+}
+
+struct RangeBytesResponder {
+    data: Arc<Vec<u8>>,
+    etag: String,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Respond for RangeBytesResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let total = self.data.len();
+
+        if let Some(range_hdr) = request.headers.get("range").and_then(|v| v.to_str().ok()) {
+            if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                if let Some((start_s, end_s)) = spec.split_once('-') {
+                    if let Ok(start) = start_s.trim().parse::<usize>() {
+                        if start >= total {
+                            return ResponseTemplate::new(416)
+                                .insert_header("Content-Range", format!("bytes */{total}"));
+                        }
+                        let end_incl = if end_s.trim().is_empty() {
+                            total - 1
+                        } else {
+                            end_s
+                                .trim()
+                                .parse::<usize>()
+                                .unwrap_or(total - 1)
+                                .min(total - 1)
+                        };
+                        let slice = &self.data[start..=end_incl];
+                        return ResponseTemplate::new(206)
+                            .insert_header("ETag", format!("\"{}\"", self.etag))
+                            .insert_header(
+                                "Content-Range",
+                                format!("bytes {start}-{end_incl}/{total}"),
+                            )
+                            .set_body_bytes(slice.to_vec());
+                    }
+                }
+            }
+        }
+
+        ResponseTemplate::new(200)
+            .insert_header("ETag", format!("\"{}\"", self.etag))
+            .set_body_bytes(self.data.as_slice().to_vec())
+    }
+}
+
+struct DynamicJsonResponder {
+    body: Arc<Mutex<Value>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Respond for DynamicJsonResponder {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let payload = self.body.lock().unwrap().clone();
+        ResponseTemplate::new(200).set_body_json(payload)
+    }
+}
+
+struct SequencedEventsResponder {
+    queue: Arc<Mutex<Vec<Value>>>,
+    fallback_pos: Arc<Mutex<String>>,
+}
+
+impl Respond for SequencedEventsResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let is_now = request
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "stream_position" && v == "now");
+        if is_now {
+            let pos = self.fallback_pos.lock().unwrap().clone();
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "chunk_size": 0,
+                "next_stream_position": pos,
+                "entries": []
+            }));
+        }
+        let mut q = self.queue.lock().unwrap();
+        if !q.is_empty() {
+            let next = q.remove(0);
+            if let Some(pos) = next.get("next_stream_position").and_then(|v| v.as_str()) {
+                *self.fallback_pos.lock().unwrap() = pos.to_string();
+            }
+            return ResponseTemplate::new(200).set_body_json(next);
+        }
+        let pos = self.fallback_pos.lock().unwrap().clone();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": pos,
+            "entries": []
+        }))
+    }
+}
+
+struct RecordingRenameFolderResponder {
+    folder_id: String,
+    parent_id: Arc<Mutex<String>>,
+    current_name: Arc<Mutex<String>>,
+    recorded_bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Respond for RecordingRenameFolderResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        self.recorded_bodies.lock().unwrap().push(body.clone());
+        if let Some(new_name) = body.get("name").and_then(|v| v.as_str()) {
+            *self.current_name.lock().unwrap() = new_name.to_string();
+        }
+        if let Some(new_pid) = body
+            .get("parent")
+            .and_then(|p| p.get("id"))
+            .and_then(|v| v.as_str())
+        {
+            *self.parent_id.lock().unwrap() = new_pid.to_string();
+        }
+        let name = self.current_name.lock().unwrap().clone();
+        let pid = self.parent_id.lock().unwrap().clone();
+        ResponseTemplate::new(200).set_body_json(json!({
+            "id": self.folder_id,
+            "type": "folder",
+            "name": name,
+            "etag": "2",
+            "item_status": "active",
+            "parent": { "id": pid, "type": "folder" }
+        }))
+    }
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| seed.wrapping_add((i % 251) as u8).wrapping_mul(31))
+        .collect()
+}
+
+fn make_test_env(paths: AppPaths, real_home: RealUserHome, machine_id: &str) -> StartupEnvironment {
+    StartupEnvironment {
+        app_paths: paths,
+        real_user_home: real_home,
+        machine_id: machine_id.to_string(),
+        mount_table: MountTable::from_proc_mountinfo()
+            .unwrap_or_else(|_| MountTable::from_mount_points(["/"])),
+        current_exec: Some(PathBuf::from("/opt/OpenBoxSync-x86_64.AppImage")),
+        now: Utc::now(),
+        now_system: SystemTime::now(),
+        stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+    }
+}
+
+fn make_test_policy() -> ReconcilePolicy {
+    ReconcilePolicy {
+        large_conflict_threshold_bytes: 500 * 1024 * 1024,
+        max_local_deletes_per_batch: 50,
+        low_freq_scan_interval: Duration::from_secs(24 * 60 * 60),
+        hostname: "test-host".to_string(),
+        today: Some(NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()),
+    }
+}
+
+fn make_daemon_config(
+    paths: AppPaths,
+    env: StartupEnvironment,
+    mock_uri: &str,
+    settle_ms: u64,
+) -> DaemonConfig {
+    let mut cfg = DaemonConfig::new(paths, env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.settle_debounce = Duration::from_millis(settle_ms);
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.hydration_sweep_interval = Duration::from_millis(100);
+    cfg.api_base_url = mock_uri.to_string();
+    cfg.upload_base_url = mock_uri.to_string();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.notifier_override = Some(Arc::new(NoopTestNotifier));
+    cfg.reconcile_policy = make_test_policy();
+    cfg.hydration_config = HydrationConfig {
+        block_size_bytes: 64 * 1024,
+        ..HydrationConfig::default()
+    };
+    cfg.mount_config = OnlineOnlyMountConfig {
+        dir_cache_ttl: Duration::from_secs(60),
+        ..OnlineOnlyMountConfig::default()
+    };
+    cfg.use_live_mount_table = true;
+    cfg
+}
+
+fn folder_entry(id: &str, name: &str, parent_id: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "folder",
+        "name": name,
+        "etag": "0",
+        "item_status": "active",
+        "parent": { "id": parent_id, "type": "folder" }
+    })
+}
+
+fn file_entry(id: &str, name: &str, parent_id: &str, bytes: &[u8], mtime: &str) -> Value {
+    json!({
+        "id": id,
+        "type": "file",
+        "name": name,
+        "size": bytes.len(),
+        "sha1": sha1_hex(bytes),
+        "etag": "0",
+        "modified_at": mtime,
+        "content_modified_at": mtime,
+        "item_status": "active",
+        "parent": { "id": parent_id, "type": "folder" }
+    })
+}
+
+async fn mount_default_events(mock: &MockServer) {
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": "100",
+            "entries": []
+        })))
+        .mount(mock)
+        .await;
+}
+
+async fn wait_for_mount(mountpoint: &Path, expect_mounted: bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let is_mounted = MountTable::from_proc_mountinfo()
+            .map(|mt| mt.has_openboxsync_fuse_mount_at(mountpoint))
+            .unwrap_or(false);
+        if is_mounted == expect_mounted {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    false
+}
+
+/// 1. Verifies `MakeSubtreeOnlineOnly`:
+/// - dirty modified tracked file & nested `LeaveAlone` local-only file both block conversion safely;
+/// - clean conversion registers parent `ExclusionRule` (`BoxItemId` + `RelPath`), unlinks clean local
+///   copies & vacuums SQLite, mounts `fuse.openboxsync` reporting `st_blocks == 0` with real cloud `st_size`;
+/// - sibling native folders remain plain Linux files readable offline even after daemon `Quit`;
+/// - restarting the daemon passes `StartupValidator` cleanly and automatically remounts the carve-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_make_online_only_dirty_block_0b_dehydration_native_sibling_offline_and_restart() {
+    if !probe_fuse_available() {
+        eprintln!("skipping FUSE subfolder test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("subfolders-test-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let notes_bytes = b"native offline sibling content\n".to_vec();
+    let archive_big = Arc::new(deterministic_bytes(128 * 1024, 0x42));
+    let archive_sub = Arc::new(deterministic_bytes(64 * 1024, 0x77));
+    let mtime = "2026-10-01T12:00:00Z";
+
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                folder_entry("100", "Work", "0"),
+                folder_entry("200", "Archive", "0")
+            ],
+            "total_count": 2
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("101", "notes.txt", "100", &notes_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/200/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                file_entry("201", "large_dataset.bin", "200", &archive_big, mtime),
+                folder_entry("202", "2025", "200")
+            ],
+            "total_count": 2
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/202/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("203", "report.bin", "202", &archive_sub, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+
+    let dl_calls_big = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/101/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::new(notes_bytes.clone()),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/201/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&archive_big),
+            etag: "0".to_string(),
+            calls: Arc::clone(&dl_calls_big),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/203/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&archive_sub),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(
+        app_paths.clone(),
+        real_home.clone(),
+        "subfolders-test-machine",
+    );
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // Initial full sync downloads Work/notes.txt and Archive/* locally.
+    let sync_resp = IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+        .await
+        .unwrap();
+    assert!(matches!(sync_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+    assert_eq!(
+        fs::read(box_dir.join("Work/notes.txt")).unwrap(),
+        notes_bytes
+    );
+    assert_eq!(
+        fs::read(box_dir.join("Archive/large_dataset.bin")).unwrap(),
+        *archive_big
+    );
+    assert_eq!(
+        fs::read(box_dir.join("Archive/2025/report.bin")).unwrap(),
+        *archive_sub
+    );
+
+    let archive_dir = box_dir.join("Archive");
+
+    // Dirty pre-check A: unsynced local edit inside Archive MUST block MakeSubtreeOnlineOnly!
+    let orig_meta = fs::metadata(archive_dir.join("large_dataset.bin")).unwrap();
+    let orig_mtime = orig_meta.modified().unwrap();
+    fs::write(
+        archive_dir.join("large_dataset.bin"),
+        b"unsynced local draft",
+    )
+    .unwrap();
+
+    let blocked = IpcClient::send(
+        &sock,
+        &IpcRequest::MakeSubtreeOnlineOnly {
+            path: archive_dir.display().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    match blocked {
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { dirty_paths, .. }) => {
+            assert!(dirty_paths.contains(&"Archive/large_dataset.bin".to_string()));
+        }
+        other => panic!("expected DirtyFilesBlocked, got {other:?}"),
+    }
+    assert!(!MountTable::from_proc_mountinfo()
+        .unwrap()
+        .has_openboxsync_fuse_mount_at(&archive_dir));
+
+    // Restore clean exact file bytes + mtime.
+    fs::write(
+        archive_dir.join("large_dataset.bin"),
+        archive_big.as_slice(),
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(archive_dir.join("large_dataset.bin"))
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+
+    // Dirty pre-check B: nested `LeaveAlone` (`RelPath`-excluded) local-only file MUST ALSO block!
+    let leave_alone_file = archive_dir.join("keep_local_only.txt");
+    fs::write(&leave_alone_file, b"precious local-only file").unwrap();
+    let store_check = StateStore::open_in_app_paths(&app_paths).unwrap();
+    let leave_rule = store_check
+        .add_exclusion_rule(
+            parent_root.id,
+            ExclusionRuleType::RelPath,
+            "Archive/keep_local_only.txt",
+        )
+        .unwrap();
+    let blocked_leave = IpcClient::send(
+        &sock,
+        &IpcRequest::MakeSubtreeOnlineOnly {
+            path: archive_dir.display().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    match blocked_leave {
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { dirty_paths, .. }) => {
+            assert!(dirty_paths.contains(&"Archive/keep_local_only.txt".to_string()));
+        }
+        other => panic!("expected DirtyFilesBlocked for LeaveAlone file, got {other:?}"),
+    }
+    assert!(leave_alone_file.exists());
+    fs::remove_file(&leave_alone_file).unwrap();
+    store_check.remove_exclusion_rule(leave_rule.id).unwrap();
+
+    // Clean MakeSubtreeOnlineOnly succeeds!
+    let ok_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::MakeSubtreeOnlineOnly {
+            path: archive_dir.display().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::RootUpdated {
+        root: child_summary,
+        ..
+    }) = ok_resp
+    else {
+        panic!("expected RootUpdated, got {ok_resp:?}");
+    };
+    assert_eq!(child_summary.sync_mode, SyncMode::OnlineOnly);
+    assert_eq!(child_summary.box_folder_id, "200");
+    assert!(!child_summary.watched_by_inotify);
+
+    assert!(wait_for_mount(&archive_dir, true).await);
+
+    // Verify parent ExclusionRules (`BoxItemId` + `RelPath`) and zero tracked rows under Archive.
+    let parent_rules = store_check.list_exclusion_rules(parent_root.id).unwrap();
+    assert!(parent_rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == "200"));
+    assert!(parent_rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "Archive"));
+    assert!(store_check
+        .list_tracked_items_under_prefix(parent_root.id, "Archive")
+        .unwrap()
+        .is_empty());
+
+    // Verify QueryPathBadges BEFORE hydrating: Work/notes.txt = Offline, Archive = OnlineOnly, Box = PartialOffline.
+    let IpcResponse::Ok(IpcPayload::PathBadges(badges)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![
+                box_dir.display().to_string(),
+                box_dir.join("Work/notes.txt").display().to_string(),
+                archive_dir.display().to_string(),
+                archive_dir.join("large_dataset.bin").display().to_string(),
+            ],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    assert_eq!(badges[0].status, PathBadgeStatus::PartialOffline);
+    assert_eq!(badges[1].status, PathBadgeStatus::Offline);
+    assert_eq!(badges[2].status, PathBadgeStatus::OnlineOnly);
+    assert_eq!(badges[3].status, PathBadgeStatus::OnlineOnly);
+
+    // Verify FUSE stat reports real cloud st_size AND 0 B on-disk blocks (`st_blocks == 0`).
+    let stat_big = fs::metadata(archive_dir.join("large_dataset.bin")).unwrap();
+    assert_eq!(stat_big.len(), archive_big.len() as u64);
+    assert_eq!(stat_big.blocks(), 0);
+
+    // On-demand read streams exact bytes through `/dev/fuse`.
+    let read_back = fs::read(archive_dir.join("large_dataset.bin")).unwrap();
+    assert_eq!(read_back, *archive_big);
+    assert_eq!(
+        fs::read(archive_dir.join("2025/report.bin")).unwrap(),
+        *archive_sub
+    );
+
+    // Shut down daemon completely: Archive unmounts to 0 B, while Work/notes.txt stays native offline!
+    let quit_resp = IpcClient::send(&sock, &IpcRequest::Quit).await.unwrap();
+    assert!(matches!(quit_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+    daemon.wait().await;
+
+    assert!(wait_for_mount(&archive_dir, false).await);
+    assert_eq!(
+        fs::read(box_dir.join("Work/notes.txt")).unwrap(),
+        notes_bytes
+    );
+    assert!(!archive_dir.join("large_dataset.bin").exists());
+    assert!(archive_dir.join(ROOT_MARKER_FILENAME).is_file());
+
+    // Restart daemon on the same AppPaths: StartupValidator passes cleanly and remounts Archive!
+    let env2 = make_test_env(
+        app_paths.clone(),
+        real_home.clone(),
+        "subfolders-test-machine",
+    );
+    let daemon2 = start_daemon(make_daemon_config(app_paths, env2, &mock.uri(), 5000))
+        .await
+        .unwrap();
+    let st2 = daemon2.status().await;
+    assert_eq!(st2.phase, DaemonPhase::Idle);
+    assert!(st2.recovery_issues.is_empty());
+    assert!(wait_for_mount(&archive_dir, true).await);
+    assert_eq!(
+        fs::metadata(archive_dir.join("large_dataset.bin"))
+            .unwrap()
+            .len(),
+        archive_big.len() as u64
+    );
+
+    daemon2.shutdown();
+    daemon2.wait().await;
+    assert!(wait_for_mount(&archive_dir, false).await);
+}
+
+/// 2. Verifies mount-boundary-safe per-directory `NonRecursive` `inotify` watching:
+/// - dynamically watches newly created real nested subdirectories (`Work/NewProject/Sub`) and
+///   uploads writes automatically to Box;
+/// - strictly skips `ExclusionRule` prefixes AND active carved-out `fuse.openboxsync` mounts;
+/// - reading/listing inside the carved-out FUSE mount never triggers parent root syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mount_safe_non_recursive_inotify_dynamic_subdirs_and_fuse_isolation() {
+    if !probe_fuse_available() {
+        eprintln!("skipping FUSE inotify test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("inotify-fuse-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .add_exclusion_rule(parent_root.id, ExclusionRuleType::RelPath, "LocalIgnored")
+        .unwrap();
+    fs::create_dir_all(box_dir.join("LocalIgnored/Inner")).unwrap();
+    drop(store);
+
+    let archive_data = Arc::new(deterministic_bytes(32 * 1024, 0x19));
+    let mtime = "2026-10-01T12:00:00Z";
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                folder_entry("100", "Work", "0"),
+                folder_entry("200", "Archive", "0")
+            ],
+            "total_count": 2
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [],
+            "total_count": 0
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/200/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("201", "clip.bin", "200", &archive_data, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/201/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&archive_data),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    // Folder creation + file upload mocks for dynamic subdirectory test.
+    let created_folders = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+    let next_folder_id = Arc::new(AtomicUsize::new(500));
+    let cf_for_resp = Arc::clone(&created_folders);
+    let nfid = Arc::clone(&next_folder_id);
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(move |req: &Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let name = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("folder")
+                .to_string();
+            let pid = body
+                .get("parent")
+                .and_then(|p| p.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .to_string();
+            let id = nfid.fetch_add(1, Ordering::SeqCst).to_string();
+            cf_for_resp.lock().unwrap().insert(name.clone(), id.clone());
+            ResponseTemplate::new(201).set_body_json(folder_entry(&id, &name, &pid))
+        })
+        .mount(&mock)
+        .await;
+
+    let upload_calls = Arc::new(AtomicUsize::new(0));
+    let uc = Arc::clone(&upload_calls);
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(move |_req: &Request| {
+            let n = uc.fetch_add(1, Ordering::SeqCst);
+            let payload = b"hello from dynamic subdir";
+            ResponseTemplate::new(201).set_body_json(json!({
+                "total_count": 1,
+                "entries": [file_entry(&format!("900{n}"), "live.txt", "501", payload, mtime)]
+            }))
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "inotify-fuse-machine");
+    let daemon = start_daemon(make_daemon_config(app_paths, env, &mock.uri(), 150))
+        .await
+        .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // Sync initial structure & carve out Archive as OnlineOnly.
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    let archive_dir = box_dir.join("Archive");
+    assert!(matches!(
+        IpcClient::send(
+            &sock,
+            &IpcRequest::MakeSubtreeOnlineOnly {
+                path: archive_dir.display().to_string(),
+            }
+        )
+        .await
+        .unwrap(),
+        IpcResponse::Ok(IpcPayload::RootUpdated { .. })
+    ));
+    assert!(wait_for_mount(&archive_dir, true).await);
+
+    // Wait past post-sync self-echo suppression (2s).
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+
+    let canon_box = fs::canonicalize(&box_dir).unwrap();
+    let watched_dirs = daemon.watched_dir_paths(parent_root.id);
+    assert!(watched_dirs.contains(&canon_box));
+    assert!(watched_dirs.contains(&canon_box.join("Work")));
+    assert!(!watched_dirs
+        .iter()
+        .any(|p| p.ends_with("Archive") || p.starts_with(canon_box.join("Archive"))));
+    assert!(!watched_dirs
+        .iter()
+        .any(|p| p.ends_with("LocalIgnored") || p.ends_with("Inner")));
+
+    // Reading/listing inside carved-out FUSE mount & writing inside excluded LocalIgnored
+    // must NOT trigger any parent root uploads!
+    assert_eq!(
+        fs::read(archive_dir.join("clip.bin")).unwrap(),
+        *archive_data
+    );
+    fs::write(box_dir.join("LocalIgnored/Inner/skip.txt"), b"excluded").unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(upload_calls.load(Ordering::SeqCst), 0);
+
+    // Dynamically create nested real subdirectories inside Work -> watcher MUST attach NonRecursive watches!
+    let dynamic_sub = box_dir.join("Work/NewProject/Sub");
+    fs::create_dir_all(&dynamic_sub).unwrap();
+
+    let watch_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < watch_deadline {
+        if daemon
+            .watched_dir_paths(parent_root.id)
+            .contains(&canon_box.join("Work/NewProject/Sub"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(daemon
+        .watched_dir_paths(parent_root.id)
+        .contains(&canon_box.join("Work/NewProject/Sub")));
+
+    // Write a new file inside the dynamically watched leaf dir -> inotify triggers upload!
+    fs::write(dynamic_sub.join("live.txt"), b"hello from dynamic subdir").unwrap();
+    let upload_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < upload_deadline {
+        if upload_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        upload_calls.load(Ordering::SeqCst) >= 1,
+        "expected dynamic NonRecursive inotify watch to trigger upload of Work/NewProject/Sub/live.txt"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+    assert!(wait_for_mount(&archive_dir, false).await);
+}
+
+/// 3. Verifies explicit `RenameOnlineOnlyRoot` (unmount -> Box `PUT` -> local rename & parent
+/// exclusion update -> remount) AND automatic `/2.0/events` remote `ITEM_RENAME` (idempotent echo)
+/// + `ITEM_MOVE` healing into a nested parent subfolder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_rename_online_only_root_and_remote_events_auto_heal() {
+    if !probe_fuse_available() {
+        eprintln!("skipping FUSE rename test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("rename-heal-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let archive_data = Arc::new(deterministic_bytes(16 * 1024, 0x55));
+    let mtime = "2026-10-01T12:00:00Z";
+    let mock = MockServer::start().await;
+
+    let events_queue = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let fallback_pos = Arc::new(Mutex::new("100".to_string()));
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(SequencedEventsResponder {
+            queue: Arc::clone(&events_queue),
+            fallback_pos: Arc::clone(&fallback_pos),
+        })
+        .mount(&mock)
+        .await;
+
+    let root_items_body = Arc::new(Mutex::new(json!({
+        "entries": [
+            folder_entry("100", "Work", "0"),
+            folder_entry("200", "Archive", "0")
+        ],
+        "total_count": 2
+    })));
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(DynamicJsonResponder {
+            body: Arc::clone(&root_items_body),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    let work_items_body = Arc::new(Mutex::new(json!({
+        "entries": [],
+        "total_count": 0
+    })));
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(DynamicJsonResponder {
+            body: Arc::clone(&work_items_body),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/200/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("201", "vault.bin", "200", &archive_data, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/201/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&archive_data),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    let folder_200_name = Arc::new(Mutex::new("Archive".to_string()));
+    let folder_200_parent = Arc::new(Mutex::new("0".to_string()));
+    let put_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    Mock::given(method("PUT"))
+        .and(path("/2.0/folders/200"))
+        .respond_with(RecordingRenameFolderResponder {
+            folder_id: "200".to_string(),
+            parent_id: Arc::clone(&folder_200_parent),
+            current_name: Arc::clone(&folder_200_name),
+            recorded_bodies: Arc::clone(&put_bodies),
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "rename-heal-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // Initial sync & carve out Archive -> OnlineOnly.
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    let archive_dir = box_dir.join("Archive");
+    let IpcResponse::Ok(IpcPayload::RootUpdated {
+        root: child_summary,
+        ..
+    }) = IpcClient::send(
+        &sock,
+        &IpcRequest::MakeSubtreeOnlineOnly {
+            path: archive_dir.display().to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected RootUpdated on MakeSubtreeOnlineOnly");
+    };
+    assert!(wait_for_mount(&archive_dir, true).await);
+
+    // Part A: Explicit `RenameOnlineOnlyRoot` Archive -> ColdArchive (by numeric root_id!).
+    *root_items_body.lock().unwrap() = json!({
+        "entries": [
+            folder_entry("100", "Work", "0"),
+            folder_entry("200", "ColdArchive", "0")
+        ],
+        "total_count": 2
+    });
+    let rename_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::RenameOnlineOnlyRoot {
+            root_or_path: child_summary.id.to_string(),
+            new_name: "ColdArchive".to_string(),
+            new_parent_path: None,
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::RootUpdated { root: renamed, .. }) = rename_resp else {
+        panic!("expected RootUpdated on RenameOnlineOnlyRoot, got {rename_resp:?}");
+    };
+    assert_eq!(renamed.id, child_summary.id);
+    assert_eq!(renamed.name, "ColdArchive");
+    let cold_dir = box_dir.join("ColdArchive");
+    assert_eq!(PathBuf::from(&renamed.effective_path), cold_dir);
+    assert_eq!(put_bodies.lock().unwrap().len(), 1);
+    assert_eq!(put_bodies.lock().unwrap()[0]["name"], json!("ColdArchive"));
+
+    assert!(wait_for_mount(&archive_dir, false).await);
+    assert!(wait_for_mount(&cold_dir, true).await);
+    assert!(!archive_dir.exists());
+    assert_eq!(fs::read(cold_dir.join("vault.bin")).unwrap(), *archive_data);
+
+    let store_check = StateStore::open_in_app_paths(&app_paths).unwrap();
+    let rules_a = store_check.list_exclusion_rules(parent_root.id).unwrap();
+    assert!(rules_a
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "ColdArchive"));
+    assert!(!rules_a
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "Archive"));
+    assert!(rules_a
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == "200"));
+
+    // Part B: Self-echo ITEM_RENAME for ColdArchive must be a clean zero-op!
+    events_queue.lock().unwrap().push(json!({
+        "chunk_size": 1,
+        "next_stream_position": "101",
+        "entries": [{
+            "event_id": "ev-echo",
+            "event_type": "ITEM_RENAME",
+            "source": {
+                "id": "200",
+                "type": "folder",
+                "name": "ColdArchive",
+                "parent": { "id": "0", "type": "folder", "name": "All Files" },
+                "path_collection": {
+                    "total_count": 1,
+                    "entries": [{ "id": "0", "type": "folder", "name": "All Files" }]
+                }
+            }
+        }]
+    }));
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    assert!(wait_for_mount(&cold_dir, true).await);
+
+    // Part C: Remote `/2.0/events` ITEM_MOVE + rename into `Work/MovedVault`!
+    *root_items_body.lock().unwrap() = json!({
+        "entries": [folder_entry("100", "Work", "0")],
+        "total_count": 1
+    });
+    *work_items_body.lock().unwrap() = json!({
+        "entries": [folder_entry("200", "MovedVault", "100")],
+        "total_count": 1
+    });
+    events_queue.lock().unwrap().push(json!({
+        "chunk_size": 1,
+        "next_stream_position": "102",
+        "entries": [{
+            "event_id": "ev-move-vault",
+            "event_type": "ITEM_MOVE",
+            "source": {
+                "id": "200",
+                "type": "folder",
+                "name": "MovedVault",
+                "parent": { "id": "100", "type": "folder", "name": "Work" },
+                "path_collection": {
+                    "total_count": 2,
+                    "entries": [
+                        { "id": "0", "type": "folder", "name": "All Files" },
+                        { "id": "100", "type": "folder", "name": "Work" }
+                    ]
+                }
+            }
+        }]
+    }));
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    let moved_dir = box_dir.join("Work/MovedVault");
+    assert!(wait_for_mount(&cold_dir, false).await);
+    assert!(wait_for_mount(&moved_dir, true).await);
+    assert!(!cold_dir.exists());
+    assert_eq!(
+        fs::read(moved_dir.join("vault.bin")).unwrap(),
+        *archive_data
+    );
+
+    let healed_root = store_check
+        .get_sync_root(child_summary.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(healed_root.name, "MovedVault");
+    assert_eq!(effective_sync_root_path(&healed_root), moved_dir);
+
+    let rules_c = store_check.list_exclusion_rules(parent_root.id).unwrap();
+    assert!(rules_c
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "Work/MovedVault"));
+    assert!(!rules_c
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "ColdArchive"));
+    assert!(!daemon
+        .watched_dir_paths(parent_root.id)
+        .iter()
+        .any(|p| p.ends_with("MovedVault")));
+
+    daemon.shutdown();
+    daemon.wait().await;
+    assert!(wait_for_mount(&moved_dir, false).await);
+}
+
+/// 4. Verifies parent `MoveSyncRoot` & `DeselectSyncRoot` with multiple nested `OnlineOnly`
+/// carve-outs at different depths (deepest-first unmount/remount + dirty-blocked safety) AND
+/// verifies disk-vs-disk `paths_overlap` remains strictly forbidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_parent_move_and_deselect_with_nested_online_only_carve_outs_and_overlap_guard() {
+    if !probe_fuse_available() {
+        eprintln!("skipping FUSE parent move/deselect test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("parent-lifecycle-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let work_bytes = b"work native file".to_vec();
+    let archive_bytes = Arc::new(deterministic_bytes(16 * 1024, 0x31));
+    let deep_bytes = Arc::new(deterministic_bytes(24 * 1024, 0x62));
+    let mtime = "2026-10-01T12:00:00Z";
+
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                folder_entry("100", "Work", "0"),
+                folder_entry("200", "Archive", "0"),
+                folder_entry("300", "Projects", "0")
+            ],
+            "total_count": 3
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("101", "notes.txt", "100", &work_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/200/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("201", "a.bin", "200", &archive_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/300/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [folder_entry("301", "DeepMedia", "300")],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/301/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("302", "video.bin", "301", &deep_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/101/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::new(work_bytes.clone()),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/201/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&archive_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/302/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&deep_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "parent-lifecycle-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    // Disk-vs-disk nested overlap MUST remain forbidden over IPC!
+    let overlap_err = IpcClient::send(
+        &sock,
+        &IpcRequest::UpsertSyncRoot {
+            box_folder_id: "100".to_string(),
+            name: "Work".to_string(),
+            sync_mode: SyncMode::LowFreqClone,
+            local_path: box_dir.join("Work").display().to_string(),
+            local_override_path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        overlap_err,
+        IpcResponse::Error { ref code, .. } if code == "invalid_path"
+    ));
+
+    // Carve out TWO nested OnlineOnly roots at depth +1 and depth +2.
+    let archive_dir = box_dir.join("Archive");
+    let deep_dir = box_dir.join("Projects/DeepMedia");
+    for p in [&archive_dir, &deep_dir] {
+        assert!(matches!(
+            IpcClient::send(
+                &sock,
+                &IpcRequest::MakeSubtreeOnlineOnly {
+                    path: p.display().to_string(),
+                }
+            )
+            .await
+            .unwrap(),
+            IpcResponse::Ok(IpcPayload::RootUpdated { .. })
+        ));
+        assert!(wait_for_mount(p, true).await);
+    }
+
+    // Move parent `Box` -> `MovedBox`: both nested OnlineOnly carve-outs unmount deepest-first,
+    // move cleanly, and remount at their new paths!
+    let moved_box = tmp.path().join("MovedBox");
+    let move_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::MoveSyncRoot {
+            root_id: parent_root.id,
+            new_path: moved_box.display().to_string(),
+            as_override: false,
+            move_existing_files: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        move_resp,
+        IpcResponse::Ok(IpcPayload::RootUpdated { .. })
+    ));
+
+    let moved_archive = moved_box.join("Archive");
+    let moved_deep = moved_box.join("Projects/DeepMedia");
+    assert!(wait_for_mount(&archive_dir, false).await);
+    assert!(wait_for_mount(&deep_dir, false).await);
+    assert!(wait_for_mount(&moved_archive, true).await);
+    assert!(wait_for_mount(&moved_deep, true).await);
+    assert!(!box_dir.exists());
+    assert_eq!(
+        fs::read(moved_box.join("Work/notes.txt")).unwrap(),
+        work_bytes
+    );
+    assert_eq!(
+        fs::read(moved_archive.join("a.bin")).unwrap(),
+        *archive_bytes
+    );
+    assert_eq!(fs::read(moved_deep.join("video.bin")).unwrap(), *deep_bytes);
+
+    let watched_after_move = daemon.watched_dir_paths(parent_root.id);
+    let canon_moved = fs::canonicalize(&moved_box).unwrap();
+    assert!(watched_after_move.contains(&canon_moved.join("Work")));
+    assert!(watched_after_move.contains(&canon_moved.join("Projects")));
+    assert!(!watched_after_move
+        .iter()
+        .any(|p| p.ends_with("Archive") || p.ends_with("DeepMedia")));
+
+    // Parent DeselectSyncRoot with AbortIfDirty while parent has an unsynced local file MUST abort
+    // cleanly WITHOUT unmounting nested OnlineOnly children!
+    fs::write(moved_box.join("Work/unsynced_edit.txt"), b"keep me").unwrap();
+    let deselect_blocked = IpcClient::send(
+        &sock,
+        &IpcRequest::DeselectSyncRoot {
+            root_id: parent_root.id,
+            dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+            delete_local_files: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        deselect_blocked,
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { .. })
+    ));
+    assert!(wait_for_mount(&moved_archive, true).await);
+    assert!(wait_for_mount(&moved_deep, true).await);
+
+    // Clean parent DeselectSyncRoot unmounts both nested OnlineOnly mounts deepest-first and removes MovedBox.
+    let deselect_ok = IpcClient::send(
+        &sock,
+        &IpcRequest::DeselectSyncRoot {
+            root_id: parent_root.id,
+            dirty_policy: DeselectDirtyPolicyDto::DiscardLocalEdits,
+            delete_local_files: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        deselect_ok,
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    assert!(wait_for_mount(&moved_archive, false).await);
+    assert!(wait_for_mount(&moved_deep, false).await);
+    assert!(!moved_box.exists());
+
+    let store_check = StateStore::open_in_app_paths(&app_paths).unwrap();
+    assert!(store_check.list_sync_roots().unwrap().is_empty());
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+/// 5. Verifies `RestoreSubtreeLocal`:
+/// - blocks cleanly when the carved-out `OnlineOnly` root has an unsynced dirty staged file;
+/// - once clean, unmounts FUSE, removes child carve-out & parent exclusions, removes child marker,
+///   hydrates files back onto native disk inside the parent root, and re-attaches `inotify` watches!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_restore_subtree_local_dirty_staging_guard_and_rehydration() {
+    if !probe_fuse_available() {
+        eprintln!("skipping FUSE restore-local test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("restore-local-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let archive_bytes = Arc::new(deterministic_bytes(48 * 1024, 0x91));
+    let mtime = "2026-10-01T12:00:00Z";
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [folder_entry("200", "Archive", "0")],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/200/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("201", "restored.bin", "200", &archive_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/201/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&archive_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "restore-local-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    let archive_dir = box_dir.join("Archive");
+    let IpcResponse::Ok(IpcPayload::RootUpdated {
+        root: child_summary,
+        ..
+    }) = IpcClient::send(
+        &sock,
+        &IpcRequest::MakeSubtreeOnlineOnly {
+            path: archive_dir.display().to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected RootUpdated");
+    };
+    assert!(wait_for_mount(&archive_dir, true).await);
+
+    // Record an unsynced dirty staged file on the OnlineOnly child -> RestoreSubtreeLocal MUST block!
+    let store_check = StateStore::open_in_app_paths(&app_paths).unwrap();
+    let staging_file = app_paths.tmp_dir().join("pending_stage.bin");
+    fs::write(&staging_file, b"unsynced offline edit").unwrap();
+    let dirty_row = store_check
+        .upsert_dirty_staging_file(&NewDirtyStagingFile {
+            sync_root_id: child_summary.id,
+            rel_path: "draft_unsynced.txt".to_string(),
+            parent_box_id: "200".to_string(),
+            box_file_id: None,
+            base_etag: None,
+            base_sha1: None,
+            content_modified_at: None,
+            staging_path: staging_file.display().to_string(),
+            size: 21,
+            local_mtime_ns: 1_700_000_000_000_000_000,
+            dirty_state: DirtyStagingState::Rejected,
+            rejection_reason: None,
+            last_error: Some("offline".to_string()),
+        })
+        .unwrap();
+
+    let blocked = IpcClient::send(
+        &sock,
+        &IpcRequest::RestoreSubtreeLocal {
+            path: archive_dir.display().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    match blocked {
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { dirty_paths, .. }) => {
+            assert_eq!(dirty_paths, vec!["draft_unsynced.txt".to_string()]);
+        }
+        other => panic!("expected DirtyFilesBlocked on RestoreSubtreeLocal, got {other:?}"),
+    }
+    assert!(wait_for_mount(&archive_dir, true).await);
+
+    // Clear the staged file and retry RestoreSubtreeLocal -> succeeds and hydrates!
+    store_check.delete_dirty_staging_file(dirty_row.id).unwrap();
+    let _ = fs::remove_file(&staging_file);
+
+    let restored = IpcClient::send(
+        &sock,
+        &IpcRequest::RestoreSubtreeLocal {
+            path: archive_dir.display().to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::RootUpdated {
+        root: parent_after, ..
+    }) = restored
+    else {
+        panic!("expected RootUpdated on RestoreSubtreeLocal, got {restored:?}");
+    };
+    assert_eq!(parent_after.id, parent_root.id);
+    assert!(wait_for_mount(&archive_dir, false).await);
+
+    // Child root & parent exclusions are removed; child `.openboxsync-root` is removed; file hydrated natively!
+    assert!(store_check
+        .get_sync_root(child_summary.id)
+        .unwrap()
+        .is_none());
+    assert!(store_check
+        .list_exclusion_rules(parent_root.id)
+        .unwrap()
+        .is_empty());
+    assert!(!archive_dir.join(ROOT_MARKER_FILENAME).exists());
+    let local_restored = archive_dir.join("restored.bin");
+    assert_eq!(fs::read(&local_restored).unwrap(), *archive_bytes);
+    assert!(fs::metadata(&local_restored).unwrap().blocks() > 0);
+    assert!(store_check
+        .get_tracked_item_by_rel_path(parent_root.id, "Archive/restored.bin")
+        .unwrap()
+        .is_some());
+
+    // Parent ActiveFolderWatcher now watches the restored Archive directory again!
+    let canon_box = fs::canonicalize(&box_dir).unwrap();
+    assert!(daemon
+        .watched_dir_paths(parent_root.id)
+        .contains(&canon_box.join("Archive")));
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+/// 6. End-to-end CLI `openboxsync` binary workflow:
+/// `adopt --dry-run` -> `adopt --policy smart-recommended --override ...` -> `make-online-only`
+/// -> `rename-root` -> `restore-local` -> `quit` against a live daemon + `wiremock`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_cli_adopt_make_online_only_rename_root_and_restore_local_end_to_end() {
+    if !probe_fuse_available() {
+        eprintln!("skipping CLI FUSE end-to-end test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("cli.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    // Pre-populated existing local folder (migrated Windows Box Sync style).
+    let old_box = tmp.path().join("OldBox");
+    fs::create_dir_all(old_box.join("Work")).unwrap();
+    fs::create_dir_all(old_box.join("Archive")).unwrap();
+    let doc_bytes = b"identical document matched at 0 B\n".to_vec();
+    let big_bytes = Arc::new(deterministic_bytes(64 * 1024, 0x2A));
+    fs::write(old_box.join("Work/doc.txt"), &doc_bytes).unwrap();
+    fs::write(old_box.join("Archive/big.bin"), big_bytes.as_slice()).unwrap();
+    fs::write(old_box.join("desktop.ini"), b"[.ShellClassInfo]\n").unwrap();
+    fs::write(old_box.join("Work/~$doc.docx"), b"office lock").unwrap();
+    fs::write(old_box.join("local_extra.txt"), b"keep untouched locally").unwrap();
+
+    let mtime = "2026-10-01T12:00:00Z";
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    let root_items_body = Arc::new(Mutex::new(json!({
+        "entries": [
+            folder_entry("100", "Work", "0"),
+            folder_entry("200", "Archive", "0"),
+            folder_entry("300", "AbsentCloudOnly", "0")
+        ],
+        "total_count": 3
+    })));
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(DynamicJsonResponder {
+            body: Arc::clone(&root_items_body),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("101", "doc.txt", "100", &doc_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/200/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("201", "big.bin", "200", &big_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/201/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&big_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/2\\.0/folders/0$"))
+        .and(query_param("fields", "id,type,name,size,sha1,etag,modified_at,content_modified_at,parent,path_collection,item_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(folder_entry("0", "All Files", "")))
+        .mount(&mock)
+        .await;
+
+    let rename_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    Mock::given(method("PUT"))
+        .and(path("/2.0/folders/200"))
+        .respond_with(RecordingRenameFolderResponder {
+            folder_id: "200".to_string(),
+            parent_id: Arc::new(Mutex::new("0".to_string())),
+            current_name: Arc::new(Mutex::new("Archive".to_string())),
+            recorded_bodies: Arc::clone(&rename_bodies),
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "cli-e2e-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_openboxsync");
+
+    // 1. CLI `adopt --dry-run --json` (read-only preview!)
+    let out_dry = TokioCommand::new(bin)
+        .args([
+            "--home",
+            &app_paths.root().display().to_string(),
+            "adopt",
+            &old_box.display().to_string(),
+            "--box-folder-id",
+            "0",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_dry.status.success(),
+        "adopt --dry-run failed: {}",
+        String::from_utf8_lossy(&out_dry.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&out_dry.stdout).unwrap();
+    assert_eq!(dry_json["status"], "ok");
+    assert_eq!(dry_json["kind"], "adoption_preview");
+    assert_eq!(dry_json["data"]["summary"]["exact_matches"], 4); // Work, Archive, Work/doc.txt, Archive/big.bin
+    assert_eq!(dry_json["data"]["summary"]["local_only_items"], 1); // local_extra.txt (desktop.ini & ~$doc.docx ignored)
+    assert_eq!(dry_json["data"]["summary"]["excluded_top_folders"], 1); // AbsentCloudOnly
+    assert!(!old_box.join(ROOT_MARKER_FILENAME).exists());
+
+    // 2. CLI `adopt` execution with `--override local_extra.txt=leave_alone`
+    let out_exec = TokioCommand::new(bin)
+        .args([
+            "--home",
+            &app_paths.root().display().to_string(),
+            "adopt",
+            &old_box.display().to_string(),
+            "--box-folder-id",
+            "0",
+            "--policy",
+            "smart-recommended",
+            "--override",
+            "local_extra.txt=leave_alone",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_exec.status.success(),
+        "adopt execute failed: {}",
+        String::from_utf8_lossy(&out_exec.stderr)
+    );
+    let exec_json: Value = serde_json::from_slice(&out_exec.stdout).unwrap();
+    assert_eq!(exec_json["kind"], "adoption_completed");
+    assert_eq!(exec_json["data"]["report"]["adopted_matched"], 4);
+    assert_eq!(exec_json["data"]["report"]["uploads"], 0);
+    assert_eq!(exec_json["data"]["report"]["downloads"], 0);
+    assert_eq!(exec_json["data"]["report"]["left_alone_excluded"], 1);
+    assert_eq!(
+        exec_json["data"]["report"]["absent_top_folders_excluded"],
+        1
+    );
+    assert!(old_box.join(ROOT_MARKER_FILENAME).is_file());
+    assert!(old_box.join("local_extra.txt").is_file());
+
+    // 3. CLI `make-online-only <OldBox>/Archive --json`
+    let archive_path = old_box.join("Archive");
+    let out_oo = TokioCommand::new(bin)
+        .args([
+            "--home",
+            &app_paths.root().display().to_string(),
+            "make-online-only",
+            &archive_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_oo.status.success(),
+        "make-online-only failed: {}",
+        String::from_utf8_lossy(&out_oo.stderr)
+    );
+    assert!(wait_for_mount(&archive_path, true).await);
+    let st_big = fs::metadata(archive_path.join("big.bin")).unwrap();
+    assert_eq!(st_big.len(), big_bytes.len() as u64);
+    assert_eq!(st_big.blocks(), 0);
+
+    // 4. CLI `rename-root <OldBox>/Archive ColdArchive --json`
+    *root_items_body.lock().unwrap() = json!({
+        "entries": [
+            folder_entry("100", "Work", "0"),
+            folder_entry("200", "ColdArchive", "0"),
+            folder_entry("300", "AbsentCloudOnly", "0")
+        ],
+        "total_count": 3
+    });
+    let out_ren = TokioCommand::new(bin)
+        .args([
+            "--home",
+            &app_paths.root().display().to_string(),
+            "rename-root",
+            &archive_path.display().to_string(),
+            "ColdArchive",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_ren.status.success(),
+        "rename-root failed: {}",
+        String::from_utf8_lossy(&out_ren.stderr)
+    );
+    let cold_path = old_box.join("ColdArchive");
+    assert!(wait_for_mount(&archive_path, false).await);
+    assert!(wait_for_mount(&cold_path, true).await);
+    assert_eq!(rename_bodies.lock().unwrap().len(), 1);
+    assert_eq!(fs::read(cold_path.join("big.bin")).unwrap(), *big_bytes);
+
+    // 5. CLI `restore-local <OldBox>/ColdArchive --json`
+    let out_rl = TokioCommand::new(bin)
+        .args([
+            "--home",
+            &app_paths.root().display().to_string(),
+            "restore-local",
+            &cold_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_rl.status.success(),
+        "restore-local failed: {}",
+        String::from_utf8_lossy(&out_rl.stderr)
+    );
+    assert!(wait_for_mount(&cold_path, false).await);
+    assert_eq!(fs::read(cold_path.join("big.bin")).unwrap(), *big_bytes);
+    assert!(fs::metadata(cold_path.join("big.bin")).unwrap().blocks() > 0);
+
+    // 6. CLI `quit` shuts down cleanly!
+    let out_quit = TokioCommand::new(bin)
+        .args(["--home", &app_paths.root().display().to_string(), "quit"])
+        .output()
+        .await
+        .unwrap();
+    assert!(out_quit.status.success());
+    daemon.wait().await;
+}

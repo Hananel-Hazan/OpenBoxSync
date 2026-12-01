@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-const MAX_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcServerError {

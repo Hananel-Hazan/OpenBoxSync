@@ -1,3 +1,4 @@
+use crate::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
 use crate::db::{ActivityEntry, SyncMode};
 use crate::queue::QueueMetricsSnapshot;
 use crate::reconciler::{ConflictResolutionChoice, DeselectDirtyPolicy};
@@ -10,7 +11,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_IPC_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BADGE_QUERY_PATHS: usize = 2048;
 pub const XATTR_OPENBOXSYNC_STATUS: &str = "user.openboxsync.status";
 pub const XATTR_OPENBOXSYNC_PIN: &str = "user.openboxsync.pin";
@@ -453,6 +454,39 @@ pub enum IpcRequest {
     SetFileManagerBadges {
         enabled: bool,
     },
+    ScanAdoption {
+        local_dir: String,
+        box_folder_id: String,
+        #[serde(default)]
+        options: AdoptionScanOptions,
+    },
+    ExecuteAdoption {
+        local_dir: String,
+        box_folder_id: String,
+        #[serde(default)]
+        root_name: Option<String>,
+        sync_mode: SyncMode,
+        #[serde(default)]
+        local_override_path: Option<String>,
+        #[serde(default)]
+        options: AdoptionScanOptions,
+        #[serde(default)]
+        plan: AdoptionPlan,
+        #[serde(default)]
+        reuse_cached_preview: bool,
+    },
+    MakeSubtreeOnlineOnly {
+        path: String,
+    },
+    RestoreSubtreeLocal {
+        path: String,
+    },
+    RenameOnlineOnlyRoot {
+        root_or_path: String,
+        new_name: String,
+        #[serde(default)]
+        new_parent_path: Option<String>,
+    },
     ListConflicts,
     RecentActivity {
         limit: usize,
@@ -508,6 +542,11 @@ pub enum IpcPayload {
     },
     PathBadges(Vec<PathBadgeEntry>),
     BadgesStatus(BadgesStatusDto),
+    AdoptionPreview(Box<AdoptionPreview>),
+    AdoptionCompleted {
+        report: Box<AdoptionReport>,
+        status: DaemonStatus,
+    },
     Conflicts(Vec<ConflictSummary>),
     Activity(Vec<ActivityEntry>),
 }
@@ -677,6 +716,32 @@ mod tests {
             },
             IpcRequest::GetBadgesStatus,
             IpcRequest::SetFileManagerBadges { enabled: true },
+            IpcRequest::ScanAdoption {
+                local_dir: "/home/alice/OldBox".to_string(),
+                box_folder_id: "0".to_string(),
+                options: AdoptionScanOptions::default(),
+            },
+            IpcRequest::ExecuteAdoption {
+                local_dir: "/home/alice/OldBox".to_string(),
+                box_folder_id: "0".to_string(),
+                root_name: Some("Box".to_string()),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_override_path: None,
+                options: AdoptionScanOptions::default(),
+                plan: AdoptionPlan::default(),
+                reuse_cached_preview: true,
+            },
+            IpcRequest::MakeSubtreeOnlineOnly {
+                path: "/home/alice/Box/Archive".to_string(),
+            },
+            IpcRequest::RestoreSubtreeLocal {
+                path: "/home/alice/Box/Archive".to_string(),
+            },
+            IpcRequest::RenameOnlineOnlyRoot {
+                root_or_path: "/home/alice/Box/Archive".to_string(),
+                new_name: "ColdArchive".to_string(),
+                new_parent_path: None,
+            },
             IpcRequest::ListConflicts,
             IpcRequest::RecentActivity { limit: 25 },
             IpcRequest::Quit,

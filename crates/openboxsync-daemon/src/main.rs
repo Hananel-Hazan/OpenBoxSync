@@ -1,5 +1,9 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use openboxsync_core::adopt::{
+    AdoptionAction, AdoptionPlan, AdoptionPolicyPreset, AdoptionPreview, AdoptionReport,
+    AdoptionScanOptions,
+};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use openboxsync_core::auth::probe::probe_box_api;
@@ -11,7 +15,7 @@ use openboxsync_core::badges::{
     BadgesInstallOptions,
 };
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
-use openboxsync_core::db::StateStore;
+use openboxsync_core::db::{StateStore, SyncMode};
 use openboxsync_core::ipc::{
     is_socket_alive, BadgesStatusDto, DaemonStatus, HydrationStatusDto, IpcClient, IpcPayload,
     IpcRequest, IpcResponse, PathBadgeEntry,
@@ -117,6 +121,14 @@ enum Commands {
     QueryBadges(QueryBadgesArgs),
     /// Install, remove, or inspect opt-in file manager status badges & context menus
     Badges(BadgesCommandArgs),
+    /// Adopt a pre-populated local directory into Box sync (read-only --dry-run preview or execute)
+    Adopt(AdoptArgs),
+    /// Convert a synced subfolder inside an ActiveTwoWay/LowFreqClone root into a 0 B Online-Only FUSE mount
+    MakeOnlineOnly(SubtreePathArgs),
+    /// Restore a carved-out Online-Only subfolder back into regular local sync inside its parent root
+    RestoreLocal(SubtreePathArgs),
+    /// Rename (or move) an Online-Only FUSE root cleanly via unmount -> Box PUT -> local rename -> remount
+    RenameRoot(RenameRootArgs),
     /// Stop the running daemon cleanly over Unix socket IPC
     Quit(OutputArgs),
 }
@@ -239,6 +251,115 @@ struct BadgesUninstallArgs {
     /// Skip best-effort desktop service-menu cache refresh (`kbuildsycoca6`)
     #[arg(long)]
     no_refresh_caches: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum AdoptionPolicyArg {
+    #[value(alias = "smart", alias = "recommended")]
+    SmartRecommended,
+    #[value(alias = "cloud")]
+    CloudAuthoritative,
+    #[value(alias = "local")]
+    LocalAuthoritative,
+    #[value(alias = "keep-both")]
+    SafeKeepBoth,
+}
+
+impl From<AdoptionPolicyArg> for AdoptionPolicyPreset {
+    fn from(arg: AdoptionPolicyArg) -> Self {
+        match arg {
+            AdoptionPolicyArg::SmartRecommended => Self::SmartRecommended,
+            AdoptionPolicyArg::CloudAuthoritative => Self::CloudAuthoritative,
+            AdoptionPolicyArg::LocalAuthoritative => Self::LocalAuthoritative,
+            AdoptionPolicyArg::SafeKeepBoth => Self::SafeKeepBoth,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum AdoptionModeArg {
+    #[value(alias = "active")]
+    ActiveTwoWay,
+    #[value(alias = "clone")]
+    LowFreqClone,
+}
+
+impl From<AdoptionModeArg> for SyncMode {
+    fn from(arg: AdoptionModeArg) -> Self {
+        match arg {
+            AdoptionModeArg::ActiveTwoWay => Self::ActiveTwoWay,
+            AdoptionModeArg::LowFreqClone => Self::LowFreqClone,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct AdoptArgs {
+    /// Existing local directory to adopt in-place (e.g. a migrated Box Sync folder)
+    dir: PathBuf,
+
+    /// Target Box folder ID (e.g. "0" for All Files, or a specific folder ID)
+    #[arg(long)]
+    box_folder_id: String,
+
+    /// Perform a read-only pre-flight scan without modifying disk, SQLite, or Box
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Bulk resolution policy preset (`smart-recommended`, `cloud-authoritative`, `local-authoritative`, `safe-keep-both`)
+    #[arg(long, value_enum, default_value_t = AdoptionPolicyArg::SmartRecommended)]
+    policy: AdoptionPolicyArg,
+
+    /// Sync mode for the adopted folder (`active-two-way` or `low-freq-clone`)
+    #[arg(long, value_enum, default_value_t = AdoptionModeArg::ActiveTwoWay)]
+    mode: AdoptionModeArg,
+
+    /// Optional display name for the sync root (defaults to the Box folder name)
+    #[arg(long)]
+    name: Option<String>,
+
+    /// Also download top-level remote Box subfolders absent from this local directory (excluded by default)
+    #[arg(long)]
+    include_absent_folders: bool,
+
+    /// Per-item action override in `KEY=ACTION` form (repeatable; e.g. `--override notes.txt=use_local`)
+    #[arg(long = "override", value_name = "KEY=ACTION")]
+    overrides: Vec<String>,
+
+    /// Explicitly confirm deleting >50 cloud-only files when overridden with `delete_from_box`
+    #[arg(long)]
+    confirm_mass_remote_delete: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SubtreePathArgs {
+    /// Local path of the target subfolder
+    path: PathBuf,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct RenameRootArgs {
+    /// Sync root ID (e.g. `2`) or local mountpoint path of the Online-Only folder
+    root_or_path: String,
+
+    /// New folder name (single basename, no `/`)
+    new_name: String,
+
+    /// Optional destination parent directory to move the Online-Only root into
+    #[arg(long)]
+    new_parent: Option<PathBuf>,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -374,6 +495,10 @@ async fn main() -> Result<()> {
         Some(Commands::Unpin(args)) => run_pin_command(&paths, args, false).await,
         Some(Commands::QueryBadges(args)) => run_query_badges_command(&paths, args).await,
         Some(Commands::Badges(args)) => run_badges_command(&paths, args).await,
+        Some(Commands::Adopt(args)) => run_adopt_command(&paths, args).await,
+        Some(Commands::MakeOnlineOnly(args)) => run_make_online_only_command(&paths, args).await,
+        Some(Commands::RestoreLocal(args)) => run_restore_local_command(&paths, args).await,
+        Some(Commands::RenameRoot(args)) => run_rename_root_command(&paths, args).await,
         Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
         None => run_daemon_entrypoint(paths, &cli).await,
     }
@@ -1092,6 +1217,332 @@ fn print_path_badges(entries: &[PathBadgeEntry]) {
     }
 }
 
+const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn resolve_abs_path(p: &PathBuf) -> Result<PathBuf> {
+    if p.is_absolute() {
+        Ok(p.clone())
+    } else {
+        Ok(std::env::current_dir()?.join(p))
+    }
+}
+
+async fn run_adopt_command(paths: &AppPaths, args: AdoptArgs) -> Result<()> {
+    let abs_dir = resolve_abs_path(&args.dir)?;
+    let options = AdoptionScanOptions {
+        exclude_absent_top_folders: !args.include_absent_folders,
+        ..AdoptionScanOptions::default()
+    };
+    let sock = paths.socket_path();
+
+    if args.dry_run {
+        let req = IpcRequest::ScanAdoption {
+            local_dir: abs_dir.display().to_string(),
+            box_folder_id: args.box_folder_id,
+            options,
+        };
+        let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
+            .await
+            .with_context(|| {
+                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
+            })?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if matches!(resp, IpcResponse::Error { .. }) {
+                bail!("daemon returned an error");
+            }
+            return Ok(());
+        }
+        match resp {
+            IpcResponse::Ok(IpcPayload::AdoptionPreview(preview)) => {
+                print_adoption_preview(&preview);
+                Ok(())
+            }
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+        }
+    } else {
+        let mut plan = AdoptionPlan::new(args.policy.into())
+            .with_confirm_mass_remote_delete(args.confirm_mass_remote_delete);
+        for spec in &args.overrides {
+            let Some((raw_key, raw_action)) = spec.split_once('=') else {
+                bail!("invalid --override '{spec}': expected KEY=ACTION");
+            };
+            let action = AdoptionAction::parse(raw_action).with_context(|| {
+                format!("unknown adoption action '{raw_action}' in --override '{spec}'")
+            })?;
+            plan = plan.with_override(raw_key.trim(), action);
+        }
+        let req = IpcRequest::ExecuteAdoption {
+            local_dir: abs_dir.display().to_string(),
+            box_folder_id: args.box_folder_id,
+            root_name: args.name,
+            sync_mode: args.mode.into(),
+            local_override_path: None,
+            options,
+            plan,
+            reuse_cached_preview: false,
+        };
+        let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
+            .await
+            .with_context(|| {
+                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
+            })?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if matches!(resp, IpcResponse::Error { .. }) {
+                bail!("daemon returned an error");
+            }
+            return Ok(());
+        }
+        match resp {
+            IpcResponse::Ok(IpcPayload::AdoptionCompleted { report, status }) => {
+                print_adoption_report(&report);
+                println!();
+                print_status(&status);
+                Ok(())
+            }
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+        }
+    }
+}
+
+async fn run_make_online_only_command(paths: &AppPaths, args: SubtreePathArgs) -> Result<()> {
+    let abs_path = resolve_abs_path(&args.path)?;
+    let sock = paths.socket_path();
+    let req = IpcRequest::MakeSubtreeOnlineOnly {
+        path: abs_path.display().to_string(),
+    };
+    let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
+        .await
+        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if matches!(
+            resp,
+            IpcResponse::Error { .. } | IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { .. })
+        ) {
+            bail!("make-online-only blocked or failed");
+        }
+        return Ok(());
+    }
+    match resp {
+        IpcResponse::Ok(IpcPayload::RootUpdated { root, .. }) => {
+            println!(
+                "Converted '{}' to Online-Only (0 B) (root_id={}, box_folder_id={}).",
+                root.effective_path, root.id, root.box_folder_id
+            );
+            Ok(())
+        }
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+            rel_path_prefix,
+            dirty_paths,
+        }) => {
+            bail!(
+                "Cannot convert '{rel_path_prefix}' to Online-Only because {} unsynced local file(s) exist:\n  - {}",
+                dirty_paths.len(),
+                dirty_paths.join("\n  - ")
+            );
+        }
+        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+    }
+}
+
+async fn run_restore_local_command(paths: &AppPaths, args: SubtreePathArgs) -> Result<()> {
+    let abs_path = resolve_abs_path(&args.path)?;
+    let sock = paths.socket_path();
+    let req = IpcRequest::RestoreSubtreeLocal {
+        path: abs_path.display().to_string(),
+    };
+    let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
+        .await
+        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if matches!(
+            resp,
+            IpcResponse::Error { .. } | IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { .. })
+        ) {
+            bail!("restore-local blocked or failed");
+        }
+        return Ok(());
+    }
+    match resp {
+        IpcResponse::Ok(IpcPayload::RootUpdated { root, .. }) => {
+            println!(
+                "Restored '{}' to local sync inside '{}' (root_id={}, tracked_items={}).",
+                abs_path.display(),
+                root.name,
+                root.id,
+                root.tracked_items
+            );
+            Ok(())
+        }
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+            rel_path_prefix,
+            dirty_paths,
+        }) => {
+            bail!(
+                "Cannot restore '{rel_path_prefix}' to local sync because {} unsynced staged file(s) exist:\n  - {}",
+                dirty_paths.len(),
+                dirty_paths.join("\n  - ")
+            );
+        }
+        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+    }
+}
+
+async fn run_rename_root_command(paths: &AppPaths, args: RenameRootArgs) -> Result<()> {
+    let target_spec = if args.root_or_path.trim().chars().all(|c| c.is_ascii_digit())
+        && !args.root_or_path.trim().is_empty()
+    {
+        args.root_or_path.trim().to_string()
+    } else {
+        resolve_abs_path(&PathBuf::from(&args.root_or_path))?
+            .display()
+            .to_string()
+    };
+    let new_parent_path = match args.new_parent {
+        Some(ref p) => Some(resolve_abs_path(p)?.display().to_string()),
+        None => None,
+    };
+
+    let sock = paths.socket_path();
+    let req = IpcRequest::RenameOnlineOnlyRoot {
+        root_or_path: target_spec,
+        new_name: args.new_name,
+        new_parent_path,
+    };
+    let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
+        .await
+        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if matches!(resp, IpcResponse::Error { .. }) {
+            bail!("daemon returned an error");
+        }
+        return Ok(());
+    }
+    match resp {
+        IpcResponse::Ok(IpcPayload::RootUpdated { root, .. }) => {
+            println!(
+                "Renamed Online-Only root '{}' (id={}, path={}).",
+                root.name, root.id, root.effective_path
+            );
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+    }
+}
+
+fn print_adoption_preview(preview: &AdoptionPreview) {
+    println!("OpenBoxSync Folder Adoption Dry-Run Preview ({UNOFFICIAL_NOTICE})");
+    println!("  Local Directory:     {}", preview.local_dir.display());
+    println!("  Box Folder ID:       {}", preview.box_folder_id);
+    println!(
+        "  Zero-Transfer Match: {} exact, {} case-rename, {} moved ({} bytes matched, {} hashed)",
+        preview.summary.exact_matches,
+        preview.summary.case_rename_matches,
+        preview.summary.moved_matches,
+        preview.summary.zero_transfer_bytes_matched,
+        preview.summary.local_files_hashed
+    );
+    println!(
+        "  Differences:         {} modified, {} local-only, {} cloud-only",
+        preview.summary.modified_items,
+        preview.summary.local_only_items,
+        preview.summary.cloud_only_items
+    );
+    println!(
+        "  Excluded Absent Top: {}",
+        preview.summary.excluded_top_folders
+    );
+    if preview.bulk_copy_anomaly.detected {
+        println!(
+            "  WARNING:             Bulk copy timestamp reset detected ({}/{} identical files have newer local mtime); Smart Recommended defaults Modified items to Keep Both.",
+            preview.bulk_copy_anomaly.local_newer_identical_files,
+            preview.bulk_copy_anomaly.identical_files_checked
+        );
+    }
+    if !preview.subfolder_summaries.is_empty() {
+        println!("  Subfolder Disk Usage:");
+        for sf in &preview.subfolder_summaries {
+            println!(
+                "    - {} (local={} B [{} file(s)], cloud={} B [{} file(s)])",
+                sf.rel_path,
+                sf.local_bytes,
+                sf.local_file_count,
+                sf.cloud_bytes,
+                sf.cloud_file_count
+            );
+        }
+    }
+    let diffs: Vec<_> = preview
+        .items
+        .iter()
+        .filter(|it| !it.match_kind.is_zero_transfer_match())
+        .collect();
+    if !diffs.is_empty() {
+        println!("  Items Requiring Action ({}):", diffs.len());
+        for it in diffs.iter().take(25) {
+            println!(
+                "    - [{}] {} -> recommended: {}",
+                it.match_kind.label(),
+                it.item_key,
+                it.recommended_action.label()
+            );
+        }
+        if diffs.len() > 25 {
+            println!("    ... and {} more item(s)", diffs.len() - 25);
+        }
+    }
+}
+
+fn print_adoption_report(report: &AdoptionReport) {
+    println!("OpenBoxSync Folder Adoption Completed ({UNOFFICIAL_NOTICE})");
+    println!(
+        "  Sync Root:           {} (id={}, mode={:?}, path={})",
+        report.sync_root.name,
+        report.sync_root.id,
+        report.sync_root.sync_mode,
+        report.sync_root.local_path
+    );
+    println!(
+        "  Zero-Transfer:       {} adopted, {} case-renamed, {} local moves, {} remote moves",
+        report.adopted_matched,
+        report.case_renames_applied,
+        report.local_moves_applied,
+        report.remote_moves_applied
+    );
+    println!(
+        "  Transfers/Conflicts: {} uploaded, {} downloaded, {} kept-both",
+        report.uploads, report.downloads, report.conflicts_kept_both
+    );
+    println!(
+        "  Exclusions/Deletes:  {} left-alone, {} cloud-excluded, {} absent-top-excluded, {} local deletes, {} remote deletes",
+        report.left_alone_excluded,
+        report.cloud_excluded,
+        report.absent_top_folders_excluded,
+        report.local_deletes,
+        report.remote_deletes
+    );
+    if !report.subfolder_summaries.is_empty() {
+        println!(
+            "  Subfolder Disk Usage (use `openboxsync make-online-only <PATH>` to free space):"
+        );
+        for sf in &report.subfolder_summaries {
+            println!(
+                "    - {} (local={} B, {} file(s))",
+                sf.rel_path, sf.local_bytes, sf.local_file_count
+            );
+        }
+    }
+}
+
 fn print_badges_status(dto: &BadgesStatusDto) {
     println!("OpenBoxSync File Manager Badges ({UNOFFICIAL_NOTICE})");
     println!("  Enabled:           {}", dto.enabled);
@@ -1164,5 +1615,47 @@ mod tests {
             let parsed = Cli::try_parse_from(["openboxsync", "badges", sub]).unwrap();
             assert!(matches!(parsed.command, Some(Commands::Badges(_))));
         }
+
+        let p_adopt = Cli::try_parse_from([
+            "openboxsync",
+            "adopt",
+            "/tmp/OldBox",
+            "--box-folder-id",
+            "0",
+            "--dry-run",
+            "--policy",
+            "cloud",
+            "--override",
+            "notes.txt=use_local",
+        ])
+        .unwrap();
+        let Some(Commands::Adopt(adopt_args)) = p_adopt.command else {
+            panic!("expected Adopt subcommand");
+        };
+        assert!(adopt_args.dry_run);
+        assert_eq!(adopt_args.box_folder_id, "0");
+        assert_eq!(adopt_args.policy, AdoptionPolicyArg::CloudAuthoritative);
+        assert_eq!(adopt_args.overrides, vec!["notes.txt=use_local"]);
+
+        let p_oo =
+            Cli::try_parse_from(["openboxsync", "make-online-only", "/tmp/Box/Archive"]).unwrap();
+        assert!(matches!(p_oo.command, Some(Commands::MakeOnlineOnly(_))));
+
+        let p_rl =
+            Cli::try_parse_from(["openboxsync", "restore-local", "/tmp/Box/Archive"]).unwrap();
+        assert!(matches!(p_rl.command, Some(Commands::RestoreLocal(_))));
+
+        let p_rr = Cli::try_parse_from([
+            "openboxsync",
+            "rename-root",
+            "/tmp/Box/Archive",
+            "ColdArchive",
+        ])
+        .unwrap();
+        let Some(Commands::RenameRoot(rr_args)) = p_rr.command else {
+            panic!("expected RenameRoot subcommand");
+        };
+        assert_eq!(rr_args.root_or_path, "/tmp/Box/Archive");
+        assert_eq!(rr_args.new_name, "ColdArchive");
     }
 }
