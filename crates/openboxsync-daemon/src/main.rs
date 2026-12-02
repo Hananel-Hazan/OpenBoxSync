@@ -568,22 +568,25 @@ async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
 fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
     let ui_bin = resolve_ui_binary_path();
     let mode_flag = if cli.recovery {
-        "--recovery"
+        Some("--recovery")
     } else if cli.conflicts {
-        "--conflicts"
+        Some("--conflicts")
     } else if cli.adopt {
-        "--adopt"
+        Some("--adopt")
     } else if cli.folders {
-        "--folders"
+        Some("--folders")
+    } else if cli.setup {
+        Some("--setup")
     } else {
-        "--setup"
+        None
     };
 
     let mut cmd = std::process::Command::new(&ui_bin);
-    cmd.arg("--home")
-        .arg(paths.root())
-        .arg(mode_flag)
-        .arg("--api-base-url")
+    cmd.arg("--home").arg(paths.root());
+    if let Some(flag) = mode_flag {
+        cmd.arg(flag);
+    }
+    cmd.arg("--api-base-url")
         .arg(&cli.api_base_url)
         .arg("--upload-base-url")
         .arg(&cli.upload_base_url);

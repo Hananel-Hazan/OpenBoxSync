@@ -1,5 +1,6 @@
 use crate::fuse_mount::{FuseMountError, OnlineOnlyMountConfig, OnlineOnlyMountManager};
 use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server, IpcServerError};
+use crate::mount_watch::MountTableMonitor;
 use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier};
 use crate::tray::{spawn_tray, OpenBoxSyncTray, TrayCommand, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
@@ -46,8 +47,9 @@ use openboxsync_core::reconciler::{
     RemoteEventsCycleOutcome, SyncEngine, SyncRunReport,
 };
 use openboxsync_core::startup::{
-    capture_mount_and_device, effective_sync_root_path, find_enclosing_disk_root, is_path_inside,
-    is_strict_subpath, move_sync_root_local_dir, nested_online_only_children,
+    capture_mount_and_device, detect_unmounted_roots, effective_sync_root_path,
+    find_enclosing_disk_root, format_waiting_mount_points, is_path_inside, is_strict_subpath,
+    is_waiting_for_drive_only, move_sync_root_local_dir, nested_online_only_children,
     normalize_lexical_path, probe_fuse_available, read_root_marker,
     refresh_healthy_roots_for_new_machine, relative_subpath_str, relink_or_recreate_root_marker,
     set_autostart_enabled, set_desktop_shortcut_enabled, sweep_orphaned_fuse_mounts,
@@ -161,6 +163,9 @@ pub fn resolve_ui_binary_path() -> PathBuf {
 struct RuntimeState {
     phase: DaemonPhase,
     paused: bool,
+    /// Tracks whether the user explicitly paused syncing, so automatic drive reconnect
+    /// returns to `Paused` instead of overriding a manual pause.
+    user_paused: bool,
     auth_configured: bool,
     auth_health: AuthHealth,
     recovery_issues: Vec<RecoveryIssue>,
@@ -257,6 +262,7 @@ pub struct DaemonController {
     api_base_url: String,
     upload_base_url: String,
     use_live_mount_table: bool,
+    mount_table_override: Arc<StdMutex<Option<MountTable>>>,
     executor: TwoLaneExecutor,
     watcher: Arc<StdMutex<ActiveFolderWatcher>>,
     notifier: Arc<dyn Notifier>,
@@ -276,10 +282,26 @@ pub struct DaemonHandle {
     pub controller: Arc<DaemonController>,
     pub socket_path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
+    mount_event_tx: mpsc::UnboundedSender<MountTable>,
+    mount_monitor: Option<MountTableMonitor>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl DaemonHandle {
+    /// Injects a synthetic mount-table update (primarily for deterministic tests running with
+    /// `use_live_mount_table = false`) to exercise automatic drive mount/unmount transitions.
+    pub fn notify_mount_table_changed(&self, table: MountTable) {
+        {
+            let mut guard = self
+                .controller
+                .mount_table_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(table.clone());
+        }
+        let _ = self.mount_event_tx.send(table);
+    }
+
     pub fn watched_root_ids(&self) -> Vec<i64> {
         self.controller.watched_root_ids()
     }
@@ -304,7 +326,13 @@ impl DaemonHandle {
         self.shutdown_tx.clone()
     }
 
-    pub async fn wait(self) {
+    pub async fn wait(mut self) {
+        for task in self.tasks {
+            let _ = task.await;
+        }
+        if let Some(mut monitor) = self.mount_monitor.take() {
+            monitor.shutdown();
+        }
         {
             let guard = self.controller.adoption_job.lock().await;
             if let Some(ref job) = *guard {
@@ -314,9 +342,6 @@ impl DaemonHandle {
                     job.cancel.cancel();
                 }
             }
-        }
-        for task in self.tasks {
-            let _ = task.await;
         }
         self.controller.mount_manager.unmount_all().await;
         let tray = {
@@ -413,7 +438,12 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         StartupMode::NeedsFirstRunSetup => (DaemonPhase::NeedsFirstRunSetup, false, Vec::new()),
         StartupMode::PausedNeedsRecovery(issues) => {
             executor.pause();
-            (DaemonPhase::PausedNeedsRecovery, true, issues)
+            let phase = if is_waiting_for_drive_only(&issues) {
+                DaemonPhase::WaitingForDrive
+            } else {
+                DaemonPhase::PausedNeedsRecovery
+            };
+            (phase, true, issues)
         }
         StartupMode::Ready => match &report.auth_health {
             AuthHealth::NeedsReauth(_) => (DaemonPhase::AuthRequired, false, Vec::new()),
@@ -421,9 +451,12 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         },
     };
 
-    if initial_phase != DaemonPhase::PausedNeedsRecovery
-        && initial_phase != DaemonPhase::NeedsFirstRunSetup
-    {
+    if !matches!(
+        initial_phase,
+        DaemonPhase::WaitingForDrive
+            | DaemonPhase::PausedNeedsRecovery
+            | DaemonPhase::NeedsFirstRunSetup
+    ) {
         let roots = store.list_sync_roots()?;
         let exclusions_by_root = load_exclusions_by_root(&store, &roots);
         if let Err(err) = watcher.sync_roots_with_exclusions(&roots, &exclusions_by_root) {
@@ -452,6 +485,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         api_base_url: config.api_base_url.clone(),
         upload_base_url: config.upload_base_url.clone(),
         use_live_mount_table: config.use_live_mount_table,
+        mount_table_override: Arc::new(StdMutex::new(None)),
         executor,
         watcher: Arc::new(StdMutex::new(watcher)),
         notifier: Arc::clone(&notifier),
@@ -459,6 +493,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         state: Arc::new(Mutex::new(RuntimeState {
             phase: initial_phase,
             paused: initial_paused,
+            user_paused: false,
             auth_configured: auth.is_some(),
             auth_health: report.auth_health.clone(),
             recovery_issues: recovery_issues.clone(),
@@ -475,15 +510,38 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         adoption_job_seq: AtomicU64::new(0),
     });
 
-    if initial_phase != DaemonPhase::PausedNeedsRecovery
-        && initial_phase != DaemonPhase::NeedsFirstRunSetup
-    {
+    if !matches!(
+        initial_phase,
+        DaemonPhase::WaitingForDrive
+            | DaemonPhase::PausedNeedsRecovery
+            | DaemonPhase::NeedsFirstRunSetup
+    ) {
         if let Err(err) = controller.sync_online_only_mounts().await {
             tracing::error!(error = %err, "failed to mount OnlineOnly FUSE root(s) at startup");
         }
     }
 
-    if initial_phase == DaemonPhase::PausedNeedsRecovery {
+    if initial_phase == DaemonPhase::WaitingForDrive {
+        let mounts = format_waiting_mount_points(&recovery_issues);
+        let mount_list = if mounts.is_empty() {
+            "sync drive".to_string()
+        } else {
+            mounts.join(", ")
+        };
+        tracing::info!(
+            mounts = ?mounts,
+            "sync root drive(s) not mounted yet; waiting automatically for mount"
+        );
+        notifier
+            .notify(
+                "OpenBoxSync — Waiting for Drive",
+                &format!(
+                    "Waiting for {mount_list} to be mounted. Syncing will resume automatically once connected."
+                ),
+                NotificationUrgency::Low,
+            )
+            .await;
+    } else if initial_phase == DaemonPhase::PausedNeedsRecovery {
         notifier
             .notify(
                 "OpenBoxSync Paused — Recovery Needed",
@@ -652,6 +710,34 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         }
     }));
 
+    // 7. Zero-CPU kernel mount-table monitor (`/proc/self/mountinfo` POLLPRI) for automatic
+    //    drive-mount resume (`WaitingForDrive -> Idle`) and graceful runtime unmount protection.
+    let (mount_event_tx, mount_event_rx) = mpsc::unbounded_channel::<MountTable>();
+    let mount_monitor = if config.use_live_mount_table {
+        match MountTableMonitor::start(mount_event_tx.clone()) {
+            Ok(monitor) => {
+                tracing::info!("started /proc/self/mountinfo POLLPRI mount monitor");
+                Some(monitor)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to start /proc/self/mountinfo POLLPRI monitor; manual Re-check Drives remains available"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let ctrl_for_mounts = Arc::clone(&controller);
+    let mut mounts_shutdown = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        ctrl_for_mounts
+            .run_mount_monitor_loop(mount_event_rx, &mut mounts_shutdown)
+            .await;
+    }));
+
     tracing::info!(
         pid = std::process::id(),
         version = env!("CARGO_PKG_VERSION"),
@@ -664,6 +750,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         controller,
         socket_path,
         shutdown_tx,
+        mount_event_tx,
+        mount_monitor,
         tasks,
     })
 }
@@ -792,6 +880,13 @@ impl DaemonController {
     fn current_mount_table(&self) -> MountTable {
         if self.use_live_mount_table {
             MountTable::from_proc_mountinfo().unwrap_or_else(|_| self.env.mount_table.clone())
+        } else if let Some(overridden) = self
+            .mount_table_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            overridden
         } else {
             self.env.mount_table.clone()
         }
@@ -804,6 +899,252 @@ impl DaemonController {
             if let Err(err) = guard.sync_roots_with_exclusions(&roots, &exclusions_by_root) {
                 tracing::warn!(error = %err, "failed to update inotify folder watches");
             }
+        }
+    }
+
+    async fn sync_watcher_from_store_async(&self) {
+        let store = Arc::clone(&self.store);
+        let watcher = Arc::clone(&self.watcher);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(roots) = store.list_sync_roots() {
+                let exclusions_by_root = load_exclusions_by_root(&store, &roots);
+                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = guard.sync_roots_with_exclusions(&roots, &exclusions_by_root) {
+                    tracing::warn!(error = %err, "failed to update inotify folder watches");
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn run_mount_monitor_loop(
+        &self,
+        mut mount_rx: mpsc::UnboundedReceiver<MountTable>,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) {
+        const LIVE_MOUNT_SETTLE_DELAY: Duration = Duration::from_millis(350);
+
+        loop {
+            let first = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                maybe_mt = mount_rx.recv() => match maybe_mt {
+                    Some(mt) => mt,
+                    None => break,
+                }
+            };
+
+            let mut latest = first;
+            if self.use_live_mount_table {
+                // Coalesce burst mount events (e.g., VeraCrypt aux FUSE + block mount) before
+                // validating roots so we check the settled mount table once.
+                let settle = tokio::time::sleep(LIVE_MOUNT_SETTLE_DELAY);
+                tokio::pin!(settle);
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                        _ = &mut settle => break,
+                        maybe_next = mount_rx.recv() => match maybe_next {
+                            Some(mt) => latest = mt,
+                            None => return,
+                        }
+                    }
+                }
+            } else {
+                while let Ok(next) = mount_rx.try_recv() {
+                    latest = next;
+                }
+            }
+
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            self.handle_mount_table_changed(latest, shutdown_rx).await;
+        }
+    }
+
+    async fn handle_mount_table_changed(
+        &self,
+        observed_mt: MountTable,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) {
+        let _sync_guard = self.sync_lock.lock().await;
+        let current_mt = if self.use_live_mount_table {
+            self.current_mount_table()
+        } else {
+            observed_mt
+        };
+
+        let (phase, user_paused) = {
+            let st = self.state.lock().await;
+            (st.phase, st.user_paused)
+        };
+
+        match phase {
+            DaemonPhase::WaitingForDrive => {
+                let mut fresh_env = self.env.clone();
+                fresh_env.mount_table = current_mt;
+                fresh_env.now = Utc::now();
+                fresh_env.now_system = std::time::SystemTime::now();
+
+                let mut val = match StartupValidator::validate_roots_and_machine(
+                    &self.store,
+                    &fresh_env,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "mount re-validation failed while waiting for drive");
+                        return;
+                    }
+                };
+
+                // Guard against a brief FUSE/VeraCrypt race where `/proc/self/mountinfo` lists the
+                // new mount a fraction of a second before the directory tree becomes readable.
+                if !val.issues.is_empty()
+                    && !is_waiting_for_drive_only(&val.issues)
+                    && self.use_live_mount_table
+                {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    fresh_env.mount_table = self.current_mount_table();
+                    if let Ok(recheck) =
+                        StartupValidator::validate_roots_and_machine(&self.store, &fresh_env)
+                    {
+                        val = recheck;
+                    }
+                }
+
+                if val.issues.is_empty() {
+                    let next_phase = {
+                        let mut st = self.state.lock().await;
+                        st.recovery_issues.clear();
+                        st.last_error = None;
+                        st.paused = user_paused;
+                        st.phase = if user_paused {
+                            DaemonPhase::Paused
+                        } else {
+                            compute_active_phase(&st.auth_health, true, false)
+                        };
+                        st.phase
+                    };
+                    if !user_paused {
+                        self.executor.resume();
+                    }
+                    self.sync_watcher_from_store_async().await;
+                    let _ = self.sync_online_only_mounts().await;
+                    self.refresh_tray().await;
+                    tracing::info!(
+                        phase = ?next_phase,
+                        healthy_roots = val.healthy_roots.len(),
+                        "sync drive mounted and verified; resumed automatically"
+                    );
+                    self.notifier
+                        .notify(
+                            "OpenBoxSync — Drive Connected",
+                            if user_paused {
+                                "Sync drive connected and verified. Syncing remains paused at your request."
+                            } else {
+                                "Sync drive connected and verified. Syncing has resumed automatically."
+                            },
+                            NotificationUrgency::Normal,
+                        )
+                        .await;
+                } else if is_waiting_for_drive_only(&val.issues) {
+                    let changed = {
+                        let mut st = self.state.lock().await;
+                        let diff = st.recovery_issues != val.issues;
+                        st.recovery_issues = val.issues;
+                        diff
+                    };
+                    if changed {
+                        self.refresh_tray().await;
+                    }
+                } else {
+                    let issue_count = val.issues.len();
+                    {
+                        let mut st = self.state.lock().await;
+                        st.recovery_issues = val.issues;
+                        st.paused = true;
+                        st.phase = DaemonPhase::PausedNeedsRecovery;
+                    }
+                    self.refresh_tray().await;
+                    tracing::warn!(
+                        issue_count,
+                        "drive mounted but safety verification failed; escalated to PausedNeedsRecovery"
+                    );
+                    self.notifier
+                        .notify(
+                            "OpenBoxSync Paused — Recovery Needed",
+                            &format!(
+                                "Drive mounted, but {issue_count} safety check(s) failed (e.g., missing or mismatched folder marker). Syncing remains paused to protect Box data."
+                            ),
+                            NotificationUrgency::Critical,
+                        )
+                        .await;
+                }
+            }
+            DaemonPhase::Idle
+            | DaemonPhase::Syncing
+            | DaemonPhase::Paused
+            | DaemonPhase::AuthRequired => {
+                let unmounted = match detect_unmounted_roots(&self.store, &current_mt) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to inspect mount table for unmounted roots");
+                        return;
+                    }
+                };
+                if unmounted.is_empty() {
+                    return;
+                }
+                let mounts = format_waiting_mount_points(&unmounted);
+                let mount_list = if mounts.is_empty() {
+                    "sync drive".to_string()
+                } else {
+                    mounts.join(", ")
+                };
+                self.executor.pause();
+                self.mount_manager.unmount_all().await;
+                self.sync_watcher_from_store_async().await;
+                {
+                    let mut st = self.state.lock().await;
+                    st.recovery_issues = unmounted;
+                    st.paused = true;
+                    st.phase = DaemonPhase::WaitingForDrive;
+                }
+                self.refresh_tray().await;
+                tracing::info!(
+                    mounts = ?mounts,
+                    "sync drive unmounted; paused cleanly until drive reconnects"
+                );
+                self.notifier
+                    .notify(
+                        "OpenBoxSync — Drive Disconnected",
+                        &format!(
+                            "Drive {mount_list} was unmounted. Syncing is paused and will resume automatically when mounted."
+                        ),
+                        NotificationUrgency::Low,
+                    )
+                    .await;
+            }
+            DaemonPhase::Starting
+            | DaemonPhase::NeedsFirstRunSetup
+            | DaemonPhase::PausedNeedsRecovery
+            | DaemonPhase::Error => {}
         }
     }
 
@@ -1598,6 +1939,11 @@ impl DaemonController {
                     tracing::warn!(path = %path.display(), error = %err, "failed to open folder on host desktop");
                 }
             }
+            TrayCommand::RevalidateMounts => {
+                if let Err((_code, msg)) = self.apply_recovery(RecoveryAction::Revalidate).await {
+                    tracing::warn!(error = %msg, "tray Check Drives Now failed");
+                }
+            }
             TrayCommand::Quit => {
                 let _ = self.shutdown_tx.send(true);
             }
@@ -1609,6 +1955,7 @@ impl DaemonController {
         {
             let mut st = self.state.lock().await;
             st.paused = true;
+            st.user_paused = true;
             if st.recovery_issues.is_empty() && st.phase != DaemonPhase::NeedsFirstRunSetup {
                 st.phase = DaemonPhase::Paused;
             }
@@ -1617,6 +1964,19 @@ impl DaemonController {
     }
 
     async fn resume_sync(&self) -> Result<String, (&'static str, String)> {
+        let is_waiting = { self.state.lock().await.phase == DaemonPhase::WaitingForDrive };
+        if is_waiting {
+            {
+                let mut st = self.state.lock().await;
+                st.user_paused = false;
+            }
+            let msg = self.apply_recovery(RecoveryAction::Revalidate).await?;
+            let still_waiting = { self.state.lock().await.phase == DaemonPhase::WaitingForDrive };
+            if still_waiting {
+                return Err(("waiting_for_drive", msg));
+            }
+            return Ok(msg);
+        }
         {
             let mut st = self.state.lock().await;
             if !st.recovery_issues.is_empty() {
@@ -1629,6 +1989,7 @@ impl DaemonController {
                 ));
             }
             st.paused = false;
+            st.user_paused = false;
             st.last_error = None;
             st.phase = compute_active_phase(
                 &st.auth_health,
@@ -1637,7 +1998,7 @@ impl DaemonController {
             );
         }
         self.executor.resume();
-        self.sync_watcher_from_store();
+        self.sync_watcher_from_store_async().await;
         self.refresh_tray().await;
         Ok("Sync resumed".to_string())
     }
@@ -1698,6 +2059,18 @@ impl DaemonController {
 
     async fn ensure_sync_allowed(&self) -> Result<Arc<SyncEngine>, (&'static str, String)> {
         let st = self.state.lock().await;
+        if st.phase == DaemonPhase::WaitingForDrive {
+            let mounts = format_waiting_mount_points(&st.recovery_issues);
+            let label = if mounts.is_empty() {
+                "sync drive".to_string()
+            } else {
+                mounts.join(", ")
+            };
+            return Err((
+                "waiting_for_drive",
+                format!("Waiting for {label} to be mounted"),
+            ));
+        }
         if !st.recovery_issues.is_empty() {
             return Err((
                 "recovery_required",
@@ -2032,6 +2405,23 @@ impl DaemonController {
         })
     }
 
+    /// Acquires `sync_lock` for an interactive IPC request with a bounded wait so users never hit
+    /// an opaque 30-second socket timeout if a background sync cycle or large transfer is active.
+    async fn acquire_sync_lock_for_ipc(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, (&'static str, String)> {
+        const IPC_SYNC_LOCK_TIMEOUT: Duration = Duration::from_secs(8);
+        tokio::time::timeout(IPC_SYNC_LOCK_TIMEOUT, self.sync_lock.lock())
+            .await
+            .map_err(|_| {
+                (
+                    "sync_busy",
+                    "A background sync is currently in progress. Wait a moment or pause syncing, then try again."
+                        .to_string(),
+                )
+            })
+    }
+
     async fn upsert_sync_root(
         &self,
         box_folder_id: &str,
@@ -2040,7 +2430,7 @@ impl DaemonController {
         local_path: &str,
         local_override_path: Option<&str>,
     ) -> Result<RootStatusSummary, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let local_p = Path::new(local_path.trim());
         if local_path.trim().is_empty() || is_path_inside(local_p, self.paths.root()) {
             return Err((
@@ -2455,7 +2845,7 @@ impl DaemonController {
         as_override: bool,
         move_existing_files: bool,
     ) -> Result<RootStatusSummary, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let trimmed = new_path.trim();
         if trimmed.is_empty() {
             return Err((
@@ -2551,7 +2941,7 @@ impl DaemonController {
         dirty_policy: DeselectDirtyPolicy,
         delete_local_files: bool,
     ) -> Result<DeselectIpcOutcome, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let root = self
             .store
             .get_sync_root(root_id)
@@ -2727,7 +3117,7 @@ impl DaemonController {
         rel_path_prefix: &str,
         dirty_policy: DeselectDirtyPolicy,
     ) -> Result<DeselectIpcOutcome, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let engine = self.current_engine().await.ok_or((
             "auth_missing",
             "Box authentication is not configured yet".to_string(),
@@ -2892,7 +3282,7 @@ impl DaemonController {
         rel_path_prefix: &str,
         box_item_id: Option<&str>,
     ) -> Result<String, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let root = self
             .store
             .get_sync_root(root_id)
@@ -3128,7 +3518,7 @@ impl DaemonController {
         box_id: &str,
         choice: openboxsync_core::reconciler::ConflictResolutionChoice,
     ) -> Result<String, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let engine = self.current_engine().await.ok_or((
             "auth_missing",
             "Box authentication is not configured yet".to_string(),
@@ -3162,7 +3552,7 @@ impl DaemonController {
         &self,
         action: RecoveryAction,
     ) -> Result<String, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let mount_table = self.current_mount_table();
 
         match action {
@@ -3249,31 +3639,48 @@ impl DaemonController {
                     let mut st = self.state.lock().await;
                     st.recovery_issues.clear();
                     st.paused = false;
+                    st.user_paused = false;
                     st.last_error = None;
                     st.auth_health = report.auth_health.clone();
                     st.phase = compute_active_phase(&report.auth_health, true, false);
                 }
                 self.executor.resume();
-                self.sync_watcher_from_store();
+                self.sync_watcher_from_store_async().await;
                 let _ = self.sync_online_only_mounts().await;
                 "All recovery checks passed; syncing resumed".to_string()
             }
             StartupMode::PausedNeedsRecovery(issues) => {
+                let waiting_only = is_waiting_for_drive_only(&issues);
+                let waiting_mounts = format_waiting_mount_points(&issues);
                 let count = issues.len();
                 {
                     let mut st = self.state.lock().await;
                     st.recovery_issues = issues;
                     st.paused = true;
-                    st.phase = DaemonPhase::PausedNeedsRecovery;
+                    st.phase = if waiting_only {
+                        DaemonPhase::WaitingForDrive
+                    } else {
+                        DaemonPhase::PausedNeedsRecovery
+                    };
                 }
                 self.mount_manager.unmount_all().await;
-                format!("Recovery action applied; {count} issue(s) still require attention")
+                if waiting_only {
+                    let label = if waiting_mounts.is_empty() {
+                        "sync drive".to_string()
+                    } else {
+                        waiting_mounts.join(", ")
+                    };
+                    format!("Still waiting for {label} to be mounted; syncing will resume automatically once connected")
+                } else {
+                    format!("Recovery action applied; {count} issue(s) still require attention")
+                }
             }
             StartupMode::NeedsFirstRunSetup => {
                 {
                     let mut st = self.state.lock().await;
                     st.recovery_issues.clear();
                     st.paused = false;
+                    st.user_paused = false;
                     st.phase = DaemonPhase::NeedsFirstRunSetup;
                 }
                 "First-run setup is required".to_string()
@@ -3286,7 +3693,7 @@ impl DaemonController {
 
     async fn sync_now(&self, root_id: Option<i64>) -> Result<String, (&'static str, String)> {
         self.ensure_sync_allowed().await?;
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let engine = self.ensure_sync_allowed().await?;
 
         let all_roots = self
@@ -3376,7 +3783,7 @@ impl DaemonController {
 
     async fn scan_local_now(&self, root_id: Option<i64>) -> Result<String, (&'static str, String)> {
         self.ensure_sync_allowed().await?;
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let engine = self.ensure_sync_allowed().await?;
 
         let all_roots = self
@@ -3522,15 +3929,40 @@ impl DaemonController {
                 _ = shutdown_rx.changed() => break,
                 res = async {
                     let server = engine.client.get_long_poll_server().await?;
-                    engine.client.poll_realtime_server(&server.url).await
+                    let poll_timeout = Duration::from_secs(
+                        server
+                            .retry_timeout
+                            .unwrap_or(610)
+                            .clamp(30, 900)
+                            .saturating_add(30),
+                    );
+                    engine
+                        .client
+                        .poll_realtime_server_with_timeout(&server.url, poll_timeout)
+                        .await
                 } => res,
             };
 
             match long_poll_res {
                 Ok(msg) => {
                     backoff = Duration::from_secs(2);
-                    if msg.message == "new_change" {
-                        self.apply_remote_events_cycle().await;
+                    match msg.message.as_str() {
+                        "new_change" => {
+                            self.apply_remote_events_cycle().await;
+                        }
+                        "reconnect" | "max_retries" => {
+                            tracing::debug!(
+                                message = %msg.message,
+                                "Box realtime long-poll channel refreshing; running catch-up check"
+                            );
+                            self.apply_remote_events_cycle().await;
+                        }
+                        other => {
+                            tracing::debug!(
+                                message = %other,
+                                "Box realtime long-poll returned non-change message"
+                            );
+                        }
                     }
                 }
                 Err(err) => {
@@ -4820,16 +5252,17 @@ impl DaemonController {
             };
         }
 
-        let tracked_under = self
+        const SMALL_SUBTREE_BADGE_LIMIT: usize = 256;
+
+        if self
             .store
-            .list_tracked_items_by_prefix(root.id, norm_rel)
-            .unwrap_or_default();
-        if tracked_under.iter().any(|t| {
-            matches!(
-                t.sync_state,
-                SyncState::PendingUpload | SyncState::PendingDownload
+            .has_tracked_states_under_prefix(
+                root.id,
+                norm_rel,
+                &[SyncState::PendingUpload, SyncState::PendingDownload],
             )
-        }) {
+            .unwrap_or(false)
+        {
             return PathBadgeEntry {
                 path: raw_path.to_string(),
                 status: PathBadgeStatus::Syncing,
@@ -4841,7 +5274,18 @@ impl DaemonController {
             };
         }
 
-        if tracked_under.len() <= 256 {
+        // Only materialize tracked rows for small directories (`<= 256` items); large roots/trees
+        // (100K+ rows) use constant-memory SQLite index probes so badge queries never inflate RSS.
+        let small_subtree = match self.store.list_tracked_items_by_prefix_bounded(
+            root.id,
+            norm_rel,
+            SMALL_SUBTREE_BADGE_LIMIT + 1,
+        ) {
+            Ok(rows) if rows.len() <= SMALL_SUBTREE_BADGE_LIMIT => Some(rows),
+            _ => None,
+        };
+
+        if let Some(ref tracked_under) = small_subtree {
             for t in tracked_under
                 .iter()
                 .filter(|t| t.item_type == ItemType::File && t.sync_state == SyncState::Synced)
@@ -4927,12 +5371,15 @@ impl DaemonController {
             nested_statuses.push((child_status, child_detail));
         }
 
-        if tracked_under.iter().any(|t| {
-            matches!(
-                t.sync_state,
-                SyncState::ConflictPendingUser | SyncState::Error
+        if self
+            .store
+            .has_tracked_states_under_prefix(
+                root.id,
+                norm_rel,
+                &[SyncState::ConflictPendingUser, SyncState::Error],
             )
-        }) {
+            .unwrap_or(false)
+        {
             return PathBadgeEntry {
                 path: raw_path.to_string(),
                 status: PathBadgeStatus::Error,
@@ -4978,35 +5425,37 @@ impl DaemonController {
         }
 
         // Quick direct-child check for brand-new untracked non-ignored files in small folders
-        if tracked_under.len() <= 256 && full_path.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(&full_path) {
-                for entry in rd.take(128).flatten() {
-                    let name = entry.file_name();
-                    let Some(name_str) = name.to_str() else {
-                        continue;
-                    };
-                    let child_rel = if norm_rel.is_empty() {
-                        name_str.to_string()
-                    } else {
-                        format!("{norm_rel}/{name_str}")
-                    };
-                    if ignore.matches_builtin_or_db_exclusion_local(&child_rel) {
-                        continue;
-                    }
-                    let child_is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                    if ignore.should_ignore_local(&child_rel, child_is_dir) {
-                        continue;
-                    }
-                    if !tracked_under.iter().any(|t| t.rel_path == child_rel) {
-                        return PathBadgeEntry {
-                            path: raw_path.to_string(),
-                            status: PathBadgeStatus::Syncing,
-                            pinned: true,
-                            sync_mode: Some(root.sync_mode),
-                            sync_root_id: Some(root.id),
-                            is_dir: true,
-                            detail: None,
+        if let Some(ref tracked_under) = small_subtree {
+            if full_path.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&full_path) {
+                    for entry in rd.take(128).flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
                         };
+                        let child_rel = if norm_rel.is_empty() {
+                            name_str.to_string()
+                        } else {
+                            format!("{norm_rel}/{name_str}")
+                        };
+                        if ignore.matches_builtin_or_db_exclusion_local(&child_rel) {
+                            continue;
+                        }
+                        let child_is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                        if ignore.should_ignore_local(&child_rel, child_is_dir) {
+                            continue;
+                        }
+                        if !tracked_under.iter().any(|t| t.rel_path == child_rel) {
+                            return PathBadgeEntry {
+                                path: raw_path.to_string(),
+                                status: PathBadgeStatus::Syncing,
+                                pinned: true,
+                                sync_mode: Some(root.sync_mode),
+                                sync_root_id: Some(root.id),
+                                is_dir: true,
+                                detail: None,
+                            };
+                        }
                     }
                 }
             }
@@ -5016,8 +5465,15 @@ impl DaemonController {
             let mut statuses = Vec::with_capacity(nested_statuses.len() + 1);
             // Count local offline content ONLY when tracked files (or non-ancestor child items)
             // exist locally — not merely the queried ancestor folder's own tracked row!
-            let has_local_offline_files =
-                tracked_under.iter().any(|t| t.item_type == ItemType::File);
+            let has_local_offline_files = match small_subtree {
+                Some(ref tracked_under) => {
+                    tracked_under.iter().any(|t| t.item_type == ItemType::File)
+                }
+                None => self
+                    .store
+                    .has_tracked_file_under_prefix(root.id, norm_rel)
+                    .unwrap_or(false),
+            };
             if has_local_offline_files {
                 statuses.push(PathBadgeStatus::Offline);
             }
@@ -5993,7 +6449,7 @@ impl DaemonController {
         &self,
         raw_path: &str,
     ) -> Result<SubtreeRootOutcome, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return Err((
@@ -6312,7 +6768,7 @@ impl DaemonController {
         &self,
         raw_path: &str,
     ) -> Result<SubtreeRootOutcome, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return Err((
@@ -6483,7 +6939,7 @@ impl DaemonController {
         new_name: &str,
         new_parent_path: Option<&str>,
     ) -> Result<RootStatusSummary, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let clean_name = validate_folder_basename(new_name)?;
         let engine = self.ensure_sync_allowed().await?;
 

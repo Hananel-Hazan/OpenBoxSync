@@ -1995,6 +1995,94 @@ pub enum RecoveryIssue {
     },
 }
 
+/// Returns `true` when `issues` is non-empty and consists exclusively of unmounted-drive issues
+/// (`RecoveryIssue::SyncRootUnmounted`), indicating the daemon can calmly wait for the drive to
+/// mount and auto-resume rather than escalating to a critical manual recovery lock.
+pub fn is_waiting_for_drive_only(issues: &[RecoveryIssue]) -> bool {
+    !issues.is_empty()
+        && issues
+            .iter()
+            .all(|issue| matches!(issue, RecoveryIssue::SyncRootUnmounted { .. }))
+}
+
+/// Returns a deduplicated, sorted list of human-readable mount points (falling back to root paths)
+/// for all `RecoveryIssue::SyncRootUnmounted` entries in `issues`.
+pub fn format_waiting_mount_points(issues: &[RecoveryIssue]) -> Vec<String> {
+    let mut labels: Vec<String> = issues
+        .iter()
+        .filter_map(|issue| match issue {
+            RecoveryIssue::SyncRootUnmounted {
+                path,
+                expected_mount_point,
+                ..
+            } => Some(
+                expected_mount_point
+                    .as_deref()
+                    .unwrap_or(path.as_path())
+                    .display()
+                    .to_string(),
+            ),
+            _ => None,
+        })
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RootValidationResult {
+    pub issues: Vec<RecoveryIssue>,
+    pub healthy_roots: Vec<i64>,
+    pub healthy_root_dirs: Vec<PathBuf>,
+    pub skip_boxpart_dirs: Vec<PathBuf>,
+    pub unmounted_stale_fuse_roots: Vec<PathBuf>,
+}
+
+fn is_root_mount_missing(root: &SyncRoot, effective_path: &Path, mount_table: &MountTable) -> bool {
+    root.expected_mount_point.as_deref().is_some_and(|mp| {
+        let mp_path = Path::new(mp);
+        if mount_table.is_mounted(mp_path) {
+            return false;
+        }
+        // Never mistake an unmounted OnlineOnly virtual FUSE root directory itself for a
+        // missing physical drive when its enclosing host mount point is present.
+        if root.sync_mode == SyncMode::OnlineOnly
+            && normalize_lexical_path(mp_path) == normalize_lexical_path(effective_path)
+        {
+            if let Some(parent_dir) = effective_path.parent() {
+                if mount_table.mount_point_for(parent_dir).is_some() {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
+/// Fast, zero-disk-I/O check inspecting only `mount_table` for enabled sync roots whose expected
+/// underlying mount point has disappeared (e.g., VeraCrypt or removable drive unmounted).
+pub fn detect_unmounted_roots(
+    store: &StateStore,
+    mount_table: &MountTable,
+) -> Result<Vec<RecoveryIssue>, StartupError> {
+    let mut unmounted = Vec::new();
+    for root in store.list_sync_roots()? {
+        if !root.enabled {
+            continue;
+        }
+        let effective_path = effective_sync_root_path(&root).to_path_buf();
+        if is_root_mount_missing(&root, &effective_path, mount_table) {
+            unmounted.push(RecoveryIssue::SyncRootUnmounted {
+                root_id: root.id,
+                path: effective_path,
+                expected_mount_point: root.expected_mount_point.map(PathBuf::from),
+            });
+        }
+    }
+    Ok(unmounted)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StartupMode {
     NeedsFirstRunSetup,
@@ -2039,31 +2127,14 @@ pub struct StartupReport {
 pub struct StartupValidator;
 
 impl StartupValidator {
-    pub async fn validate(
+    /// Lightweight validation of `machine_id`, sync-root mounts, device IDs, and
+    /// `.openboxsync-root` UUID markers without running slow SQLite `quick_check` or
+    /// full-tree `.boxpart` sweeps (used for fast event-driven mount-resume checks).
+    pub fn validate_roots_and_machine(
         store: &StateStore,
         env: &StartupEnvironment,
-        auth: Option<&dyn AuthProvider>,
-        aborter: Option<&dyn UploadSessionAborter>,
-    ) -> Result<StartupReport, StartupError> {
+    ) -> Result<RootValidationResult, StartupError> {
         let mut issues = Vec::new();
-        let mut db_integrity_ok = true;
-
-        if let Err(DbError::IntegrityFailed(lines)) = store.quick_check() {
-            db_integrity_ok = false;
-            issues.push(RecoveryIssue::DbIntegrityFailed(lines));
-        }
-
-        if issues.is_empty() && !store.is_initialized()? {
-            return Ok(StartupReport {
-                mode: StartupMode::NeedsFirstRunSetup,
-                db_integrity_ok,
-                autostart: AutostartAction::DisabledNoOp,
-                desktop_shortcut: AutostartAction::DisabledNoOp,
-                auth_health: AuthHealth::NotChecked,
-                healthy_roots: Vec::new(),
-                sweep: SweepReport::default(),
-            });
-        }
 
         // 1. Machine ID check
         match store.machine_id()? {
@@ -2111,26 +2182,7 @@ impl StartupValidator {
         for root in enabled_roots.drain(..) {
             let effective_path = effective_sync_root_path(&root).to_path_buf();
 
-            let mount_missing = root.expected_mount_point.as_deref().is_some_and(|mp| {
-                let mp_path = Path::new(mp);
-                if env.mount_table.is_mounted(mp_path) {
-                    return false;
-                }
-                // Never mistake an unmounted OnlineOnly virtual FUSE root directory itself for a
-                // missing physical drive when its enclosing host mount point is present.
-                if root.sync_mode == SyncMode::OnlineOnly
-                    && normalize_lexical_path(mp_path) == normalize_lexical_path(&effective_path)
-                {
-                    if let Some(parent_dir) = effective_path.parent() {
-                        if env.mount_table.mount_point_for(parent_dir).is_some() {
-                            return false;
-                        }
-                    }
-                }
-                true
-            });
-
-            if mount_missing {
+            if is_root_mount_missing(&root, &effective_path, &env.mount_table) {
                 issues.push(RecoveryIssue::SyncRootUnmounted {
                     root_id: root.id,
                     path: effective_path,
@@ -2206,6 +2258,48 @@ impl StartupValidator {
                 }
             }
         }
+
+        Ok(RootValidationResult {
+            issues,
+            healthy_roots,
+            healthy_root_dirs,
+            skip_boxpart_dirs,
+            unmounted_stale_fuse_roots,
+        })
+    }
+
+    pub async fn validate(
+        store: &StateStore,
+        env: &StartupEnvironment,
+        auth: Option<&dyn AuthProvider>,
+        aborter: Option<&dyn UploadSessionAborter>,
+    ) -> Result<StartupReport, StartupError> {
+        let mut issues = Vec::new();
+        let mut db_integrity_ok = true;
+
+        if let Err(DbError::IntegrityFailed(lines)) = store.quick_check() {
+            db_integrity_ok = false;
+            issues.push(RecoveryIssue::DbIntegrityFailed(lines));
+        }
+
+        if issues.is_empty() && !store.is_initialized()? {
+            return Ok(StartupReport {
+                mode: StartupMode::NeedsFirstRunSetup,
+                db_integrity_ok,
+                autostart: AutostartAction::DisabledNoOp,
+                desktop_shortcut: AutostartAction::DisabledNoOp,
+                auth_health: AuthHealth::NotChecked,
+                healthy_roots: Vec::new(),
+                sweep: SweepReport::default(),
+            });
+        }
+
+        let root_val = Self::validate_roots_and_machine(store, env)?;
+        issues.extend(root_val.issues);
+        let healthy_roots = root_val.healthy_roots;
+        let healthy_root_dirs = root_val.healthy_root_dirs;
+        let skip_boxpart_dirs = root_val.skip_boxpart_dirs;
+        let unmounted_stale_fuse_roots = root_val.unmounted_stale_fuse_roots;
 
         // 3. Opt-in autostart & desktop shortcut .desktop path self-heal
         // (strictly touches real_user_home ONLY when enabled == true)

@@ -1103,26 +1103,154 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<TrackedItem>, DbError> {
-        let trimmed = rel_path_prefix.trim_matches('/');
-        if trimmed.is_empty() {
+        let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_tracked_items_for_root(sync_root_id);
-        }
-        let like_pattern = format!("{}/%", escape_like(trimmed));
+        };
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                     sync_state, last_synced_at, updated_at
              FROM tracked_items
-             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
+             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
              ORDER BY rel_path ASC;",
         )?;
-        let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
+        let mut rows = stmt.query(params![sync_root_id, trimmed, lower, upper])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             out.push(row_to_tracked_item(row)?);
         }
         Ok(out)
+    }
+
+    /// Queries at most `limit` tracked items matching `rel_path_prefix` or any descendant under
+    /// `rel_path_prefix/`, avoiding loading 100K+ rows into memory during badge roll-ups.
+    pub fn list_tracked_items_by_prefix_bounded(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = limit.min(i64::MAX as usize) as i64;
+        let conn = self.lock_conn();
+        let mut out = Vec::with_capacity(limit.min(512));
+        if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
+            let mut stmt = conn.prepare(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
+                 LIMIT ?5;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, trimmed, lower, upper, limit_i64])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1
+                 LIMIT ?2;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, limit_i64])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` if any tracked item in `sync_root_id` under `rel_path_prefix` has one of
+    /// `states`, using `idx_tracked_items_state` with O(1) memory (`+sync_root_id` forces the
+    /// sparse state index instead of scanning 100K+ synced rows).
+    pub fn has_tracked_states_under_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+        states: &[SyncState],
+    ) -> Result<bool, DbError> {
+        if states.is_empty() {
+            return Ok(false);
+        }
+        let placeholders = (0..states.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let conn = self.lock_conn();
+        if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
+            let p_exact = states.len() + 2;
+            let p_lower = states.len() + 3;
+            let p_upper = states.len() + 4;
+            let sql = format!(
+                "SELECT 1 FROM tracked_items
+                 WHERE sync_state IN ({placeholders})
+                   AND +sync_root_id = ?1
+                   AND (rel_path = ?{p_exact} OR (rel_path >= ?{p_lower} AND rel_path < ?{p_upper}))
+                 LIMIT 1;"
+            );
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(states.len() + 4);
+            values.push(rusqlite::types::Value::Integer(sync_root_id));
+            for st in states {
+                values.push(rusqlite::types::Value::Text(st.as_str().to_string()));
+            }
+            values.push(rusqlite::types::Value::Text(trimmed.to_string()));
+            values.push(rusqlite::types::Value::Text(lower));
+            values.push(rusqlite::types::Value::Text(upper));
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+            Ok(rows.next()?.is_some())
+        } else {
+            let sql = format!(
+                "SELECT 1 FROM tracked_items
+                 WHERE sync_state IN ({placeholders})
+                   AND +sync_root_id = ?1
+                 LIMIT 1;"
+            );
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(states.len() + 1);
+            values.push(rusqlite::types::Value::Integer(sync_root_id));
+            for st in states {
+                values.push(rusqlite::types::Value::Text(st.as_str().to_string()));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+            Ok(rows.next()?.is_some())
+        }
+    }
+
+    /// Returns `true` if at least one tracked file exists in `sync_root_id` under `rel_path_prefix`
+    /// without materializing all tracked items in memory.
+    pub fn has_tracked_file_under_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
+            let mut stmt = conn.prepare(
+                "SELECT 1 FROM tracked_items
+                 WHERE sync_root_id = ?1
+                   AND item_type = 'file'
+                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
+                 LIMIT 1;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, trimmed, lower, upper])?;
+            Ok(rows.next()?.is_some())
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT 1 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND item_type = 'file'
+                 LIMIT 1;",
+            )?;
+            let mut rows = stmt.query([sync_root_id])?;
+            Ok(rows.next()?.is_some())
+        }
     }
 
     /// Lists only tracked folder rows for `sync_root_id` (used to build parent Box folder maps
@@ -2973,6 +3101,17 @@ pub fn format_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
+fn rel_path_prefix_bounds(rel_path_prefix: &str) -> Option<(&str, String, String)> {
+    let trimmed = rel_path_prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        // ASCII `'/'` (0x2F) + 1 == `'0'` (0x30), so `[trimmed/, trimmed0)` is the exact UTF-8
+        // byte range of all descendants under `trimmed/` and uses the `(sync_root_id, rel_path)` index.
+        Some((trimmed, format!("{trimmed}/"), format!("{trimmed}0")))
+    }
+}
+
 fn escape_like(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -4236,5 +4375,167 @@ mod tests {
 
         store.deselect_sync_root(root.id).unwrap();
         assert_eq!(store.count_pinned_items().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_bounded_prefix_and_state_badge_queries_handle_sibling_prefixes_and_caps() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("badge_queries.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: "/mnt/data/Box".to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-badge".to_string(),
+                expected_mount_point: Some("/mnt/data".to_string()),
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let now = format_utc(Utc::now());
+        let mut batch = Vec::new();
+        // Insert 300 synced items under `proj/` plus sibling prefixes `proj-other/`, `proj0/`, `proj_2/`.
+        for i in 0..300usize {
+            batch.push(TrackedItem {
+                box_id: format!("f-proj-{i}"),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::File,
+                rel_path: format!("proj/file_{i:03}.txt"),
+                name: format!("file_{i:03}.txt"),
+                size: 16,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(100),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            });
+        }
+        // Empty folder `only_dirs/sub` (folder row only, no file rows)
+        batch.push(TrackedItem {
+            box_id: "d-only".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "only_dirs/sub".to_string(),
+            name: "sub".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        });
+        // Sibling prefixes with pending/error states must NOT bleed into `proj`.
+        for (id, rel, st) in [
+            ("f-sib-dash", "proj-other/a.txt", SyncState::PendingUpload),
+            ("f-sib-zero", "proj0/b.txt", SyncState::Error),
+            (
+                "f-sib-under",
+                "proj_2/c.txt",
+                SyncState::ConflictPendingUser,
+            ),
+        ] {
+            batch.push(TrackedItem {
+                box_id: id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::File,
+                rel_path: rel.to_string(),
+                name: rel.rsplit('/').next().unwrap().to_string(),
+                size: 10,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(100),
+                local_dev: None,
+                local_ino: None,
+                sync_state: st,
+                last_synced_at: None,
+                updated_at: now.clone(),
+            });
+        }
+        store.bulk_upsert_tracked_items(&batch).unwrap();
+
+        // Bounded prefix query stops at cap (257) rather than loading all 300+ rows.
+        assert_eq!(
+            store
+                .list_tracked_items_by_prefix_bounded(root.id, "", 257)
+                .unwrap()
+                .len(),
+            257
+        );
+        assert_eq!(
+            store
+                .list_tracked_items_by_prefix_bounded(root.id, "proj", 257)
+                .unwrap()
+                .len(),
+            257
+        );
+        assert_eq!(
+            store
+                .list_tracked_items_by_prefix_bounded(root.id, "proj0", 257)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // State checks: root has both pending and error (from siblings), `proj` has neither!
+        assert!(store
+            .has_tracked_states_under_prefix(
+                root.id,
+                "",
+                &[SyncState::PendingUpload, SyncState::PendingDownload]
+            )
+            .unwrap());
+        assert!(store
+            .has_tracked_states_under_prefix(
+                root.id,
+                "",
+                &[SyncState::ConflictPendingUser, SyncState::Error]
+            )
+            .unwrap());
+        assert!(!store
+            .has_tracked_states_under_prefix(
+                root.id,
+                "proj",
+                &[SyncState::PendingUpload, SyncState::PendingDownload]
+            )
+            .unwrap());
+        assert!(!store
+            .has_tracked_states_under_prefix(
+                root.id,
+                "proj",
+                &[SyncState::ConflictPendingUser, SyncState::Error]
+            )
+            .unwrap());
+        assert!(store
+            .has_tracked_states_under_prefix(root.id, "proj-other", &[SyncState::PendingUpload])
+            .unwrap());
+        assert!(store
+            .has_tracked_states_under_prefix(root.id, "proj0", &[SyncState::Error])
+            .unwrap());
+        assert!(store
+            .has_tracked_states_under_prefix(root.id, "proj_2", &[SyncState::ConflictPendingUser])
+            .unwrap());
+
+        // File existence check distinguishes file subtrees from folder-only subtrees.
+        assert!(store
+            .has_tracked_file_under_prefix(root.id, "proj")
+            .unwrap());
+        assert!(!store
+            .has_tracked_file_under_prefix(root.id, "only_dirs")
+            .unwrap());
     }
 }

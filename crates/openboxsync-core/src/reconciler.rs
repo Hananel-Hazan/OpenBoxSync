@@ -2379,10 +2379,23 @@ impl SyncEngine {
                 match scope {
                     RootEventScope::Untouched => {}
                     RootEventScope::FullRoot => {
+                        tracing::info!(
+                            root_id = root.id,
+                            root_name = %root.name,
+                            events_count = fetched.events.len(),
+                            hit_page_cap = fetched.hit_page_cap,
+                            "remote Box events triggered full-root reconciliation"
+                        );
                         let report = self.reconcile_and_sync_root(root, scan_local).await?;
                         reports.push((root.id, report));
                     }
                     RootEventScope::Folders(affected_folders) => {
+                        tracing::info!(
+                            root_id = root.id,
+                            root_name = %root.name,
+                            affected_folder_count = affected_folders.len(),
+                            "remote Box events triggered scoped folder reconciliation"
+                        );
                         let report = self
                             .reconcile_remote_folders(root, &affected_folders, scan_local)
                             .await?;
@@ -2437,6 +2450,15 @@ impl SyncEngine {
             .map(|(i, r)| (r.box_folder_id.as_str(), i))
             .collect();
 
+        // Pre-load per-root IgnoreFilters (including SQLite selective-sync exclusion rules)
+        // so remote events inside excluded/skipped folders NEVER trigger full-root crawls.
+        let mut root_ignores: Vec<IgnoreFilter> = Vec::with_capacity(roots.len());
+        for root in roots {
+            let exclusions = self.store.list_exclusion_rules(root.id)?;
+            let root_dir = effective_sync_root_path(root);
+            root_ignores.push(IgnoreFilter::load_from_root(root_dir, &exclusions));
+        }
+
         for ev in events {
             if !is_sync_relevant_event_type(&ev.event_type) {
                 continue;
@@ -2480,36 +2502,93 @@ impl SyncEngine {
                 None => None,
             };
 
+            let is_ignored_under_parent = |r_idx: usize, parent_rel: &str| -> bool {
+                let rel = if parent_rel.is_empty() {
+                    src.name.clone()
+                } else {
+                    format!("{parent_rel}/{}", src.name)
+                };
+                root_ignores[r_idx].should_ignore_remote(&src.id, &src.item_type, &rel, &src.name)
+            };
+
             if src.item_type == "folder" {
                 let mut matched_any = false;
                 if let Some(&r_idx) = root_idx_by_box_folder_id.get(src.id.as_str()) {
-                    scopes[r_idx] = RootEventScope::FullRoot;
                     matched_any = true;
+                    if is_folder_tree_structural_event(&ev.event_type) {
+                        tracing::info!(
+                            root_id = roots[r_idx].id,
+                            event_type = %ev.event_type,
+                            box_id = %src.id,
+                            name = %src.name,
+                            "escalating remote event to full-root reconciliation (structural event on root folder)"
+                        );
+                        scopes[r_idx] = RootEventScope::FullRoot;
+                    } else {
+                        scopes[r_idx].add_folder(src.id.clone(), String::new());
+                    }
                 }
                 if let Some(ref st) = src_tracked {
                     if let Some(&r_idx) = root_idx_by_id.get(&st.sync_root_id) {
-                        scopes[r_idx] = RootEventScope::FullRoot;
                         matched_any = true;
+                        if is_folder_tree_structural_event(&ev.event_type) {
+                            tracing::info!(
+                                root_id = roots[r_idx].id,
+                                event_type = %ev.event_type,
+                                box_id = %src.id,
+                                rel_path = %st.rel_path,
+                                "escalating remote event to full-root reconciliation (structural event on tracked folder)"
+                            );
+                            scopes[r_idx] = RootEventScope::FullRoot;
+                        } else {
+                            scopes[r_idx].add_folder(st.box_id.clone(), st.rel_path.clone());
+                        }
                     }
                 }
                 if let Some((r_idx, pid, prel)) = parent_match {
+                    let already_scoped_tracked_folder = src_tracked
+                        .as_ref()
+                        .is_some_and(|st| st.sync_root_id == roots[r_idx].id);
                     matched_any = true;
-                    if is_folder_tree_structural_event(&ev.event_type) {
-                        scopes[r_idx] = RootEventScope::FullRoot;
-                    } else {
+                    if !already_scoped_tracked_folder && !is_ignored_under_parent(r_idx, &prel) {
+                        // Tracked folder structural events are already handled via `src_tracked`
+                        // above; newly created/copied/moved-in folders under `pid` are discovered
+                        // and fetched strictly by `reconcile_remote_folders` (which also falls back
+                        // to full-root if any tracked child folder vanished or changed name).
                         scopes[r_idx].add_folder(pid, prel);
                     }
                 }
                 if !matched_any {
-                    if parent_id.is_none() {
-                        scopes.fill(RootEventScope::FullRoot);
-                    } else {
+                    let has_path_collection = src
+                        .path_collection
+                        .as_ref()
+                        .is_some_and(|pc| !pc.entries.is_empty());
+                    if has_path_collection {
                         self.mark_roots_from_path_collection(
                             src,
+                            &root_ignores,
                             &root_idx_by_id,
                             &root_idx_by_box_folder_id,
                             &mut scopes,
                         )?;
+                    } else if parent_id.is_none() {
+                        for (r_idx, scope) in scopes.iter_mut().enumerate() {
+                            if !root_ignores[r_idx].should_ignore_remote(
+                                &src.id,
+                                &src.item_type,
+                                &src.name,
+                                &src.name,
+                            ) {
+                                tracing::info!(
+                                    root_id = roots[r_idx].id,
+                                    event_type = %ev.event_type,
+                                    box_id = %src.id,
+                                    name = %src.name,
+                                    "escalating remote folder event without parent/path_collection to full-root reconciliation"
+                                );
+                                *scope = RootEventScope::FullRoot;
+                            }
+                        }
                     }
                 }
                 continue;
@@ -2533,25 +2612,55 @@ impl SyncEngine {
                     if let Some(pid) = old_parent_id {
                         scopes[r_idx].add_folder(pid, old_parent_rel);
                     } else {
+                        tracing::info!(
+                            root_id = roots[r_idx].id,
+                            event_type = %ev.event_type,
+                            box_id = %src.id,
+                            rel_path = %st.rel_path,
+                            "escalating remote file event to full-root reconciliation (missing tracked parent folder)"
+                        );
                         scopes[r_idx] = RootEventScope::FullRoot;
                     }
                 }
             }
             if let Some((r_idx, pid, prel)) = parent_match {
                 matched_any = true;
-                scopes[r_idx].add_folder(pid, prel);
+                if !is_ignored_under_parent(r_idx, &prel) {
+                    scopes[r_idx].add_folder(pid, prel);
+                }
             }
 
             if !matched_any {
-                if parent_id.is_none() {
-                    scopes.fill(RootEventScope::FullRoot);
-                } else {
+                let has_path_collection = src
+                    .path_collection
+                    .as_ref()
+                    .is_some_and(|pc| !pc.entries.is_empty());
+                if has_path_collection {
                     self.mark_roots_from_path_collection(
                         src,
+                        &root_ignores,
                         &root_idx_by_id,
                         &root_idx_by_box_folder_id,
                         &mut scopes,
                     )?;
+                } else if parent_id.is_none() {
+                    for (r_idx, scope) in scopes.iter_mut().enumerate() {
+                        if !root_ignores[r_idx].should_ignore_remote(
+                            &src.id,
+                            &src.item_type,
+                            &src.name,
+                            &src.name,
+                        ) {
+                            tracing::info!(
+                                root_id = roots[r_idx].id,
+                                event_type = %ev.event_type,
+                                box_id = %src.id,
+                                name = %src.name,
+                                "escalating remote file event without parent/path_collection to full-root reconciliation"
+                            );
+                            *scope = RootEventScope::FullRoot;
+                        }
+                    }
                 }
             }
         }
@@ -2562,6 +2671,7 @@ impl SyncEngine {
     fn mark_roots_from_path_collection(
         &self,
         src: &BoxEntry,
+        root_ignores: &[IgnoreFilter],
         root_idx_by_id: &HashMap<i64, usize>,
         root_idx_by_box_folder_id: &HashMap<&str, usize>,
         scopes: &mut [RootEventScope],
@@ -2569,17 +2679,94 @@ impl SyncEngine {
         let Some(ref pc) = src.path_collection else {
             return Ok(());
         };
-        for anc in &pc.entries {
+        let entries = &pc.entries;
+
+        // Track which roots match somewhere in `path_collection`, remembering the anchor index
+        // and the deepest already-tracked ancestor folder inside that root so we can:
+        //   1. Check exclusion rules along the exact relative path under that root (skipping
+        //      events inside excluded subfolders with 0 API calls!), and
+        //   2. Reconcile ONLY the deepest tracked ancestor folder (letting `reconcile_remote_folders`
+        //      discover any newly-created child subfolder) instead of crawling the entire root.
+        let mut root_anchors: HashMap<usize, (usize, String, String)> = HashMap::new();
+        for (idx, anc) in entries.iter().enumerate() {
             if anc.id.is_empty() {
                 continue;
             }
             if let Some(&r_idx) = root_idx_by_box_folder_id.get(anc.id.as_str()) {
-                scopes[r_idx] = RootEventScope::FullRoot;
+                root_anchors.insert(r_idx, (idx, anc.id.clone(), String::new()));
             } else if let Some(tracked) = self.store.get_tracked_item_by_box_id(&anc.id)? {
-                if let Some(&r_idx) = root_idx_by_id.get(&tracked.sync_root_id) {
-                    scopes[r_idx] = RootEventScope::FullRoot;
+                if tracked.item_type == ItemType::Folder {
+                    if let Some(&r_idx) = root_idx_by_id.get(&tracked.sync_root_id) {
+                        root_anchors.insert(r_idx, (idx, tracked.box_id, tracked.rel_path));
+                    }
                 }
             }
+        }
+
+        for (r_idx, (anchor_idx, anchor_box_id, anchor_rel)) in root_anchors {
+            let ignore = &root_ignores[r_idx];
+            let mut rel = anchor_rel.clone();
+            let mut excluded = false;
+
+            // Walk all intermediate path_collection folders below the anchor and check exclusions.
+            for anc in &entries[(anchor_idx + 1)..] {
+                if anc.id.is_empty() {
+                    continue;
+                }
+                let anc_name = anc.name.as_deref().unwrap_or("");
+                if !anc_name.is_empty() {
+                    if rel.is_empty() {
+                        rel = anc_name.to_string();
+                    } else {
+                        rel = format!("{rel}/{anc_name}");
+                    }
+                }
+                if ignore.should_ignore_remote(&anc.id, "folder", &rel, anc_name) {
+                    excluded = true;
+                    break;
+                }
+            }
+            if excluded {
+                continue;
+            }
+
+            // Also handle abbreviated `path_collection` payloads where `src.parent` is omitted
+            // from the tail of `path_collection.entries`.
+            if let Some(ref parent) = src.parent {
+                if !parent.id.is_empty()
+                    && parent.id != anchor_box_id
+                    && entries.last().map(|e| e.id.as_str()) != Some(parent.id.as_str())
+                {
+                    let parent_name = parent.name.as_deref().unwrap_or("");
+                    if !parent_name.is_empty() {
+                        if rel.is_empty() {
+                            rel = parent_name.to_string();
+                        } else {
+                            rel = format!("{rel}/{parent_name}");
+                        }
+                    }
+                    if ignore.should_ignore_remote(&parent.id, "folder", &rel, parent_name) {
+                        continue;
+                    }
+                }
+            }
+
+            // Check `src` itself against exclusions under this root.
+            let src_rel = if rel.is_empty() {
+                src.name.clone()
+            } else if !src.name.is_empty() {
+                format!("{rel}/{}", src.name)
+            } else {
+                rel.clone()
+            };
+            if ignore.should_ignore_remote(&src.id, &src.item_type, &src_rel, &src.name) {
+                continue;
+            }
+
+            // Scoping to the deepest tracked ancestor folder causes `reconcile_remote_folders`
+            // to list only that folder and recurse strictly into newly-created subfolders —
+            // avoiding a full-root crawl of untouched sibling folders.
+            scopes[r_idx].add_folder(anchor_box_id, anchor_rel);
         }
         Ok(())
     }

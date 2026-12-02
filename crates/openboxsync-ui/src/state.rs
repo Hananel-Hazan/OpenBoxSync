@@ -1,4 +1,5 @@
 use crate::ipc_bridge::DirPickTarget;
+use crate::theme::{ThemePalette, UiDensity, UiPreferences, UiTheme};
 use crate::views::dir_picker::DirPickerModalState;
 use openboxsync_core::adopt::{
     AdoptionAction, AdoptionItem, AdoptionJobKind, AdoptionJobProgress, AdoptionMatchKind,
@@ -32,10 +33,48 @@ use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
-    Setup,
+    Overview,
     Folders,
+    BrowseBox,
+    Settings,
     Conflicts,
     Recovery,
+    Setup,
+}
+
+impl ActiveTab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Folders => "My Folders",
+            Self::BrowseBox => "Browse Box",
+            Self::Settings => "Settings",
+            Self::Conflicts | Self::Recovery => "Safety & Log",
+            Self::Setup => "Setup Wizard",
+        }
+    }
+
+    pub fn is_safety_section(self) -> bool {
+        matches!(self, Self::Conflicts | Self::Recovery)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityFilter {
+    #[default]
+    All,
+    Transfers,
+    Warnings,
+}
+
+impl ActivityFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Transfers => "Uploads & Downloads",
+            Self::Warnings => "Warnings & Errors",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1057,6 +1096,8 @@ impl HydrationUiForm {
 pub struct UiAppState {
     pub paths: AppPaths,
     pub active_tab: ActiveTab,
+    pub prefs: UiPreferences,
+    pub prefs_applied: bool,
     pub daemon_status: Option<DaemonStatus>,
     pub system_info: Option<SystemCheckInfo>,
     pub hydration_status: Option<HydrationStatusDto>,
@@ -1067,6 +1108,11 @@ pub struct UiAppState {
     pub activity: Vec<ActivityEntry>,
     pub folder_cache: FolderNodeCache,
     pub expanded_folders: HashSet<String>,
+    pub browse_scope_root_id: Option<i64>,
+    pub browse_search: String,
+    pub excluded_search: HashMap<i64, String>,
+    pub activity_filter: ActivityFilter,
+    pub activity_search: String,
     pub relink_inputs: HashMap<i64, String>,
     pub dirty_modal: Option<DirtyDeselectModal>,
     pub move_modal: Option<MoveRootModal>,
@@ -1084,11 +1130,14 @@ impl UiAppState {
     pub fn new(paths: AppPaths, initial_tab: ActiveTab) -> Self {
         let mut expanded = HashSet::new();
         expanded.insert("0".to_string());
+        let prefs = UiPreferences::load_from_paths(&paths);
         let setup = SetupWizardState::from_paths(&paths);
         let hydration_form = HydrationUiForm::from_paths(&paths);
         Self {
             paths,
             active_tab: initial_tab,
+            prefs,
+            prefs_applied: false,
             daemon_status: None,
             system_info: None,
             hydration_status: None,
@@ -1099,6 +1148,11 @@ impl UiAppState {
             activity: Vec::new(),
             folder_cache: FolderNodeCache::default(),
             expanded_folders: expanded,
+            browse_scope_root_id: None,
+            browse_search: String::new(),
+            excluded_search: HashMap::new(),
+            activity_filter: ActivityFilter::All,
+            activity_search: String::new(),
             relink_inputs: HashMap::new(),
             dirty_modal: None,
             move_modal: None,
@@ -1111,6 +1165,50 @@ impl UiAppState {
             last_ipc_error: None,
             setup,
         }
+    }
+
+    pub fn palette(&self) -> ThemePalette {
+        ThemePalette::for_theme(self.prefs.theme)
+    }
+
+    pub fn density(&self) -> UiDensity {
+        self.prefs.density
+    }
+
+    pub fn show_technical(&self) -> bool {
+        self.prefs.show_technical_details
+    }
+
+    pub fn set_theme(&mut self, theme: UiTheme) {
+        if self.prefs.theme != theme {
+            self.prefs.theme = theme;
+            self.prefs_applied = false;
+            let _ = self.prefs.save_to_paths(&self.paths);
+        }
+    }
+
+    pub fn set_density(&mut self, density: UiDensity) {
+        if self.prefs.density != density {
+            self.prefs.density = density;
+            self.prefs_applied = false;
+            let _ = self.prefs.save_to_paths(&self.paths);
+        }
+    }
+
+    pub fn set_show_technical_details(&mut self, enabled: bool) {
+        if self.prefs.show_technical_details != enabled {
+            self.prefs.show_technical_details = enabled;
+            let _ = self.prefs.save_to_paths(&self.paths);
+        }
+    }
+
+    /// Switches to the Browse Box view focused either on all Box files (`None`) or directly on
+    /// a specific configured mount point (`Some(root_id)`), ensuring its root folder is expanded.
+    pub fn open_browse_for_root(&mut self, root_id: Option<i64>, box_folder_id: &str) {
+        self.browse_scope_root_id = root_id;
+        self.browse_search.clear();
+        self.expanded_folders.insert(box_folder_id.to_string());
+        self.active_tab = ActiveTab::BrowseBox;
     }
 
     pub fn apply_picked_directory(&mut self, target: DirPickTarget, picked: PathBuf) {
@@ -1189,6 +1287,22 @@ impl UiAppState {
             &status.roots,
             &mut push_unique,
         );
+
+        // Also walk a mount-point-scoped Browse Box tree when focused on a non-root synced folder.
+        if let Some(scoped_id) = self.browse_scope_root_id {
+            if let Some(scoped) = status
+                .roots
+                .iter()
+                .find(|r| r.id == scoped_id && r.box_folder_id != "0")
+            {
+                self.collect_visible_under_folder(
+                    &scoped.box_folder_id,
+                    Some(scoped.effective_path.as_str()),
+                    &status.roots,
+                    &mut push_unique,
+                );
+            }
+        }
         out
     }
 
@@ -1369,10 +1483,10 @@ pub fn describe_recovery_issue(issue: &RecoveryIssue) -> (&'static str, String) 
             path,
             expected_mount_point,
         } => (
-            "Drive / Mount Missing",
+            "Waiting for Drive / Mount",
             format!(
-                "Sync root #{root_id} at `{}` is not on expected mount `{}`. \
-                 Reconnect the drive or relink the folder.",
+                "Sync root #{root_id} at `{}` is waiting for `{}` to be mounted. \
+                 Syncing will resume automatically once the drive is mounted, or you can relink the folder below.",
                 path.display(),
                 expected_mount_point
                     .as_ref()
@@ -1896,7 +2010,7 @@ mod tests {
 
     #[test]
     fn test_hydration_ui_form_cache_path_validation_and_visible_badge_queries() {
-        use openboxsync_core::ipc::{DaemonPhase, PathBadgeStatus};
+        use openboxsync_core::ipc::PathBadgeStatus;
 
         let paths = AppPaths::from_root("/opt/OpenBoxSync-x86_64.AppImage.home");
         let roots = vec![
@@ -2006,7 +2120,7 @@ mod tests {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             uptime_secs: 30,
             state_root: "/opt/OpenBoxSync-x86_64.AppImage.home".to_string(),
-            phase: DaemonPhase::Idle,
+            phase: openboxsync_core::ipc::DaemonPhase::Idle,
             paused: false,
             autostart_enabled: false,
             desktop_shortcut_enabled: false,
@@ -2667,5 +2781,178 @@ mod tests {
             AdoptionAction::Exclude
         );
         assert!(modal.build_plan().exclude_all_cloud_only);
+    }
+
+    #[test]
+    fn test_ui_preferences_state_persistence_and_view_filters() {
+        use crate::views::folders::folder_item_matches_search;
+        use crate::views::overview::format_with_commas;
+        use crate::views::recovery::activity_matches_filter;
+        use openboxsync_core::db::ActivityLevel;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
+
+        let mut app = UiAppState::new(paths.clone(), ActiveTab::Overview);
+        assert_eq!(app.prefs.theme, UiTheme::Dark);
+        assert_eq!(app.prefs.density, UiDensity::Normal);
+        assert!(!app.show_technical());
+
+        app.set_theme(UiTheme::Light);
+        app.set_density(UiDensity::Comfortable);
+        app.set_show_technical_details(true);
+        assert!(!app.prefs_applied);
+
+        // Fresh UI launch reloads persisted preferences from `<state_root>/ui_prefs.json`
+        let reloaded = UiAppState::new(paths, ActiveTab::Overview);
+        assert_eq!(reloaded.prefs.theme, UiTheme::Light);
+        assert_eq!(reloaded.prefs.density, UiDensity::Comfortable);
+        assert!(reloaded.show_technical());
+
+        // Browse Box recursive search filter matches both direct names and nested loaded children
+        let mut search_app = reloaded;
+        let parent_dir = BoxFolderItemDto {
+            id: "10".to_string(),
+            name: "Projects".to_string(),
+            item_type: "folder".to_string(),
+            size: None,
+            modified_at: None,
+            selected_root_id: None,
+            sync_mode: None,
+        };
+        let nested_file = BoxFolderItemDto {
+            id: "11".to_string(),
+            name: "Quarterly_Report.pdf".to_string(),
+            item_type: "file".to_string(),
+            size: Some(4096),
+            modified_at: None,
+            selected_root_id: None,
+            sync_mode: None,
+        };
+        search_app.folder_cache.apply_listing(
+            BoxFolderListing {
+                folder_id: "10".to_string(),
+                entries: vec![nested_file.clone()],
+                next_marker: None,
+                total_count: Some(1),
+            },
+            false,
+        );
+        assert!(folder_item_matches_search(&search_app, &parent_dir, ""));
+        assert!(folder_item_matches_search(
+            &search_app,
+            &parent_dir,
+            "quarterly"
+        ));
+        assert!(!folder_item_matches_search(
+            &search_app,
+            &parent_dir,
+            "photos"
+        ));
+        assert!(folder_item_matches_search(
+            &search_app,
+            &nested_file,
+            "report"
+        ));
+
+        // Activity log category & search filtering
+        let upload_entry = ActivityEntry {
+            id: 1,
+            created_at: "2026-12-01T19:00:00Z".to_string(),
+            level: ActivityLevel::Info,
+            category: "file_uploaded".to_string(),
+            sync_root_id: Some(1),
+            box_id: Some("f1".to_string()),
+            rel_path: Some("notes.txt".to_string()),
+            message: "Uploaded notes.txt (12 KB)".to_string(),
+            details_json: None,
+        };
+        let warn_entry = ActivityEntry {
+            id: 2,
+            created_at: "2026-12-01T19:01:00Z".to_string(),
+            level: ActivityLevel::Warn,
+            category: "sync".to_string(),
+            sync_root_id: Some(1),
+            box_id: None,
+            rel_path: None,
+            message: "Skipped read-only file".to_string(),
+            details_json: None,
+        };
+        assert!(activity_matches_filter(
+            &upload_entry,
+            ActivityFilter::All,
+            ""
+        ));
+        assert!(activity_matches_filter(
+            &upload_entry,
+            ActivityFilter::Transfers,
+            "notes"
+        ));
+        assert!(!activity_matches_filter(
+            &upload_entry,
+            ActivityFilter::Warnings,
+            ""
+        ));
+        assert!(activity_matches_filter(
+            &warn_entry,
+            ActivityFilter::Warnings,
+            "read-only"
+        ));
+        assert!(!activity_matches_filter(
+            &warn_entry,
+            ActivityFilter::Transfers,
+            ""
+        ));
+
+        // Comma number formatting for summary cards
+        assert_eq!(format_with_commas(0), "0");
+        assert_eq!(format_with_commas(999), "999");
+        assert_eq!(format_with_commas(1_000), "1,000");
+        assert_eq!(format_with_commas(190_118), "190,118");
+
+        // Scoped mount-point browse state & badge path collection for non-root synced folders
+        search_app.daemon_status = Some(DaemonStatus {
+            pid: 42,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            uptime_secs: 10,
+            state_root: search_app.paths.root().display().to_string(),
+            phase: openboxsync_core::ipc::DaemonPhase::Idle,
+            paused: false,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            auth_configured: true,
+            auth_health: openboxsync_core::startup::AuthHealth::Healthy,
+            watched_roots_count: 1,
+            roots: vec![RootStatusSummary {
+                id: 7,
+                box_folder_id: "10".to_string(),
+                name: "Projects".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                effective_path: "/home/alice/Projects".to_string(),
+                enabled: true,
+                watched_by_inotify: true,
+                tracked_items: 1,
+                last_full_scan_at: None,
+                excluded_rel_paths: Vec::new(),
+                excluded_box_ids: Vec::new(),
+            }],
+            queue: openboxsync_core::ipc::QueueMetricsDto::default(),
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            last_sync_at: None,
+            last_error: None,
+        });
+        search_app.open_browse_for_root(Some(7), "10");
+        assert_eq!(search_app.active_tab, ActiveTab::BrowseBox);
+        assert_eq!(search_app.browse_scope_root_id, Some(7));
+        assert!(search_app.expanded_folders.contains("10"));
+        let scoped_badges = search_app.collect_visible_badge_query_paths();
+        assert!(scoped_badges.contains(&"/home/alice/Projects".to_string()));
+        assert!(scoped_badges.contains(&"/home/alice/Projects/Quarterly_Report.pdf".to_string()));
     }
 }

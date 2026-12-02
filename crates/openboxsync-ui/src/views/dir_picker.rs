@@ -203,6 +203,7 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
         return;
     };
 
+    let palette = state.palette();
     let real_home_opt = state
         .system_info
         .as_ref()
@@ -213,7 +214,7 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
     let mut chosen: Option<(DirPickTarget, PathBuf)> = None;
     let mut cancelled = false;
 
-    egui::Window::new("Select Folder")
+    egui::Window::new("Choose Folder")
         .collapsible(false)
         .resizable(true)
         .default_width(540.0)
@@ -221,18 +222,18 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let can_up = modal.current_dir.parent().is_some();
-                if ui.add_enabled(can_up, egui::Button::new("Up")).clicked() {
+                if ui.add_enabled(can_up, egui::Button::new("⬆ Up")).clicked() {
                     modal.navigate_up();
                 }
                 if let Some(ref home) = real_home_opt {
-                    if ui.button("Home").clicked() {
+                    if ui.button("🏠 Home").clicked() {
                         let _ = modal.navigate_to(home);
                     }
                 }
                 if ui.button("/").clicked() {
                     let _ = modal.navigate_to(Path::new("/"));
                 }
-                if ui.button("Refresh").clicked() {
+                if ui.button("↻ Refresh").clicked() {
                     modal.refresh_entries();
                 }
                 let mut show_hidden = modal.show_hidden;
@@ -242,7 +243,7 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
             });
 
             ui.horizontal(|ui| {
-                ui.label("Path:");
+                ui.label("Folder:");
                 let resp =
                     ui.add(egui::TextEdit::singleline(&mut modal.path_input).desired_width(390.0));
                 let enter_pressed =
@@ -259,14 +260,14 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                 .max_height(220.0)
                 .show(ui, |ui| {
                     if modal.entries.is_empty() {
-                        ui.weak("(no subdirectories)");
+                        ui.label(egui::RichText::new("(no subfolders)").color(palette.text_muted));
                     } else {
                         let snapshot = modal.entries.clone();
                         for sub in snapshot {
                             let label =
                                 sub.file_name().and_then(|n| n.to_str()).unwrap_or_default();
                             if ui
-                                .selectable_label(false, format!("[dir] {}", bidi_display(label)))
+                                .selectable_label(false, format!("📁 {}", bidi_display(label)))
                                 .clicked()
                             {
                                 let _ = modal.navigate_to(&sub);
@@ -291,9 +292,9 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                 .unwrap_or_default();
             let selection_check = modal.selected_path_with_roots(&state_root, &roots_snapshot);
             if let Some(ref err) = modal.last_error {
-                ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+                ui.colored_label(palette.danger, err);
             } else if let Err(ref err) = selection_check {
-                ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+                ui.colored_label(palette.danger, err);
             }
 
             ui.add_space(6.0);
@@ -301,7 +302,7 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                 if ui
                     .add_enabled(
                         selection_check.is_ok(),
-                        egui::Button::new("Select This Folder"),
+                        crate::theme::primary_button(palette, "Select This Folder"),
                     )
                     .clicked()
                 {

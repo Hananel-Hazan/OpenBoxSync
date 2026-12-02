@@ -2,6 +2,7 @@ use crate::auth::{AuthError, AuthProvider};
 use crate::startup::UploadSessionAborter;
 use async_trait::async_trait;
 use bytes::Bytes;
+use rand::Rng;
 use reqwest::header::{
     HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE,
     RETRY_AFTER,
@@ -11,7 +12,7 @@ use reqwest::{Method, Response, StatusCode};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use url::Url;
@@ -23,6 +24,9 @@ pub const DEFAULT_FOLDER_ITEM_FIELDS: &str =
 const MIN_UPLOAD_FLOOR_BYTES_PER_SEC: u64 = 64 * 1024;
 const MAX_UPLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(1800);
 const SHORT_TEST_TIMEOUT_THRESHOLD: Duration = Duration::from_secs(30);
+/// Default ceiling for Box's `/2.0/events` realtime long-poll requests (Box advertises
+/// `retry_timeout` around `610s`; we allow headroom above that with no 120s `read_timeout`).
+pub const DEFAULT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(660);
 
 #[derive(Debug, Clone)]
 pub struct BoxApiConfig {
@@ -403,8 +407,14 @@ struct RequestRetryPolicy {
 #[derive(Clone)]
 pub struct BoxApiClient {
     http: reqwest::Client,
+    /// Dedicated HTTP client for Box realtime long-polling without the standard `120s`
+    /// `read_timeout` so idle channels can wait cleanly up to Box's advertised `retry_timeout`.
+    long_poll_http: reqwest::Client,
     auth: Arc<dyn AuthProvider>,
     config: BoxApiConfig,
+    /// Shared client-wide `429 Retry-After` cooldown deadline so concurrent workers pause
+    /// cooperatively instead of hammering Box in lockstep during rate-limit bursts.
+    rate_limit_until: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl BoxApiClient {
@@ -419,7 +429,43 @@ impl BoxApiClient {
             .http2_keep_alive_timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, "")))?;
-        Ok(Self { http, auth, config })
+        let long_poll_http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(connect_timeout)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, "")))?;
+        Ok(Self {
+            http,
+            long_poll_http,
+            auth,
+            config,
+            rate_limit_until: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    async fn wait_for_rate_limit_cooldown(&self) {
+        let deadline = { self.rate_limit_until.lock().ok().and_then(|guard| *guard) };
+        if let Some(until) = deadline {
+            let now = tokio::time::Instant::now();
+            if until > now {
+                let remaining = until - now;
+                let jitter = rate_limit_jitter(remaining);
+                tokio::time::sleep(remaining + jitter).await;
+            }
+        }
+    }
+
+    fn record_rate_limit_cooldown(&self, delay: Duration) {
+        let until = tokio::time::Instant::now() + delay;
+        if let Ok(mut guard) = self.rate_limit_until.lock() {
+            let should_extend = guard.is_none_or(|existing| until > existing);
+            if should_extend {
+                *guard = Some(until);
+            }
+        }
     }
 
     pub fn config(&self) -> &BoxApiConfig {
@@ -653,7 +699,71 @@ impl BoxApiClient {
         &self,
         server_url: &str,
     ) -> Result<LongPollResult, BoxApiError> {
-        self.request_json(Method::GET, server_url, None, None).await
+        self.poll_realtime_server_with_timeout(server_url, DEFAULT_LONG_POLL_TIMEOUT)
+            .await
+    }
+
+    /// Waits on a Box realtime long-poll URL using the dedicated long-poll HTTP client (no `120s`
+    /// `read_timeout` cap and zero automatic retry/warn loops).
+    ///
+    /// If the idle connection reaches `timeout` without an event from Box, this returns a normal
+    /// `LongPollResult { message: "reconnect" }` at `DEBUG` level so the caller refreshes its
+    /// long-poll channel via `OPTIONS /2.0/events` cleanly without noisy `WARN` logs.
+    pub async fn poll_realtime_server_with_timeout(
+        &self,
+        server_url: &str,
+        timeout: Duration,
+    ) -> Result<LongPollResult, BoxApiError> {
+        let mut refreshed_after_401 = false;
+        let mut token = self.auth.access_token().await?;
+
+        loop {
+            self.wait_for_rate_limit_cooldown().await;
+            let req = self
+                .long_poll_http
+                .get(server_url)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .timeout(timeout);
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(err) if err.is_timeout() => {
+                    tracing::debug!(
+                        timeout_secs = timeout.as_secs(),
+                        "Box realtime long-poll reached idle timeout; requesting fresh channel"
+                    );
+                    return Ok(LongPollResult {
+                        message: "reconnect".to_string(),
+                    });
+                }
+                Err(err) => {
+                    let msg = format_reqwest_error(&err, &token);
+                    return Err(BoxApiError::Http(msg));
+                }
+            };
+
+            let status = resp.status();
+            if status.is_success() {
+                return parse_json_response(resp).await;
+            }
+            if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
+                refreshed_after_401 = true;
+                token = self.auth.force_refresh().await?;
+                continue;
+            }
+
+            let retry_after = parse_retry_after(resp.headers());
+            let body_text = resp.text().await.unwrap_or_default();
+            let clean_body = redact_token(&body_text, &token);
+            let mapped = map_error_status(status, &clean_body, retry_after);
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let delay = retry_after
+                    .map(Duration::from_secs)
+                    .unwrap_or(Duration::from_secs(5))
+                    .min(Duration::from_secs(60));
+                self.record_rate_limit_cooldown(delay);
+            }
+            return Err(mapped);
+        }
     }
 
     /// Uploads a new file (`< 20 MB` recommended) via multipart `POST /api/2.0/files/content`.
@@ -1118,6 +1228,7 @@ impl BoxApiClient {
         let mut token = self.auth.access_token().await?;
 
         for attempt in 0..=self.config.max_retries {
+            self.wait_for_rate_limit_cooldown().await;
             let mut req = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
             if let Some(total_timeout) = policy.total_timeout {
                 req = req.timeout(total_timeout);
@@ -1173,14 +1284,19 @@ impl BoxApiClient {
                     Duration::from_secs(30)
                 };
                 let capped = delay.min(max_cap);
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    self.record_rate_limit_cooldown(capped);
+                }
+                let jitter = rate_limit_jitter(capped);
+                let sleep_for = capped + jitter;
                 tracing::warn!(
                     attempt = attempt + 1,
                     max_retries = self.config.max_retries,
                     status = status.as_u16(),
-                    delay_ms = capped.as_millis() as u64,
+                    delay_ms = sleep_for.as_millis() as u64,
                     "transient Box API HTTP error; retrying"
                 );
-                tokio::time::sleep(capped).await;
+                tokio::time::sleep(sleep_for).await;
                 continue;
             }
 
@@ -1331,6 +1447,14 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
 fn backoff_delay(base: Duration, attempt: usize) -> Duration {
     let mult = 1u32.checked_shl(attempt as u32).unwrap_or(16).min(16);
     base.saturating_mul(mult)
+}
+
+fn rate_limit_jitter(base: Duration) -> Duration {
+    let max_jitter_ms = (base.as_millis() as u64 / 4).min(250);
+    if max_jitter_ms == 0 {
+        return Duration::from_millis(0);
+    }
+    Duration::from_millis(rand::thread_rng().gen_range(0..=max_jitter_ms))
 }
 
 fn compute_upload_timeout(base_timeout: Duration, payload_bytes: usize) -> Duration {
@@ -2075,5 +2199,69 @@ mod tests {
             "expected chained transport cause in error message, got: {err}"
         );
         assert!(!err.contains("tok-secret"));
+    }
+
+    #[tokio::test]
+    async fn test_realtime_long_poll_bypasses_short_read_timeout_and_reconnects_without_retries() {
+        let server = MockServer::start().await;
+        let auth = Arc::new(StaticTestAuth::new("lp-secret-tok", "lp-secret-tok"));
+
+        // Configure an aggressive `request_timeout` (150ms) so standard requests time out fast,
+        // while `poll_realtime_server_with_timeout` uses its dedicated long-poll HTTP client
+        // without the standard `read_timeout`.
+        let client = BoxApiClient::new(
+            auth,
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 4,
+                base_retry_delay: Duration::from_millis(5),
+                request_timeout: Duration::from_millis(150),
+            },
+        )
+        .unwrap();
+
+        // 1. A delayed 300ms response (> 150ms standard read_timeout) must succeed cleanly.
+        Mock::given(method("GET"))
+            .and(path("/realtime-slow-ok"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_json(serde_json::json!({ "message": "new_change" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let ok_res = client
+            .poll_realtime_server_with_timeout(
+                &format!("{}/realtime-slow-ok", server.uri()),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("long-poll must ignore standard client read_timeout");
+        assert_eq!(ok_res.message, "new_change");
+
+        // 2. When the long-poll hits its own idle timeout, it must execute strictly ONCE
+        //    (no 4x retry storm) and return a clean `"reconnect"` message.
+        Mock::given(method("GET"))
+            .and(path("/realtime-idle"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(serde_json::json!({ "message": "new_change" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let idle_res = client
+            .poll_realtime_server_with_timeout(
+                &format!("{}/realtime-idle", server.uri()),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("idle long-poll timeout should return reconnect cleanly");
+        assert_eq!(idle_res.message, "reconnect");
     }
 }

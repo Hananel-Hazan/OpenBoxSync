@@ -1,0 +1,568 @@
+use crate::fonts::bidi_display;
+use crate::ipc_bridge::IpcBridge;
+use crate::state::{format_bytes, ActiveTab, AdoptionModalState, UiAppState};
+use crate::theme::{
+    callout_frame, card_frame, format_friendly_timestamp, friendly_status_summary, primary_button,
+    section_title, status_pill, Tone,
+};
+use openboxsync_core::db::{SyncMode, TransferDirection};
+use openboxsync_core::ipc::{ActiveTransferSummary, DaemonPhase, RecentTransferSummary};
+use openboxsync_core::paths::open_url_on_host;
+
+pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
+    let palette = state.palette();
+    let density = state.density();
+
+    egui::ScrollArea::vertical()
+        .id_salt("overview_tab_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let Some(status) = state.daemon_status.clone() else {
+                render_offline_card(ui, state, bridge);
+                return;
+            };
+
+            let (headline, subtitle, tone) =
+                friendly_status_summary(status.phase, status.active_transfers.len());
+
+            // 1. Hero status card
+            card_frame(palette, density).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        let pill_label = match tone {
+                            Tone::Success => "✔ Up to date",
+                            Tone::Info => "↻ Syncing",
+                            Tone::Warning => "⏸ Attention",
+                            Tone::Danger => "⚠ Action Needed",
+                            _ => "Status",
+                        };
+                        status_pill(ui, palette, tone, pill_label);
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(headline)
+                                .size(density.heading_size())
+                                .strong(),
+                        );
+                        ui.label(egui::RichText::new(subtitle).color(palette.text_muted));
+                        if let Some(ref last_sync) = status.last_sync_at {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Last synced: {}",
+                                    format_friendly_timestamp(last_sync)
+                                ))
+                                .color(palette.text_muted)
+                                .small(),
+                            );
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match status.phase {
+                            DaemonPhase::NeedsFirstRunSetup => {
+                                if status.auth_configured
+                                    && ui
+                                        .add(primary_button(palette, "Activate Syncing Now"))
+                                        .clicked()
+                                {
+                                    let default_root = state.effective_default_sync_root();
+                                    bridge.complete_setup_and_sync(
+                                        default_root,
+                                        status.autostart_enabled,
+                                        status.desktop_shortcut_enabled,
+                                    );
+                                }
+                                if ui.button("Open Setup Wizard").clicked() {
+                                    state.active_tab = ActiveTab::Setup;
+                                }
+                            }
+                            DaemonPhase::AuthRequired => {
+                                if ui
+                                    .add(primary_button(palette, "Sign In to Box"))
+                                    .clicked()
+                                {
+                                    state.setup.step = 1;
+                                    state.active_tab = ActiveTab::Setup;
+                                }
+                            }
+                            DaemonPhase::WaitingForDrive => {
+                                if ui
+                                    .add(primary_button(palette, "Re-check Drives"))
+                                    .on_hover_text(
+                                        "Check drives immediately (OpenBoxSync also resumes automatically once mounted).",
+                                    )
+                                    .clicked()
+                                {
+                                    bridge.apply_recovery(
+                                        openboxsync_core::ipc::RecoveryAction::Revalidate,
+                                    );
+                                }
+                                if ui.button("Drive Details").clicked() {
+                                    state.active_tab = ActiveTab::Recovery;
+                                }
+                            }
+                            DaemonPhase::PausedNeedsRecovery | DaemonPhase::Error => {
+                                if ui
+                                    .add(primary_button(palette, "Review Safety Issue"))
+                                    .clicked()
+                                {
+                                    state.active_tab = ActiveTab::Recovery;
+                                }
+                            }
+                            _ => {
+                                if status.pending_conflicts > 0
+                                    && ui
+                                        .add(primary_button(
+                                            palette,
+                                            format!(
+                                                "Review {} Conflict{}",
+                                                status.pending_conflicts,
+                                                if status.pending_conflicts == 1 { "" } else { "s" }
+                                            ),
+                                        ))
+                                        .clicked()
+                                {
+                                    state.active_tab = ActiveTab::Conflicts;
+                                }
+                                let pause_lbl = if status.paused {
+                                    "Resume Syncing"
+                                } else {
+                                    "Pause Syncing"
+                                };
+                                if ui.button(pause_lbl).clicked() {
+                                    bridge.set_paused(!status.paused);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !status.paused,
+                                        primary_button(palette, "Sync Now"),
+                                    )
+                                    .on_hover_text(
+                                        "Check Box for updates and sync pending local changes now.",
+                                    )
+                                    .clicked()
+                                {
+                                    bridge.sync_now(None);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+            // Optional warnings callout
+            if !status.warnings.is_empty() {
+                ui.add_space(density.section_gap());
+                callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⚠ Notices ({})",
+                            status.warnings.len()
+                        ))
+                        .color(palette.warning)
+                        .strong(),
+                    );
+                    ui.add_space(2.0);
+                    for warn in &status.warnings {
+                        ui.label(format!("• {}", bidi_display(warn)));
+                    }
+                });
+            }
+
+            // 2. Live Transfers Card (shown whenever files are uploading or downloading)
+            let in_flight_count = status.queue.fast_in_flight + status.queue.heavy_in_flight;
+            if !status.active_transfers.is_empty() || in_flight_count > 0 {
+                ui.add_space(density.section_gap());
+                card_frame(palette, density).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        section_title(ui, density, "Active Transfers");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if !status.active_transfers.is_empty() {
+                                format!(
+                                    "{} file{} in progress",
+                                    status.active_transfers.len(),
+                                    if status.active_transfers.len() == 1 {
+                                        ""
+                                    } else {
+                                        "s"
+                                    }
+                                )
+                            } else {
+                                format!("{in_flight_count} active")
+                            };
+                            status_pill(ui, palette, Tone::Info, label);
+                        });
+                    });
+                    ui.add_space(density.row_gap());
+
+                    if status.active_transfers.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("Transferring small files with Box...")
+                                    .color(palette.text_muted),
+                            );
+                        });
+                    } else {
+                        for (idx, tr) in status.active_transfers.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(density.row_gap());
+                                ui.separator();
+                                ui.add_space(density.row_gap());
+                            }
+                            render_active_transfer_row(ui, state, tr);
+                        }
+                    }
+                });
+            }
+
+            // 3. Summary Metric Cards (3 columns)
+            ui.add_space(density.section_gap());
+            let total_roots = status.roots.len();
+            let online_only_roots = status
+                .roots
+                .iter()
+                .filter(|r| r.sync_mode == SyncMode::OnlineOnly)
+                .count();
+            let local_roots = total_roots.saturating_sub(online_only_roots);
+            let total_items: i64 = status.roots.iter().map(|r| r.tracked_items).sum();
+            let cache_bytes = state
+                .hydration_status
+                .as_ref()
+                .map(|h| h.clean_cache_bytes)
+                .unwrap_or(0);
+            let can_empty_cache = state
+                .hydration_status
+                .as_ref()
+                .is_some_and(|h| h.clean_cache_bytes > 0 || h.clean_block_count > 0);
+
+            ui.columns(3, |cols| {
+                // Card A: Synced Folders
+                card_frame(palette, density).show(&mut cols[0], |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("Synced Folders")
+                            .color(palette.text_muted)
+                            .small()
+                            .strong(),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(total_roots.to_string())
+                            .size(density.heading_size() + 2.0)
+                            .strong(),
+                    );
+                    let detail = if total_roots == 0 {
+                        "No folders added yet".to_string()
+                    } else {
+                        format!("{local_roots} local • {online_only_roots} online-only")
+                    };
+                    ui.label(
+                        egui::RichText::new(detail)
+                            .color(palette.text_muted)
+                            .small(),
+                    );
+                    ui.add_space(6.0);
+                    if ui.small_button("Manage Folders ->").clicked() {
+                        state.active_tab = ActiveTab::Folders;
+                    }
+                });
+
+                // Card B: Synced Files
+                card_frame(palette, density).show(&mut cols[1], |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("Tracked Items")
+                            .color(palette.text_muted)
+                            .small()
+                            .strong(),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format_with_commas(total_items.max(0) as u64))
+                            .size(density.heading_size() + 2.0)
+                            .strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new("Files & folders kept in sync")
+                            .color(palette.text_muted)
+                            .small(),
+                    );
+                    ui.add_space(6.0);
+                    if ui.small_button("Browse Box ->").clicked() {
+                        state.open_browse_for_root(None, "0");
+                    }
+                });
+
+                // Card C: Temporary Cache
+                card_frame(palette, density).show(&mut cols[2], |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("Temporary Cache")
+                            .color(palette.text_muted)
+                            .small()
+                            .strong(),
+                    );
+                    ui.add_space(2.0);
+                    let cache_color = if cache_bytes == 0 {
+                        palette.success
+                    } else {
+                        palette.text_primary
+                    };
+                    ui.label(
+                        egui::RichText::new(format_bytes(cache_bytes as i64))
+                            .size(density.heading_size() + 2.0)
+                            .color(cache_color)
+                            .strong(),
+                    );
+                    let sub = if cache_bytes == 0 {
+                        "Clean (0 B used at rest)".to_string()
+                    } else {
+                        "Used by open Online-Only files".to_string()
+                    };
+                    ui.label(egui::RichText::new(sub).color(palette.text_muted).small());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if can_empty_cache {
+                            if ui.small_button("Empty Now").clicked() {
+                                bridge.empty_hydration_cache();
+                            }
+                        } else if ui.small_button("Cache Settings ->").clicked() {
+                            state.active_tab = ActiveTab::Settings;
+                        }
+                    });
+                });
+            });
+
+            // Quick getting-started strip if no folders are configured yet
+            if status.roots.is_empty() && status.auth_configured {
+                ui.add_space(density.section_gap());
+                callout_frame(palette, density, Tone::Info).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Ready to add your first Box folder")
+                                    .color(palette.accent_text)
+                                    .strong(),
+                            );
+                            ui.label(
+                                "Browse your Box folders to choose what to sync, or link an existing local folder without re-downloading identical files.",
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Link Existing Folder...").clicked() {
+                                let default_dir = state.effective_default_sync_root();
+                                state.adoption_modal = Some(AdoptionModalState::open(
+                                    default_dir,
+                                    "0".to_string(),
+                                    "Box".to_string(),
+                                    SyncMode::ActiveTwoWay,
+                                ));
+                            }
+                            if ui
+                                .add(primary_button(palette, "Browse Box Folders"))
+                                .clicked()
+                            {
+                                state.active_tab = ActiveTab::BrowseBox;
+                            }
+                        });
+                    });
+                });
+            }
+
+            // 4. Recent Uploads & Downloads Card
+            ui.add_space(density.section_gap());
+            card_frame(palette, density).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    section_title(ui, density, "Recent Uploads & Downloads");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Full Activity Log ->").clicked() {
+                            bridge.refresh_activity();
+                            state.active_tab = ActiveTab::Recovery;
+                        }
+                    });
+                });
+                ui.add_space(density.row_gap());
+
+                if status.recent_transfers.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No completed uploads or downloads recorded yet. Files synced with Box will show up here.",
+                        )
+                        .color(palette.text_muted),
+                    );
+                } else {
+                    for (idx, rec) in status.recent_transfers.iter().take(10).enumerate() {
+                        if idx > 0 {
+                            ui.separator();
+                        }
+                        render_recent_transfer_row(ui, state, rec);
+                    }
+                }
+            });
+        });
+}
+
+fn render_offline_card(ui: &mut egui::Ui, state: &UiAppState, bridge: &IpcBridge) {
+    let palette = state.palette();
+    let density = state.density();
+    callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        section_title(ui, density, "Background sync is not running");
+        ui.add_space(4.0);
+        ui.label(
+            "OpenBoxSync couldn't connect to its background sync service yet. Launch OpenBoxSync from your Application Menu (or run the AppImage normally) to start syncing in the background.",
+        );
+        ui.add_space(8.0);
+        if ui.button("Try Reconnecting").clicked() {
+            bridge.refresh_all();
+        }
+    });
+}
+
+fn render_active_transfer_row(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    tr: &ActiveTransferSummary,
+) {
+    let palette = state.palette();
+    let (dir_label, tone) = match tr.direction {
+        TransferDirection::Upload => ("⬆ Uploading", Tone::Info),
+        TransferDirection::Download => ("⬇ Downloading", Tone::Success),
+    };
+    let (leaf, parent_rel) = split_leaf_and_parent(&tr.rel_path);
+    let frac = if tr.total_bytes > 0 {
+        (tr.completed_bytes as f64 / tr.total_bytes as f64).clamp(0.0, 1.0) as f32
+    } else if tr.total_parts > 0 {
+        (tr.completed_parts as f32 / tr.total_parts as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pct = (frac * 100.0).round() as u32;
+
+    ui.horizontal(|ui| {
+        status_pill(ui, palette, tone, dir_label);
+        ui.label(egui::RichText::new(bidi_display(leaf).as_ref()).strong());
+        if let Some(dir_rel) = parent_rel {
+            ui.label(
+                egui::RichText::new(format!("in {}", bidi_display(dir_rel)))
+                    .color(palette.text_muted)
+                    .small(),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(ref local_dir) = tr.local_dir_path {
+                if ui
+                    .small_button("Open Folder")
+                    .on_hover_text(local_dir)
+                    .clicked()
+                {
+                    if let Err(err) = open_url_on_host(local_dir, Some(state.paths.root())) {
+                        state.banner = Some((true, format!("Could not open folder: {err}")));
+                    }
+                }
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+    let progress_text = if tr.total_parts > 0 {
+        format!(
+            "{} / {} ({pct}%)  •  Part {} of {}",
+            format_bytes(tr.completed_bytes as i64),
+            format_bytes(tr.total_bytes as i64),
+            tr.completed_parts,
+            tr.total_parts
+        )
+    } else if tr.total_bytes > 0 {
+        format!(
+            "{} / {} ({pct}%)",
+            format_bytes(tr.completed_bytes as i64),
+            format_bytes(tr.total_bytes as i64)
+        )
+    } else {
+        "In progress...".to_string()
+    };
+
+    ui.add(
+        egui::ProgressBar::new(frac)
+            .text(progress_text)
+            .desired_width(ui.available_width())
+            .animate(true),
+    );
+}
+
+fn render_recent_transfer_row(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    rec: &RecentTransferSummary,
+) {
+    let palette = state.palette();
+    let (arrow, tone) = match rec.direction {
+        TransferDirection::Upload => ("⬆ Uploaded", Tone::Info),
+        TransferDirection::Download => ("⬇ Downloaded", Tone::Success),
+    };
+    let (leaf, parent_rel) = split_leaf_and_parent(&rec.rel_path);
+
+    ui.horizontal(|ui| {
+        status_pill(ui, palette, tone, arrow);
+        ui.vertical(|ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(bidi_display(leaf).as_ref()).strong())
+                    .truncate(),
+            );
+            let mut meta_parts = Vec::new();
+            if let Some(dir_rel) = parent_rel {
+                meta_parts.push(bidi_display(dir_rel).into_owned());
+            }
+            if let Some(sz) = rec.size_bytes {
+                meta_parts.push(format_bytes(sz as i64));
+            }
+            meta_parts.push(format_friendly_timestamp(&rec.completed_at));
+            ui.label(
+                egui::RichText::new(meta_parts.join(" • "))
+                    .color(palette.text_muted)
+                    .small(),
+            );
+        });
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(ref local_dir) = rec.local_dir_path {
+                if ui
+                    .small_button("Open Folder")
+                    .on_hover_text(local_dir)
+                    .clicked()
+                {
+                    if let Err(err) = open_url_on_host(local_dir, Some(state.paths.root())) {
+                        state.banner = Some((true, format!("Could not open folder: {err}")));
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn split_leaf_and_parent(rel_path: &str) -> (&str, Option<&str>) {
+    let trimmed = rel_path.trim_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((parent, leaf)) if !parent.is_empty() && !leaf.is_empty() => (leaf, Some(parent)),
+        _ => (trimmed, None),
+    }
+}
+
+pub fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}

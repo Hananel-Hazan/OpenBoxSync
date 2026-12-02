@@ -457,7 +457,7 @@ async fn upload_file_chunked_delta(
 
     // Upload only missed parts concurrently using seek+read per chunk, bounded by an in-flight
     // byte budget so large 32/64 MiB parts finish and checkpoint cleanly without uplink starvation.
-    let parts_uploaded = misses_to_upload.len();
+    let mut parts_uploaded = misses_to_upload.len();
     let effective_concurrency =
         effective_part_upload_concurrency(config.part_upload_concurrency, part_size);
     tracing::info!(
@@ -474,83 +474,25 @@ async fn upload_file_chunked_delta(
     );
 
     if !misses_to_upload.is_empty() {
-        let sem = Arc::new(Semaphore::new(effective_concurrency));
-        let mut futs = FuturesUnordered::new();
-
-        for part in misses_to_upload {
-            let permit_sem = Arc::clone(&sem);
-            let upload_url = endpoints.upload_part.clone();
-            let local_path = req.local_path.to_path_buf();
-
-            futs.push(async move {
-                let _permit = permit_sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| TransferError::Io(io::Error::other("semaphore closed")))?;
-                let chunk = read_file_range(&local_path, part.offset, part.size as usize).await?;
-                let uploaded = client
-                    .upload_session_part(
-                        &upload_url,
-                        part.offset,
-                        total_size,
-                        &part.sha1_base64,
-                        chunk,
-                    )
-                    .await?;
-                Ok::<UploadedPart, TransferError>(uploaded)
-            });
-        }
-
-        let mut uploaded_so_far = 0usize;
-        let log_every = (parts_uploaded / 10).clamp(1, 10);
-        while let Some(res) = futs.next().await {
-            let uploaded = match res {
-                Ok(u) => u,
-                Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
-                    let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-                    let _ = store.delete_transfer_session(&session_id);
-                    return Err(TransferError::Api(api_err));
-                }
-                Err(TransferError::Api(BoxApiError::NotFound(msg))) => {
-                    // Server-side upload session disappeared/expired; drop stale SQLite row so
-                    // the next retry creates a fresh session cleanly.
-                    let _ = store.delete_transfer_session(&session_id);
-                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
-                }
-                Err(err) => return Err(err),
-            };
-            part_map.insert(uploaded.offset, uploaded);
-            persist_upload_session(
-                store,
-                req,
-                &session_id,
-                total_size,
-                part_size,
-                &endpoints,
-                &part_map,
-                &expires_at,
-                Utc::now(),
-            )?;
-            uploaded_so_far += 1;
-            if parts_uploaded >= 4
-                && (uploaded_so_far == 1
-                    || uploaded_so_far == parts_uploaded
-                    || uploaded_so_far.is_multiple_of(log_every))
-            {
-                tracing::info!(
-                    rel_path = req.rel_path,
-                    session_id = %session_id,
-                    parts_completed = part_map.len(),
-                    total_parts,
-                    uploaded_this_run = uploaded_so_far,
-                    "chunked upload progress"
-                );
-            }
-        }
+        upload_missing_parts_chunked(
+            client,
+            store,
+            req,
+            &session_id,
+            total_size,
+            part_size,
+            total_parts,
+            &endpoints,
+            &expires_at,
+            effective_concurrency,
+            misses_to_upload,
+            &mut part_map,
+        )
+        .await?;
     }
 
     // Assemble ordered parts and validate byte coverage [0..total_size).
-    let ordered_parts: Vec<UploadedPart> = part_map.into_values().collect();
+    let ordered_parts: Vec<UploadedPart> = part_map.values().cloned().collect();
     validate_part_coverage(req.rel_path, total_size, &ordered_parts)?;
 
     let entry = match client
@@ -572,6 +514,103 @@ async fn upload_file_chunked_delta(
         Err(BoxApiError::NotFound(msg)) => {
             let _ = store.delete_transfer_session(&session_id);
             return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+        }
+        Err(api_err)
+            if is_commit_parts_mismatch_error(&api_err) && endpoints.list_parts.is_some() =>
+        {
+            let list_url = endpoints.list_parts.as_deref().unwrap_or_default();
+            tracing::warn!(
+                rel_path = req.rel_path,
+                session_id = %session_id,
+                error = %api_err,
+                "Box rejected upload commit due to mismatched part IDs; refreshing authoritative server parts list and retrying commit"
+            );
+            let server_parts = match client.list_upload_session_parts(list_url).await {
+                Ok(p) => p,
+                Err(BoxApiError::NotFound(msg)) => {
+                    let _ = store.delete_transfer_session(&session_id);
+                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                }
+                Err(err) => return Err(TransferError::Api(err)),
+            };
+
+            part_map.clear();
+            for sp in server_parts {
+                if let Some(expected) = part_index.get(&sp.offset) {
+                    if expected.size == sp.size {
+                        let hash_matches = sp
+                            .sha1
+                            .as_deref()
+                            .map(|s| s.eq_ignore_ascii_case(&expected.sha1_hex))
+                            .unwrap_or(true);
+                        if hash_matches {
+                            part_map.insert(sp.offset, sp);
+                        }
+                    }
+                }
+            }
+            persist_upload_session(
+                store,
+                req,
+                &session_id,
+                total_size,
+                part_size,
+                &endpoints,
+                &part_map,
+                &expires_at,
+                Utc::now(),
+            )?;
+
+            let missing_after_refresh: Vec<PartHash> = manifest
+                .parts
+                .iter()
+                .filter(|p| !part_map.contains_key(&p.offset))
+                .cloned()
+                .collect();
+            if !missing_after_refresh.is_empty() {
+                parts_uploaded += missing_after_refresh.len();
+                upload_missing_parts_chunked(
+                    client,
+                    store,
+                    req,
+                    &session_id,
+                    total_size,
+                    part_size,
+                    total_parts,
+                    &endpoints,
+                    &expires_at,
+                    effective_concurrency,
+                    missing_after_refresh,
+                    &mut part_map,
+                )
+                .await?;
+            }
+
+            let refreshed_ordered: Vec<UploadedPart> = part_map.into_values().collect();
+            validate_part_coverage(req.rel_path, total_size, &refreshed_ordered)?;
+
+            match client
+                .commit_upload_session(
+                    &endpoints.commit,
+                    &refreshed_ordered,
+                    &manifest.file_sha1_base64,
+                    req.if_match_etag,
+                    req.content_modified_at,
+                )
+                .await
+            {
+                Ok(e) => e,
+                Err(err) if err.is_non_retried_transfer_rejection() => {
+                    let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+                    let _ = store.delete_transfer_session(&session_id);
+                    return Err(TransferError::Api(err));
+                }
+                Err(BoxApiError::NotFound(msg)) => {
+                    let _ = store.delete_transfer_session(&session_id);
+                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                }
+                Err(err) => return Err(TransferError::Api(err)),
+            }
         }
         Err(api_err) => return Err(TransferError::Api(api_err)),
     };
@@ -618,6 +657,115 @@ async fn upload_file_chunked_delta(
     })
 }
 
+fn is_commit_parts_mismatch_error(err: &BoxApiError) -> bool {
+    match err {
+        BoxApiError::Api {
+            status: 400,
+            message,
+            ..
+        } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("partid")
+                || lower.contains("server parts")
+                || lower.contains("parts_mismatch")
+                || lower.contains("part offset")
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_missing_parts_chunked(
+    client: &BoxApiClient,
+    store: &StateStore,
+    req: &UploadRequest<'_>,
+    session_id: &str,
+    total_size: u64,
+    part_size: u64,
+    total_parts: usize,
+    endpoints: &UploadSessionEndpoints,
+    expires_at: &str,
+    effective_concurrency: usize,
+    misses_to_upload: Vec<PartHash>,
+    part_map: &mut BTreeMap<u64, UploadedPart>,
+) -> Result<(), TransferError> {
+    let parts_to_upload = misses_to_upload.len();
+    let sem = Arc::new(Semaphore::new(effective_concurrency));
+    let mut futs = FuturesUnordered::new();
+
+    for part in misses_to_upload {
+        let permit_sem = Arc::clone(&sem);
+        let upload_url = endpoints.upload_part.clone();
+        let local_path = req.local_path.to_path_buf();
+
+        futs.push(async move {
+            let _permit = permit_sem
+                .acquire_owned()
+                .await
+                .map_err(|_| TransferError::Io(io::Error::other("semaphore closed")))?;
+            let chunk = read_file_range(&local_path, part.offset, part.size as usize).await?;
+            let uploaded = client
+                .upload_session_part(
+                    &upload_url,
+                    part.offset,
+                    total_size,
+                    &part.sha1_base64,
+                    chunk,
+                )
+                .await?;
+            Ok::<UploadedPart, TransferError>(uploaded)
+        });
+    }
+
+    let mut uploaded_so_far = 0usize;
+    let log_every = (parts_to_upload / 10).clamp(1, 10);
+    while let Some(res) = futs.next().await {
+        let uploaded = match res {
+            Ok(u) => u,
+            Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
+                let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+                let _ = store.delete_transfer_session(session_id);
+                return Err(TransferError::Api(api_err));
+            }
+            Err(TransferError::Api(BoxApiError::NotFound(msg))) => {
+                // Server-side upload session disappeared/expired; drop stale SQLite row so
+                // the next retry creates a fresh session cleanly.
+                let _ = store.delete_transfer_session(session_id);
+                return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+            }
+            Err(err) => return Err(err),
+        };
+        part_map.insert(uploaded.offset, uploaded);
+        persist_upload_session(
+            store,
+            req,
+            session_id,
+            total_size,
+            part_size,
+            endpoints,
+            part_map,
+            expires_at,
+            Utc::now(),
+        )?;
+        uploaded_so_far += 1;
+        if parts_to_upload >= 4
+            && (uploaded_so_far == 1
+                || uploaded_so_far == parts_to_upload
+                || uploaded_so_far.is_multiple_of(log_every))
+        {
+            tracing::info!(
+                rel_path = req.rel_path,
+                session_id,
+                parts_completed = part_map.len(),
+                total_parts,
+                uploaded_this_run = uploaded_so_far,
+                "chunked upload progress"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn resolve_or_create_upload_session(
     client: &BoxApiClient,
     store: &StateStore,
@@ -657,10 +805,12 @@ async fn resolve_or_create_upload_session(
             if let Some(ref list_url) = endpoints.list_parts {
                 match client.list_upload_session_parts(list_url).await {
                     Ok(server_parts) => {
-                        let mut by_offset: BTreeMap<u64, UploadedPart> =
-                            parts.into_iter().map(|p| (p.offset, p)).collect();
+                        // Box's server-side parts list is the sole authoritative set of `part_id`s
+                        // that `commit_upload_session` will accept; replace stale local SQLite
+                        // entries rather than keeping outdated `part_id`s.
+                        let mut by_offset: BTreeMap<u64, UploadedPart> = BTreeMap::new();
                         for sp in server_parts {
-                            by_offset.entry(sp.offset).or_insert(sp);
+                            by_offset.insert(sp.offset, sp);
                         }
                         parts = by_offset.into_values().collect();
                     }

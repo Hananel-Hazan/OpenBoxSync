@@ -1,0 +1,750 @@
+use openboxsync_core::db::SyncMode;
+use openboxsync_core::ipc::DaemonPhase;
+use openboxsync_core::paths::{write_file_atomic_0600, AppPaths};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const UI_PREFS_FILENAME: &str = "ui_prefs.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+impl UiTheme {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Normal,
+    Comfortable,
+}
+
+impl UiDensity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Normal => "Normal",
+            Self::Comfortable => "Large / Comfortable",
+        }
+    }
+
+    pub fn body_size(self) -> f32 {
+        match self {
+            Self::Compact => 13.0,
+            Self::Normal => 14.5,
+            Self::Comfortable => 16.5,
+        }
+    }
+
+    pub fn heading_size(self) -> f32 {
+        match self {
+            Self::Compact => 18.5,
+            Self::Normal => 21.5,
+            Self::Comfortable => 24.5,
+        }
+    }
+
+    pub fn section_title_size(self) -> f32 {
+        match self {
+            Self::Compact => 14.5,
+            Self::Normal => 16.0,
+            Self::Comfortable => 18.0,
+        }
+    }
+
+    pub fn small_size(self) -> f32 {
+        match self {
+            Self::Compact => 11.5,
+            Self::Normal => 12.5,
+            Self::Comfortable => 14.0,
+        }
+    }
+
+    pub fn card_margin(self) -> egui::Margin {
+        match self {
+            Self::Compact => egui::Margin::symmetric(11, 9),
+            Self::Normal => egui::Margin::symmetric(15, 12),
+            Self::Comfortable => egui::Margin::symmetric(18, 15),
+        }
+    }
+
+    pub fn section_gap(self) -> f32 {
+        match self {
+            Self::Compact => 8.0,
+            Self::Normal => 12.0,
+            Self::Comfortable => 16.0,
+        }
+    }
+
+    pub fn row_gap(self) -> f32 {
+        match self {
+            Self::Compact => 5.0,
+            Self::Normal => 7.0,
+            Self::Comfortable => 10.0,
+        }
+    }
+
+    pub fn sidebar_width(self) -> f32 {
+        match self {
+            Self::Compact => 195.0,
+            Self::Normal => 215.0,
+            Self::Comfortable => 238.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UiPreferences {
+    #[serde(default)]
+    pub theme: UiTheme,
+    #[serde(default)]
+    pub density: UiDensity,
+    #[serde(default)]
+    pub show_technical_details: bool,
+}
+
+impl UiPreferences {
+    pub fn file_path(paths: &AppPaths) -> PathBuf {
+        paths.root().join(UI_PREFS_FILENAME)
+    }
+
+    /// Loads persisted UI preferences from `<state_root>/ui_prefs.json`, falling back cleanly
+    /// to defaults if missing or malformed.
+    pub fn load_from_paths(paths: &AppPaths) -> Self {
+        let path = Self::file_path(paths);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Persists UI preferences atomically (`0600`) inside `<state_root>/ui_prefs.json`.
+    pub fn save_to_paths(&self, paths: &AppPaths) -> std::io::Result<()> {
+        let path = Self::file_path(paths);
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_file_atomic_0600(&path, &bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub canvas_bg: egui::Color32,
+    pub sidebar_bg: egui::Color32,
+    pub header_bg: egui::Color32,
+    pub card_bg: egui::Color32,
+    pub card_subtle_bg: egui::Color32,
+    pub card_border: egui::Color32,
+    pub text_primary: egui::Color32,
+    pub text_muted: egui::Color32,
+    pub accent: egui::Color32,
+    pub accent_hover: egui::Color32,
+    pub accent_soft: egui::Color32,
+    pub accent_text: egui::Color32,
+    pub success: egui::Color32,
+    pub success_soft: egui::Color32,
+    pub warning: egui::Color32,
+    pub warning_soft: egui::Color32,
+    pub danger: egui::Color32,
+    pub danger_soft: egui::Color32,
+    pub purple: egui::Color32,
+    pub input_bg: egui::Color32,
+    pub button_bg: egui::Color32,
+    pub button_hover: egui::Color32,
+    pub button_active: egui::Color32,
+    pub nav_hover_bg: egui::Color32,
+}
+
+impl ThemePalette {
+    pub fn for_theme(theme: UiTheme) -> Self {
+        match theme {
+            UiTheme::Dark => Self {
+                canvas_bg: egui::Color32::from_rgb(17, 21, 28),
+                sidebar_bg: egui::Color32::from_rgb(22, 27, 36),
+                header_bg: egui::Color32::from_rgb(20, 24, 32),
+                card_bg: egui::Color32::from_rgb(28, 34, 46),
+                card_subtle_bg: egui::Color32::from_rgb(24, 29, 40),
+                card_border: egui::Color32::from_rgb(44, 53, 69),
+                text_primary: egui::Color32::from_rgb(237, 242, 247),
+                text_muted: egui::Color32::from_rgb(148, 163, 184),
+                accent: egui::Color32::from_rgb(59, 130, 246),
+                accent_hover: egui::Color32::from_rgb(37, 99, 235),
+                accent_soft: egui::Color32::from_rgb(30, 52, 86),
+                accent_text: egui::Color32::from_rgb(147, 197, 253),
+                success: egui::Color32::from_rgb(52, 211, 153),
+                success_soft: egui::Color32::from_rgb(19, 46, 38),
+                warning: egui::Color32::from_rgb(251, 191, 36),
+                warning_soft: egui::Color32::from_rgb(51, 39, 19),
+                danger: egui::Color32::from_rgb(248, 113, 113),
+                danger_soft: egui::Color32::from_rgb(56, 25, 30),
+                purple: egui::Color32::from_rgb(192, 132, 252),
+                input_bg: egui::Color32::from_rgb(18, 22, 30),
+                button_bg: egui::Color32::from_rgb(38, 46, 61),
+                button_hover: egui::Color32::from_rgb(49, 59, 78),
+                button_active: egui::Color32::from_rgb(59, 71, 94),
+                nav_hover_bg: egui::Color32::from_rgb(33, 40, 54),
+            },
+            UiTheme::Light => Self {
+                canvas_bg: egui::Color32::from_rgb(244, 246, 250),
+                sidebar_bg: egui::Color32::from_rgb(235, 239, 245),
+                header_bg: egui::Color32::from_rgb(250, 251, 253),
+                card_bg: egui::Color32::from_rgb(255, 255, 255),
+                card_subtle_bg: egui::Color32::from_rgb(248, 250, 252),
+                card_border: egui::Color32::from_rgb(218, 225, 235),
+                text_primary: egui::Color32::from_rgb(23, 31, 44),
+                text_muted: egui::Color32::from_rgb(91, 103, 122),
+                accent: egui::Color32::from_rgb(37, 99, 235),
+                accent_hover: egui::Color32::from_rgb(29, 78, 216),
+                accent_soft: egui::Color32::from_rgb(219, 234, 254),
+                accent_text: egui::Color32::from_rgb(29, 78, 216),
+                success: egui::Color32::from_rgb(21, 128, 61),
+                success_soft: egui::Color32::from_rgb(220, 252, 231),
+                warning: egui::Color32::from_rgb(180, 83, 9),
+                warning_soft: egui::Color32::from_rgb(254, 243, 199),
+                danger: egui::Color32::from_rgb(220, 38, 38),
+                danger_soft: egui::Color32::from_rgb(254, 226, 226),
+                purple: egui::Color32::from_rgb(124, 58, 237),
+                input_bg: egui::Color32::from_rgb(255, 255, 255),
+                button_bg: egui::Color32::from_rgb(236, 241, 248),
+                button_hover: egui::Color32::from_rgb(223, 231, 242),
+                button_active: egui::Color32::from_rgb(207, 218, 234),
+                nav_hover_bg: egui::Color32::from_rgb(225, 231, 240),
+            },
+        }
+    }
+
+    pub fn tone_colors(self, tone: Tone) -> (egui::Color32, egui::Color32) {
+        match tone {
+            Tone::Neutral => (self.text_muted, self.card_subtle_bg),
+            Tone::Info => (self.accent_text, self.accent_soft),
+            Tone::Success => (self.success, self.success_soft),
+            Tone::Warning => (self.warning, self.warning_soft),
+            Tone::Danger => (self.danger, self.danger_soft),
+        }
+    }
+}
+
+/// Applies the user's chosen Light/Dark palette and Compact/Normal/Large typography & spacing
+/// cleanly onto the `egui::Context`.
+pub fn apply_preferences(ctx: &egui::Context, prefs: &UiPreferences) {
+    let p = ThemePalette::for_theme(prefs.theme);
+    let mut style = (*ctx.style()).clone();
+
+    let mut visuals = match prefs.theme {
+        UiTheme::Dark => egui::Visuals::dark(),
+        UiTheme::Light => egui::Visuals::light(),
+    };
+    visuals.panel_fill = p.canvas_bg;
+    visuals.window_fill = p.card_bg;
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, p.card_border);
+    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.faint_bg_color = p.card_subtle_bg;
+    visuals.extreme_bg_color = p.input_bg;
+    visuals.code_bg_color = p.card_subtle_bg;
+    visuals.override_text_color = Some(p.text_primary);
+    visuals.hyperlink_color = p.accent_text;
+    visuals.warn_fg_color = p.warning;
+    visuals.error_fg_color = p.danger;
+
+    let btn_radius = egui::CornerRadius::same(7);
+    visuals.widgets.noninteractive.bg_fill = p.card_bg;
+    visuals.widgets.noninteractive.weak_bg_fill = p.card_subtle_bg;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.card_border);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.noninteractive.corner_radius = btn_radius;
+
+    visuals.widgets.inactive.bg_fill = p.button_bg;
+    visuals.widgets.inactive.weak_bg_fill = p.button_bg;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.card_border);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.inactive.corner_radius = btn_radius;
+
+    visuals.widgets.hovered.bg_fill = p.button_hover;
+    visuals.widgets.hovered.weak_bg_fill = p.button_hover;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.2_f32, p.text_primary);
+    visuals.widgets.hovered.corner_radius = btn_radius;
+
+    visuals.widgets.active.bg_fill = p.button_active;
+    visuals.widgets.active.weak_bg_fill = p.button_active;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, p.accent);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, p.text_primary);
+    visuals.widgets.active.corner_radius = btn_radius;
+
+    visuals.widgets.open.bg_fill = p.button_hover;
+    visuals.widgets.open.weak_bg_fill = p.button_hover;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.open.corner_radius = btn_radius;
+
+    visuals.selection.bg_fill = p.accent_soft;
+    visuals.selection.stroke = egui::Stroke::new(1.2_f32, p.accent);
+
+    style.visuals = visuals;
+
+    // Typography scaled cleanly to selected density
+    let body = prefs.density.body_size();
+    let heading = prefs.density.heading_size();
+    let small = prefs.density.small_size();
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(body));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(body));
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(heading),
+    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(small));
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::monospace((body - 1.0).max(11.5)),
+    );
+
+    // Comfortable breathing room & clickable targets
+    match prefs.density {
+        UiDensity::Compact => {
+            style.spacing.item_spacing = egui::vec2(7.0, 5.0);
+            style.spacing.button_padding = egui::vec2(9.0, 4.0);
+            style.spacing.interact_size.y = 24.0;
+            style.spacing.window_margin = egui::Margin::same(12);
+        }
+        UiDensity::Normal => {
+            style.spacing.item_spacing = egui::vec2(9.0, 7.0);
+            style.spacing.button_padding = egui::vec2(12.0, 6.0);
+            style.spacing.interact_size.y = 28.0;
+            style.spacing.window_margin = egui::Margin::same(16);
+        }
+        UiDensity::Comfortable => {
+            style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+            style.spacing.button_padding = egui::vec2(15.0, 8.0);
+            style.spacing.interact_size.y = 34.0;
+            style.spacing.window_margin = egui::Margin::same(20);
+        }
+    }
+
+    ctx.set_style(style);
+}
+
+/// Soft rounded content card container.
+pub fn card_frame(palette: ThemePalette, density: UiDensity) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(palette.card_bg)
+        .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(density.card_margin())
+}
+
+/// Subtle tinted banner / callout box.
+pub fn callout_frame(palette: ThemePalette, density: UiDensity, tone: Tone) -> egui::Frame {
+    let (fg, bg) = palette.tone_colors(tone);
+    let border = if tone == Tone::Neutral {
+        palette.card_border
+    } else {
+        fg.linear_multiply(0.55)
+    };
+    let margin = match density {
+        UiDensity::Compact => egui::Margin::symmetric(10, 8),
+        UiDensity::Normal => egui::Margin::symmetric(14, 10),
+        UiDensity::Comfortable => egui::Margin::symmetric(16, 12),
+    };
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(margin)
+}
+
+/// Renders a rounded semantic status pill badge.
+pub fn status_pill(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    tone: Tone,
+    text: impl Into<String>,
+) -> egui::Response {
+    let (fg, bg) = palette.tone_colors(tone);
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0_f32, fg.linear_multiply(0.45)))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text.into()).color(fg).small().strong())
+        })
+        .response
+}
+
+/// Primary accented call-to-action button.
+pub fn primary_button(palette: ThemePalette, text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.into())
+            .color(egui::Color32::WHITE)
+            .strong(),
+    )
+    .fill(palette.accent)
+    .stroke(egui::Stroke::new(1.0_f32, palette.accent_hover))
+    .corner_radius(egui::CornerRadius::same(7))
+}
+
+/// Renders a bold section heading inside a card.
+pub fn section_title(ui: &mut egui::Ui, density: UiDensity, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .size(density.section_title_size())
+            .strong(),
+    );
+}
+
+/// Renders muted helper text beneath a section title or control.
+pub fn muted_text(ui: &mut egui::Ui, palette: ThemePalette, text: impl Into<String>) {
+    ui.label(egui::RichText::new(text.into()).color(palette.text_muted));
+}
+
+/// Draws a crisp anti-aliased vector status dot (avoids font glyph fallback issues).
+pub fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().circle_filled(rect.center(), 4.5, color);
+    }
+}
+
+/// Full-width modern sidebar navigation button with active highlight and optional badge pill.
+pub fn sidebar_nav_item(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    density: UiDensity,
+    icon: &str,
+    label: &str,
+    active: bool,
+    badge: Option<(usize, Tone)>,
+) -> egui::Response {
+    let height = match density {
+        UiDensity::Compact => 32.0,
+        UiDensity::Normal => 38.0,
+        UiDensity::Comfortable => 44.0,
+    };
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let bg = if active {
+            palette.accent_soft
+        } else if response.hovered() {
+            palette.nav_hover_bg
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = if active {
+            egui::Stroke::new(1.0_f32, palette.accent.linear_multiply(0.55))
+        } else {
+            egui::Stroke::NONE
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(8),
+            bg,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        // Subtle left accent indicator bar when active
+        if active {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 3.0, rect.top() + 7.0),
+                egui::pos2(rect.left() + 6.0, rect.bottom() - 7.0),
+            );
+            ui.painter()
+                .rect_filled(bar, egui::CornerRadius::same(2), palette.accent);
+        }
+
+        let text_color = if active {
+            palette.accent_text
+        } else {
+            palette.text_primary
+        };
+        let font = egui::FontId::proportional(density.body_size());
+        let icon_pos = egui::pos2(rect.left() + 14.0, rect.center().y);
+        ui.painter().text(
+            icon_pos,
+            egui::Align2::LEFT_CENTER,
+            icon,
+            font.clone(),
+            text_color,
+        );
+        let label_pos = egui::pos2(rect.left() + 38.0, rect.center().y);
+        ui.painter().text(
+            label_pos,
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            text_color,
+        );
+
+        if let Some((badge_count, badge_tone)) = badge.filter(|(c, _)| *c > 0) {
+            let (bfg, bbg) = palette.tone_colors(badge_tone);
+            let badge_str = if badge_count > 99 {
+                "99+".to_string()
+            } else {
+                badge_count.to_string()
+            };
+            let badge_font = egui::FontId::proportional(density.small_size());
+            let galley = ui.painter().layout_no_wrap(badge_str, badge_font, bfg);
+            let pad_x = 7.0;
+            let pill_w = (galley.size().x + pad_x * 2.0).max(22.0);
+            let pill_h = (galley.size().y + 4.0).max(18.0);
+            let pill_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.right() - 10.0 - pill_w * 0.5, rect.center().y),
+                egui::vec2(pill_w, pill_h),
+            );
+            ui.painter().rect(
+                pill_rect,
+                egui::CornerRadius::same(10),
+                bbg,
+                egui::Stroke::new(1.0_f32, bfg.linear_multiply(0.5)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                egui::pos2(
+                    pill_rect.center().x - galley.size().x * 0.5,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                bfg,
+            );
+        }
+    }
+
+    response
+}
+
+/// Human-friendly name for each sync mode.
+pub fn friendly_sync_mode_label(mode: SyncMode) -> &'static str {
+    match mode {
+        SyncMode::ActiveTwoWay => "Always Synced",
+        SyncMode::LowFreqClone => "Daily Archive",
+        SyncMode::OnlineOnly => "Online-Only (0 B)",
+    }
+}
+
+/// Short plain-English explanation of what a sync mode does.
+pub fn friendly_sync_mode_tooltip(mode: SyncMode) -> &'static str {
+    match mode {
+        SyncMode::ActiveTwoWay => {
+            "Keeps full copies on this computer and syncs changes automatically in real time."
+        }
+        SyncMode::LowFreqClone => {
+            "Keeps full copies on this computer and downloads Box updates live, checking local edits once a day (great for large archives or external drives)."
+        }
+        SyncMode::OnlineOnly => {
+            "Shows all your Box files without using disk space until you open them, then clears temporary files automatically when you're done."
+        }
+    }
+}
+
+/// Plain-English summary for the Overview hero banner and status indicator.
+pub fn friendly_status_summary(
+    phase: DaemonPhase,
+    active_transfer_count: usize,
+) -> (&'static str, &'static str, Tone) {
+    if phase == DaemonPhase::Syncing || active_transfer_count > 0 {
+        (
+            "Syncing your files...",
+            "Uploading or downloading changes with Box in the background.",
+            Tone::Info,
+        )
+    } else {
+        match phase {
+            DaemonPhase::Starting => (
+                "Starting OpenBoxSync...",
+                "Checking your folders and connecting to Box.",
+                Tone::Info,
+            ),
+            DaemonPhase::Idle => (
+                "Everything is up to date",
+                "Your folders are synced with Box and protected.",
+                Tone::Success,
+            ),
+            DaemonPhase::Syncing => (
+                "Syncing your files...",
+                "Uploading or downloading changes with Box in the background.",
+                Tone::Info,
+            ),
+            DaemonPhase::Paused => (
+                "Syncing is paused",
+                "Your files are safe on disk. Resume anytime to continue syncing.",
+                Tone::Warning,
+            ),
+            DaemonPhase::WaitingForDrive => (
+                "Waiting for drive to connect",
+                "Syncing is paused until your external or encrypted drive is mounted, and will resume automatically.",
+                Tone::Info,
+            ),
+            DaemonPhase::NeedsFirstRunSetup => (
+                "Finish setting up OpenBoxSync",
+                "Connect your Box account and choose where to keep your folders.",
+                Tone::Warning,
+            ),
+            DaemonPhase::PausedNeedsRecovery => (
+                "Safety check needs your attention",
+                "Syncing paused automatically to protect your files. Open Safety & Log to review.",
+                Tone::Danger,
+            ),
+            DaemonPhase::AuthRequired => (
+                "Please sign in to Box again",
+                "Your Box connection expired or needs to be refreshed.",
+                Tone::Danger,
+            ),
+            DaemonPhase::Error => (
+                "Syncing paused for safety",
+                "Something interrupted syncing. Open Safety & Log to inspect and resume.",
+                Tone::Danger,
+            ),
+        }
+    }
+}
+
+/// Short single-line status label for the sidebar footer dot.
+pub fn friendly_short_status(
+    phase: DaemonPhase,
+    active_transfer_count: usize,
+) -> (&'static str, Tone) {
+    if phase == DaemonPhase::Syncing || active_transfer_count > 0 {
+        ("Syncing...", Tone::Info)
+    } else {
+        match phase {
+            DaemonPhase::Starting => ("Starting...", Tone::Info),
+            DaemonPhase::Idle => ("Up to date", Tone::Success),
+            DaemonPhase::Syncing => ("Syncing...", Tone::Info),
+            DaemonPhase::Paused => ("Paused", Tone::Warning),
+            DaemonPhase::WaitingForDrive => ("Waiting for drive", Tone::Info),
+            DaemonPhase::NeedsFirstRunSetup => ("Setup needed", Tone::Warning),
+            DaemonPhase::PausedNeedsRecovery => ("Action needed", Tone::Danger),
+            DaemonPhase::AuthRequired => ("Sign-in required", Tone::Danger),
+            DaemonPhase::Error => ("Paused (Safety)", Tone::Danger),
+        }
+    }
+}
+
+/// Formats an RFC-3339 timestamp into a readable friendly string (e.g. "Just now", "5m ago", "2h ago", or "2026-12-01 19:40").
+pub fn format_friendly_timestamp(ts: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+        let now = chrono::Utc::now();
+        let secs = now
+            .signed_duration_since(dt.with_timezone(&chrono::Utc))
+            .num_seconds();
+        if secs < 0 {
+            return dt.format("%Y-%m-%d %H:%M").to_string();
+        }
+        if secs < 45 {
+            return "Just now".to_string();
+        }
+        if secs < 3600 {
+            return format!("{}m ago", secs / 60);
+        }
+        if secs < 86_400 {
+            return format!("{}h ago", secs / 3600);
+        }
+        if secs < 7 * 86_400 {
+            return format!("{}d ago", secs / 86_400);
+        }
+        return dt.format("%Y-%m-%d %H:%M").to_string();
+    }
+    ts.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_ui_preferences_defaults_and_atomic_persistence_inside_state_root() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
+
+        // Missing file loads clean defaults
+        let defaults = UiPreferences::load_from_paths(&paths);
+        assert_eq!(defaults.theme, UiTheme::Dark);
+        assert_eq!(defaults.density, UiDensity::Normal);
+        assert!(!defaults.show_technical_details);
+
+        // Save custom preferences and reload
+        let custom = UiPreferences {
+            theme: UiTheme::Light,
+            density: UiDensity::Comfortable,
+            show_technical_details: true,
+        };
+        custom.save_to_paths(&paths).unwrap();
+        let pref_file = UiPreferences::file_path(&paths);
+        assert!(pref_file.starts_with(paths.root()));
+        assert!(pref_file.is_file());
+
+        let reloaded = UiPreferences::load_from_paths(&paths);
+        assert_eq!(reloaded, custom);
+
+        // Corrupted JSON falls back gracefully to defaults without panicking
+        std::fs::write(&pref_file, b"{not valid json").unwrap();
+        let recovered = UiPreferences::load_from_paths(&paths);
+        assert_eq!(recovered, UiPreferences::default());
+    }
+
+    #[test]
+    fn test_theme_palettes_density_metrics_and_friendly_labels() {
+        let dark = ThemePalette::for_theme(UiTheme::Dark);
+        let light = ThemePalette::for_theme(UiTheme::Light);
+        assert_ne!(dark.canvas_bg, light.canvas_bg);
+        assert_ne!(dark.card_bg, light.card_bg);
+        assert_eq!(UiTheme::Dark.toggled(), UiTheme::Light);
+        assert_eq!(UiTheme::Light.toggled(), UiTheme::Dark);
+
+        assert!(UiDensity::Compact.body_size() < UiDensity::Normal.body_size());
+        assert!(UiDensity::Normal.body_size() < UiDensity::Comfortable.body_size());
+
+        assert_eq!(
+            friendly_sync_mode_label(SyncMode::ActiveTwoWay),
+            "Always Synced"
+        );
+        assert_eq!(
+            friendly_sync_mode_label(SyncMode::LowFreqClone),
+            "Daily Archive"
+        );
+        assert_eq!(
+            friendly_sync_mode_label(SyncMode::OnlineOnly),
+            "Online-Only (0 B)"
+        );
+
+        let (title, _, tone) = friendly_status_summary(DaemonPhase::Idle, 0);
+        assert_eq!(title, "Everything is up to date");
+        assert_eq!(tone, Tone::Success);
+
+        let (title_sync, _, tone_sync) = friendly_status_summary(DaemonPhase::Idle, 1);
+        assert_eq!(title_sync, "Syncing your files...");
+        assert_eq!(tone_sync, Tone::Info);
+    }
+}

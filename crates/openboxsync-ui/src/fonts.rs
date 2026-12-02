@@ -235,6 +235,23 @@ fn read_validated_font(path: &Path, required_char: char) -> Option<Vec<u8>> {
     }
 }
 
+/// Returns `true` if at least one font in `FontFamily::Proportional` provides a rasterizable
+/// vector outline for `ch` (preventing missing-glyph `☐` tofu boxes in portable AppImages).
+#[cfg(test)]
+pub fn proportional_stack_has_outline(defs: &FontDefinitions, ch: char) -> bool {
+    let Some(family) = defs.families.get(&FontFamily::Proportional) else {
+        return false;
+    };
+    for key in family {
+        if let Some(data) = defs.font_data.get(key) {
+            if validate_outline_font(&data.font, ch) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Validates with `ab_glyph` (the exact parser used by `epaint` at `index: 0`) that `bytes` parses
 /// without panicking AND contains a rasterizable vector outline for `required_char`.
 pub fn validate_outline_font(bytes: &[u8], required_char: char) -> bool {
@@ -686,5 +703,24 @@ mod tests {
             bidi_display("/home/user/Box/משפחה/טיול"),
             "/home/user/Box/החפשמ/לויט"
         );
+    }
+
+    #[test]
+    fn test_all_ui_icon_glyphs_have_bundled_outlines_without_host_fonts() {
+        let empty = TempDir::new().unwrap();
+        let defs = build_unicode_font_definitions(&[empty.path().to_path_buf()]);
+        // Every non-ASCII icon rendered in the UI must have a vector outline in the bundled
+        // egui/Noto font stack so minimal Linux hosts never render missing-glyph tofu boxes.
+        let ui_icons = [
+            '🏠', '📁', '📂', '📄', '☁', '⚙', '🛡', '✨', '🔍', '🌙', '☀', '⚖', '✏', '⬆', '⬇', '↻',
+            '✔', '⚠', '⏸', '▶', '★', '⛅', '•', 'ℹ', '💻',
+        ];
+        for ch in ui_icons {
+            assert!(
+                proportional_stack_has_outline(&defs, ch),
+                "UI icon {ch:?} (U+{:04X}) has no bundled vector outline!",
+                ch as u32
+            );
+        }
     }
 }

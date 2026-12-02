@@ -6,6 +6,7 @@ use openboxsync_core::ipc::{
     collect_active_and_recent_transfers, ActiveTransferSummary, DaemonPhase, DaemonStatus,
     RecentTransferSummary,
 };
+use openboxsync_core::startup::format_waiting_mount_points;
 use openboxsync_core::transfers::format_human_bytes;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -81,6 +82,7 @@ pub struct TraySnapshot {
     pub pending_conflicts: usize,
     pub rejected_uploads_count: usize,
     pub recovery_issues_count: usize,
+    pub waiting_mounts: Vec<String>,
     pub last_error: Option<String>,
     pub active_transfers: Vec<ActiveTransferSummary>,
     pub recent_transfers: Vec<RecentTransferSummary>,
@@ -100,6 +102,7 @@ impl Default for TraySnapshot {
             pending_conflicts: 0,
             rejected_uploads_count: 0,
             recovery_issues_count: 0,
+            waiting_mounts: Vec::new(),
             last_error: None,
             active_transfers: Vec::new(),
             recent_transfers: Vec::new(),
@@ -109,6 +112,11 @@ impl Default for TraySnapshot {
 
 impl From<&DaemonStatus> for TraySnapshot {
     fn from(s: &DaemonStatus) -> Self {
+        let waiting_mounts = if s.phase == DaemonPhase::WaitingForDrive {
+            format_waiting_mount_points(&s.recovery_issues)
+        } else {
+            Vec::new()
+        };
         Self {
             phase: s.phase,
             paused: s.paused,
@@ -121,6 +129,7 @@ impl From<&DaemonStatus> for TraySnapshot {
             pending_conflicts: s.pending_conflicts,
             rejected_uploads_count: s.rejected_uploads_count,
             recovery_issues_count: s.recovery_issues.len(),
+            waiting_mounts,
             last_error: s.last_error.clone(),
             active_transfers: s.active_transfers.clone(),
             recent_transfers: s.recent_transfers.clone(),
@@ -130,6 +139,9 @@ impl From<&DaemonStatus> for TraySnapshot {
 
 impl TraySnapshot {
     pub fn visual_state(&self) -> TrayVisualState {
+        if self.phase == DaemonPhase::WaitingForDrive {
+            return TrayVisualState::Paused;
+        }
         if self.recovery_issues_count > 0
             || self.pending_conflicts > 0
             || matches!(
@@ -206,7 +218,17 @@ impl TraySnapshot {
                     }
                 }
             }
-            TrayVisualState::Paused => "Paused".to_string(),
+            TrayVisualState::Paused => {
+                if self.phase == DaemonPhase::WaitingForDrive {
+                    if self.waiting_mounts.is_empty() {
+                        "Waiting for drive to mount…".to_string()
+                    } else {
+                        format!("Waiting for drive ({})…", self.waiting_mounts.join(", "))
+                    }
+                } else {
+                    "Paused".to_string()
+                }
+            }
             TrayVisualState::NeedsSetup => "First-run setup required".to_string(),
             TrayVisualState::Attention => {
                 if self.recovery_issues_count > 0 {
@@ -246,6 +268,7 @@ pub enum TrayCommand {
     SetPinTrayIcon(bool),
     OpenUi(&'static str),
     OpenPath(PathBuf),
+    RevalidateMounts,
     Quit,
 }
 
@@ -546,7 +569,30 @@ impl Tray for OpenBoxSyncTray {
             );
         }
 
-        if self.snapshot.recovery_issues_count > 0 {
+        if self.snapshot.phase == DaemonPhase::WaitingForDrive {
+            items.push(
+                StandardItem {
+                    label: "Check Drives Now".to_string(),
+                    icon_name: "drive-harddisk".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.send_cmd(TrayCommand::RevalidateMounts)
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "Drive & Safety Status...".to_string(),
+                    icon_name: "dialog-information".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.send_cmd(TrayCommand::OpenUi("--recovery"))
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        } else if self.snapshot.recovery_issues_count > 0 {
             items.push(
                 StandardItem {
                     label: "Open Recovery...".to_string(),
@@ -1326,5 +1372,40 @@ mod tests {
             rx.try_recv().ok(),
             Some(TrayCommand::OpenPath(root_dir.join("Backups")))
         );
+    }
+
+    #[test]
+    fn test_tray_waiting_for_drive_is_calm_paused_state_with_check_drives_action() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tray = OpenBoxSyncTray::new(
+            TraySnapshot {
+                phase: DaemonPhase::WaitingForDrive,
+                paused: true,
+                recovery_issues_count: 1,
+                waiting_mounts: vec!["/mnt/data".to_string()],
+                ..TraySnapshot::default()
+            },
+            tx,
+        );
+
+        assert_eq!(tray.snapshot.visual_state(), TrayVisualState::Paused);
+        assert_eq!(tray.status(), Status::Passive);
+        assert!(
+            tray.snapshot.status_line().contains("/mnt/data"),
+            "unexpected status line: {}",
+            tray.snapshot.status_line()
+        );
+
+        let mut tray = tray;
+        let mut menu = tray.menu();
+        let check_item = menu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Standard(s) if s.label == "Check Drives Now" => Some(s),
+                _ => None,
+            })
+            .expect("Check Drives Now item should appear while waiting for drive");
+        (check_item.activate)(&mut tray);
+        assert_eq!(rx.try_recv().ok(), Some(TrayCommand::RevalidateMounts));
     }
 }

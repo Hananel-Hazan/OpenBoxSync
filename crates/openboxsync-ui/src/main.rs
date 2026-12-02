@@ -1,6 +1,7 @@
 mod fonts;
 mod ipc_bridge;
 mod state;
+mod theme;
 mod views;
 
 use crate::fonts::{bidi_display, configure_unicode_fonts};
@@ -10,6 +11,10 @@ use crate::ipc_bridge::{
 };
 use crate::state::{
     ActiveTab, AdoptionModalState, DirtyDeselectModal, SubtreeDirtyModal, UiAppState,
+};
+use crate::theme::{
+    apply_preferences, callout_frame, friendly_short_status, friendly_sync_mode_label,
+    primary_button, sidebar_nav_item, status_dot, status_pill, Tone, UiTheme,
 };
 use anyhow::Result;
 use clap::Parser;
@@ -54,14 +59,17 @@ struct UiArgs {
 fn main() -> Result<()> {
     let args = UiArgs::parse();
     let paths = AppPaths::resolve(args.home.clone())?;
+    let explicit_tab = args.recovery || args.conflicts || args.folders || args.adopt || args.setup;
     let initial_tab = if args.recovery {
         ActiveTab::Recovery
     } else if args.conflicts {
         ActiveTab::Conflicts
     } else if args.folders || args.adopt {
         ActiveTab::Folders
-    } else {
+    } else if args.setup {
         ActiveTab::Setup
+    } else {
+        ActiveTab::Overview
     };
     let open_adopt_on_start = args.adopt;
 
@@ -83,8 +91,8 @@ fn main() -> Result<()> {
     let window_title = format!("OpenBoxSync v{}", env!("CARGO_PKG_VERSION"));
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 660.0])
-            .with_min_inner_size([680.0, 500.0])
+            .with_inner_size([1060.0, 710.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_title(window_title.clone())
             .with_app_id("openboxsync")
             .with_icon(std::sync::Arc::new(build_window_icon())),
@@ -98,6 +106,8 @@ fn main() -> Result<()> {
             configure_unicode_fonts(&cc.egui_ctx);
             bridge.bind_egui_ctx(&cc.egui_ctx);
             let mut state = UiAppState::new(paths, initial_tab);
+            apply_preferences(&cc.egui_ctx, &state.prefs);
+            state.prefs_applied = true;
             if open_adopt_on_start {
                 let default_dir = state.effective_default_sync_root();
                 state.adoption_modal = Some(AdoptionModalState::open(
@@ -113,6 +123,7 @@ fn main() -> Result<()> {
                 last_poll: Instant::now(),
                 auto_close_at,
                 close_requested: false,
+                auto_redirect_to_setup: !explicit_tab,
             }))
         }),
     )
@@ -127,6 +138,7 @@ struct OpenBoxSyncUiApp {
     last_poll: Instant,
     auto_close_at: Option<Instant>,
     close_requested: bool,
+    auto_redirect_to_setup: bool,
 }
 
 impl OpenBoxSyncUiApp {
@@ -137,6 +149,12 @@ impl OpenBoxSyncUiApp {
                     self.state.folder_cache.sync_root_assignments(&status.roots);
                     self.state.setup.enable_autostart = status.autostart_enabled;
                     self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
+                    if self.auto_redirect_to_setup {
+                        self.auto_redirect_to_setup = false;
+                        if status.phase == DaemonPhase::NeedsFirstRunSetup {
+                            self.state.active_tab = ActiveTab::Setup;
+                        }
+                    }
                     self.state.daemon_status = Some(status);
                     self.state.last_ipc_error = None;
                     let visible = self.state.collect_visible_badge_query_paths();
@@ -223,8 +241,9 @@ impl OpenBoxSyncUiApp {
                     self.state.banner = Some((
                         false,
                         format!(
-                            "Updated `{}` ({:?} -> {})",
-                            root.name, root.sync_mode, root.effective_path
+                            "Updated \"{}\" ({})",
+                            root.name,
+                            friendly_sync_mode_label(root.sync_mode)
                         ),
                     ));
                     self.bridge.refresh_hydration_status();
@@ -267,7 +286,7 @@ impl OpenBoxSyncUiApp {
                     self.state.daemon_status = Some(status);
                     self.state.banner = Some((false, msg));
                     if self.state.active_tab == ActiveTab::Setup {
-                        self.close_requested = true;
+                        self.state.active_tab = ActiveTab::Overview;
                     }
                 }
                 UiEvent::SetupCompleted(Err(err)) => {
@@ -296,14 +315,13 @@ impl OpenBoxSyncUiApp {
                     self.state.banner =
                         Some((true, format!("Hydration cache update failed: {err}")));
                 }
-                UiEvent::HydrationCacheEmptied(Ok((blocks, bytes, dto))) => {
+                UiEvent::HydrationCacheEmptied(Ok((_blocks, bytes, dto))) => {
                     self.state.hydration_form.sync_from_dto(&dto, false);
                     self.state.hydration_status = Some(dto);
                     self.state.banner = Some((
                         false,
                         format!(
-                            "Emptied {} clean cache block(s) ({} freed).",
-                            blocks,
+                            "Cleared temporary cache ({} freed).",
                             crate::state::format_bytes(bytes as i64)
                         ),
                     ));
@@ -516,6 +534,11 @@ impl eframe::App for OpenBoxSyncUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
 
+        if !self.state.prefs_applied {
+            apply_preferences(ctx, &self.state.prefs);
+            self.state.prefs_applied = true;
+        }
+
         if let Some(deadline) = self.auto_close_at {
             if Instant::now() >= deadline {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -529,7 +552,17 @@ impl eframe::App for OpenBoxSyncUiApp {
             return;
         }
 
-        if self.last_poll.elapsed() >= Duration::from_secs(3) {
+        let has_active_transfers = self
+            .state
+            .daemon_status
+            .as_ref()
+            .is_some_and(|s| !s.active_transfers.is_empty() || s.phase == DaemonPhase::Syncing);
+        let poll_interval = if has_active_transfers {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(3)
+        };
+        if self.last_poll.elapsed() >= poll_interval {
             self.last_poll = Instant::now();
             self.bridge.refresh_status();
             self.bridge.refresh_hydration_status();
@@ -539,191 +572,409 @@ impl eframe::App for OpenBoxSyncUiApp {
                 self.bridge.query_path_badges(visible);
             }
         }
+        if has_active_transfers {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
-        egui::TopBottomPanel::top("openboxsync_top_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("OpenBoxSync");
-                let ui_ver = env!("CARGO_PKG_VERSION");
-                let daemon_ver = self
+        let palette = self.state.palette();
+        let density = self.state.density();
+
+        let conflict_count = self
+            .state
+            .daemon_status
+            .as_ref()
+            .map(|s| s.pending_conflicts)
+            .unwrap_or(self.state.conflicts.len());
+        let waiting_for_drive_only = self
+            .state
+            .daemon_status
+            .as_ref()
+            .is_some_and(|s| s.phase == DaemonPhase::WaitingForDrive);
+        let recovery_count = self
+            .state
+            .daemon_status
+            .as_ref()
+            .map(|s| s.recovery_issues.len())
+            .unwrap_or(0);
+        let safety_attention_count = if waiting_for_drive_only {
+            conflict_count
+        } else {
+            conflict_count + recovery_count
+        };
+        let show_setup_in_nav =
+            self.state.active_tab == ActiveTab::Setup
+                || self.state.daemon_status.as_ref().is_some_and(|s| {
+                    s.phase == DaemonPhase::NeedsFirstRunSetup || !s.auth_configured
+                });
+
+        // Full-height left sidebar navigation
+        let sidebar_frame = egui::Frame::NONE
+            .fill(palette.sidebar_bg)
+            .inner_margin(egui::Margin::symmetric(12, 14))
+            .stroke(egui::Stroke::new(1.0_f32, palette.card_border));
+
+        egui::SidePanel::left("openboxsync_sidebar")
+            .resizable(false)
+            .exact_width(density.sidebar_width())
+            .frame(sidebar_frame)
+            .show(ctx, |ui| {
+                // Brand title + version
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("OpenBoxSync")
+                            .size(density.section_title_size() + 2.0)
+                            .strong(),
+                    );
+                    let ui_ver = env!("CARGO_PKG_VERSION");
+                    let daemon_ver = self
+                        .state
+                        .daemon_status
+                        .as_ref()
+                        .and_then(|s| s.version.as_deref());
+                    let ver_tip = match daemon_ver {
+                        Some(dv) if dv != ui_ver => {
+                            format!("Window: v{ui_ver}\nBackground sync: v{dv} (restart background sync to apply update)")
+                        }
+                        Some(dv) => format!("OpenBoxSync v{ui_ver} (background sync v{dv})"),
+                        None => format!("OpenBoxSync v{ui_ver}"),
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("v{ui_ver}"))
+                            .color(palette.text_muted)
+                            .small(),
+                    )
+                    .on_hover_text(ver_tip);
+                });
+
+                if let Some(dv) = self
                     .state
                     .daemon_status
                     .as_ref()
-                    .and_then(|s| s.version.as_deref());
-                let ver_tip = match daemon_ver {
-                    Some(dv) if dv != ui_ver => {
-                        format!("UI version: v{ui_ver}\nDaemon version: v{dv} (restart or close/reopen this window if upgraded)")
-                    }
-                    Some(dv) => format!("OpenBoxSync v{ui_ver} (daemon v{dv})"),
-                    None => format!("OpenBoxSync UI v{ui_ver}"),
-                };
-                ui.weak(format!("v{ui_ver}")).on_hover_text(ver_tip);
-                if let Some(dv) = daemon_ver {
-                    if dv != ui_ver {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(245, 158, 11),
-                            format!("(daemon v{dv})"),
-                        );
+                    .and_then(|s| s.version.as_deref())
+                {
+                    if dv != env!("CARGO_PKG_VERSION") {
+                        ui.add_space(4.0);
+                        status_pill(ui, palette, Tone::Warning, format!("Service v{dv}"));
                     }
                 }
-                ui.separator();
 
-                let conflict_count = self
+                ui.add_space(14.0);
+
+                // Primary navigation items
+                let active_transfers_badge = self
                     .state
                     .daemon_status
                     .as_ref()
-                    .map(|s| s.pending_conflicts)
-                    .unwrap_or(self.state.conflicts.len());
-                let recovery_count = self
-                    .state
-                    .daemon_status
-                    .as_ref()
-                    .map(|s| s.recovery_issues.len())
+                    .map(|s| s.active_transfers.len())
                     .unwrap_or(0);
-
-                ui.selectable_value(&mut self.state.active_tab, ActiveTab::Setup, "Setup Wizard")
-                    .on_hover_text(
-                        "Configure system checks, Start Menu / login integration, Box sign-in, and default sync folder.",
-                    );
-                ui.selectable_value(&mut self.state.active_tab, ActiveTab::Folders, "Folders")
-                    .on_hover_text(
-                        "Browse your Box cloud folders lazily, pick which folders sync locally, or map folders to external drives.",
-                    );
-                ui.selectable_value(
-                    &mut self.state.active_tab,
-                    ActiveTab::Conflicts,
-                    format!("Conflicts ({conflict_count})"),
+                if sidebar_nav_item(
+                    ui,
+                    palette,
+                    density,
+                    "🏠",
+                    "Overview",
+                    self.state.active_tab == ActiveTab::Overview,
+                    (active_transfers_badge > 0).then_some((active_transfers_badge, Tone::Info)),
                 )
-                .on_hover_text(
-                    "Review and resolve large (>= 500 MB) sync conflicts before gigabytes are transferred.",
-                );
-                ui.selectable_value(
-                    &mut self.state.active_tab,
-                    ActiveTab::Recovery,
-                    format!("Recovery ({recovery_count})"),
-                )
-                .on_hover_text(
-                    "Inspect startup safety checks (unmounted drives, missing .openboxsync-root markers, mass-delete circuit breaker) and recent sync activity.",
-                );
+                .on_hover_text("Sync status, active transfers, and recent uploads & downloads.")
+                .clicked()
+                {
+                    self.state.active_tab = ActiveTab::Overview;
+                }
+                ui.add_space(3.0);
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(ref st) = self.state.daemon_status {
+                if sidebar_nav_item(
+                    ui,
+                    palette,
+                    density,
+                    "📁",
+                    "My Folders",
+                    self.state.active_tab == ActiveTab::Folders,
+                    None,
+                )
+                .on_hover_text("Manage folders syncing between Box and this computer.")
+                .clicked()
+                {
+                    self.state.active_tab = ActiveTab::Folders;
+                }
+                ui.add_space(3.0);
+
+                if sidebar_nav_item(
+                    ui,
+                    palette,
+                    density,
+                    "☁",
+                    "Browse Box",
+                    self.state.active_tab == ActiveTab::BrowseBox,
+                    None,
+                )
+                .on_hover_text("Explore your Box cloud folders and pick what to sync.")
+                .clicked()
+                {
+                    self.state.active_tab = ActiveTab::BrowseBox;
+                }
+                ui.add_space(3.0);
+
+                if sidebar_nav_item(
+                    ui,
+                    palette,
+                    density,
+                    "⚙",
+                    "Settings",
+                    self.state.active_tab == ActiveTab::Settings,
+                    None,
+                )
+                .on_hover_text("Theme, text size, startup options, temporary cache, and account.")
+                .clicked()
+                {
+                    self.state.active_tab = ActiveTab::Settings;
+                }
+                ui.add_space(3.0);
+
+                let safety_tone = if recovery_count > 0 && !waiting_for_drive_only {
+                    Tone::Danger
+                } else {
+                    Tone::Warning
+                };
+                if sidebar_nav_item(
+                    ui,
+                    palette,
+                    density,
+                    "🛡",
+                    "Safety & Log",
+                    self.state.active_tab.is_safety_section(),
+                    (safety_attention_count > 0).then_some((safety_attention_count, safety_tone)),
+                )
+                .on_hover_text("File conflicts, safety checks, and sync activity history.")
+                .clicked()
+                {
+                    self.bridge.refresh_conflicts();
+                    self.bridge.refresh_activity();
+                    if conflict_count > 0 && recovery_count == 0 {
+                        self.state.active_tab = ActiveTab::Conflicts;
+                    } else {
+                        self.state.active_tab = ActiveTab::Recovery;
+                    }
+                }
+
+                if show_setup_in_nav {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    if sidebar_nav_item(
+                        ui,
+                        palette,
+                        density,
+                        "✨",
+                        "Setup Wizard",
+                        self.state.active_tab == ActiveTab::Setup,
+                        None,
+                    )
+                    .on_hover_text("Connect your Box account and choose your default sync folder.")
+                    .clicked()
+                    {
+                        self.state.active_tab = ActiveTab::Setup;
+                    }
+                }
+
+                // Sidebar footer: status indicator, quick theme toggle, stop service
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    if self.state.daemon_status.is_some() {
                         if ui
-                            .small_button("Quit Daemon")
+                            .add_sized(
+                                [ui.available_width(), 28.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Stop Background Sync")
+                                        .color(palette.text_muted)
+                                        .small(),
+                                )
+                                .fill(egui::Color32::TRANSPARENT),
+                            )
                             .on_hover_text(
-                                "Cleanly stops the background OpenBoxSync daemon and closes its tray icon. Syncing stops until you launch OpenBoxSync again.",
+                                "Stops background syncing and closes the system tray icon until you open OpenBoxSync again.",
                             )
                             .clicked()
                         {
                             self.bridge.quit_daemon();
                         }
-                        let (pause_lbl, pause_tip) = if st.paused {
-                            (
-                                "Resume",
-                                "Resume background syncing and file watching.",
-                            )
-                        } else {
-                            (
-                                "Pause",
-                                "Temporarily pause all Box uploads, downloads, and local folder scans while keeping the tray icon running.",
-                            )
-                        };
-                        if ui.small_button(pause_lbl).on_hover_text(pause_tip).clicked() {
-                            self.bridge.set_paused(!st.paused);
-                        }
-                        let (color, phase_tip) = match st.phase {
-                            DaemonPhase::Idle => (
-                                egui::Color32::from_rgb(34, 197, 94),
-                                "Background sync daemon is healthy, up to date, and watching for Box/local changes.",
-                            ),
-                            DaemonPhase::Syncing => (
-                                egui::Color32::from_rgb(56, 189, 248),
-                                "Daemon is actively reconciling or transferring files with Box.",
-                            ),
-                            DaemonPhase::Paused => (
-                                egui::Color32::from_rgb(245, 158, 11),
-                                "Syncing is manually paused. Click 'Resume' to continue syncing.",
-                            ),
-                            DaemonPhase::NeedsFirstRunSetup => (
-                                egui::Color32::from_rgb(245, 158, 11),
-                                "Initial setup has not been finalized yet. Complete Setup Wizard Step 3 (or click 'Activate Syncing Now' in Folders) to start syncing.",
-                            ),
-                            DaemonPhase::PausedNeedsRecovery => (
-                                egui::Color32::from_rgb(239, 68, 68),
-                                "Syncing is paused by a safety guard (e.g. unmounted drive or changed machine ID). Open the Recovery tab to review.",
-                            ),
-                            DaemonPhase::AuthRequired => (
-                                egui::Color32::from_rgb(239, 68, 68),
-                                "Box sign-in is required or expired. Open Setup Wizard -> Step 2 to sign in.",
-                            ),
-                            _ => (
-                                egui::Color32::from_rgb(239, 68, 68),
-                                "Daemon encountered an error or circuit breaker lock. Check the Recovery tab for details.",
-                            ),
-                        };
-                        ui.colored_label(color, format!("Daemon: {}", st.phase.label()))
-                            .on_hover_text(phase_tip);
-                    } else {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(245, 158, 11),
-                            "Daemon Offline",
-                        )
-                        .on_hover_text(
-                            "The background OpenBoxSync daemon is not running yet. Run the AppImage without --ui (or click 'Start Background Sync Daemon' in your Start Menu) to launch it.",
-                        );
+                        ui.add_space(4.0);
                     }
-                });
-            });
-            ui.add_space(4.0);
-        });
 
-        egui::TopBottomPanel::bottom("openboxsync_footer_bar").show(ctx, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(format!(
-                    "OpenBoxSync v{} • Unofficial — not affiliated with Box, Inc. • Provided AS IS without warranty • Licensed under GNU AGPL-3.0-or-later",
-                    env!("CARGO_PKG_VERSION")
-                ));
-            });
-            ui.add_space(2.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(ref ipc_err) = self.state.last_ipc_error {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 158, 11),
-                    format!("Daemon IPC notice: {ipc_err}"),
-                );
-                ui.add_space(4.0);
-            }
-
-            let mut clear_banner = false;
-            if let Some((is_err, ref msg)) = self.state.banner {
-                ui.horizontal(|ui| {
-                    let color = if is_err {
-                        egui::Color32::from_rgb(239, 68, 68)
-                    } else {
-                        egui::Color32::from_rgb(34, 197, 94)
+                    let toggle_label = match self.state.prefs.theme {
+                        UiTheme::Dark => "☀ Switch to Light",
+                        UiTheme::Light => "🌙 Switch to Dark",
                     };
-                    ui.colored_label(color, bidi_display(msg).as_ref());
-                    if ui.small_button("Dismiss").clicked() {
-                        clear_banner = true;
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::Button::new(toggle_label),
+                        )
+                        .on_hover_text("Switch between Light and Dark theme immediately.")
+                        .clicked()
+                    {
+                        let next = self.state.prefs.theme.toggled();
+                        self.state.set_theme(next);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if let Some(ref st) = self.state.daemon_status {
+                        let (short_lbl, tone) =
+                            friendly_short_status(st.phase, st.active_transfers.len());
+                        let (dot_color, _) = palette.tone_colors(tone);
+                        ui.horizontal(|ui| {
+                            status_dot(ui, dot_color);
+                            ui.label(egui::RichText::new(short_lbl).strong());
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            status_dot(ui, palette.warning);
+                            ui.label(
+                                egui::RichText::new("Sync Offline").color(palette.text_muted),
+                            );
+                        });
                     }
                 });
-                ui.separator();
-            }
-            if clear_banner {
-                self.state.banner = None;
-            }
+            });
 
-            match self.state.active_tab {
-                ActiveTab::Setup => views::setup::render(ui, &mut self.state, &self.bridge),
-                ActiveTab::Folders => views::folders::render(ui, &mut self.state, &self.bridge),
-                ActiveTab::Conflicts => views::conflicts::render(ui, &mut self.state, &self.bridge),
-                ActiveTab::Recovery => views::recovery::render(ui, &mut self.state, &self.bridge),
-            }
-        });
+        // Clean page header bar
+        let header_frame = egui::Frame::NONE
+            .fill(palette.header_bg)
+            .inner_margin(egui::Margin::symmetric(18, 10))
+            .stroke(egui::Stroke::new(1.0_f32, palette.card_border));
 
+        egui::TopBottomPanel::top("openboxsync_header_bar")
+            .frame(header_frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(self.state.active_tab.title())
+                            .size(density.heading_size())
+                            .strong(),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(ref st) = self.state.daemon_status {
+                            if st.phase != DaemonPhase::NeedsFirstRunSetup {
+                                let (pause_lbl, pause_tip) = if st.paused {
+                                    ("Resume", "Resume background syncing.")
+                                } else {
+                                    ("Pause", "Temporarily pause syncing.")
+                                };
+                                if ui.button(pause_lbl).on_hover_text(pause_tip).clicked() {
+                                    self.bridge.set_paused(!st.paused);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !st.paused && st.recovery_issues.is_empty(),
+                                        primary_button(palette, "Sync Now"),
+                                    )
+                                    .on_hover_text(
+                                        "Check Box for updates and sync pending changes now.",
+                                    )
+                                    .clicked()
+                                {
+                                    self.bridge.sync_now(None);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Quiet legal/version footer
+        let footer_frame = egui::Frame::NONE
+            .fill(palette.header_bg)
+            .inner_margin(egui::Margin::symmetric(18, 6))
+            .stroke(egui::Stroke::new(1.0_f32, palette.card_border));
+
+        egui::TopBottomPanel::bottom("openboxsync_footer_bar")
+            .frame(footer_frame)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "OpenBoxSync v{} • Unofficial — not affiliated with Box, Inc. • Provided AS IS without warranty • GNU AGPL-3.0-or-later",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .color(palette.text_muted)
+                        .small(),
+                    );
+                });
+            });
+
+        // Main content area
+        let content_frame = egui::Frame::NONE
+            .fill(palette.canvas_bg)
+            .inner_margin(egui::Margin::symmetric(18, 14));
+
+        egui::CentralPanel::default()
+            .frame(content_frame)
+            .show(ctx, |ui| {
+                if let Some(ref ipc_err) = self.state.last_ipc_error {
+                    callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let msg = if self.state.show_technical() {
+                            format!("Background service notice: {ipc_err}")
+                        } else {
+                            "Could not reach the background sync service. Make sure OpenBoxSync is running.".to_string()
+                        };
+                        ui.label(egui::RichText::new(msg).color(palette.warning));
+                    });
+                    ui.add_space(density.row_gap());
+                }
+
+                let mut clear_banner = false;
+                if let Some((is_err, ref msg)) = self.state.banner {
+                    let tone = if is_err { Tone::Danger } else { Tone::Success };
+                    let (fg, _) = palette.tone_colors(tone);
+                    callout_frame(palette, density, tone).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(bidi_display(msg).as_ref())
+                                    .color(fg)
+                                    .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        clear_banner = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(density.row_gap());
+                }
+                if clear_banner {
+                    self.state.banner = None;
+                }
+
+                match self.state.active_tab {
+                    ActiveTab::Overview => {
+                        views::overview::render(ui, &mut self.state, &self.bridge)
+                    }
+                    ActiveTab::Folders => {
+                        views::folders::render_my_folders(ui, &mut self.state, &self.bridge)
+                    }
+                    ActiveTab::BrowseBox => {
+                        views::folders::render_browse_box(ui, &mut self.state, &self.bridge)
+                    }
+                    ActiveTab::Settings => {
+                        views::settings::render(ui, &mut self.state, &self.bridge)
+                    }
+                    ActiveTab::Conflicts | ActiveTab::Recovery => {
+                        views::recovery::render_safety_and_log(ui, &mut self.state, &self.bridge)
+                    }
+                    ActiveTab::Setup => views::setup::render(ui, &mut self.state, &self.bridge),
+                }
+            });
+
+        views::folders::render_modals(ctx, &mut self.state, &self.bridge);
         views::adopt::render(ctx, &mut self.state, &self.bridge);
         views::dir_picker::render(ctx, &mut self.state);
     }

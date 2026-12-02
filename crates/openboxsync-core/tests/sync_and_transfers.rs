@@ -5,8 +5,8 @@ use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig};
 use openboxsync_core::db::{
-    format_utc, ItemType, StateStore, SyncMode, SyncRoot, SyncState, TrackedItem,
-    TransferDirection, TransferSession,
+    format_utc, ExclusionRuleType, ItemType, StateStore, SyncMode, SyncRoot, SyncState,
+    TrackedItem, TransferDirection, TransferSession,
 };
 use openboxsync_core::ignore::IgnoreFilter;
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
@@ -2678,4 +2678,579 @@ async fn test_resumed_upload_session_merges_server_parts_and_recreates_expired_4
     assert_eq!(out_b.parts_uploaded, 2);
     assert!(store.get_transfer_session(sess_dead).unwrap().is_none());
     assert!(store.get_transfer_session(sess_fresh).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_chunked_upload_prefers_authoritative_server_part_ids_and_recovers_commit_400() {
+    use chrono::Duration as ChronoDuration;
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let part_size: usize = 64 * 1024;
+    let total_size = part_size * 2;
+    let mut payload = vec![0x33u8; part_size];
+    payload.extend(vec![0x44u8; part_size]);
+    let file_path = sync_dir.join("stale-partid.bin");
+    fs::write(&file_path, &payload).unwrap();
+
+    let sha_p0 = hex::encode(Sha1::digest(&payload[..part_size]));
+    let sha_p1 = hex::encode(Sha1::digest(&payload[part_size..]));
+    let now = Utc::now();
+
+    // Case A: Local SQLite holds a stale `part_id` (`STALE-0`) for offset 0, while Box's
+    // `list_parts` returns the authoritative `AUTH-0` and `AUTH-1`. Resume must prefer Box's
+    // authoritative IDs and commit with 0 re-uploaded parts!
+    let sess_a = "sess-stale-resume";
+    let sess_a_url = format!("{}/api/2.0/files/upload_sessions/{sess_a}", server.uri());
+    let persisted_a = serde_json::json!({
+        "endpoints": {
+            "upload_part": sess_a_url,
+            "commit": format!("{sess_a_url}/commit"),
+            "abort": sess_a_url,
+            "list_parts": format!("{sess_a_url}/parts")
+        },
+        "parts": [
+            { "part_id": "STALE-0", "offset": 0, "size": part_size, "sha1": sha_p0 },
+            { "part_id": "AUTH-1", "offset": part_size, "size": part_size, "sha1": sha_p1 }
+        ]
+    });
+    store
+        .upsert_transfer_session(&TransferSession {
+            session_id: sess_a.to_string(),
+            sync_root_id: root.id,
+            box_item_id: None,
+            rel_path: "stale-partid.bin".to_string(),
+            direction: TransferDirection::Upload,
+            local_temp_path: None,
+            total_size: total_size as i64,
+            part_size: part_size as i64,
+            completed_parts_json: persisted_a.to_string(),
+            etag: None,
+            expires_at: format_utc(now + ChronoDuration::hours(12)),
+            created_at: format_utc(now),
+            updated_at: format_utc(now),
+        })
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_a}/parts"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "part_id": "AUTH-0", "offset": 0, "size": part_size, "sha1": sha_p0 },
+                { "part_id": "AUTH-1", "offset": part_size, "size": part_size, "sha1": sha_p1 }
+            ],
+            "total_count": 2,
+            "offset": 0
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_a}/commit"
+        )))
+        .and(body_string_contains("\"AUTH-0\""))
+        .and(body_string_contains("\"AUTH-1\""))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-auth-commit",
+                "type": "file",
+                "name": "stale-partid.bin",
+                "size": total_size,
+                "etag": "0"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server);
+    let transfer_cfg = TransferConfig {
+        chunked_threshold_bytes: 1024,
+        part_upload_concurrency: 2,
+        enable_delta_plan: false,
+        ..TransferConfig::default()
+    };
+
+    let out_a = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            rel_path: "stale-partid.bin",
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &file_path,
+            content_modified_at: None,
+        },
+        &transfer_cfg,
+    )
+    .await
+    .unwrap();
+    assert!(out_a.resumed_session);
+    assert_eq!(out_a.parts_reused, 2);
+    assert_eq!(out_a.parts_uploaded, 0);
+    assert_eq!(out_a.entry.id, "f-auth-commit");
+    assert!(store.get_transfer_session(sess_a).unwrap().is_none());
+
+    // Case B: Mid-flight commit 400 (`partId ... does not match any part IDs in server parts`)
+    // triggers authoritative `list_parts` refresh and retries commit cleanly with 0 re-uploads!
+    server.reset().await;
+    let sess_b = "sess-commit-400";
+    let sess_b_url = format!("{}/api/2.0/files/upload_sessions/{sess_b}", server.uri());
+    let persisted_b = serde_json::json!({
+        "endpoints": {
+            "upload_part": sess_b_url,
+            "commit": format!("{sess_b_url}/commit"),
+            "abort": sess_b_url,
+            "list_parts": format!("{sess_b_url}/parts")
+        },
+        "parts": [
+            { "part_id": "OLD-0", "offset": 0, "size": part_size, "sha1": sha_p0 },
+            { "part_id": "OLD-1", "offset": part_size, "size": part_size, "sha1": sha_p1 }
+        ]
+    });
+    store
+        .upsert_transfer_session(&TransferSession {
+            session_id: sess_b.to_string(),
+            sync_root_id: root.id,
+            box_item_id: None,
+            rel_path: "stale-partid.bin".to_string(),
+            direction: TransferDirection::Upload,
+            local_temp_path: None,
+            total_size: total_size as i64,
+            part_size: part_size as i64,
+            completed_parts_json: persisted_b.to_string(),
+            etag: None,
+            expires_at: format_utc(now + ChronoDuration::hours(12)),
+            created_at: format_utc(now),
+            updated_at: format_utc(now),
+        })
+        .unwrap();
+
+    // First `list_parts` (on resume) returns OLD-0/OLD-1; second `list_parts` (after commit 400)
+    // returns server-updated FRESH-0/OLD-1.
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_b}/parts"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "part_id": "OLD-0", "offset": 0, "size": part_size, "sha1": sha_p0 },
+                { "part_id": "OLD-1", "offset": part_size, "size": part_size, "sha1": sha_p1 }
+            ],
+            "total_count": 2,
+            "offset": 0
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_b}/parts"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "part_id": "FRESH-0", "offset": 0, "size": part_size, "sha1": sha_p0 },
+                { "part_id": "OLD-1", "offset": part_size, "size": part_size, "sha1": sha_p1 }
+            ],
+            "total_count": 2,
+            "offset": 0
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_b}/commit"
+        )))
+        .and(body_string_contains("\"OLD-0\""))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "type": "error",
+            "status": 400,
+            "code": "bad_request",
+            "message": "Request part offset=0, partId=PartId(OLD-0) does not match any part IDs in server parts"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_b}/commit"
+        )))
+        .and(body_string_contains("\"FRESH-0\""))
+        .and(body_string_contains("\"OLD-1\""))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-commit-400-recovered",
+                "type": "file",
+                "name": "stale-partid.bin",
+                "size": total_size,
+                "etag": "0"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out_b = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            rel_path: "stale-partid.bin",
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &file_path,
+            content_modified_at: None,
+        },
+        &transfer_cfg,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_b.entry.id, "f-commit-400-recovered");
+    assert_eq!(out_b.parts_uploaded, 0);
+    assert!(store.get_transfer_session(sess_b).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_remote_events_in_excluded_subfolders_skip_full_crawl_and_nested_new_folders_scope_to_anchor(
+) {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::LowFreqClone);
+
+    let dir_a = sync_dir.join("sub_a");
+    let dir_b = sync_dir.join("sub_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    for (box_id, rel, dir_path) in [("fld-a", "sub_a", &dir_a), ("fld-b", "sub_b", &dir_b)] {
+        let m = fs::metadata(dir_path).unwrap();
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: box_id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: rel.to_string(),
+                name: rel.to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("ef1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: Some(m.dev() as i64),
+                local_ino: Some(m.ino() as i64),
+                sync_state: SyncState::Synced,
+                last_synced_at: None,
+                updated_at: format_utc(Utc::now()),
+            })
+            .unwrap();
+    }
+
+    // Register top-level and nested selective-sync exclusion rules on root "0".
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::BoxItemId, "excl-top-id")
+        .unwrap();
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, "ExcludedTop")
+        .unwrap();
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, "sub_a/ExcludedNested")
+        .unwrap();
+    store.set_event_stream_position("900").unwrap();
+
+    // 1. Events inside excluded subfolders (with root "0" in `path_collection`) plus structural
+    //    folder rename/trash on an excluded top-level folder -> ZERO folder listing calls!
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "900"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "901",
+            "entries": [
+                {
+                    "event_id": "ev-excl-deep-file",
+                    "event_type": "ITEM_UPLOAD",
+                    "source": {
+                        "id": "f-excl-1",
+                        "type": "file",
+                        "name": "secret.bin",
+                        "parent": { "id": "excl-child-1", "type": "folder", "name": "Nested" },
+                        "path_collection": {
+                            "entries": [
+                                { "id": "0", "type": "folder", "name": "All Files" },
+                                { "id": "excl-top-id", "type": "folder", "name": "ExcludedTop" },
+                                { "id": "excl-child-1", "type": "folder", "name": "Nested" }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "event_id": "ev-excl-top-rename",
+                    "event_type": "ITEM_RENAME",
+                    "source": {
+                        "id": "excl-top-id",
+                        "type": "folder",
+                        "name": "ExcludedTopRenamed",
+                        "parent": { "id": "0", "type": "folder", "name": "All Files" },
+                        "path_collection": {
+                            "entries": [
+                                { "id": "0", "type": "folder", "name": "All Files" }
+                            ]
+                        }
+                    }
+                },
+                {
+                    "event_id": "ev-excl-nested-rel",
+                    "event_type": "ITEM_CREATE",
+                    "source": {
+                        "id": "f-excl-2",
+                        "type": "file",
+                        "name": "report.pdf",
+                        "parent": { "id": "excl-nested-leaf", "type": "folder", "name": "Deep" },
+                        "path_collection": {
+                            "entries": [
+                                { "id": "0", "type": "folder", "name": "All Files" },
+                                { "id": "fld-a", "type": "folder", "name": "sub_a" },
+                                { "id": "excl-nested-mid", "type": "folder", "name": "ExcludedNested" },
+                                { "id": "excl-nested-leaf", "type": "folder", "name": "Deep" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "901"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "901",
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for forbidden in ["0", "fld-a", "fld-b"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/2.0/folders/{forbidden}/items")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep1 = engine
+        .apply_remote_events_for_roots(std::slice::from_ref(&root))
+        .await
+        .unwrap();
+    assert!(
+        rep1.is_empty(),
+        "events inside excluded folders must never trigger root or folder sync"
+    );
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("901")
+    );
+
+    // 2. Event inside a newly created non-excluded nested subfolder under `fld-a` (`sub_a`) ->
+    //    scopes strictly to deepest tracked ancestor `fld-a` and fetches ONLY the new subtree
+    //    (0 calls to root `0` or sibling `fld-b`)!
+    server.reset().await;
+    let note_bytes = b"nested-new-folder-note";
+    let note_sha1 = hex::encode(Sha1::digest(note_bytes));
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "901"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "902",
+            "entries": [{
+                "event_id": "ev-new-nested-file",
+                "event_type": "ITEM_UPLOAD",
+                "source": {
+                    "id": "f-nested-note",
+                    "type": "file",
+                    "name": "note.txt",
+                    "parent": { "id": "fld-grandchild", "type": "folder", "name": "grandchild" },
+                    "path_collection": {
+                        "entries": [
+                            { "id": "0", "type": "folder", "name": "All Files" },
+                            { "id": "fld-a", "type": "folder", "name": "sub_a" },
+                            { "id": "fld-new-child", "type": "folder", "name": "new_child" },
+                            { "id": "fld-grandchild", "type": "folder", "name": "grandchild" }
+                        ]
+                    }
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "902"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "902",
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for forbidden in ["0", "fld-b"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/2.0/folders/{forbidden}/items")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "fld-new-child",
+                "type": "folder",
+                "name": "new_child",
+                "etag": "e-nc",
+                "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-new-child/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "fld-grandchild",
+                "type": "folder",
+                "name": "grandchild",
+                "etag": "e-gc",
+                "parent": { "id": "fld-new-child", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-grandchild/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-nested-note",
+                "type": "file",
+                "name": "note.txt",
+                "size": note_bytes.len(),
+                "sha1": note_sha1,
+                "etag": "e-note",
+                "parent": { "id": "fld-grandchild", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-nested-note/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "e-note")
+                .set_body_bytes(note_bytes.to_vec()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let rep2 = engine
+        .apply_remote_events_for_roots(std::slice::from_ref(&root))
+        .await
+        .unwrap();
+    assert_eq!(rep2.len(), 1);
+    assert_eq!(
+        fs::read(sync_dir.join("sub_a/new_child/grandchild/note.txt")).unwrap(),
+        note_bytes
+    );
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("902")
+    );
+
+    // 3. Non-structural ITEM_MODIFY on already-tracked folder `fld-a` must NOT crawl root `0`
+    //    or sibling `fld-b`!
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "902"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "903",
+            "entries": [{
+                "event_id": "ev-tracked-folder-mod",
+                "event_type": "ITEM_MODIFY",
+                "source": {
+                    "id": "fld-a",
+                    "type": "folder",
+                    "name": "sub_a",
+                    "parent": { "id": "0", "type": "folder", "name": "All Files" }
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "903"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "903",
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for forbidden in ["0", "fld-b", "fld-new-child", "fld-grandchild"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/2.0/folders/{forbidden}/items")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "fld-new-child",
+                "type": "folder",
+                "name": "new_child",
+                "etag": "e-nc",
+                "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let rep3 = engine
+        .apply_remote_events_for_roots(std::slice::from_ref(&root))
+        .await
+        .unwrap();
+    assert_eq!(rep3.len(), 1);
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("903")
+    );
 }

@@ -883,3 +883,185 @@ async fn test_daemon_status_surfaces_rejected_uploads_and_readonly_warnings_over
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[tokio::test]
+async fn test_unmounted_drive_waits_calmly_auto_resumes_on_mount_and_handles_runtime_unmount() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    let drive_mount = tmp.path().join("encrypted-drive");
+    let sync_dir = drive_mount.join("Box Sync");
+    fs::create_dir_all(real_home.path()).unwrap();
+    fs::create_dir_all(&sync_dir).unwrap();
+
+    // Initialize the sync root while the encrypted drive is mounted.
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-mount").unwrap();
+    let mounted_table = MountTable::from_entries([
+        (PathBuf::from("/"), Some("ext4".to_string())),
+        (drive_mount.clone(), Some("fuseblk".to_string())),
+    ]);
+    let root = initialize_sync_root(
+        &store,
+        &mounted_table,
+        "0",
+        "Encrypted Box",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    // 1. Boot the daemon BEFORE the encrypted drive is mounted -> calm `WaitingForDrive`,
+    //    low-urgency notification (NOT Critical), 0 inotify watches.
+    let unmounted_table =
+        MountTable::from_entries([(PathBuf::from("/"), Some("ext4".to_string()))]);
+    let notifier = RecordingNotifier::default();
+    let mut env = make_test_env(paths.clone(), real_home, "machine-mount");
+    env.mount_table = unmounted_table.clone();
+
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = true;
+    cfg.notifier_override = Some(Arc::new(notifier.clone()));
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let st0 = daemon.status().await;
+    assert_eq!(st0.phase, DaemonPhase::WaitingForDrive);
+    assert!(st0.paused);
+    assert_eq!(st0.watched_roots_count, 0);
+    assert!(matches!(
+        st0.recovery_issues.as_slice(),
+        [RecoveryIssue::SyncRootUnmounted { root_id, .. }] if *root_id == root.id
+    ));
+    let boot_notifs = notifier.snapshot();
+    assert_eq!(boot_notifs.len(), 1);
+    assert_eq!(boot_notifs[0].2, NotificationUrgency::Low);
+
+    // 2. Drive mounts -> mount monitor wakes and auto-resumes to `Idle` with inotify attached.
+    daemon.notify_mount_table_changed(mounted_table.clone());
+    let mut resumed = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = daemon.status().await;
+        if st.phase == DaemonPhase::Idle && !st.paused && st.watched_roots_count == 1 {
+            assert!(st.recovery_issues.is_empty());
+            resumed = true;
+            break;
+        }
+    }
+    assert!(
+        resumed,
+        "daemon should auto-resume to Idle with inotify watches once drive mounts"
+    );
+
+    // 3. Drive is unmounted while running -> daemon pauses cleanly back to `WaitingForDrive`.
+    daemon.notify_mount_table_changed(unmounted_table);
+    let mut paused_again = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = daemon.status().await;
+        if st.phase == DaemonPhase::WaitingForDrive && st.paused {
+            paused_again = true;
+            break;
+        }
+    }
+    assert!(
+        paused_again,
+        "daemon should transition calmly to WaitingForDrive on runtime unmount"
+    );
+
+    // 4. If a wrong/corrupted volume mounts without `.openboxsync-root`, safety check MUST
+    //    escalate to `PausedNeedsRecovery` with a Critical notification.
+    fs::remove_file(sync_dir.join(".openboxsync-root")).unwrap();
+    daemon.notify_mount_table_changed(mounted_table);
+    let mut escalated = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = daemon.status().await;
+        if st.phase == DaemonPhase::PausedNeedsRecovery {
+            assert!(matches!(
+                st.recovery_issues.as_slice(),
+                [RecoveryIssue::RootMarkerMissing { root_id, .. }] if *root_id == root.id
+            ));
+            escalated = true;
+            break;
+        }
+    }
+    assert!(
+        escalated,
+        "missing root marker after mount must escalate to PausedNeedsRecovery"
+    );
+    assert!(
+        notifier
+            .snapshot()
+            .iter()
+            .any(|n| n.2 == NotificationUrgency::Critical),
+        "marker verification failure after mount must raise Critical notification"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[tokio::test]
+async fn test_live_mount_monitor_stays_alive_while_daemon_wait_is_running() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-live-mt").unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-live-mt");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.use_live_mount_table = true;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let shutdown_tx = daemon.shutdown_sender();
+    let sock = daemon.socket_path.clone();
+
+    // Run `daemon.wait()` concurrently just like `main.rs` does in production.
+    let wait_task = tokio::spawn(async move {
+        daemon.wait().await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Verify the `obs-mount-watch` thread is still alive inside this process while `wait()` runs!
+    #[cfg(target_os = "linux")]
+    {
+        let mut found_mount_thread = false;
+        if let Ok(entries) = fs::read_dir("/proc/self/task") {
+            for entry in entries.flatten() {
+                if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                    if comm.trim() == "obs-mount-watch" {
+                        found_mount_thread = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            found_mount_thread,
+            "obs-mount-watch thread must remain alive while DaemonHandle::wait() is running"
+        );
+    }
+
+    let ping = IpcClient::send(&sock, &IpcRequest::Ping).await.unwrap();
+    assert!(matches!(ping, IpcResponse::Ok(IpcPayload::Pong { .. })));
+
+    let _ = shutdown_tx.send(true);
+    wait_task.await.unwrap();
+}

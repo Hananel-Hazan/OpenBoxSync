@@ -6,6 +6,10 @@ use crate::state::{
     validate_sync_path_no_root_overlap_for_mode, validate_sync_path_not_in_state_root,
     AdoptionDiffFilter, AdoptionModalState, AdoptionWizardStep, UiAppState,
 };
+use crate::theme::{
+    callout_frame, friendly_sync_mode_label, friendly_sync_mode_tooltip, primary_button,
+    ThemePalette, Tone,
+};
 use openboxsync_core::adopt::{
     AdoptionAction, AdoptionItem, AdoptionJobKind, AdoptionJobPhase, AdoptionMatchKind,
     AdoptionPolicyPreset,
@@ -25,15 +29,16 @@ fn render_adoption_wizard_modal(ctx: &egui::Context, state: &mut UiAppState, bri
         return;
     };
 
+    let palette = state.palette();
     let mut keep_open = true;
     let mut close_now = false;
     let is_busy = modal.busy_label.is_some();
 
-    egui::Window::new("Adopt Existing Local Folder (Zero-Transfer Link)")
+    egui::Window::new("Link Existing Local Folder")
         .id(egui::Id::new("openboxsync_adopt_wizard_modal"))
         .collapsible(false)
         .resizable(true)
-        .default_size([840.0, 580.0])
+        .default_size([860.0, 600.0])
         .min_size([640.0, 440.0])
         .open(&mut keep_open)
         .show(ctx, |ui| {
@@ -41,21 +46,24 @@ fn render_adoption_wizard_modal(ctx: &egui::Context, state: &mut UiAppState, bri
             ui.horizontal_wrapped(|ui| {
                 step_chip(
                     ui,
-                    "1. Select & Dry-Run",
+                    palette,
+                    "1. Choose Folder & Compare",
                     modal.step == AdoptionWizardStep::Configure,
                     modal.step != AdoptionWizardStep::Configure,
                 );
-                ui.weak("→");
+                ui.weak("->");
                 step_chip(
                     ui,
+                    palette,
                     "2. Review Differences",
                     modal.step == AdoptionWizardStep::ReviewDiff,
                     modal.step == AdoptionWizardStep::PostAdoptSubfolders,
                 );
-                ui.weak("→");
+                ui.weak("->");
                 step_chip(
                     ui,
-                    "3. Subfolder Disk Space",
+                    palette,
+                    "3. Save Disk Space",
                     modal.step == AdoptionWizardStep::PostAdoptSubfolders,
                     false,
                 );
@@ -67,7 +75,7 @@ fn render_adoption_wizard_modal(ctx: &egui::Context, state: &mut UiAppState, bri
                 ui.add_space(4.0);
             }
             if let Some(ref err) = modal.last_error {
-                ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+                ui.colored_label(palette.danger, err);
                 ui.add_space(4.0);
             }
 
@@ -76,7 +84,7 @@ fn render_adoption_wizard_modal(ctx: &egui::Context, state: &mut UiAppState, bri
                     render_step_configure(ui, state, bridge, &mut modal, is_busy, &mut close_now);
                 }
                 AdoptionWizardStep::ReviewDiff => {
-                    render_step_review(ui, bridge, &mut modal, is_busy, &mut close_now);
+                    render_step_review(ui, state, bridge, &mut modal, is_busy, &mut close_now);
                 }
                 AdoptionWizardStep::PostAdoptSubfolders => {
                     render_step_post_adopt(ui, state, bridge, &mut modal, &mut close_now);
@@ -224,16 +232,16 @@ fn render_adoption_progress_card(
     });
 }
 
-fn step_chip(ui: &mut egui::Ui, label: &str, active: bool, done: bool) {
+fn step_chip(ui: &mut egui::Ui, palette: ThemePalette, label: &str, active: bool, done: bool) {
     let color = if active {
-        egui::Color32::from_rgb(56, 189, 248)
+        palette.accent_text
     } else if done {
-        egui::Color32::from_rgb(34, 197, 94)
+        palette.success
     } else {
-        egui::Color32::from_rgb(148, 163, 184)
+        palette.text_muted
     };
     let text = if done {
-        format!("✓ {label}")
+        format!("✔ {label}")
     } else {
         label.to_string()
     };
@@ -299,13 +307,15 @@ fn render_step_configure(
                     ui.radio_value(
                         &mut modal.sync_mode,
                         SyncMode::ActiveTwoWay,
-                        "Active Two-Way (real-time inotify)",
-                    );
+                        friendly_sync_mode_label(SyncMode::ActiveTwoWay),
+                    )
+                    .on_hover_text(friendly_sync_mode_tooltip(SyncMode::ActiveTwoWay));
                     ui.radio_value(
                         &mut modal.sync_mode,
                         SyncMode::LowFreqClone,
-                        "Low-Freq Clone (24h / manual scan)",
-                    );
+                        friendly_sync_mode_label(SyncMode::LowFreqClone),
+                    )
+                    .on_hover_text(friendly_sync_mode_tooltip(SyncMode::LowFreqClone));
                 });
             });
             ui.end_row();
@@ -316,14 +326,15 @@ fn render_step_configure(
         !is_busy,
         egui::Checkbox::new(
             &mut modal.exclude_absent_top_folders,
-            "Only sync Box folders & subfolders already present on disk (exclude absent remote subdirectories, recommended)",
+            "Only sync Box folders already on this computer (skip remote-only folders, recommended)",
         ),
     )
     .on_hover_text(
-        "When checked, any remote Box folder or nested subdirectory (at any depth) that does not exist in this local directory is automatically excluded via Selective Sync without crawling or downloading it.\n\nYou can re-include any excluded folder (or mount it Online-Only) later from the Folders tab.",
+        "Any Box folder that isn't already on disk will be skipped automatically instead of downloaded. You can add it later anytime from My Folders.",
     );
 
     ui.add_space(8.0);
+    let palette = state.palette();
 
     // Live path validation & non-empty indicator
     let trimmed_dir = modal.local_dir.trim();
@@ -358,18 +369,18 @@ fn render_step_configure(
         Ok(()) => {
             if dir_has_non_ignored_entries(dir_path) {
                 ui.colored_label(
-                    egui::Color32::from_rgb(34, 197, 94),
-                    "✓ Existing non-empty directory detected — ready for zero-transfer SHA-1 comparison.",
+                    palette.success,
+                    "✔ Existing folder found — ready to compare safely without modifying any files.",
                 );
             } else {
                 ui.colored_label(
-                    egui::Color32::from_rgb(245, 158, 11),
-                    "Notice: This directory appears empty; adoption still works, or you can select it normally from Folders.",
+                    palette.warning,
+                    "Notice: This folder looks empty; you can still continue, or pick folders directly from Browse Box.",
                 );
             }
         }
         Err(err) => {
-            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+            ui.colored_label(palette.danger, err);
         }
     }
 
@@ -379,8 +390,8 @@ fn render_step_configure(
         .is_some_and(|s| s.auth_configured);
     if !auth_ok {
         ui.colored_label(
-            egui::Color32::from_rgb(245, 158, 11),
-            "Sign in with Box in Setup Wizard Step 2 before running an adoption scan.",
+            palette.warning,
+            "Sign in with Box in Setup Wizard Step 2 before comparing folders.",
         );
     }
 
@@ -392,9 +403,9 @@ fn render_step_configure(
             && path_check.is_ok()
             && !modal.box_folder_id.trim().is_empty();
         if ui
-            .add_enabled(can_scan, egui::Button::new("Run Pre-Flight Dry-Run Scan"))
+            .add_enabled(can_scan, primary_button(palette, "Compare Folder with Box"))
             .on_hover_text(
-                "Strictly read-only scan: compares local files against Box metadata using size-gated SHA-1 verification without modifying disk, SQLite, or Box.",
+                "Strictly read-only preview: checks which files match Box without uploading, downloading, or deleting anything yet.",
             )
             .clicked()
         {
@@ -429,6 +440,7 @@ fn render_step_configure(
 
 fn render_step_review(
     ui: &mut egui::Ui,
+    state: &UiAppState,
     bridge: &IpcBridge,
     modal: &mut AdoptionModalState,
     is_busy: bool,
@@ -438,6 +450,8 @@ fn render_step_review(
         modal.step = AdoptionWizardStep::Configure;
         return;
     };
+    let palette = state.palette();
+    let density = state.density();
 
     // 1. Summary card
     ui.group(|ui| {
@@ -446,26 +460,26 @@ fn render_step_review(
                 + preview.summary.case_rename_matches
                 + preview.summary.moved_matches;
             ui.colored_label(
-                egui::Color32::from_rgb(34, 197, 94),
+                palette.success,
                 format!(
-                    "✓ {} matched (0 B transfer, {} verified)",
+                    "✔ {} matched (0 B transfer, {} verified)",
                     zero_total,
                     format_bytes(preview.summary.zero_transfer_bytes_matched as i64)
                 ),
             );
             ui.label("|");
             ui.colored_label(
-                egui::Color32::from_rgb(245, 158, 11),
+                palette.warning,
                 format!("{} Modified", preview.summary.modified_items),
             );
             ui.label("|");
             ui.colored_label(
-                egui::Color32::from_rgb(56, 189, 248),
+                palette.accent_text,
                 format!("{} Local Only", preview.summary.local_only_items),
             );
             ui.label("|");
             ui.colored_label(
-                egui::Color32::from_rgb(168, 85, 247),
+                palette.purple,
                 format!("{} Cloud Only", preview.summary.cloud_only_items),
             );
             if preview.summary.excluded_top_folders > 0 {
@@ -475,13 +489,13 @@ fn render_step_review(
                     preview.summary.excluded_top_folders
                 ))
                 .on_hover_text(
-                    "Remote Box folders & nested subdirectories not present on disk were excluded automatically and will not be downloaded. You can re-include them later in the Folders tab.",
+                    "Remote Box folders & nested subdirectories not present on disk were excluded automatically and will not be downloaded. You can re-include them later in My Folders.",
                 );
             }
         });
         if !preview.excluded_absent_top_folders.is_empty() {
             egui::CollapsingHeader::new(format!(
-                "Excluded absent remote folders ({}) — skipped automatically (re-include anytime in Folders)",
+                "Skipped remote-only folders ({}) — click to view (re-include anytime in My Folders)",
                 preview.excluded_absent_top_folders.len()
             ))
             .id_salt("adopt_excluded_absent_folders_list")
@@ -496,7 +510,7 @@ fn render_step_review(
                         }
                         if preview.excluded_absent_top_folders.len() > 50 {
                             ui.weak(format!(
-                                "... and {} more absent remote folder(s)",
+                                "... and {} more remote-only folder(s)",
                                 preview.excluded_absent_top_folders.len() - 50
                             ));
                         }
@@ -505,15 +519,15 @@ fn render_step_review(
         }
         if preview.exact_matches_omitted > 0 {
             ui.weak(format!(
-                "Note: {} additional identical exact-match items are linked automatically at 0 B and omitted from this table for fast display.",
+                "Note: {} additional identical files link automatically with 0 B transfer and are hidden here for speed.",
                 preview.exact_matches_omitted
             ));
         }
         if preview.non_exact_items_omitted > 0 {
             ui.colored_label(
-                egui::Color32::from_rgb(245, 158, 11),
+                palette.warning,
                 format!(
-                    "Note: Showing the top {} priority difference items ({} additional items omitted from table display; your selected Policy Preset still applies to every item).",
+                    "Note: Showing the top {} priority difference items ({} additional items omitted from display; your chosen Policy still applies to every item).",
                     preview.items.len(),
                     preview.non_exact_items_omitted
                 ),
@@ -521,7 +535,7 @@ fn render_step_review(
         }
         if !preview.case_collisions.is_empty() {
             ui.colored_label(
-                egui::Color32::from_rgb(245, 158, 11),
+                palette.warning,
                 format!(
                     "⚠ {} local case-only sibling collision(s) detected and skipped safely.",
                     preview.case_collisions.len()
@@ -533,9 +547,9 @@ fn render_step_review(
     // 2. Bulk copy timestamp reset warning banner
     if preview.bulk_copy_anomaly.detected {
         ui.add_space(4.0);
-        ui.group(|ui| {
+        callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
             ui.colored_label(
-                egui::Color32::from_rgb(245, 158, 11),
+                palette.warning,
                 format!(
                     "⚠ Bulk Copy Timestamp Reset Detected ({}/{} identical files have a newer local timestamp than Box)",
                     preview.bulk_copy_anomaly.local_newer_identical_files,
@@ -722,7 +736,7 @@ fn render_step_review(
             .show_rows(ui, row_height, filtered_items.len(), |ui, row_range| {
                 for idx in row_range {
                     let item = filtered_items[idx];
-                    render_adoption_item_row(ui, modal, item, is_busy);
+                    render_adoption_item_row(ui, palette, modal, item, is_busy);
                 }
             });
     }
@@ -731,9 +745,9 @@ fn render_step_review(
     let planned_remote_file_deletes = modal.count_planned_remote_file_deletes();
     if planned_remote_file_deletes > 50 {
         ui.add_space(4.0);
-        ui.group(|ui| {
+        callout_frame(palette, density, Tone::Danger).show(ui, |ui| {
             ui.colored_label(
-                egui::Color32::from_rgb(239, 68, 68),
+                palette.danger,
                 format!(
                     "⚠ Safety Guard: This plan will delete {planned_remote_file_deletes} files from Box (exceeds 50-file threshold)."
                 ),
@@ -754,7 +768,7 @@ fn render_step_review(
     ui.separator();
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!is_busy, egui::Button::new("← Back to Configure"))
+            .add_enabled(!is_busy, egui::Button::new("<- Back"))
             .clicked()
         {
             modal.step = AdoptionWizardStep::Configure;
@@ -763,9 +777,9 @@ fn render_step_review(
 
         let can_execute = !is_busy && !modal.needs_mass_remote_delete_confirmation();
         if ui
-            .add_enabled(can_execute, egui::Button::new("Execute Adoption"))
+            .add_enabled(can_execute, primary_button(palette, "Link Folder & Start Syncing"))
             .on_hover_text(
-                "Applies your selected policy & overrides, links identical files at 0 B, writes the .openboxsync-root marker, and activates syncing.",
+                "Applies your chosen actions, links identical files without transferring them, and starts syncing.",
             )
             .clicked()
         {
@@ -803,6 +817,7 @@ fn render_step_review(
 
 fn render_adoption_item_row(
     ui: &mut egui::Ui,
+    palette: ThemePalette,
     modal: &mut AdoptionModalState,
     item: &AdoptionItem,
     is_busy: bool,
@@ -813,12 +828,12 @@ fn render_adoption_item_row(
     ui.horizontal(|ui| {
         // Kind badge
         let (kind_short, kind_color) = match item.match_kind {
-            AdoptionMatchKind::ExactMatch => ("Exact", egui::Color32::from_rgb(34, 197, 94)),
-            AdoptionMatchKind::CaseRenameMatch => ("Case", egui::Color32::from_rgb(34, 197, 94)),
-            AdoptionMatchKind::MovedMatch => ("Moved", egui::Color32::from_rgb(34, 197, 94)),
-            AdoptionMatchKind::Modified => ("Modified", egui::Color32::from_rgb(245, 158, 11)),
-            AdoptionMatchKind::LocalOnly => ("Local", egui::Color32::from_rgb(56, 189, 248)),
-            AdoptionMatchKind::CloudOnly => ("Cloud", egui::Color32::from_rgb(168, 85, 247)),
+            AdoptionMatchKind::ExactMatch => ("Exact", palette.success),
+            AdoptionMatchKind::CaseRenameMatch => ("Case", palette.success),
+            AdoptionMatchKind::MovedMatch => ("Moved", palette.success),
+            AdoptionMatchKind::Modified => ("Modified", palette.warning),
+            AdoptionMatchKind::LocalOnly => ("Local", palette.accent_text),
+            AdoptionMatchKind::CloudOnly => ("Cloud", palette.purple),
         };
         ui.colored_label(kind_color, format!("[{kind_short}]"))
             .on_hover_text(item.match_kind.label());
@@ -846,24 +861,24 @@ fn render_adoption_item_row(
             if let Some((anc_folder, inherited_act)) = modal.inherited_blocking_ancestor(item) {
                 let (pill_text, pill_color) = match inherited_act {
                     AdoptionAction::Exclude => (
-                        format!("↳ Excluded (via {})", bidi_display(&anc_folder)),
-                        egui::Color32::from_rgb(148, 163, 184),
+                        format!("-> Excluded (via {})", bidi_display(&anc_folder)),
+                        palette.text_muted,
                     ),
                     AdoptionAction::LeaveAlone => (
-                        format!("↳ Left Alone (via {})", bidi_display(&anc_folder)),
-                        egui::Color32::from_rgb(148, 163, 184),
+                        format!("-> Left Alone (via {})", bidi_display(&anc_folder)),
+                        palette.text_muted,
                     ),
                     AdoptionAction::DeleteLocal => (
-                        format!("↳ Delete Local (via {})", bidi_display(&anc_folder)),
-                        egui::Color32::from_rgb(239, 68, 68),
+                        format!("-> Delete Local (via {})", bidi_display(&anc_folder)),
+                        palette.danger,
                     ),
                     AdoptionAction::DeleteFromBox => (
-                        format!("↳ Delete on Box (via {})", bidi_display(&anc_folder)),
-                        egui::Color32::from_rgb(239, 68, 68),
+                        format!("-> Delete on Box (via {})", bidi_display(&anc_folder)),
+                        palette.danger,
                     ),
                     other => (
-                        format!("↳ {} (via {})", other.label(), bidi_display(&anc_folder)),
-                        egui::Color32::from_rgb(148, 163, 184),
+                        format!("-> {} (via {})", other.label(), bidi_display(&anc_folder)),
+                        palette.text_muted,
                     ),
                 };
                 ui.add(egui::Label::new(egui::RichText::new(pill_text).color(pill_color)).truncate())
@@ -902,7 +917,7 @@ fn render_adoption_item_row(
             // Recommended hint pill & delta summary
             let rec_tip = describe_recommendation_reason(item.recommendation_reason);
             if item.zero_byte_truncation_guard_triggered {
-                ui.colored_label(egui::Color32::from_rgb(239, 68, 68), "[0 B guard]")
+                ui.colored_label(palette.danger, "[0 B guard]")
                     .on_hover_text(rec_tip);
             } else if item.match_kind == AdoptionMatchKind::Modified {
                 let delta_str = format!(
@@ -971,6 +986,7 @@ fn render_step_post_adopt(
         return;
     };
 
+    let palette = state.palette();
     let root_eff = effective_sync_root_path(&report.sync_root).to_path_buf();
     let fuse_available = state
         .system_info
@@ -980,23 +996,23 @@ fn render_step_post_adopt(
 
     ui.group(|ui| {
         ui.colored_label(
-            egui::Color32::from_rgb(34, 197, 94),
+            palette.success,
             format!(
-                "✓ Adoption Complete — `{}` is now actively synced at {}",
+                "✔ Folder Linked — \"{}\" is now syncing at {}",
                 bidi_display(&report.sync_root.name),
                 bidi_display(&root_eff.display().to_string())
             ),
         );
         ui.add_space(4.0);
         ui.label(format!(
-            "Zero-transfer linked: {} • Case renames: {} • Local moves: {} • Remote moves: {}",
+            "Matched without re-transferring: {} • Case renames: {} • Local moves: {} • Remote moves: {}",
             report.adopted_matched,
             report.case_renames_applied,
             report.local_moves_applied,
             report.remote_moves_applied
         ));
         ui.label(format!(
-            "Transfers: {} uploaded, {} downloaded, {} kept-both • Exclusions: {} left alone, {} cloud excluded, {} absent remote folders excluded",
+            "Transfers: {} uploaded, {} downloaded, {} kept both • Skipped: {} local, {} cloud, {} remote-only folders",
             report.uploads,
             report.downloads,
             report.conflicts_kept_both,
@@ -1006,7 +1022,7 @@ fn render_step_post_adopt(
         ));
         if report.read_only_preserved > 0 {
             ui.colored_label(
-                egui::Color32::from_rgb(245, 158, 11),
+                palette.warning,
                 format!(
                     "Read-only safety: {} local edit(s) in read-only Box folders were preserved cleanly on disk.",
                     report.read_only_preserved
@@ -1060,10 +1076,7 @@ fn render_step_post_adopt(
                         ));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if already_converted {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(34, 197, 94),
-                                    "✓ Online-Only (0 B)",
-                                );
+                                ui.colored_label(palette.success, "✔ Online-Only (0 B)");
                             } else if pending {
                                 ui.spinner();
                                 ui.weak("Converting...");
@@ -1106,11 +1119,12 @@ fn render_rename_online_only_modal(
         return;
     };
 
+    let palette = state.palette();
     let mut keep_open = true;
     let mut close_now = false;
 
     egui::Window::new(format!(
-        "Rename / Move Online-Only Folder `{}`",
+        "Rename / Move Online-Only Folder — {}",
         bidi_display(&modal.current_name)
     ))
     .id(egui::Id::new("openboxsync_rename_online_only_modal"))
@@ -1180,20 +1194,20 @@ fn render_rename_online_only_modal(
         };
 
         if let Some(err) = name_err {
-            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+            ui.colored_label(palette.danger, err);
         }
         if let Some(ref err) = parent_err {
-            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+            ui.colored_label(palette.danger, err);
         }
         if let Some(ref err) = modal.last_error {
-            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+            ui.colored_label(palette.danger, err);
         }
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let can_submit = !modal.busy && name_err.is_none() && parent_err.is_none();
             if ui
-                .add_enabled(can_submit, egui::Button::new("Apply Rename / Move"))
+                .add_enabled(can_submit, primary_button(palette, "Apply Rename / Move"))
                 .clicked()
             {
                 modal.busy = true;
