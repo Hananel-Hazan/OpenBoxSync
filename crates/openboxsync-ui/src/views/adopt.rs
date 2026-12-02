@@ -2,11 +2,14 @@ use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 use crate::state::{
     describe_recommendation_reason, dir_has_non_ignored_entries, format_bytes,
-    format_delta_size_bytes, format_delta_time_secs, validate_sync_path_no_root_overlap_for_mode,
-    validate_sync_path_not_in_state_root, AdoptionDiffFilter, AdoptionModalState,
-    AdoptionWizardStep, UiAppState,
+    format_delta_size_bytes, format_delta_time_secs, format_elapsed_duration,
+    validate_sync_path_no_root_overlap_for_mode, validate_sync_path_not_in_state_root,
+    AdoptionDiffFilter, AdoptionModalState, AdoptionWizardStep, UiAppState,
 };
-use openboxsync_core::adopt::{AdoptionItem, AdoptionMatchKind, AdoptionPolicyPreset};
+use openboxsync_core::adopt::{
+    AdoptionAction, AdoptionItem, AdoptionJobKind, AdoptionJobPhase, AdoptionMatchKind,
+    AdoptionPolicyPreset,
+};
 use openboxsync_core::db::{ItemType, SyncMode};
 use openboxsync_core::startup::effective_sync_root_path;
 use std::path::{Path, PathBuf};
@@ -59,11 +62,8 @@ fn render_adoption_wizard_modal(ctx: &egui::Context, state: &mut UiAppState, bri
             });
             ui.separator();
 
-            if let Some(ref busy) = modal.busy_label {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.strong(busy);
-                });
+            if let Some(busy) = modal.busy_label.clone() {
+                render_adoption_progress_card(ui, bridge, &mut modal, &busy);
                 ui.add_space(4.0);
             }
             if let Some(ref err) = modal.last_error {
@@ -85,12 +85,143 @@ fn render_adoption_wizard_modal(ctx: &egui::Context, state: &mut UiAppState, bri
         });
 
     if !keep_open || close_now {
-        if !is_busy {
+        let is_executing = is_busy && modal.active_job_kind == Some(AdoptionJobKind::Execute);
+        if !is_executing {
+            if is_busy && modal.active_job_kind == Some(AdoptionJobKind::Scan) {
+                bridge.cancel_active_adoption_scan(modal.active_job_id.clone());
+            } else if let Some(job_id) = modal.completed_scan_job_id.clone() {
+                bridge.discard_adoption_preview(job_id);
+            }
             state.adoption_modal = None;
         }
     } else if state.adoption_modal.is_some() {
         state.adoption_modal = Some(modal);
     }
+}
+
+fn render_adoption_progress_card(
+    ui: &mut egui::Ui,
+    bridge: &IpcBridge,
+    modal: &mut AdoptionModalState,
+    busy_label: &str,
+) {
+    ui.group(|ui| {
+        let elapsed_str = modal
+            .job_progress
+            .as_ref()
+            .map(|p| format_elapsed_duration(p.elapsed_secs))
+            .unwrap_or_else(|| "0s".to_string());
+        let phase_title = modal
+            .job_progress
+            .as_ref()
+            .map(|p| p.phase.label())
+            .unwrap_or("Working");
+
+        ui.horizontal(|ui| {
+            ui.strong(format!("⏳ {phase_title}"));
+            ui.weak(format!("({elapsed_str} elapsed)"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if modal.active_job_kind == Some(AdoptionJobKind::Scan) {
+                    let can_cancel = !modal.cancel_requested;
+                    let btn_label = if modal.cancel_requested {
+                        "Cancelling..."
+                    } else {
+                        "Cancel Scan"
+                    };
+                    if ui
+                        .add_enabled(can_cancel, egui::Button::new(btn_label).small())
+                        .clicked()
+                    {
+                        modal.cancel_requested = true;
+                        bridge.cancel_active_adoption_scan(modal.active_job_id.clone());
+                    }
+                }
+            });
+        });
+
+        ui.label(busy_label);
+
+        if let Some(ref prog) = modal.job_progress {
+            match prog.phase {
+                AdoptionJobPhase::ScanningLocal => {
+                    ui.weak(format!(
+                        "Local: {} folder(s) • {} item(s) • {}",
+                        prog.local_dirs_scanned,
+                        prog.local_entries_found,
+                        format_bytes(prog.local_bytes_found as i64)
+                    ));
+                }
+                AdoptionJobPhase::FetchingRemote => {
+                    let total_seen = prog.remote_folders_scanned + prog.remote_folders_queued;
+                    if total_seen > 0 {
+                        let frac = (prog.remote_folders_scanned as f32 / total_seen as f32)
+                            .clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!(
+                                    "{} / {} known Box folder(s) • {} item(s)",
+                                    prog.remote_folders_scanned,
+                                    total_seen,
+                                    prog.remote_entries_found
+                                ))
+                                .animate(false),
+                        );
+                    }
+                    ui.weak(format!(
+                        "Local snapshot: {} item(s) ({}) • Box folders remaining in queue: {}",
+                        prog.local_entries_found,
+                        format_bytes(prog.local_bytes_found as i64),
+                        prog.remote_folders_queued
+                    ));
+                }
+                AdoptionJobPhase::HashingFiles => {
+                    let frac = if prog.bytes_to_hash > 0 {
+                        (prog.bytes_hashed as f64 / prog.bytes_to_hash as f64).clamp(0.0, 1.0)
+                            as f32
+                    } else if prog.files_to_hash > 0 {
+                        (prog.files_hashed as f32 / prog.files_to_hash as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!(
+                                "{} / {} files • {} / {}",
+                                prog.files_hashed,
+                                prog.files_to_hash,
+                                format_bytes(prog.bytes_hashed as i64),
+                                format_bytes(prog.bytes_to_hash as i64)
+                            ))
+                            .animate(false),
+                    );
+                }
+                AdoptionJobPhase::Executing if prog.items_to_apply > 0 => {
+                    let frac =
+                        (prog.items_applied as f32 / prog.items_to_apply as f32).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!(
+                                "{} / {} items applied",
+                                prog.items_applied, prog.items_to_apply
+                            ))
+                            .animate(false),
+                    );
+                }
+                _ => {}
+            }
+
+            if let Some(ref cur) = prog.current_path {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Current: {}", bidi_display(cur)))
+                            .small()
+                            .weak(),
+                    )
+                    .truncate(),
+                );
+            }
+        }
+    });
 }
 
 fn step_chip(ui: &mut egui::Ui, label: &str, active: bool, done: bool) {
@@ -185,11 +316,11 @@ fn render_step_configure(
         !is_busy,
         egui::Checkbox::new(
             &mut modal.exclude_absent_top_folders,
-            "Only sync top-level Box subfolders already present in this local directory (recommended)",
+            "Only sync Box folders & subfolders already present on disk (exclude absent remote subdirectories, recommended)",
         ),
     )
     .on_hover_text(
-        "When checked, top-level Box subfolders that do not exist locally are automatically excluded via Selective Sync so huge unselected folders are not downloaded unexpectedly.",
+        "When checked, any remote Box folder or nested subdirectory (at any depth) that does not exist in this local directory is automatically excluded via Selective Sync without crawling or downloading it.\n\nYou can re-include any excluded folder (or mount it Online-Only) later from the Folders tab.",
     );
 
     ui.add_space(8.0);
@@ -267,7 +398,11 @@ fn render_step_configure(
             )
             .clicked()
         {
-            modal.busy_label = Some("Scanning local directory & Box metadata (read-only)...".to_string());
+            modal.busy_label = Some("Starting pre-flight adoption scan...".to_string());
+            modal.active_job_kind = Some(AdoptionJobKind::Scan);
+            modal.active_job_id = None;
+            modal.job_progress = None;
+            modal.cancel_requested = false;
             modal.last_error = None;
             bridge.scan_adoption(
                 modal.local_dir.trim().to_string(),
@@ -275,8 +410,16 @@ fn render_step_configure(
                 modal.scan_options(),
             );
         }
+        let close_btn_label = if is_busy && modal.active_job_kind == Some(AdoptionJobKind::Scan) {
+            "Cancel & Close"
+        } else {
+            "Cancel"
+        };
         if ui
-            .add_enabled(!is_busy, egui::Button::new("Cancel"))
+            .add_enabled(
+                !is_busy || modal.active_job_kind == Some(AdoptionJobKind::Scan),
+                egui::Button::new(close_btn_label),
+            )
             .clicked()
         {
             *close_now = true;
@@ -328,16 +471,53 @@ fn render_step_review(
             if preview.summary.excluded_top_folders > 0 {
                 ui.label("|");
                 ui.weak(format!(
-                    "{} absent top folder(s) excluded",
+                    "{} absent remote folder(s) excluded",
                     preview.summary.excluded_top_folders
-                ));
+                ))
+                .on_hover_text(
+                    "Remote Box folders & nested subdirectories not present on disk were excluded automatically and will not be downloaded. You can re-include them later in the Folders tab.",
+                );
             }
         });
+        if !preview.excluded_absent_top_folders.is_empty() {
+            egui::CollapsingHeader::new(format!(
+                "Excluded absent remote folders ({}) — skipped automatically (re-include anytime in Folders)",
+                preview.excluded_absent_top_folders.len()
+            ))
+            .id_salt("adopt_excluded_absent_folders_list")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("adopt_excluded_absent_folders_scroll")
+                    .max_height(90.0)
+                    .show(ui, |ui| {
+                        for folder in preview.excluded_absent_top_folders.iter().take(50) {
+                            ui.monospace(format!("📁 {}", bidi_display(&folder.rel_path)));
+                        }
+                        if preview.excluded_absent_top_folders.len() > 50 {
+                            ui.weak(format!(
+                                "... and {} more absent remote folder(s)",
+                                preview.excluded_absent_top_folders.len() - 50
+                            ));
+                        }
+                    });
+            });
+        }
         if preview.exact_matches_omitted > 0 {
             ui.weak(format!(
                 "Note: {} additional identical exact-match items are linked automatically at 0 B and omitted from this table for fast display.",
                 preview.exact_matches_omitted
             ));
+        }
+        if preview.non_exact_items_omitted > 0 {
+            ui.colored_label(
+                egui::Color32::from_rgb(245, 158, 11),
+                format!(
+                    "Note: Showing the top {} priority difference items ({} additional items omitted from table display; your selected Policy Preset still applies to every item).",
+                    preview.items.len(),
+                    preview.non_exact_items_omitted
+                ),
+            );
         }
         if !preview.case_collisions.is_empty() {
             ui.colored_label(
@@ -415,6 +595,63 @@ fn render_step_review(
             }
         }
     });
+
+    if preview.summary.cloud_only_items > 0 {
+        let mut excl_cloud = modal.exclude_all_cloud_only;
+        if ui
+            .add_enabled(
+                !is_busy,
+                egui::Checkbox::new(
+                    &mut excl_cloud,
+                    "Exclude all remaining Cloud-Only items (only sync files already present on disk)",
+                ),
+            )
+            .on_hover_text(
+                "Skips downloading Cloud-Only items inside synced directories unless you explicitly override an item or folder to Download from Box.",
+            )
+            .changed()
+        {
+            modal.set_exclude_all_cloud_only(excl_cloud);
+        }
+    }
+
+    if !preview.subfolder_summaries.is_empty() {
+        egui::CollapsingHeader::new(format!(
+            "Head Folders in Scope ({}) — uncheck any folder to skip it and all files inside it",
+            preview.subfolder_summaries.len()
+        ))
+        .id_salt("adopt_head_folders_scope")
+        .default_open(preview.subfolder_summaries.len() <= 12)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for sf in &preview.subfolder_summaries {
+                    let is_skipped = modal.is_top_folder_skipped(&sf.rel_path, sf.exists_locally);
+                    let mut include = !is_skipped;
+                    let tip = format!(
+                        "{}\nLocal: {} ({} file(s)) • Cloud: {} ({} file(s))\n\nUncheck to skip this entire directory and every file/subfolder underneath it without selecting individual files.",
+                        sf.rel_path,
+                        format_bytes(sf.local_bytes as i64),
+                        sf.local_file_count,
+                        format_bytes(sf.cloud_bytes as i64),
+                        sf.cloud_file_count
+                    );
+                    if ui
+                        .add_enabled(
+                            !is_busy,
+                            egui::Checkbox::new(
+                                &mut include,
+                                format!("📁 {}", bidi_display(&sf.rel_path)),
+                            ),
+                        )
+                        .on_hover_text(tip)
+                        .changed()
+                    {
+                        modal.set_top_folder_skipped(&sf.rel_path, sf.exists_locally, !include);
+                    }
+                }
+            });
+        });
+    }
 
     // Live effective plan counts
     let counts = modal.plan_summary_counts();
@@ -532,7 +769,11 @@ fn render_step_review(
             )
             .clicked()
         {
-            modal.busy_label = Some("Executing folder adoption plan...".to_string());
+            modal.busy_label = Some("Starting folder adoption execution...".to_string());
+            modal.active_job_kind = Some(AdoptionJobKind::Execute);
+            modal.active_job_id = None;
+            modal.job_progress = None;
+            modal.cancel_requested = false;
             modal.last_error = None;
             let name_opt = if modal.root_name.trim().is_empty() {
                 None
@@ -602,30 +843,60 @@ fn render_adoption_item_row(
             .on_hover_text(build_item_detail_tooltip(item));
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Action selector ComboBox
-            let valid = item.match_kind.valid_actions();
-            let mut chosen = current_action;
-            ui.add_enabled_ui(!is_busy, |ui| {
-                egui::ComboBox::from_id_salt(("adopt_action", &item.item_key))
-                    .width(175.0)
-                    .selected_text(if is_overridden {
-                        format!("* {}", chosen.label())
-                    } else {
-                        chosen.label().to_string()
-                    })
-                    .show_ui(ui, |ui| {
-                        for &act in valid {
-                            let label = if act == item.recommended_action {
-                                format!("{} ★", act.label())
-                            } else {
-                                act.label().to_string()
-                            };
-                            ui.selectable_value(&mut chosen, act, label);
-                        }
-                    });
-            });
-            if chosen != current_action {
-                modal.set_override(item, chosen);
+            if let Some((anc_folder, inherited_act)) = modal.inherited_blocking_ancestor(item) {
+                let (pill_text, pill_color) = match inherited_act {
+                    AdoptionAction::Exclude => (
+                        format!("↳ Excluded (via {})", bidi_display(&anc_folder)),
+                        egui::Color32::from_rgb(148, 163, 184),
+                    ),
+                    AdoptionAction::LeaveAlone => (
+                        format!("↳ Left Alone (via {})", bidi_display(&anc_folder)),
+                        egui::Color32::from_rgb(148, 163, 184),
+                    ),
+                    AdoptionAction::DeleteLocal => (
+                        format!("↳ Delete Local (via {})", bidi_display(&anc_folder)),
+                        egui::Color32::from_rgb(239, 68, 68),
+                    ),
+                    AdoptionAction::DeleteFromBox => (
+                        format!("↳ Delete on Box (via {})", bidi_display(&anc_folder)),
+                        egui::Color32::from_rgb(239, 68, 68),
+                    ),
+                    other => (
+                        format!("↳ {} (via {})", other.label(), bidi_display(&anc_folder)),
+                        egui::Color32::from_rgb(148, 163, 184),
+                    ),
+                };
+                ui.add(egui::Label::new(egui::RichText::new(pill_text).color(pill_color)).truncate())
+                    .on_hover_text(format!(
+                        "Automatically follows parent folder `{anc_folder}` ({}).\nYou do not need to select individual files underneath it. Change `{anc_folder}` if you want to sync items inside this folder.",
+                        inherited_act.label()
+                    ));
+            } else {
+                // Action selector ComboBox
+                let valid = item.match_kind.valid_actions();
+                let mut chosen = current_action;
+                ui.add_enabled_ui(!is_busy, |ui| {
+                    egui::ComboBox::from_id_salt(("adopt_action", &item.item_key))
+                        .width(175.0)
+                        .selected_text(if is_overridden {
+                            format!("* {}", chosen.label())
+                        } else {
+                            chosen.label().to_string()
+                        })
+                        .show_ui(ui, |ui| {
+                            for &act in valid {
+                                let label = if act == item.recommended_action {
+                                    format!("{} ★", act.label())
+                                } else {
+                                    act.label().to_string()
+                                };
+                                ui.selectable_value(&mut chosen, act, label);
+                            }
+                        });
+                });
+                if chosen != current_action {
+                    modal.set_override(item, chosen);
+                }
             }
 
             // Recommended hint pill & delta summary
@@ -725,7 +996,7 @@ fn render_step_post_adopt(
             report.remote_moves_applied
         ));
         ui.label(format!(
-            "Transfers: {} uploaded, {} downloaded, {} kept-both • Exclusions: {} left alone, {} cloud excluded, {} absent top folders excluded",
+            "Transfers: {} uploaded, {} downloaded, {} kept-both • Exclusions: {} left alone, {} cloud excluded, {} absent remote folders excluded",
             report.uploads,
             report.downloads,
             report.conflicts_kept_both,

@@ -1,9 +1,16 @@
+pub use crate::adopt::{AdoptionJobKind, AdoptionJobPhase, AdoptionJobProgress};
 use crate::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
-use crate::db::{ActivityEntry, SyncMode};
+use crate::db::{ActivityEntry, StateStore, SyncMode, SyncRoot, TransferDirection};
 use crate::queue::QueueMetricsSnapshot;
 use crate::reconciler::{ConflictResolutionChoice, DeselectDirtyPolicy};
-use crate::startup::{AuthHealth, RecoveryIssue};
+use crate::startup::{effective_sync_root_path, AuthHealth, RecoveryIssue};
+use crate::transfers::{
+    summarize_persisted_upload_parts, ACTIVITY_CATEGORY_FILE_DOWNLOADED,
+    ACTIVITY_CATEGORY_FILE_UPLOADED,
+};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
@@ -107,6 +114,13 @@ pub struct RootStatusSummary {
     pub watched_by_inotify: bool,
     pub tracked_items: i64,
     pub last_full_scan_at: Option<String>,
+    /// Selective-sync excluded relative paths on this root (excluding active carved-out
+    /// `OnlineOnly` child roots so only user/adoption exclusions are shown).
+    #[serde(default)]
+    pub excluded_rel_paths: Vec<String>,
+    /// Selective-sync excluded Box item IDs on this root (excluding active separate sync roots).
+    #[serde(default)]
+    pub excluded_box_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,8 +133,142 @@ pub struct ConflictSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTransferSummary {
+    pub sync_root_id: i64,
+    pub direction: TransferDirection,
+    pub rel_path: String,
+    #[serde(default)]
+    pub local_dir_path: Option<String>,
+    pub total_bytes: u64,
+    pub completed_bytes: u64,
+    pub completed_parts: usize,
+    pub total_parts: usize,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentTransferSummary {
+    pub direction: TransferDirection,
+    pub rel_path: String,
+    #[serde(default)]
+    pub local_dir_path: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    pub completed_at: String,
+}
+
+/// Resolves the local containing directory for a sync root item (used for click-to-open-folder
+/// in the system tray and UI).
+fn resolve_local_parent_dir(
+    roots_by_id: &HashMap<i64, &SyncRoot>,
+    sync_root_id: Option<i64>,
+    rel_path: &str,
+) -> Option<String> {
+    let root = roots_by_id.get(&sync_root_id?)?;
+    let base = effective_sync_root_path(root);
+    let full = base.join(rel_path);
+    let parent = full.parent().unwrap_or(base);
+    Some(parent.display().to_string())
+}
+
+/// Collects live active transfer sessions (`transfer_sessions`) and recent completed uploads &
+/// downloads (`activity_log`) for tray menus, CLI `status`, and `--ui`.
+pub fn collect_active_and_recent_transfers(
+    store: &StateStore,
+    roots: &[SyncRoot],
+    now: DateTime<Utc>,
+    recent_limit: usize,
+) -> (Vec<ActiveTransferSummary>, Vec<RecentTransferSummary>) {
+    let roots_by_id: HashMap<i64, &SyncRoot> = roots.iter().map(|r| (r.id, r)).collect();
+
+    let mut active = Vec::new();
+    if let Ok(sessions) = store.list_active_transfer_sessions(now) {
+        for s in sessions {
+            let total_bytes = s.total_size.max(0) as u64;
+            let (completed_parts, total_parts, completed_bytes) = match s.direction {
+                TransferDirection::Upload => {
+                    let (done_parts, done_bytes) =
+                        summarize_persisted_upload_parts(&s.completed_parts_json);
+                    let total_parts = if s.part_size > 0 && total_bytes > 0 {
+                        total_bytes.div_ceil(s.part_size as u64) as usize
+                    } else {
+                        0
+                    };
+                    (done_parts, total_parts, done_bytes.min(total_bytes))
+                }
+                TransferDirection::Download => {
+                    let dl_bytes = s
+                        .local_temp_path
+                        .as_deref()
+                        .and_then(|p| std::fs::symlink_metadata(p).ok())
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    let capped = if total_bytes > 0 {
+                        dl_bytes.min(total_bytes)
+                    } else {
+                        dl_bytes
+                    };
+                    (0, 0, capped)
+                }
+            };
+            let local_dir_path =
+                resolve_local_parent_dir(&roots_by_id, Some(s.sync_root_id), &s.rel_path);
+            active.push(ActiveTransferSummary {
+                sync_root_id: s.sync_root_id,
+                direction: s.direction,
+                rel_path: s.rel_path,
+                local_dir_path,
+                total_bytes,
+                completed_bytes,
+                completed_parts,
+                total_parts,
+                updated_at: s.updated_at,
+            });
+        }
+    }
+
+    let mut recent = Vec::new();
+    if recent_limit > 0 {
+        if let Ok(entries) = store.recent_activity_by_categories(
+            &[
+                ACTIVITY_CATEGORY_FILE_UPLOADED,
+                ACTIVITY_CATEGORY_FILE_DOWNLOADED,
+            ],
+            recent_limit,
+        ) {
+            for e in entries {
+                let direction = if e.category == ACTIVITY_CATEGORY_FILE_UPLOADED {
+                    TransferDirection::Upload
+                } else {
+                    TransferDirection::Download
+                };
+                let rel_path = e.rel_path.unwrap_or_else(|| e.message.clone());
+                let size_bytes = e.details_json.as_deref().and_then(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .ok()
+                        .and_then(|v| v.get("size").and_then(|n| n.as_u64()))
+                });
+                let local_dir_path =
+                    resolve_local_parent_dir(&roots_by_id, e.sync_root_id, &rel_path);
+                recent.push(RecentTransferSummary {
+                    direction,
+                    rel_path,
+                    local_dir_path,
+                    size_bytes,
+                    completed_at: e.created_at,
+                });
+            }
+        }
+    }
+
+    (active, recent)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
+    #[serde(default)]
+    pub version: Option<String>,
     pub uptime_secs: u64,
     pub state_root: String,
     pub phase: DaemonPhase,
@@ -135,6 +283,10 @@ pub struct DaemonStatus {
     pub watched_roots_count: usize,
     pub roots: Vec<RootStatusSummary>,
     pub queue: QueueMetricsDto,
+    #[serde(default)]
+    pub active_transfers: Vec<ActiveTransferSummary>,
+    #[serde(default)]
+    pub recent_transfers: Vec<RecentTransferSummary>,
     pub pending_conflicts: usize,
     #[serde(default)]
     pub rejected_uploads_count: usize,
@@ -411,6 +563,12 @@ pub enum IpcRequest {
         rel_path_prefix: String,
         dirty_policy: DeselectDirtyPolicyDto,
     },
+    IncludeSubtree {
+        root_id: i64,
+        rel_path_prefix: String,
+        #[serde(default)]
+        box_item_id: Option<String>,
+    },
     ResolveConflict {
         box_id: String,
         choice: ConflictResolutionDto,
@@ -460,6 +618,12 @@ pub enum IpcRequest {
         #[serde(default)]
         options: AdoptionScanOptions,
     },
+    StartAdoptionScan {
+        local_dir: String,
+        box_folder_id: String,
+        #[serde(default)]
+        options: AdoptionScanOptions,
+    },
     ExecuteAdoption {
         local_dir: String,
         box_folder_id: String,
@@ -474,6 +638,28 @@ pub enum IpcRequest {
         plan: AdoptionPlan,
         #[serde(default)]
         reuse_cached_preview: bool,
+    },
+    StartAdoptionExecute {
+        local_dir: String,
+        box_folder_id: String,
+        #[serde(default)]
+        root_name: Option<String>,
+        sync_mode: SyncMode,
+        #[serde(default)]
+        local_override_path: Option<String>,
+        #[serde(default)]
+        options: AdoptionScanOptions,
+        #[serde(default)]
+        plan: AdoptionPlan,
+        #[serde(default)]
+        reuse_cached_preview: bool,
+    },
+    GetAdoptionJob {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
+    CancelAdoptionJob {
+        job_id: String,
     },
     MakeSubtreeOnlineOnly {
         path: String,
@@ -492,6 +678,52 @@ pub enum IpcRequest {
         limit: usize,
     },
     Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum AdoptionJobState {
+    Running {
+        job_id: String,
+        kind: AdoptionJobKind,
+        progress: AdoptionJobProgress,
+    },
+    ScanCompleted {
+        job_id: String,
+        preview: Box<AdoptionPreview>,
+    },
+    ExecuteCompleted {
+        job_id: String,
+        report: Box<AdoptionReport>,
+        status: DaemonStatus,
+    },
+    Failed {
+        job_id: String,
+        kind: AdoptionJobKind,
+        code: String,
+        message: String,
+    },
+    Cancelled {
+        job_id: String,
+        kind: AdoptionJobKind,
+    },
+}
+
+impl AdoptionJobState {
+    pub fn job_id(&self) -> &str {
+        match self {
+            Self::Running { job_id, .. }
+            | Self::ScanCompleted { job_id, .. }
+            | Self::ExecuteCompleted { job_id, .. }
+            | Self::Failed { job_id, .. }
+            | Self::Cancelled { job_id, .. } => job_id,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Running { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,6 +779,7 @@ pub enum IpcPayload {
         report: Box<AdoptionReport>,
         status: DaemonStatus,
     },
+    AdoptionJob(Box<AdoptionJobState>),
     Conflicts(Vec<ConflictSummary>),
     Activity(Vec<ActivityEntry>),
 }
@@ -678,6 +911,11 @@ mod tests {
                 rel_path_prefix: "Archive".to_string(),
                 dirty_policy: DeselectDirtyPolicyDto::UploadDirtyThenRemove,
             },
+            IpcRequest::IncludeSubtree {
+                root_id: 1,
+                rel_path_prefix: "Archive".to_string(),
+                box_item_id: Some("fld-arch".to_string()),
+            },
             IpcRequest::ResolveConflict {
                 box_id: "999".to_string(),
                 choice: ConflictResolutionDto::KeepBoth,
@@ -721,6 +959,11 @@ mod tests {
                 box_folder_id: "0".to_string(),
                 options: AdoptionScanOptions::default(),
             },
+            IpcRequest::StartAdoptionScan {
+                local_dir: "/home/alice/OldBox".to_string(),
+                box_folder_id: "0".to_string(),
+                options: AdoptionScanOptions::default(),
+            },
             IpcRequest::ExecuteAdoption {
                 local_dir: "/home/alice/OldBox".to_string(),
                 box_folder_id: "0".to_string(),
@@ -730,6 +973,22 @@ mod tests {
                 options: AdoptionScanOptions::default(),
                 plan: AdoptionPlan::default(),
                 reuse_cached_preview: true,
+            },
+            IpcRequest::StartAdoptionExecute {
+                local_dir: "/home/alice/OldBox".to_string(),
+                box_folder_id: "0".to_string(),
+                root_name: Some("Box".to_string()),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_override_path: None,
+                options: AdoptionScanOptions::default(),
+                plan: AdoptionPlan::default(),
+                reuse_cached_preview: true,
+            },
+            IpcRequest::GetAdoptionJob {
+                job_id: Some("job-123".to_string()),
+            },
+            IpcRequest::CancelAdoptionJob {
+                job_id: "job-123".to_string(),
             },
             IpcRequest::MakeSubtreeOnlineOnly {
                 path: "/home/alice/Box/Archive".to_string(),
@@ -755,6 +1014,7 @@ mod tests {
 
         let status = DaemonStatus {
             pid: 4242,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             uptime_secs: 120,
             state_root: "/tmp/box.home".to_string(),
             phase: DaemonPhase::Idle,
@@ -775,8 +1035,12 @@ mod tests {
                 watched_by_inotify: true,
                 tracked_items: 123,
                 last_full_scan_at: None,
+                excluded_rel_paths: vec!["Archive".to_string()],
+                excluded_box_ids: vec!["fld-arch".to_string()],
             }],
             queue: QueueMetricsDto::default(),
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
             pending_conflicts: 0,
             rejected_uploads_count: 1,
             warnings: vec!["[413 File Size Limit] video.mp4: exceeds account limit".to_string()],
@@ -941,5 +1205,84 @@ mod tests {
         ] {
             assert_eq!(PathBadgeStatus::parse(st.as_str()), Some(st));
         }
+    }
+
+    #[test]
+    fn test_collect_active_and_recent_transfers_from_store() {
+        use crate::db::{
+            format_utc, ActivityLevel, NewActivityEntry, NewSyncRoot, TransferSession,
+        };
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let sync_dir = tmp.path().join("MyBox");
+        std::fs::create_dir_all(sync_dir.join("Sub")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "MyBox".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: sync_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-ipc-1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let part_file = sync_dir.join("Sub/movie.mp4.boxpart");
+        std::fs::write(&part_file, vec![0u8; 4096]).unwrap();
+        let now = Utc::now();
+
+        store
+            .upsert_transfer_session(&TransferSession {
+                session_id: "dl:1:f-movie".to_string(),
+                sync_root_id: root.id,
+                box_item_id: Some("f-movie".to_string()),
+                rel_path: "Sub/movie.mp4".to_string(),
+                direction: TransferDirection::Download,
+                local_temp_path: Some(part_file.display().to_string()),
+                total_size: 16_384,
+                part_size: 0,
+                completed_parts_json: "[]".to_string(),
+                etag: Some("e1".to_string()),
+                expires_at: format_utc(now + chrono::Duration::hours(2)),
+                created_at: format_utc(now),
+                updated_at: format_utc(now),
+            })
+            .unwrap();
+
+        store
+            .log_activity(&NewActivityEntry {
+                level: ActivityLevel::Info,
+                category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
+                sync_root_id: Some(root.id),
+                box_id: Some("f-up".to_string()),
+                rel_path: Some("Sub/report.pdf".to_string()),
+                message: "Uploaded 'Sub/report.pdf' (1.0 KiB)".to_string(),
+                details_json: Some(serde_json::json!({ "size": 1024 }).to_string()),
+            })
+            .unwrap();
+
+        let (active, recent) = collect_active_and_recent_transfers(&store, &[root], now, 10);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].direction, TransferDirection::Download);
+        assert_eq!(active[0].completed_bytes, 4096);
+        assert_eq!(active[0].total_bytes, 16_384);
+        assert_eq!(
+            active[0].local_dir_path.as_deref(),
+            Some(sync_dir.join("Sub").to_string_lossy().as_ref())
+        );
+
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].direction, TransferDirection::Upload);
+        assert_eq!(recent[0].rel_path, "Sub/report.pdf");
+        assert_eq!(recent[0].size_bytes, Some(1024));
+        assert_eq!(
+            recent[0].local_dir_path.as_deref(),
+            Some(sync_dir.join("Sub").to_string_lossy().as_ref())
+        );
     }
 }

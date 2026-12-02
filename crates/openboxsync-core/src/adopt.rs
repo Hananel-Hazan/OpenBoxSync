@@ -7,13 +7,16 @@ use crate::db::{
 use crate::ignore::{normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME};
 use crate::paths::AppPaths;
 use crate::queue::{TransferLane, TwoLaneExecutor};
+pub use crate::reconciler::CancelSignal;
 use crate::reconciler::{
-    compute_sha1_hex_sync, ensure_remote_parents_exist, fetch_remote_subtree, path_depth,
-    record_upload_rejection, remote_snapshot_from_entry, resolve_parent_box_id,
+    compute_sha1_hex_cancellable, compute_sha1_hex_sync, ensure_remote_parents_exist,
+    fetch_remote_subtrees_concurrent_with_folder_filter, path_depth, record_upload_rejection,
+    remote_snapshot_from_entry, resolve_parent_box_id, scan_local_subtree_checked_with_progress,
     scan_local_tree_checked, snapshot_single_local_with_inodes, tracked_from_box_entry,
     tracked_from_download, tracked_from_remote_and_local, tracked_from_remote_and_path,
     unique_conflict_rel_path, unique_readonly_copy_rel_path, unlink_local_path, verify_root_marker,
     LocalScanOutput, LocalSnapshotEntry, ReconcileError, ReconcilePolicy, RemoteSnapshotEntry,
+    DEFAULT_REMOTE_CRAWL_CONCURRENCY,
 };
 use crate::startup::{
     capture_mount_and_device, effective_sync_root_path, ensure_path_outside_custom_cache_dir,
@@ -30,9 +33,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
+
+/// Maximum worker threads used for parallel local SHA-1 verification during adoption scans.
+const MAX_ADOPTION_HASH_WORKERS: usize = 4;
+
+/// Batch size for bulk SQLite `tracked_items` upserts when linking exact-match files.
+const EXACT_MATCH_UPSERT_BATCH_SIZE: usize = 500;
 
 /// Default timestamp comparison tolerance (`±2s`) accommodating FAT/exFAT 2-second granularity
 /// and Box whole-second RFC 3339 upload timestamps.
@@ -93,12 +104,90 @@ pub enum AdoptionError {
         limit: usize,
         sample_paths: Vec<String>,
     },
+
+    #[error("adoption operation cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptionJobKind {
+    Scan,
+    Execute,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptionJobPhase {
+    #[default]
+    Starting,
+    ScanningLocal,
+    FetchingRemote,
+    HashingFiles,
+    BuildingPreview,
+    WaitingForSyncLock,
+    Executing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl AdoptionJobPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting",
+            Self::ScanningLocal => "Scanning local directory",
+            Self::FetchingRemote => "Listing Box folders",
+            Self::HashingFiles => "Verifying SHA-1 hashes",
+            Self::BuildingPreview => "Comparing local & Box snapshots",
+            Self::WaitingForSyncLock => "Waiting for active sync cycle",
+            Self::Executing => "Applying adoption plan",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptionJobProgress {
+    pub phase: AdoptionJobPhase,
+    pub message: String,
+    #[serde(default)]
+    pub elapsed_secs: u64,
+    #[serde(default)]
+    pub local_dirs_scanned: usize,
+    #[serde(default)]
+    pub local_entries_found: usize,
+    #[serde(default)]
+    pub local_bytes_found: u64,
+    #[serde(default)]
+    pub remote_folders_scanned: usize,
+    #[serde(default)]
+    pub remote_folders_queued: usize,
+    #[serde(default)]
+    pub remote_entries_found: usize,
+    #[serde(default)]
+    pub files_hashed: usize,
+    #[serde(default)]
+    pub files_to_hash: usize,
+    #[serde(default)]
+    pub bytes_hashed: u64,
+    #[serde(default)]
+    pub bytes_to_hash: u64,
+    #[serde(default)]
+    pub items_applied: usize,
+    #[serde(default)]
+    pub items_to_apply: usize,
+    #[serde(default)]
+    pub current_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdoptionScanOptions {
-    /// Exclude top-level remote Box subfolders absent from the local directory (`true` by default
-    /// so previously unselected Box folders are not downloaded unless explicitly enabled).
+    /// Exclude remote Box folders and nested subdirectories (at any depth) that are absent from
+    /// the local directory (`true` by default so previously unselected Box folders are never
+    /// crawled or downloaded unless explicitly enabled).
     pub exclude_absent_top_folders: bool,
     /// Timestamp tolerance in seconds (`±2s` default for FAT/exFAT and whole-second RFC 3339).
     pub mtime_tolerance_secs: i64,
@@ -510,6 +599,8 @@ pub struct SubfolderDiskSummary {
     pub local_file_count: usize,
     pub cloud_bytes: u64,
     pub cloud_file_count: usize,
+    #[serde(default)]
+    pub exists_locally: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +646,10 @@ pub struct AdoptionPreview {
     /// (counts remain fully represented in `summary.exact_matches` and daemon-side cache).
     #[serde(default)]
     pub exact_matches_omitted: usize,
+    /// Number of non-`ExactMatch` items omitted from `items` when compacted to stay safely within
+    /// Unix IPC payload bounds (the daemon retains the complete preview for execution).
+    #[serde(default)]
+    pub non_exact_items_omitted: usize,
 }
 
 impl AdoptionPreview {
@@ -562,17 +657,71 @@ impl AdoptionPreview {
     /// omitting `ExactMatch` rows (already counted in `summary`) while preserving all differences,
     /// case renames, moves, subfolder summaries, and anomaly metadata.
     pub fn compact_for_ipc(&self, max_items: usize) -> Self {
-        if self.items.len() <= max_items {
+        self.compact_for_ipc_bounded(max_items, usize::MAX)
+    }
+
+    /// Returns a compact copy safe for Unix-socket IPC transport:
+    /// 1. When `items.len() > exact_drop_threshold` (or `> max_non_exact_items`), drops `ExactMatch`
+    ///    items first (recorded in `exact_matches_omitted`).
+    /// 2. If non-exact items still exceed `max_non_exact_items`, retains the highest-priority
+    ///    review rows (`Modified` > `CaseRenameMatch` > `MovedMatch` > `LocalOnly` > `CloudOnly`)
+    ///    in sorted `item_key` order and records the remainder in `non_exact_items_omitted`.
+    pub fn compact_for_ipc_bounded(
+        &self,
+        exact_drop_threshold: usize,
+        max_non_exact_items: usize,
+    ) -> Self {
+        if self.items.len() <= exact_drop_threshold && self.items.len() <= max_non_exact_items {
             return self.clone();
         }
-        let mut kept = Vec::new();
-        let mut omitted = self.exact_matches_omitted;
+        let mut kept: Vec<AdoptionItem> = Vec::new();
+        let mut exact_omitted = self.exact_matches_omitted;
         for item in &self.items {
             if item.match_kind == AdoptionMatchKind::ExactMatch {
-                omitted += 1;
+                exact_omitted += 1;
             } else {
                 kept.push(item.clone());
             }
+        }
+        let mut non_exact_omitted = self.non_exact_items_omitted;
+        if kept.len() > max_non_exact_items {
+            let mut ranked: Vec<(u8, u8, usize, usize)> = kept
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let prio = match item.match_kind {
+                        AdoptionMatchKind::Modified => 0,
+                        AdoptionMatchKind::CaseRenameMatch => 1,
+                        AdoptionMatchKind::MovedMatch => 2,
+                        AdoptionMatchKind::LocalOnly => 3,
+                        AdoptionMatchKind::CloudOnly => 4,
+                        AdoptionMatchKind::ExactMatch => 5,
+                    };
+                    // Prefer shallow head directories ahead of deep files within the same category
+                    // so folder-level exclusion/override controls stay visible even on huge trees.
+                    let type_rank = if item.item_type == ItemType::Folder {
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    let depth = path_depth(&item.item_key);
+                    (prio, type_rank, depth, idx)
+                })
+                .collect();
+            ranked.sort_unstable();
+            ranked.truncate(max_non_exact_items);
+            let mut keep_indices: Vec<usize> =
+                ranked.into_iter().map(|(_, _, _, idx)| idx).collect();
+            keep_indices.sort_unstable();
+            non_exact_omitted += kept.len() - keep_indices.len();
+            let mut filtered = Vec::with_capacity(keep_indices.len());
+            let mut kept_slots: Vec<Option<AdoptionItem>> = kept.into_iter().map(Some).collect();
+            for idx in keep_indices {
+                if let Some(item) = kept_slots[idx].take() {
+                    filtered.push(item);
+                }
+            }
+            kept = filtered;
         }
         Self {
             local_dir: self.local_dir.clone(),
@@ -585,7 +734,8 @@ impl AdoptionPreview {
             case_collisions: self.case_collisions.clone(),
             subfolder_summaries: self.subfolder_summaries.clone(),
             items: kept,
-            exact_matches_omitted: omitted,
+            exact_matches_omitted: exact_omitted,
+            non_exact_items_omitted: non_exact_omitted,
         }
     }
 }
@@ -706,6 +856,36 @@ impl AdoptionScanner {
         mount_table: &MountTable,
         options: AdoptionScanOptions,
     ) -> Result<AdoptionPreview, AdoptionError> {
+        Self::scan_with_progress(
+            client,
+            local_dir,
+            box_folder_id,
+            existing_exclusions,
+            mount_table,
+            options,
+            None,
+            |_| {},
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_with_progress<F>(
+        client: &BoxApiClient,
+        local_dir: &Path,
+        box_folder_id: &str,
+        existing_exclusions: &[ExclusionRule],
+        mount_table: &MountTable,
+        options: AdoptionScanOptions,
+        cancel: Option<CancelSignal>,
+        on_progress: F,
+    ) -> Result<AdoptionPreview, AdoptionError>
+    where
+        F: Fn(AdoptionJobProgress) + Send + Sync + 'static,
+    {
+        if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(AdoptionError::Cancelled);
+        }
         if local_dir.as_os_str().is_empty() {
             return Err(AdoptionError::InvalidDirectory(
                 "local directory path cannot be empty".to_string(),
@@ -724,19 +904,81 @@ impl AdoptionScanner {
             )));
         }
 
+        let started_at = Instant::now();
+        let on_progress = Arc::new(on_progress);
+        let shared_progress = Arc::new(StdMutex::new(AdoptionJobProgress {
+            phase: AdoptionJobPhase::ScanningLocal,
+            message: "Scanning local directory...".to_string(),
+            ..AdoptionJobProgress::default()
+        }));
+        let emit_progress = {
+            let on_progress = Arc::clone(&on_progress);
+            let shared_progress = Arc::clone(&shared_progress);
+            move |mutate: &dyn Fn(&mut AdoptionJobProgress)| {
+                let snap = {
+                    let mut guard = shared_progress.lock().unwrap_or_else(|e| e.into_inner());
+                    mutate(&mut guard);
+                    guard.elapsed_secs = started_at.elapsed().as_secs();
+                    guard.clone()
+                };
+                on_progress(snap);
+            }
+        };
+        emit_progress(&|_| {});
+
         let trust_posix_inodes = mount_table.supports_reliable_posix_inodes(local_dir);
         let local_dir_owned = local_dir.to_path_buf();
         let existing_exclusions_owned = existing_exclusions.to_vec();
+        let cancel_local = cancel.clone();
+        let on_progress_local = Arc::clone(&on_progress);
+        let shared_local = Arc::clone(&shared_progress);
+
         let (local_scan, remote_ignore) = tokio::task::spawn_blocking(move || {
             let base_ignore =
                 IgnoreFilter::load_from_root(&local_dir_owned, &existing_exclusions_owned);
-            let local_scan =
-                scan_local_tree_checked(&local_dir_owned, &base_ignore, None, trust_posix_inodes)?;
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let local_scan = scan_local_subtree_checked_with_progress(
+                &local_dir_owned,
+                "",
+                &base_ignore,
+                None,
+                trust_posix_inodes,
+                cancel_local.as_ref(),
+                |lp| {
+                    if last_emit.elapsed() >= Duration::from_millis(120)
+                        || lp.dirs_scanned <= 1
+                        || lp.dirs_scanned.is_multiple_of(32)
+                    {
+                        last_emit = Instant::now();
+                        let snap = {
+                            let mut guard = shared_local.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.phase = AdoptionJobPhase::ScanningLocal;
+                            guard.local_dirs_scanned = lp.dirs_scanned;
+                            guard.local_entries_found = lp.entries_found;
+                            guard.local_bytes_found = lp.total_bytes;
+                            guard.current_path = lp.current_path;
+                            guard.elapsed_secs = started_at.elapsed().as_secs();
+                            guard.message = format!(
+                                "Scanning local directory... ({} folders, {} items)",
+                                lp.dirs_scanned, lp.entries_found
+                            );
+                            guard.clone()
+                        };
+                        on_progress_local(snap);
+                    }
+                },
+            )?;
 
             // Collect nested `.boxignore` rules discovered inside local subdirectories so remote
             // filtering honors subdirectory `.boxignore` files identically to `scan_local_tree_checked`.
             let mut remote_ignore = base_ignore;
             for entry in &local_scan.entries {
+                if cancel_local
+                    .as_ref()
+                    .is_some_and(CancelSignal::is_cancelled)
+                {
+                    return Err(ReconcileError::Cancelled);
+                }
                 if entry.item_type == ItemType::Folder {
                     let sub_boxignore = local_dir_owned
                         .join(&entry.rel_path)
@@ -749,20 +991,53 @@ impl AdoptionScanner {
             Ok::<_, ReconcileError>((local_scan, remote_ignore))
         })
         .await
-        .map_err(|e| AdoptionError::Io(io::Error::other(format!("scan task failed: {e}"))))??;
+        .map_err(|e| AdoptionError::Io(io::Error::other(format!("scan task failed: {e}"))))?
+        .map_err(map_reconcile_err)?;
 
-        let local_top_folders_lower: HashSet<String> = local_scan
+        let local_dirs_total = local_scan
             .entries
             .iter()
-            .filter(|e| e.item_type == ItemType::Folder && !e.rel_path.contains('/'))
-            .map(|e| e.name.to_lowercase())
+            .filter(|e| e.item_type == ItemType::Folder)
+            .count()
+            + 1;
+        let local_bytes_total: u64 = local_scan
+            .entries
+            .iter()
+            .filter(|e| e.item_type == ItemType::File)
+            .map(|e| e.size)
+            .sum();
+        emit_progress(&|p| {
+            p.phase = AdoptionJobPhase::FetchingRemote;
+            p.local_dirs_scanned = local_dirs_total;
+            p.local_entries_found = local_scan.entries.len();
+            p.local_bytes_found = local_bytes_total;
+            p.current_path = None;
+            p.message = "Fetching top-level Box folder listing...".to_string();
+        });
+
+        let local_folders_lower: HashSet<String> = local_scan
+            .entries
+            .iter()
+            .filter(|e| e.item_type == ItemType::Folder)
+            .map(|e| normalize_rel_path(&e.rel_path).to_lowercase())
             .collect();
 
-        // Fetch top-level Box items first so absent top-level folders are excluded BEFORE
-        // crawling any unselected remote subtrees when `exclude_absent_top_folders == true`.
-        let top_items = client.list_all_folder_items(box_folder_id).await?;
+        // Fetch top-level Box items first, and prune any remote folder (at depth 1 OR nested
+        // depths) that does not exist on local disk BEFORE crawling into its subtree when
+        // `exclude_absent_top_folders == true`.
+        let top_items = if let Some(ref sig) = cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => return Err(AdoptionError::Cancelled),
+                res = client.list_all_folder_items(box_folder_id) => res?,
+            }
+        } else {
+            client.list_all_folder_items(box_folder_id).await?
+        };
+
         let mut remote_entries: Vec<RemoteSnapshotEntry> = Vec::new();
         let mut excluded_absent_top_folders: Vec<ExcludedTopFolder> = Vec::new();
+        let mut crawl_seeds: Vec<(String, String)> = Vec::new();
 
         for entry in top_items {
             if entry.item_status.as_deref().is_some_and(|s| s != "active") {
@@ -781,7 +1056,8 @@ impl AdoptionScanner {
             match entry.item_type.as_str() {
                 "folder" => {
                     if options.exclude_absent_top_folders
-                        && !local_top_folders_lower.contains(&entry.name.to_lowercase())
+                        && !local_folders_lower
+                            .contains(&normalize_rel_path(&rel_path).to_lowercase())
                     {
                         excluded_absent_top_folders.push(ExcludedTopFolder {
                             box_id: entry.id,
@@ -809,9 +1085,7 @@ impl AdoptionScanner {
                         content_modified_at: entry.content_modified_at,
                     });
 
-                    let children =
-                        fetch_remote_subtree(client, &folder_id, &rel_path, &remote_ignore).await?;
-                    remote_entries.extend(children);
+                    crawl_seeds.push((folder_id, rel_path));
                 }
                 "file" => {
                     remote_entries.push(RemoteSnapshotEntry {
@@ -835,12 +1109,131 @@ impl AdoptionScanner {
             }
         }
 
+        let top_entries_count = remote_entries.len();
+        if !crawl_seeds.is_empty() {
+            let on_progress_remote = Arc::clone(&on_progress);
+            let shared_remote = Arc::clone(&shared_progress);
+            let exclude_absent = options.exclude_absent_top_folders;
+            let children = fetch_remote_subtrees_concurrent_with_folder_filter(
+                client,
+                crawl_seeds,
+                &remote_ignore,
+                DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                cancel.as_ref(),
+                |entry, rel_path| {
+                    if exclude_absent
+                        && !local_folders_lower
+                            .contains(&normalize_rel_path(rel_path).to_lowercase())
+                    {
+                        excluded_absent_top_folders.push(ExcludedTopFolder {
+                            box_id: entry.id.clone(),
+                            name: entry.name.clone(),
+                            rel_path: rel_path.to_string(),
+                        });
+                        return false;
+                    }
+                    true
+                },
+                move |rp| {
+                    let total_remote = top_entries_count + rp.items_discovered;
+                    let folders_done = rp.folders_completed + 1;
+                    let snap = {
+                        let mut guard = shared_remote.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.phase = AdoptionJobPhase::FetchingRemote;
+                        guard.remote_folders_scanned = folders_done;
+                        guard.remote_folders_queued = rp.folders_queued;
+                        guard.remote_entries_found = total_remote;
+                        guard.current_path = rp.current_path;
+                        guard.elapsed_secs = started_at.elapsed().as_secs();
+                        guard.message = format!(
+                            "Listing Box folders... ({} listed, {} remaining, {} items found)",
+                            folders_done, rp.folders_queued, total_remote
+                        );
+                        guard.clone()
+                    };
+                    on_progress_remote(snap);
+                },
+            )
+            .await
+            .map_err(map_reconcile_err)?;
+            remote_entries.extend(children);
+        } else {
+            emit_progress(&|p| {
+                p.phase = AdoptionJobPhase::FetchingRemote;
+                p.remote_folders_scanned = 1;
+                p.remote_folders_queued = 0;
+                p.remote_entries_found = top_entries_count;
+                p.current_path = None;
+            });
+        }
+
+        if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(AdoptionError::Cancelled);
+        }
+
         remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         excluded_absent_top_folders.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
         let local_dir_for_build = local_dir.to_path_buf();
         let box_folder_id_owned = box_folder_id.to_string();
+        let cancel_hash = cancel.clone();
+        let on_progress_hash = Arc::clone(&on_progress);
+        let shared_hash = Arc::clone(&shared_progress);
+
         tokio::task::spawn_blocking(move || {
+            let candidates = collect_hash_candidate_indices(&local_scan.entries, &remote_entries);
+            let files_to_hash = candidates.len();
+            let bytes_to_hash: u64 = candidates
+                .iter()
+                .map(|&idx| local_scan.entries[idx].size)
+                .sum();
+
+            let precomputed_hashes: HashMap<String, String> = if files_to_hash > 0 {
+                let snap = {
+                    let mut guard = shared_hash.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.phase = AdoptionJobPhase::HashingFiles;
+                    guard.files_hashed = 0;
+                    guard.files_to_hash = files_to_hash;
+                    guard.bytes_hashed = 0;
+                    guard.bytes_to_hash = bytes_to_hash;
+                    guard.current_path = None;
+                    guard.elapsed_secs = started_at.elapsed().as_secs();
+                    guard.message =
+                        format!("Verifying local SHA-1 hashes... (0 / {files_to_hash} files)");
+                    guard.clone()
+                };
+                on_progress_hash(snap);
+
+                hash_candidates_parallel(
+                    &local_dir_for_build,
+                    &local_scan.entries,
+                    &candidates,
+                    bytes_to_hash,
+                    cancel_hash.as_ref(),
+                    started_at,
+                    &shared_hash,
+                    &on_progress_hash,
+                )?
+            } else {
+                HashMap::new()
+            };
+
+            if cancel_hash.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return Err(AdoptionError::Cancelled);
+            }
+
+            {
+                let snap = {
+                    let mut guard = shared_hash.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.phase = AdoptionJobPhase::BuildingPreview;
+                    guard.current_path = None;
+                    guard.elapsed_secs = started_at.elapsed().as_secs();
+                    guard.message = "Comparing local & Box snapshots...".to_string();
+                    guard.clone()
+                };
+                on_progress_hash(snap);
+            }
+
             let hash_root = local_dir_for_build.clone();
             build_adoption_preview(
                 &local_dir_for_build,
@@ -850,12 +1243,260 @@ impl AdoptionScanner {
                 remote_entries,
                 excluded_absent_top_folders,
                 options,
-                move |rel_path| compute_sha1_hex_sync(&hash_root.join(rel_path)),
+                move |rel_path| {
+                    if let Some(digest) = precomputed_hashes.get(rel_path) {
+                        return Ok(digest.clone());
+                    }
+                    compute_sha1_hex_sync(&hash_root.join(rel_path))
+                },
             )
         })
         .await
         .map_err(|e| AdoptionError::Io(io::Error::other(format!("preview task failed: {e}"))))?
     }
+}
+
+fn map_reconcile_err(err: ReconcileError) -> AdoptionError {
+    match err {
+        ReconcileError::Cancelled => AdoptionError::Cancelled,
+        other => AdoptionError::Reconcile(other),
+    }
+}
+
+/// Computes the exact deterministic set of local entry indices that `build_adoption_preview`
+/// will hash across Passes 1–3, scheduled largest-first to minimize parallel worker tail latency.
+fn collect_hash_candidate_indices(
+    local_entries: &[LocalSnapshotEntry],
+    remote_entries: &[RemoteSnapshotEntry],
+) -> Vec<usize> {
+    let mut local_matched = vec![false; local_entries.len()];
+    let mut remote_matched = vec![false; remote_entries.len()];
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut candidates: Vec<usize> = Vec::new();
+
+    let mut push_if_candidate = |l_idx: usize| {
+        if seen.insert(l_idx) {
+            candidates.push(l_idx);
+        }
+    };
+
+    let local_idx_by_exact: HashMap<&str, usize> = local_entries
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.rel_path.as_str(), i))
+        .collect();
+
+    // Pass 1: exact rel_path
+    for (r_idx, r) in remote_entries.iter().enumerate() {
+        let Some(&l_idx) = local_idx_by_exact.get(r.rel_path.as_str()) else {
+            continue;
+        };
+        let l = &local_entries[l_idx];
+        local_matched[l_idx] = true;
+        remote_matched[r_idx] = true;
+        if l.item_type == ItemType::File
+            && r.item_type == ItemType::File
+            && l.size == r.size
+            && l.size > 0
+            && l.sha1.is_none()
+            && r.sha1.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            push_if_candidate(l_idx);
+        }
+    }
+
+    // Pass 2: case-insensitive rel_path
+    let mut unmatched_local_by_lower: HashMap<String, usize> = HashMap::new();
+    for (l_idx, l) in local_entries.iter().enumerate() {
+        if !local_matched[l_idx] {
+            unmatched_local_by_lower
+                .entry(l.rel_path.to_lowercase())
+                .or_insert(l_idx);
+        }
+    }
+    for (r_idx, r) in remote_entries.iter().enumerate() {
+        if remote_matched[r_idx] {
+            continue;
+        }
+        let Some(&l_idx) = unmatched_local_by_lower.get(&r.rel_path.to_lowercase()) else {
+            continue;
+        };
+        if local_matched[l_idx] {
+            continue;
+        }
+        let l = &local_entries[l_idx];
+        local_matched[l_idx] = true;
+        remote_matched[r_idx] = true;
+        if l.item_type == ItemType::File
+            && r.item_type == ItemType::File
+            && l.size == r.size
+            && l.size > 0
+            && l.sha1.is_none()
+            && r.sha1.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            push_if_candidate(l_idx);
+        }
+    }
+
+    // Pass 3: unmatched files with matching byte size > 0
+    let mut unmatched_remote_sizes: HashSet<u64> = HashSet::new();
+    for (r_idx, r) in remote_entries.iter().enumerate() {
+        if remote_matched[r_idx] || r.item_type != ItemType::File || r.size == 0 {
+            continue;
+        }
+        if r.sha1.as_deref().is_some_and(|s| !s.is_empty()) {
+            unmatched_remote_sizes.insert(r.size);
+        }
+    }
+    for (l_idx, l) in local_entries.iter().enumerate() {
+        if local_matched[l_idx] || l.item_type != ItemType::File || l.size == 0 || l.sha1.is_some()
+        {
+            continue;
+        }
+        if unmatched_remote_sizes.contains(&l.size) {
+            push_if_candidate(l_idx);
+        }
+    }
+
+    candidates.sort_by(|&a, &b| {
+        local_entries[b]
+            .size
+            .cmp(&local_entries[a].size)
+            .then_with(|| local_entries[a].rel_path.cmp(&local_entries[b].rel_path))
+    });
+    candidates
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_candidates_parallel<F>(
+    local_dir: &Path,
+    local_entries: &[LocalSnapshotEntry],
+    candidates: &[usize],
+    bytes_to_hash: u64,
+    cancel: Option<&CancelSignal>,
+    started_at: Instant,
+    shared_progress: &Arc<StdMutex<AdoptionJobProgress>>,
+    on_progress: &Arc<F>,
+) -> Result<HashMap<String, String>, AdoptionError>
+where
+    F: Fn(AdoptionJobProgress) + Send + Sync,
+{
+    let total_files = candidates.len();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, MAX_ADOPTION_HASH_WORKERS)
+        .min(total_files.max(1));
+
+    let next_idx = AtomicUsize::new(0);
+    let files_done = AtomicUsize::new(0);
+    let bytes_done = AtomicU64::new(0);
+    let last_emit = StdMutex::new(Instant::now() - Duration::from_secs(1));
+    let results: StdMutex<HashMap<String, String>> =
+        StdMutex::new(HashMap::with_capacity(total_files));
+    let first_err: StdMutex<Option<AdoptionError>> = StdMutex::new(None);
+    let local_abort = CancelSignal::new();
+
+    let report_progress = |cur_path: Option<String>, force: bool| {
+        let should_emit = if force {
+            true
+        } else if let Ok(mut guard) = last_emit.try_lock() {
+            if guard.elapsed() >= Duration::from_millis(150) {
+                *guard = Instant::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !should_emit {
+            return;
+        }
+        let f_done = files_done.load(Ordering::Relaxed);
+        let b_done = bytes_done.load(Ordering::Relaxed);
+        let snap = {
+            let mut guard = shared_progress.lock().unwrap_or_else(|e| e.into_inner());
+            guard.phase = AdoptionJobPhase::HashingFiles;
+            guard.files_hashed = f_done;
+            guard.files_to_hash = total_files;
+            guard.bytes_hashed = b_done.min(bytes_to_hash);
+            guard.bytes_to_hash = bytes_to_hash;
+            if cur_path.is_some() {
+                guard.current_path = cur_path;
+            }
+            guard.elapsed_secs = started_at.elapsed().as_secs();
+            guard.message =
+                format!("Verifying local SHA-1 hashes... ({f_done} / {total_files} files)");
+            guard.clone()
+        };
+        on_progress(snap);
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if cancel.is_some_and(CancelSignal::is_cancelled) || local_abort.is_cancelled() {
+                    break;
+                }
+                let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+                if pos >= total_files {
+                    break;
+                }
+                let entry = &local_entries[candidates[pos]];
+                let full_path = local_dir.join(&entry.rel_path);
+                let rel_owned = entry.rel_path.clone();
+
+                let mut pending_bytes = 0u64;
+                let hash_res = compute_sha1_hex_cancellable(
+                    &full_path,
+                    || cancel.is_some_and(CancelSignal::is_cancelled) || local_abort.is_cancelled(),
+                    |chunk_bytes| {
+                        pending_bytes += chunk_bytes;
+                        if pending_bytes >= 2 * 1024 * 1024 {
+                            bytes_done.fetch_add(pending_bytes, Ordering::Relaxed);
+                            pending_bytes = 0;
+                            report_progress(Some(rel_owned.clone()), false);
+                        }
+                    },
+                );
+                if pending_bytes > 0 {
+                    bytes_done.fetch_add(pending_bytes, Ordering::Relaxed);
+                }
+
+                match hash_res {
+                    Ok(Some(digest)) => {
+                        results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(entry.rel_path.clone(), digest);
+                        let done = files_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        report_progress(Some(entry.rel_path.clone()), done == total_files);
+                    }
+                    Ok(None) => {
+                        local_abort.cancel();
+                        break;
+                    }
+                    Err(err) => {
+                        let mut err_guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                        if err_guard.is_none() {
+                            *err_guard = Some(AdoptionError::Io(err));
+                        }
+                        local_abort.cancel();
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return Err(AdoptionError::Cancelled);
+    }
+    Ok(results.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[derive(Debug)]
@@ -1264,6 +1905,7 @@ where
         subfolder_summaries,
         items,
         exact_matches_omitted: 0,
+        non_exact_items_omitted: 0,
     })
 }
 
@@ -1408,6 +2050,7 @@ fn summarize_preview_subfolders(
         local_file_count: usize,
         cloud_bytes: u64,
         cloud_file_count: usize,
+        exists_locally: bool,
     }
 
     let mut by_top_lower: BTreeMap<String, Acc> = BTreeMap::new();
@@ -1420,6 +2063,9 @@ fn summarize_preview_subfolders(
                     let entry = by_top_lower.entry(key).or_default();
                     entry.display_rel = r.rel_path.clone();
                     entry.box_folder_id = Some(r.box_id.clone());
+                    if item.local.is_some() {
+                        entry.exists_locally = true;
+                    }
                 }
             } else if let Some(ref l) = item.local {
                 if !l.rel_path.contains('/') {
@@ -1428,6 +2074,7 @@ fn summarize_preview_subfolders(
                     if entry.display_rel.is_empty() {
                         entry.display_rel = l.rel_path.clone();
                     }
+                    entry.exists_locally = true;
                 }
             }
         }
@@ -1440,6 +2087,7 @@ fn summarize_preview_subfolders(
             if entry.display_rel.is_empty() {
                 entry.display_rel = l.rel_path.clone();
             }
+            entry.exists_locally = true;
         } else if l.item_type == ItemType::File {
             if let Some((top, _)) = l.rel_path.split_once('/') {
                 let key = top.to_lowercase();
@@ -1447,6 +2095,7 @@ fn summarize_preview_subfolders(
                 if entry.display_rel.is_empty() {
                     entry.display_rel = top.to_string();
                 }
+                entry.exists_locally = true;
                 entry.local_bytes += l.size;
                 entry.local_file_count += 1;
             }
@@ -1482,6 +2131,7 @@ fn summarize_preview_subfolders(
             local_file_count: acc.local_file_count,
             cloud_bytes: acc.cloud_bytes,
             cloud_file_count: acc.cloud_file_count,
+            exists_locally: acc.exists_locally,
         })
         .collect();
 
@@ -1520,6 +2170,7 @@ pub fn compute_subfolder_disk_summaries(
         local_file_count: usize,
         cloud_bytes: u64,
         cloud_file_count: usize,
+        exists_locally: bool,
     }
 
     let mut map: BTreeMap<String, LiveAcc> = BTreeMap::new();
@@ -1547,12 +2198,14 @@ pub fn compute_subfolder_disk_summaries(
             if entry.rel_path.is_empty() {
                 entry.rel_path = l.rel_path.clone();
             }
+            entry.exists_locally = true;
         } else if l.item_type == ItemType::File {
             if let Some((top, _)) = l.rel_path.split_once('/') {
                 let entry = map.entry(top.to_string()).or_default();
                 if entry.rel_path.is_empty() {
                     entry.rel_path = top.to_string();
                 }
+                entry.exists_locally = true;
                 entry.local_bytes += l.size;
                 entry.local_file_count += 1;
             }
@@ -1569,6 +2222,7 @@ pub fn compute_subfolder_disk_summaries(
             local_file_count: acc.local_file_count,
             cloud_bytes: acc.cloud_bytes,
             cloud_file_count: acc.cloud_file_count,
+            exists_locally: acc.exists_locally,
         })
         .collect();
 
@@ -1589,6 +2243,10 @@ pub struct AdoptionPlan {
     pub overrides: BTreeMap<String, AdoptionAction>,
     /// Required when explicit `DeleteFromBox` overrides exceed `max_local_deletes_per_batch` (`50`).
     pub confirm_mass_remote_delete: bool,
+    /// When `true`, all `CloudOnly` items without an explicit per-item or ancestor override
+    /// default to `AdoptionAction::Exclude` instead of `DownloadFromBox`.
+    #[serde(default)]
+    pub exclude_all_cloud_only: bool,
 }
 
 impl AdoptionPlan {
@@ -1597,6 +2255,7 @@ impl AdoptionPlan {
             preset,
             overrides: BTreeMap::new(),
             confirm_mass_remote_delete: false,
+            exclude_all_cloud_only: false,
         }
     }
 
@@ -1613,6 +2272,11 @@ impl AdoptionPlan {
 
     pub fn with_confirm_mass_remote_delete(mut self, confirm: bool) -> Self {
         self.confirm_mass_remote_delete = confirm;
+        self
+    }
+
+    pub fn with_exclude_all_cloud_only(mut self, exclude: bool) -> Self {
+        self.exclude_all_cloud_only = exclude;
         self
     }
 
@@ -1640,7 +2304,13 @@ impl AdoptionPlan {
 
         let (action, is_explicit) = match explicit {
             Some(act) => (act, true),
-            None => (self.preset.action_for_item(item), false),
+            None => {
+                if self.exclude_all_cloud_only && item.match_kind == AdoptionMatchKind::CloudOnly {
+                    (AdoptionAction::Exclude, false)
+                } else {
+                    (self.preset.action_for_item(item), false)
+                }
+            }
         };
 
         if !action.is_valid_for(item.match_kind) {
@@ -1652,6 +2322,107 @@ impl AdoptionPlan {
         }
 
         Ok((action, is_explicit))
+    }
+
+    /// Resolves actions for every item in `items`, applying explicit parent-folder inclusion
+    /// cascades (`UploadToBox` on a `LocalOnly` folder under `CloudAuthoritative`, or
+    /// `DownloadFromBox` on a `CloudOnly` folder when `exclude_all_cloud_only == true`) to
+    /// non-overridden descendants while preserving blocking ancestor precedence.
+    pub fn resolve_all_with_cascade<'a>(
+        &self,
+        items: &'a [AdoptionItem],
+    ) -> Result<Vec<(&'a AdoptionItem, AdoptionAction, bool)>, AdoptionError> {
+        let mut resolved: Vec<(&'a AdoptionItem, AdoptionAction, bool)> =
+            Vec::with_capacity(items.len());
+        let mut explicit_upload_local_folders: Vec<String> = Vec::new();
+        let mut explicit_download_cloud_folders: Vec<String> = Vec::new();
+        let mut explicit_blocking_local_folders: Vec<String> = Vec::new();
+        let mut explicit_blocking_remote_folders: Vec<String> = Vec::new();
+
+        for item in items {
+            let (act, is_exp) = self.resolve_action_for(item)?;
+            if is_exp {
+                let is_local_folder = item.item_type == ItemType::Folder
+                    || item
+                        .local
+                        .as_ref()
+                        .is_some_and(|l| l.item_type == ItemType::Folder);
+                let is_remote_folder = item.item_type == ItemType::Folder
+                    || item
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.item_type == ItemType::Folder);
+                if is_local_folder {
+                    if let Some(ref l) = item.local {
+                        match act {
+                            AdoptionAction::LeaveAlone | AdoptionAction::DeleteLocal => {
+                                explicit_blocking_local_folders.push(l.rel_path.clone());
+                            }
+                            AdoptionAction::UploadToBox
+                                if item.match_kind == AdoptionMatchKind::LocalOnly =>
+                            {
+                                explicit_upload_local_folders.push(l.rel_path.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if is_remote_folder {
+                    if let Some(ref r) = item.remote {
+                        match act {
+                            AdoptionAction::Exclude
+                            | AdoptionAction::DeleteFromBox
+                            | AdoptionAction::LeaveAlone => {
+                                explicit_blocking_remote_folders.push(r.rel_path.clone());
+                            }
+                            AdoptionAction::DownloadFromBox
+                                if item.match_kind == AdoptionMatchKind::CloudOnly =>
+                            {
+                                explicit_download_cloud_folders.push(r.rel_path.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            resolved.push((item, act, is_exp));
+        }
+
+        if !explicit_upload_local_folders.is_empty() || !explicit_download_cloud_folders.is_empty()
+        {
+            for (item, act, is_exp) in &mut resolved {
+                if *is_exp {
+                    continue;
+                }
+                match item.match_kind {
+                    AdoptionMatchKind::LocalOnly => {
+                        if let Some(ref l) = item.local {
+                            let blocked =
+                                strict_under_any(&l.rel_path, &explicit_blocking_local_folders);
+                            if !blocked
+                                && strict_under_any(&l.rel_path, &explicit_upload_local_folders)
+                            {
+                                *act = AdoptionAction::UploadToBox;
+                            }
+                        }
+                    }
+                    AdoptionMatchKind::CloudOnly => {
+                        if let Some(ref r) = item.remote {
+                            let blocked =
+                                strict_under_any(&r.rel_path, &explicit_blocking_remote_folders);
+                            if !blocked
+                                && strict_under_any(&r.rel_path, &explicit_download_cloud_folders)
+                            {
+                                *act = AdoptionAction::DownloadFromBox;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(resolved)
     }
 }
 
@@ -1722,6 +2493,40 @@ impl AdoptionExecutor {
         preview: &AdoptionPreview,
         req: &AdoptionExecuteRequest,
     ) -> Result<AdoptionReport, AdoptionError> {
+        self.execute_with_progress(preview, req, |_| {}).await
+    }
+
+    pub async fn execute_with_progress<F>(
+        &self,
+        preview: &AdoptionPreview,
+        req: &AdoptionExecuteRequest,
+        on_progress: F,
+    ) -> Result<AdoptionReport, AdoptionError>
+    where
+        F: Fn(AdoptionJobProgress) + Send + Sync + 'static,
+    {
+        let started_at = Instant::now();
+        let on_progress = Arc::new(on_progress);
+        let items_to_apply = preview.items.len();
+        let items_applied = Arc::new(AtomicUsize::new(0));
+        let emit_exec = {
+            let on_progress = Arc::clone(&on_progress);
+            let items_applied = Arc::clone(&items_applied);
+            move |message: String, current_path: Option<String>| {
+                let done = items_applied.load(Ordering::Relaxed).min(items_to_apply);
+                on_progress(AdoptionJobProgress {
+                    phase: AdoptionJobPhase::Executing,
+                    message,
+                    elapsed_secs: started_at.elapsed().as_secs(),
+                    items_applied: done,
+                    items_to_apply,
+                    current_path,
+                    ..AdoptionJobProgress::default()
+                });
+            }
+        };
+        emit_exec("Validating adoption plan...".to_string(), None);
+
         // 1. Strict pre-flight validation BEFORE mutating disk, SQLite, or Box!
         if req.sync_mode == SyncMode::OnlineOnly {
             return Err(AdoptionError::UnsupportedSyncMode(req.sync_mode));
@@ -1819,13 +2624,77 @@ impl AdoptionExecutor {
             )));
         }
 
-        // Validate every item's resolved action upfront.
-        let mut resolved: Vec<(&AdoptionItem, AdoptionAction, bool)> =
-            Vec::with_capacity(preview.items.len());
-        for item in &preview.items {
-            let (act, is_explicit) = req.plan.resolve_action_for(item)?;
-            resolved.push((item, act, is_explicit));
-        }
+        // Validate every item's resolved action upfront (including parent-folder inclusion cascade).
+        let resolved: Vec<(&AdoptionItem, AdoptionAction, bool)> =
+            req.plan.resolve_all_with_cascade(&preview.items)?;
+
+        // Compute hierarchical folder dependencies upfront so both safety guards and every stage
+        // enforce identical ancestor-folder precedence.
+        let mut explicit_leave_alone_local_folders: Vec<String> = resolved
+            .iter()
+            .filter_map(|(it, act, is_exp)| {
+                let is_folder_side = it.item_type == ItemType::Folder
+                    || it
+                        .local
+                        .as_ref()
+                        .is_some_and(|l| l.item_type == ItemType::Folder);
+                if is_folder_side && *is_exp && *act == AdoptionAction::LeaveAlone {
+                    it.local.as_ref().map(|l| l.rel_path.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut explicit_leave_alone_remote_folders: Vec<String> = resolved
+            .iter()
+            .filter_map(|(it, act, is_exp)| {
+                let is_folder_side = it.item_type == ItemType::Folder
+                    || it
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.item_type == ItemType::Folder);
+                if is_folder_side && *is_exp && *act == AdoptionAction::LeaveAlone {
+                    it.remote.as_ref().map(|r| r.rel_path.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let explicit_delete_local_folders: Vec<String> = resolved
+            .iter()
+            .filter_map(|(it, act, _)| {
+                if it.match_kind == AdoptionMatchKind::LocalOnly
+                    && it.item_type == ItemType::Folder
+                    && *act == AdoptionAction::DeleteLocal
+                {
+                    let l = it.local.as_ref()?;
+                    if strict_under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                        None
+                    } else {
+                        Some(l.rel_path.clone())
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let explicit_exclude_cloud_folders: Vec<String> = resolved
+            .iter()
+            .filter_map(|(it, act, is_exp)| {
+                if it.match_kind == AdoptionMatchKind::CloudOnly
+                    && it.item_type == ItemType::Folder
+                    && *is_exp
+                    && *act == AdoptionAction::Exclude
+                {
+                    it.remote.as_ref().map(|r| r.rel_path.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         // Enforce `>50` remote file deletion confirmation guard BEFORE any side effects
         // (counting both `CloudOnly` files and `MovedMatch` files whose remote ancestor is deleted).
@@ -1836,7 +2705,14 @@ impl AdoptionExecutor {
                     && it.item_type == ItemType::Folder
                     && *act == AdoptionAction::DeleteFromBox
                 {
-                    it.remote.as_ref().map(|r| r.rel_path.clone())
+                    let r = it.remote.as_ref()?;
+                    if strict_under_any(&r.rel_path, &explicit_exclude_cloud_folders)
+                        || under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
+                    {
+                        None
+                    } else {
+                        Some(r.rel_path.clone())
+                    }
                 } else {
                     None
                 }
@@ -1850,6 +2726,11 @@ impl AdoptionExecutor {
                     return None;
                 }
                 let r = it.remote.as_ref()?;
+                if strict_under_any(&r.rel_path, &explicit_exclude_cloud_folders)
+                    || under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
+                {
+                    return None;
+                }
                 let under_deleted_folder = explicit_delete_remote_folders
                     .iter()
                     .any(|pfx| is_strict_descendant(&r.rel_path, pfx));
@@ -1926,63 +2807,9 @@ impl AdoptionExecutor {
             subfolder_summaries: Vec::new(),
         };
 
-        // 3. Persist selective-sync exclusions for absent top-level Box folders (`exclude_absent_top_folders`).
-        for top in &preview.excluded_absent_top_folders {
-            self.store
-                .add_exclusion_rule(root.id, ExclusionRuleType::BoxItemId, &top.box_id)?;
-            self.store
-                .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, &top.rel_path)?;
-            report.absent_top_folders_excluded += 1;
-        }
-
-        // 4. Compute hierarchical folder dependencies so explicitly overridden child items work cleanly.
-        let mut explicit_leave_alone_local_folders: Vec<String> = resolved
-            .iter()
-            .filter_map(|(it, act, is_exp)| {
-                let is_folder_side = it.item_type == ItemType::Folder
-                    || it
-                        .local
-                        .as_ref()
-                        .is_some_and(|l| l.item_type == ItemType::Folder);
-                if is_folder_side && *is_exp && *act == AdoptionAction::LeaveAlone {
-                    it.local.as_ref().map(|l| l.rel_path.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let explicit_delete_local_folders: Vec<String> = resolved
-            .iter()
-            .filter_map(|(it, act, _)| {
-                if it.match_kind == AdoptionMatchKind::LocalOnly
-                    && it.item_type == ItemType::Folder
-                    && *act == AdoptionAction::DeleteLocal
-                {
-                    it.local.as_ref().map(|l| l.rel_path.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let explicit_exclude_cloud_folders: Vec<String> = resolved
-            .iter()
-            .filter_map(|(it, act, is_exp)| {
-                if it.match_kind == AdoptionMatchKind::CloudOnly
-                    && it.item_type == ItemType::Folder
-                    && *is_exp
-                    && *act == AdoptionAction::Exclude
-                {
-                    it.remote.as_ref().map(|r| r.rel_path.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Determine which `LocalOnly` folders have at least one synced descendant (e.g. when preset
-        // is `CloudAuthoritative` -> `LeaveAlone` on folders, but user overrides one file inside to `UploadToBox`).
+        // 3. Determine which `LocalOnly` / `CloudOnly` folders have at least one synced descendant
+        //    (e.g. when preset is `CloudAuthoritative` -> `LeaveAlone` on folders, or `exclude_all_cloud_only`
+        //    is active, and the user explicitly overrides one file inside to upload/download).
         let mut needed_local_folder_prefixes: HashSet<String> = HashSet::new();
         let mut needed_cloud_folder_prefixes: HashSet<String> = HashSet::new();
 
@@ -2011,6 +2838,7 @@ impl AdoptionExecutor {
                     let remote_blocked = it.remote.as_ref().is_some_and(|r| {
                         under_any(&r.rel_path, &explicit_delete_remote_folders)
                             || under_any(&r.rel_path, &explicit_exclude_cloud_folders)
+                            || under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
                     });
                     if !local_blocked {
                         if let Some(ref l) = it.local {
@@ -2040,6 +2868,7 @@ impl AdoptionExecutor {
                         if !local_blocked
                             && !under_any(&r.rel_path, &explicit_exclude_cloud_folders)
                             && !under_any(&r.rel_path, &explicit_delete_remote_folders)
+                            && !under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
                         {
                             collect_ancestor_prefixes(
                                 &r.rel_path,
@@ -2052,6 +2881,7 @@ impl AdoptionExecutor {
                     if let Some(ref r) = it.remote {
                         if !under_any(&r.rel_path, &explicit_exclude_cloud_folders)
                             && !under_any(&r.rel_path, &explicit_delete_remote_folders)
+                            && !under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
                         {
                             collect_ancestor_prefixes(
                                 &r.rel_path,
@@ -2102,7 +2932,9 @@ impl AdoptionExecutor {
                     let (Some(l), Some(r)) = (&item.local, &item.remote) else {
                         continue;
                     };
-                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                    if strict_under_any(&l.rel_path, &explicit_leave_alone_local_folders)
+                        || strict_under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
+                    {
                         continue;
                     }
                     let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
@@ -2144,7 +2976,9 @@ impl AdoptionExecutor {
                     let (Some(l), Some(r)) = (&item.local, &item.remote) else {
                         continue;
                     };
-                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                    if strict_under_any(&l.rel_path, &explicit_leave_alone_local_folders)
+                        || strict_under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
+                    {
                         continue;
                     }
                     let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
@@ -2293,7 +3127,9 @@ impl AdoptionExecutor {
                     let (Some(l), Some(r)) = (&item.local, &item.remote) else {
                         continue;
                     };
-                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                    if strict_under_any(&l.rel_path, &explicit_leave_alone_local_folders)
+                        || strict_under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
+                    {
                         continue;
                     }
                     let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
@@ -2320,6 +3156,9 @@ impl AdoptionExecutor {
                             )?;
                             if l.item_type == ItemType::Folder {
                                 explicit_leave_alone_local_folders.push(l.rel_path.clone());
+                            }
+                            if r.item_type == ItemType::Folder {
+                                explicit_leave_alone_remote_folders.push(r.rel_path.clone());
                             }
                             report.left_alone_excluded += 1;
                         }
@@ -2388,6 +3227,7 @@ impl AdoptionExecutor {
                         continue;
                     };
                     if under_any(&r.rel_path, &explicit_delete_remote_folders)
+                        || under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
                         || (act == AdoptionAction::DeleteFromBox)
                     {
                         continue;
@@ -2417,6 +3257,23 @@ impl AdoptionExecutor {
                 }
                 _ => {}
             }
+        }
+
+        // Persist selective-sync exclusions for absent remote Box folders (at top-level OR nested
+        // depths) AFTER Stage 1 so any remote case-rename on an enclosing folder remaps `RelPath`
+        // cleanly and folders strictly under an explicitly left-alone parent are not duplicated.
+        for folder in &preview.excluded_absent_top_folders {
+            if under_any(&folder.rel_path, &explicit_leave_alone_remote_folders)
+                || under_any(&folder.rel_path, &explicit_delete_remote_folders)
+            {
+                continue;
+            }
+            let eff_rel = remap_rel_after_folder_renames(&folder.rel_path, &remote_folder_renames);
+            self.store
+                .add_exclusion_rule(root.id, ExclusionRuleType::BoxItemId, &folder.box_id)?;
+            self.store
+                .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, &eff_rel)?;
+            report.absent_top_folders_excluded += 1;
         }
 
         // 6. Stage 2 — Create `LocalOnly` folders on Box (ascending depth) when `UploadToBox`
@@ -2605,6 +3462,15 @@ impl AdoptionExecutor {
         }
 
         // 7. Stage 3 — Zero-transfer matched files (`ExactMatch`, `CaseRenameMatch`, `MovedMatch`).
+        emit_exec(
+            format!(
+                "Linking zero-transfer matched files ({} items total)...",
+                items_to_apply
+            ),
+            None,
+        );
+        let mut exact_match_batch: Vec<TrackedItem> =
+            Vec::with_capacity(EXACT_MATCH_UPSERT_BATCH_SIZE);
         for &(item, act, _) in &resolved {
             if item.item_type != ItemType::File || !item.match_kind.is_zero_transfer_match() {
                 continue;
@@ -2612,7 +3478,9 @@ impl AdoptionExecutor {
             let (Some(ref l), Some(ref r)) = (&item.local, &item.remote) else {
                 continue;
             };
-            if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+            if under_any(&l.rel_path, &explicit_leave_alone_local_folders)
+                || under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
+            {
                 continue;
             }
             let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
@@ -2658,6 +3526,7 @@ impl AdoptionExecutor {
                         &r.box_id,
                     )?;
                     report.left_alone_excluded += 1;
+                    items_applied.fetch_add(1, Ordering::Relaxed);
                 }
                 (AdoptionMatchKind::ExactMatch, AdoptionAction::AdoptMatched) => {
                     let full_path = effective_dir.join(&eff_remote_rel);
@@ -2668,13 +3537,22 @@ impl AdoptionExecutor {
                     )
                     .unwrap_or_else(|_| l.to_snapshot());
                     preserve_verified_mtime(&mut fresh_snap, l);
-                    self.store
-                        .upsert_tracked_item(&tracked_from_remote_and_local(
-                            root.id,
-                            &r_snap,
-                            &fresh_snap,
-                        ))?;
+                    exact_match_batch.push(tracked_from_remote_and_local(
+                        root.id,
+                        &r_snap,
+                        &fresh_snap,
+                    ));
                     report.adopted_matched += 1;
+                    let done = items_applied.fetch_add(1, Ordering::Relaxed) + 1;
+                    if exact_match_batch.len() >= EXACT_MATCH_UPSERT_BATCH_SIZE {
+                        self.store.bulk_upsert_tracked_items(&exact_match_batch)?;
+                        exact_match_batch.clear();
+                        emit_exec(
+                            format!("Linking matched files... ({done} / {items_to_apply})"),
+                            Some(eff_remote_rel.clone()),
+                        );
+                        tokio::task::yield_now().await;
+                    }
                 }
                 (
                     AdoptionMatchKind::CaseRenameMatch,
@@ -3011,6 +3889,17 @@ impl AdoptionExecutor {
                 _ => {}
             }
         }
+        if !exact_match_batch.is_empty() {
+            self.store.bulk_upsert_tracked_items(&exact_match_batch)?;
+            exact_match_batch.clear();
+        }
+        emit_exec(
+            format!(
+                "Preparing file transfers & exclusions... ({} / {items_to_apply})",
+                items_applied.load(Ordering::Relaxed).min(items_to_apply)
+            ),
+            None,
+        );
 
         // 8. Stage 4 — Prepare & dispatch transfers for `Modified`, `LocalOnly`, and `CloudOnly` items
         //    plus collect exclusions and deletions.
@@ -3033,7 +3922,9 @@ impl AdoptionExecutor {
                     if l.item_type != ItemType::File || r.item_type != ItemType::File {
                         continue;
                     }
-                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders) {
+                    if under_any(&l.rel_path, &explicit_leave_alone_local_folders)
+                        || under_any(&r.rel_path, &explicit_leave_alone_remote_folders)
+                    {
                         continue;
                     }
                     let cur_local = remap_rel_after_folder_renames(&l.rel_path, &folder_renames);
@@ -3224,6 +4115,9 @@ impl AdoptionExecutor {
                         continue;
                     };
 
+                    if under_any(&r.rel_path, &explicit_leave_alone_remote_folders) {
+                        continue;
+                    }
                     if explicit_delete_remote_folders
                         .iter()
                         .any(|pfx| is_strict_descendant(&r.rel_path, pfx))
@@ -3297,6 +4191,14 @@ impl AdoptionExecutor {
         }
 
         // Execute queued file transfers concurrently across Two-Lane Priority Executor.
+        let total_transfers = transfer_jobs.len();
+        let completed_transfers = Arc::new(AtomicUsize::new(0));
+        if total_transfers > 0 {
+            emit_exec(
+                format!("Transferring files (0 / {total_transfers})..."),
+                None,
+            );
+        }
         let mut tasks = Vec::with_capacity(transfer_jobs.len());
         for job in transfer_jobs {
             let lane: TransferLane = match &job {
@@ -3310,15 +4212,25 @@ impl AdoptionExecutor {
                     self.executor.lane_for_size(remote.size)
                 }
             };
+            let job_rel_path = match &job {
+                QueuedAdoptTransfer::UploadNew { rel_path, .. } => rel_path.clone(),
+                QueuedAdoptTransfer::ModifiedUseLocal { local, .. } => local.rel_path.clone(),
+                QueuedAdoptTransfer::DownloadCloud { remote }
+                | QueuedAdoptTransfer::ModifiedUseCloud { remote, .. }
+                | QueuedAdoptTransfer::ModifiedKeepBoth { remote, .. } => remote.rel_path.clone(),
+            };
             let client = self.client.clone();
             let store = Arc::clone(&self.store);
             let transfer_cfg = self.transfer_config.clone();
             let policy = self.policy.clone();
             let root_id = root.id;
             let root_dir = effective_dir.to_path_buf();
+            let on_prog = Arc::clone(&on_progress);
+            let applied_ctr = Arc::clone(&items_applied);
+            let done_transfers_ctr = Arc::clone(&completed_transfers);
 
             tasks.push((lane, async move {
-                execute_adopt_transfer_job(
+                let res = execute_adopt_transfer_job(
                     &client,
                     &store,
                     &transfer_cfg,
@@ -3328,7 +4240,20 @@ impl AdoptionExecutor {
                     trust_inodes,
                     job,
                 )
-                .await
+                .await;
+                let done_t = done_transfers_ctr.fetch_add(1, Ordering::Relaxed) + 1;
+                let done_all =
+                    (applied_ctr.fetch_add(1, Ordering::Relaxed) + 1).min(items_to_apply);
+                on_prog(AdoptionJobProgress {
+                    phase: AdoptionJobPhase::Executing,
+                    message: format!("Transferring files ({done_t} / {total_transfers})..."),
+                    elapsed_secs: started_at.elapsed().as_secs(),
+                    items_applied: done_all,
+                    items_to_apply,
+                    current_path: Some(job_rel_path),
+                    ..AdoptionJobProgress::default()
+                });
+                res
             }));
         }
 
@@ -3531,7 +4456,21 @@ impl AdoptionExecutor {
             details_json: None,
         });
 
-        report.subfolder_summaries = compute_subfolder_disk_summaries(&self.store, &updated_root)?;
+        emit_exec(
+            "Computing post-adoption subfolder disk usage...".to_string(),
+            None,
+        );
+        let store_for_summary = Arc::clone(&self.store);
+        let root_for_summary = updated_root.clone();
+        report.subfolder_summaries = tokio::task::spawn_blocking(move || {
+            compute_subfolder_disk_summaries(&store_for_summary, &root_for_summary)
+        })
+        .await
+        .map_err(|e| {
+            AdoptionError::Io(io::Error::other(format!(
+                "subfolder summary task failed: {e}"
+            )))
+        })??;
         report.sync_root = updated_root;
         Ok(report)
     }
@@ -4028,8 +4967,44 @@ async fn execute_adopt_transfer_job(
                     Ok(AdoptTransferResult::ReadOnlyPreserved)
                 }
                 Err(TransferError::Api(BoxApiError::PreconditionFailed { .. })) => {
-                    // Remote etag raced during adoption: fall back safely to KeepBoth so neither edit is lost!
+                    // Remote etag raced (or already succeeded during a previously interrupted
+                    // adoption execution). If Box's live file already has identical size + SHA-1
+                    // to disk, adopt it cleanly instead of creating a duplicate conflicted copy!
                     let fresh_entry = client.get_file_info(&remote.box_id).await?;
+                    let fresh_local = snapshot_single_local_with_inodes(
+                        &local_path,
+                        &remote.rel_path,
+                        trust_inodes,
+                    )
+                    .unwrap_or(local);
+                    let same_content = if fresh_entry.size == Some(fresh_local.size) {
+                        let hash_path = local_path.clone();
+                        let local_sha_opt = tokio::task::spawn_blocking(move || {
+                            compute_sha1_hex_sync(&hash_path).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        fresh_entry.sha1.as_deref().is_some_and(|r_sha| {
+                            local_sha_opt
+                                .as_deref()
+                                .is_some_and(|l_sha| l_sha.eq_ignore_ascii_case(r_sha))
+                        })
+                    } else {
+                        false
+                    };
+                    if same_content {
+                        let _ = store.delete_rejected_upload(root_id, &remote.rel_path);
+                        store.upsert_tracked_item(&tracked_from_box_entry(
+                            root_id,
+                            &fresh_entry,
+                            &remote.rel_path,
+                            Some(&fresh_local),
+                            fresh_entry.sha1.clone(),
+                            Some(&parent_id),
+                        ))?;
+                        return Ok(AdoptTransferResult::AdoptedIdenticalRace);
+                    }
                     let fresh_remote = remote_snapshot_from_entry(
                         &fresh_entry,
                         &remote.rel_path,
@@ -4635,6 +5610,12 @@ fn is_strict_descendant(rel_path: &str, prefix: &str) -> bool {
     rel_path
         .strip_prefix(prefix)
         .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn strict_under_any(rel_path: &str, prefixes: &[String]) -> bool {
+    prefixes
+        .iter()
+        .any(|pfx| is_strict_descendant(rel_path, pfx))
 }
 
 fn under_any(rel_path: &str, prefixes: &[String]) -> bool {

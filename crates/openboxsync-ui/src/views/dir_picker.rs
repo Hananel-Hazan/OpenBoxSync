@@ -422,6 +422,8 @@ mod tests {
             watched_by_inotify: false,
             tracked_items: 0,
             last_full_scan_at: None,
+            excluded_rel_paths: Vec::new(),
+            excluded_box_ids: Vec::new(),
         }];
 
         let mut picker =

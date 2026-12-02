@@ -5,8 +5,9 @@ use crate::tray::{spawn_tray, OpenBoxSyncTray, TrayCommand, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
 use chrono::Utc;
 use openboxsync_core::adopt::{
-    rename_case_two_step, AdoptionExecuteRequest, AdoptionExecutor, AdoptionPlan, AdoptionPreview,
-    AdoptionReport, AdoptionScanOptions, AdoptionScanner,
+    rename_case_two_step, AdoptionError, AdoptionExecuteRequest, AdoptionExecutor, AdoptionJobKind,
+    AdoptionJobPhase, AdoptionJobProgress, AdoptionPlan, AdoptionPreview, AdoptionReport,
+    AdoptionScanOptions, AdoptionScanner, CancelSignal,
 };
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
@@ -33,12 +34,12 @@ use openboxsync_core::ignore::{
     is_builtin_local_ignored_name, normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME,
 };
 use openboxsync_core::ipc::{
-    BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase,
-    DaemonStatus, HydrationStatusDto, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry,
-    PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary, SystemCheckInfo,
-    MAX_BADGE_QUERY_PATHS,
+    collect_active_and_recent_transfers, AdoptionJobState, BadgesStatusDto, BoxFolderItemDto,
+    BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, HydrationStatusDto, IpcPayload,
+    IpcRequest, IpcResponse, PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction,
+    RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
 };
-use openboxsync_core::paths::AppPaths;
+use openboxsync_core::paths::{open_url_on_host, AppPaths};
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
     is_low_freq_scan_due, unlink_local_path, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
@@ -58,6 +59,7 @@ use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -166,8 +168,82 @@ struct RuntimeState {
     last_error: Option<String>,
 }
 
-const ADOPTION_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(300);
+const ADOPTION_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(1800);
 const MAX_IPC_ADOPTION_PREVIEW_ITEMS: usize = 8_000;
+const MAX_IPC_ADOPTION_DIFF_ITEMS: usize = 8_000;
+const MAX_IPC_ADOPTION_PAYLOAD_BYTES: usize = MAX_IPC_MESSAGE_BYTES - 1024 * 1024;
+
+fn compact_preview_within_ipc_limit(preview: &AdoptionPreview) -> AdoptionPreview {
+    let mut cap = MAX_IPC_ADOPTION_DIFF_ITEMS;
+    loop {
+        let candidate = preview.compact_for_ipc_bounded(MAX_IPC_ADOPTION_PREVIEW_ITEMS, cap);
+        let serialized_len = serde_json::to_vec(&candidate).map(|v| v.len()).unwrap_or(0);
+        if serialized_len <= MAX_IPC_ADOPTION_PAYLOAD_BYTES || cap <= 128 {
+            return candidate;
+        }
+        cap /= 2;
+    }
+}
+
+enum AdoptionJobOutcome {
+    Running,
+    ScanCompleted(Box<AdoptionPreview>),
+    ExecuteCompleted(Box<AdoptionReport>, Box<DaemonStatus>),
+    Failed { code: String, message: String },
+    Cancelled,
+}
+
+struct ActiveAdoptionJob {
+    job_id: String,
+    kind: AdoptionJobKind,
+    started_at: Instant,
+    cancel: CancelSignal,
+    mutations_started: Arc<AtomicBool>,
+    progress: Arc<StdMutex<AdoptionJobProgress>>,
+    outcome: AdoptionJobOutcome,
+    finished_at: Option<Instant>,
+}
+
+impl ActiveAdoptionJob {
+    fn to_state(&self) -> AdoptionJobState {
+        match &self.outcome {
+            AdoptionJobOutcome::Running => {
+                let mut prog = self
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                prog.elapsed_secs = self.started_at.elapsed().as_secs();
+                AdoptionJobState::Running {
+                    job_id: self.job_id.clone(),
+                    kind: self.kind,
+                    progress: prog,
+                }
+            }
+            AdoptionJobOutcome::ScanCompleted(preview) => AdoptionJobState::ScanCompleted {
+                job_id: self.job_id.clone(),
+                preview: preview.clone(),
+            },
+            AdoptionJobOutcome::ExecuteCompleted(report, status) => {
+                AdoptionJobState::ExecuteCompleted {
+                    job_id: self.job_id.clone(),
+                    report: report.clone(),
+                    status: (**status).clone(),
+                }
+            }
+            AdoptionJobOutcome::Failed { code, message } => AdoptionJobState::Failed {
+                job_id: self.job_id.clone(),
+                kind: self.kind,
+                code: code.clone(),
+                message: message.clone(),
+            },
+            AdoptionJobOutcome::Cancelled => AdoptionJobState::Cancelled {
+                job_id: self.job_id.clone(),
+                kind: self.kind,
+            },
+        }
+    }
+}
 
 pub struct DaemonController {
     paths: AppPaths,
@@ -192,6 +268,8 @@ pub struct DaemonController {
     reconcile_policy: ReconcilePolicy,
     hydration_config: HydrationConfig,
     last_adoption_preview: Arc<Mutex<Option<(Instant, AdoptionPreview)>>>,
+    adoption_job: Arc<Mutex<Option<ActiveAdoptionJob>>>,
+    adoption_job_seq: AtomicU64,
 }
 
 pub struct DaemonHandle {
@@ -227,6 +305,16 @@ impl DaemonHandle {
     }
 
     pub async fn wait(self) {
+        {
+            let guard = self.controller.adoption_job.lock().await;
+            if let Some(ref job) = *guard {
+                if job.kind == AdoptionJobKind::Scan
+                    || !job.mutations_started.load(Ordering::SeqCst)
+                {
+                    job.cancel.cancel();
+                }
+            }
+        }
         for task in self.tasks {
             let _ = task.await;
         }
@@ -383,6 +471,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         reconcile_policy: config.reconcile_policy.clone(),
         hydration_config: config.hydration_config.clone(),
         last_adoption_preview: Arc::new(Mutex::new(None)),
+        adoption_job: Arc::new(Mutex::new(None)),
+        adoption_job_seq: AtomicU64::new(0),
     });
 
     if initial_phase != DaemonPhase::PausedNeedsRecovery
@@ -425,7 +515,13 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     let (tray_cmd_tx, mut tray_cmd_rx) = mpsc::unbounded_channel::<TrayCommand>();
     if config.enable_tray {
         let initial_snap = controller.build_tray_snapshot().await;
-        if let Some(handle) = spawn_tray(initial_snap, tray_cmd_tx).await {
+        if let Some(handle) = spawn_tray(
+            initial_snap,
+            tray_cmd_tx,
+            Some(Arc::clone(&controller.store)),
+        )
+        .await
+        {
             let mut guard = controller.tray_handle.lock().await;
             *guard = Some(handle);
         }
@@ -434,11 +530,20 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     let ctrl_for_tray = Arc::clone(&controller);
     let mut tray_shutdown = shutdown_rx.clone();
     tasks.push(tokio::spawn(async move {
+        let mut progress_tick = tokio::time::interval(Duration::from_secs(15));
+        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        progress_tick.tick().await; // consume immediate first tick
         loop {
             tokio::select! {
                 _ = tray_shutdown.changed() => {
                     if *tray_shutdown.borrow() {
                         break;
+                    }
+                }
+                _ = progress_tick.tick() => {
+                    let metrics = ctrl_for_tray.executor.metrics();
+                    if metrics.fast_in_flight > 0 || metrics.heavy_in_flight > 0 {
+                        ctrl_for_tray.refresh_tray().await;
                     }
                 }
                 maybe_cmd = tray_cmd_rx.recv() => {
@@ -549,6 +654,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     tracing::info!(
         pid = std::process::id(),
+        version = env!("CARGO_PKG_VERSION"),
         socket = %socket_path.display(),
         phase = ?initial_phase,
         "OpenBoxSync headless daemon started"
@@ -601,13 +707,23 @@ impl DaemonController {
     }
 
     async fn run_hydration_maintenance_tick(&self) {
-        // Sweep any stale cached adoption preview so multi-MB dry-run tables never pin daemon RAM.
+        // Sweep any stale cached adoption preview or completed adoption job so multi-MB dry-run
+        // tables never pin daemon RAM indefinitely.
         {
             let mut guard = self.last_adoption_preview.lock().await;
             if guard
                 .as_ref()
                 .is_some_and(|(ts, _)| ts.elapsed() > ADOPTION_PREVIEW_CACHE_TTL)
             {
+                *guard = None;
+            }
+        }
+        {
+            let mut guard = self.adoption_job.lock().await;
+            if guard.as_ref().is_some_and(|job| {
+                job.finished_at
+                    .is_some_and(|ts| ts.elapsed() > ADOPTION_PREVIEW_CACHE_TTL)
+            }) {
                 *guard = None;
             }
         }
@@ -692,16 +808,73 @@ impl DaemonController {
     }
 
     fn root_summary_for(&self, r: &SyncRoot, watched_ids: &[i64]) -> RootStatusSummary {
+        let all_roots = self.store.list_sync_roots().unwrap_or_default();
+        self.root_summary_for_with_roots(r, watched_ids, &all_roots)
+    }
+
+    fn root_summary_for_with_roots(
+        &self,
+        r: &SyncRoot,
+        watched_ids: &[i64],
+        all_roots: &[SyncRoot],
+    ) -> RootStatusSummary {
+        let other_root_box_ids: std::collections::HashSet<&str> = all_roots
+            .iter()
+            .filter(|other| other.id != r.id)
+            .map(|other| other.box_folder_id.as_str())
+            .collect();
+        let parent_eff = effective_sync_root_path(r);
+        let nested_online_rels: std::collections::HashSet<String> =
+            nested_online_only_children(all_roots, r)
+                .into_iter()
+                .filter_map(|child| {
+                    effective_sync_root_path(&child)
+                        .strip_prefix(parent_eff)
+                        .ok()
+                        .and_then(|rel| rel.to_str())
+                        .map(normalize_rel_path)
+                        .filter(|s| !s.is_empty())
+                })
+                .collect();
+
+        let mut excluded_rel_paths = Vec::new();
+        let mut excluded_box_ids = Vec::new();
+        if let Ok(rules) = self.store.list_exclusion_rules(r.id) {
+            for rule in rules {
+                match rule.rule_type {
+                    ExclusionRuleType::RelPath => {
+                        let norm = normalize_rel_path(&rule.pattern);
+                        if !norm.is_empty() && !nested_online_rels.contains(&norm) {
+                            excluded_rel_paths.push(norm);
+                        }
+                    }
+                    ExclusionRuleType::BoxItemId => {
+                        let id = rule.pattern.trim();
+                        if !id.is_empty() && !other_root_box_ids.contains(id) {
+                            excluded_box_ids.push(id.to_string());
+                        }
+                    }
+                    ExclusionRuleType::Glob => {}
+                }
+            }
+        }
+        excluded_rel_paths.sort();
+        excluded_rel_paths.dedup();
+        excluded_box_ids.sort();
+        excluded_box_ids.dedup();
+
         RootStatusSummary {
             id: r.id,
             box_folder_id: r.box_folder_id.clone(),
             name: r.name.clone(),
             sync_mode: r.sync_mode,
-            effective_path: effective_sync_root_path(r).display().to_string(),
+            effective_path: parent_eff.display().to_string(),
             enabled: r.enabled,
             watched_by_inotify: watched_ids.contains(&r.id),
             tracked_items: self.store.count_tracked_items_for_root(r.id).unwrap_or(0),
             last_full_scan_at: r.last_full_scan_at.clone(),
+            excluded_rel_paths,
+            excluded_box_ids,
         }
     }
 
@@ -734,7 +907,7 @@ impl DaemonController {
 
         let root_summaries: Vec<RootStatusSummary> = roots
             .iter()
-            .map(|r| self.root_summary_for(r, &watched_ids))
+            .map(|r| self.root_summary_for_with_roots(r, &watched_ids, &roots))
             .collect();
 
         let rejected = self.store.list_all_rejected_uploads().unwrap_or_default();
@@ -749,16 +922,15 @@ impl DaemonController {
             ));
         }
         if warnings.len() < 10 {
-            if let Ok(recent) = self.store.recent_activity(25) {
+            if let Ok(recent) = self
+                .store
+                .recent_activity_by_categories(&["read_only_preserved", "read_only_restored"], 25)
+            {
                 for entry in recent {
                     if warnings.len() >= 10 {
                         break;
                     }
                     if entry.level == ActivityLevel::Warn
-                        && matches!(
-                            entry.category.as_str(),
-                            "read_only_preserved" | "read_only_restored"
-                        )
                         && !warnings.iter().any(|w| w.contains(&entry.message))
                     {
                         warnings.push(format!("[read-only] {}", entry.message));
@@ -767,8 +939,12 @@ impl DaemonController {
             }
         }
 
+        let (active_transfers, recent_transfers) =
+            collect_active_and_recent_transfers(&self.store, &roots, Utc::now(), 15);
+
         DaemonStatus {
             pid: std::process::id(),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
             uptime_secs: self.started_at.elapsed().as_secs(),
             state_root: self.paths.root().display().to_string(),
             phase: st.phase,
@@ -781,6 +957,8 @@ impl DaemonController {
             watched_roots_count: watched_ids.len(),
             roots: root_summaries,
             queue: QueueMetricsDto::from(self.executor.metrics()),
+            active_transfers,
+            recent_transfers,
             pending_conflicts,
             rejected_uploads_count,
             warnings,
@@ -813,7 +991,7 @@ impl DaemonController {
             .await;
     }
 
-    pub async fn handle_ipc_request(&self, req: IpcRequest) -> IpcResponse {
+    pub async fn handle_ipc_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
         match req {
             IpcRequest::Ping => IpcResponse::Ok(IpcPayload::Pong {
                 pid: std::process::id(),
@@ -966,6 +1144,26 @@ impl DaemonController {
                     rel_path_prefix,
                     dirty_paths,
                 }),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::IncludeSubtree {
+                root_id,
+                rel_path_prefix,
+                box_item_id,
+            } => match self
+                .include_subtree(root_id, &rel_path_prefix, box_item_id.as_deref())
+                .await
+            {
+                Ok(msg) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::Ack {
+                        message: msg,
+                        status,
+                    })
+                }
                 Err((code, message)) => IpcResponse::Error {
                     code: code.to_string(),
                     message,
@@ -1165,6 +1363,20 @@ impl DaemonController {
                     message,
                 },
             },
+            IpcRequest::StartAdoptionScan {
+                local_dir,
+                box_folder_id,
+                options,
+            } => match self
+                .start_adoption_scan(&local_dir, &box_folder_id, options)
+                .await
+            {
+                Ok(job_state) => IpcResponse::Ok(IpcPayload::AdoptionJob(Box::new(job_state))),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
             IpcRequest::ExecuteAdoption {
                 local_dir,
                 box_folder_id,
@@ -1199,6 +1411,52 @@ impl DaemonController {
                     message,
                 },
             },
+            IpcRequest::StartAdoptionExecute {
+                local_dir,
+                box_folder_id,
+                root_name,
+                sync_mode,
+                local_override_path,
+                options,
+                plan,
+                reuse_cached_preview,
+            } => match self
+                .start_adoption_execute(
+                    &local_dir,
+                    &box_folder_id,
+                    root_name.as_deref(),
+                    sync_mode,
+                    local_override_path.as_deref(),
+                    options,
+                    plan,
+                    reuse_cached_preview,
+                )
+                .await
+            {
+                Ok(job_state) => IpcResponse::Ok(IpcPayload::AdoptionJob(Box::new(job_state))),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::GetAdoptionJob { job_id } => {
+                match self.get_adoption_job(job_id.as_deref()).await {
+                    Ok(job_state) => IpcResponse::Ok(IpcPayload::AdoptionJob(Box::new(job_state))),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::CancelAdoptionJob { job_id } => {
+                match self.cancel_adoption_job(&job_id).await {
+                    Ok(job_state) => IpcResponse::Ok(IpcPayload::AdoptionJob(Box::new(job_state))),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
             IpcRequest::MakeSubtreeOnlineOnly { path } => {
                 match self.make_subtree_online_only(&path).await {
                     Ok(SubtreeRootOutcome::Updated(root)) => {
@@ -1333,6 +1591,12 @@ impl DaemonController {
             }
             TrayCommand::OpenUi(flag) => {
                 self.spawn_ui_helper(flag);
+            }
+            TrayCommand::OpenPath(path) => {
+                let target = path.to_string_lossy().into_owned();
+                if let Err(err) = open_url_on_host(&target, Some(self.paths.root())) {
+                    tracing::warn!(path = %path.display(), error = %err, "failed to open folder on host desktop");
+                }
             }
             TrayCommand::Quit => {
                 let _ = self.shutdown_tx.send(true);
@@ -2620,6 +2884,161 @@ impl DaemonController {
                 Err(("deselect_failed", err.to_string()))
             }
         }
+    }
+
+    async fn include_subtree(
+        &self,
+        root_id: i64,
+        rel_path_prefix: &str,
+        box_item_id: Option<&str>,
+    ) -> Result<String, (&'static str, String)> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let root = self
+            .store
+            .get_sync_root(root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Sync root {root_id} not found")))?;
+
+        let trimmed = normalize_rel_path(rel_path_prefix);
+        let explicit_box_id = box_item_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if trimmed.is_empty() && explicit_box_id.is_none() {
+            return Err((
+                "invalid_prefix",
+                "Subtree path or Box item ID is required to re-include an excluded folder"
+                    .to_string(),
+            ));
+        }
+
+        let all_roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+
+        // Never remove parent exclusions belonging to an active nested carved-out OnlineOnly mount
+        // (those must go through `RestoreSubtreeLocal` so unmount & marker cleanup happen cleanly).
+        if !trimmed.is_empty() {
+            let parent_eff = effective_sync_root_path(&root);
+            for child in nested_online_only_children(&all_roots, &root) {
+                if let Some(child_rel) =
+                    relative_subpath_str(parent_eff, effective_sync_root_path(&child))
+                {
+                    if normalize_rel_path(&child_rel) == trimmed {
+                        return Err((
+                            "use_restore_local",
+                            format!(
+                                "'{}' is mounted as an Online-Only carve-out; use 'Restore Local Sync' instead.",
+                                trimmed
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let existing_rules = self
+            .store
+            .list_exclusion_rules(root.id)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let has_any_box_id_rules = existing_rules
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::BoxItemId);
+
+        let mut resolved_box_id = explicit_box_id;
+        if resolved_box_id.is_none() && !trimmed.is_empty() && has_any_box_id_rules {
+            if let Some(engine) = self.current_engine().await {
+                if let Ok((entry, _)) =
+                    resolve_remote_entry_by_rel_path(&engine.client, &root.box_folder_id, &trimmed)
+                        .await
+                {
+                    resolved_box_id = Some(entry.id);
+                }
+            }
+        }
+
+        if let Some(ref bid) = resolved_box_id {
+            if let Some(other) = all_roots
+                .iter()
+                .find(|other| other.id != root.id && other.box_folder_id == *bid)
+            {
+                return Err((
+                    "already_separate_root",
+                    format!(
+                        "Box folder '{}' is already synced as separate root '{}' ({}); deselect or restore it there instead.",
+                        if trimmed.is_empty() { bid.as_str() } else { trimmed.as_str() },
+                        other.name,
+                        effective_sync_root_path(other).display()
+                    ),
+                ));
+            }
+        }
+
+        let mut removed = 0usize;
+        for rule in &existing_rules {
+            let matches = match rule.rule_type {
+                ExclusionRuleType::RelPath => {
+                    !trimmed.is_empty() && normalize_rel_path(&rule.pattern) == trimmed
+                }
+                ExclusionRuleType::BoxItemId => {
+                    resolved_box_id.as_deref() == Some(rule.pattern.trim())
+                }
+                ExclusionRuleType::Glob => false,
+            };
+            if matches
+                && self
+                    .store
+                    .remove_exclusion_rule(rule.id)
+                    .map_err(|e| ("db_error", e.to_string()))?
+            {
+                removed += 1;
+            }
+        }
+
+        // Fallback: if `BoxItemId` matched and `RelPath` differed only by letter case, clear it too.
+        if removed > 0 && !trimmed.is_empty() && resolved_box_id.is_some() {
+            let trimmed_lower = trimmed.to_lowercase();
+            for rule in &existing_rules {
+                if rule.rule_type == ExclusionRuleType::RelPath {
+                    let norm = normalize_rel_path(&rule.pattern);
+                    if norm != trimmed && norm.to_lowercase() == trimmed_lower {
+                        if let Ok(true) = self.store.remove_exclusion_rule(rule.id) {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.sync_watcher_from_store();
+        if root.sync_mode == SyncMode::OnlineOnly {
+            self.mount_manager.invalidate_root(root.id).await;
+        }
+        let label = if trimmed.is_empty() {
+            resolved_box_id
+                .clone()
+                .unwrap_or_else(|| "folder".to_string())
+        } else {
+            trimmed.clone()
+        };
+        let _ = self.store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: "subtree_included".to_string(),
+            sync_root_id: Some(root.id),
+            box_id: resolved_box_id,
+            rel_path: (!trimmed.is_empty()).then_some(trimmed.clone()),
+            message: format!(
+                "Re-included '{}' inside '{}' ({removed} exclusion rule(s) removed)",
+                label, root.name
+            ),
+            details_json: None,
+        });
+        self.refresh_tray().await;
+        Ok(format!(
+            "Re-included '{}' in '{}' ({removed} exclusion rule(s) removed)",
+            label, root.name
+        ))
     }
 
     async fn handle_online_only_dirty_before_deselect(
@@ -4767,6 +5186,458 @@ impl DaemonController {
         Ok((existing_roots, exclusions))
     }
 
+    fn next_adoption_job_id(&self) -> String {
+        let seq = self.adoption_job_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("adopt-{}-{seq}", std::process::id())
+    }
+
+    async fn start_adoption_scan(
+        self: &Arc<Self>,
+        local_dir: &str,
+        box_folder_id: &str,
+        options: AdoptionScanOptions,
+    ) -> Result<AdoptionJobState, (&'static str, String)> {
+        let trimmed_dir = local_dir.trim();
+        let trimmed_fid = box_folder_id.trim();
+        if trimmed_dir.is_empty() || trimmed_fid.is_empty() {
+            return Err((
+                "invalid_request",
+                "Both local_dir and box_folder_id are required".to_string(),
+            ));
+        }
+        let engine = self.current_engine().await.ok_or((
+            "auth_missing",
+            "Box authentication is required before scanning a folder for adoption".to_string(),
+        ))?;
+        let mount_table = self.current_mount_table();
+        let target_dir = PathBuf::from(trimmed_dir);
+        let (_existing_roots, scan_exclusions) = self.validate_adoption_target_and_exclusions(
+            &target_dir,
+            trimmed_fid,
+            SyncMode::ActiveTwoWay,
+            &mount_table,
+        )?;
+
+        let job_id = self.next_adoption_job_id();
+        let cancel = CancelSignal::new();
+        let progress = Arc::new(StdMutex::new(AdoptionJobProgress {
+            phase: AdoptionJobPhase::ScanningLocal,
+            message: "Starting pre-flight adoption scan...".to_string(),
+            ..AdoptionJobProgress::default()
+        }));
+
+        let initial_state = {
+            let mut guard = self.adoption_job.lock().await;
+            if let Some(ref existing) = *guard {
+                if matches!(existing.outcome, AdoptionJobOutcome::Running) {
+                    if existing.kind == AdoptionJobKind::Execute {
+                        return Err((
+                            "adoption_busy",
+                            "An adoption execution is currently in progress; wait for it to finish before scanning again."
+                                .to_string(),
+                        ));
+                    }
+                    existing.cancel.cancel();
+                }
+            }
+            let job = ActiveAdoptionJob {
+                job_id: job_id.clone(),
+                kind: AdoptionJobKind::Scan,
+                started_at: Instant::now(),
+                cancel: cancel.clone(),
+                mutations_started: Arc::new(AtomicBool::new(false)),
+                progress: Arc::clone(&progress),
+                outcome: AdoptionJobOutcome::Running,
+                finished_at: None,
+            };
+            let state = job.to_state();
+            *guard = Some(job);
+            state
+        };
+
+        tracing::info!(
+            job_id = %job_id,
+            local_dir = %target_dir.display(),
+            box_folder_id = trimmed_fid,
+            exclude_absent_top_folders = options.exclude_absent_top_folders,
+            "starting background adoption dry-run scan"
+        );
+
+        let ctrl = Arc::clone(self);
+        let job_id_bg = job_id.clone();
+        let fid_bg = trimmed_fid.to_string();
+        let progress_bg = Arc::clone(&progress);
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let progress_cb = Arc::clone(&progress_bg);
+            let res = AdoptionScanner::scan_with_progress(
+                &engine.client,
+                &target_dir,
+                &fid_bg,
+                &scan_exclusions,
+                &mount_table,
+                options,
+                Some(cancel_bg.clone()),
+                move |prog| {
+                    let mut p = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    *p = prog;
+                },
+            )
+            .await;
+
+            match res {
+                Ok(preview) => {
+                    if cancel_bg.is_cancelled() {
+                        tracing::info!(
+                            job_id = %job_id_bg,
+                            elapsed_secs = started.elapsed().as_secs(),
+                            "adoption dry-run scan cancelled"
+                        );
+                        let mut guard = ctrl.adoption_job.lock().await;
+                        if let Some(ref mut job) = *guard {
+                            if job.job_id == job_id_bg {
+                                job.outcome = AdoptionJobOutcome::Cancelled;
+                                job.finished_at = Some(Instant::now());
+                            }
+                        }
+                        return;
+                    }
+                    tracing::info!(
+                        job_id = %job_id_bg,
+                        elapsed_secs = started.elapsed().as_secs(),
+                        exact_matches = preview.summary.exact_matches,
+                        case_renames = preview.summary.case_rename_matches,
+                        moved = preview.summary.moved_matches,
+                        modified = preview.summary.modified_items,
+                        local_only = preview.summary.local_only_items,
+                        cloud_only = preview.summary.cloud_only_items,
+                        files_hashed = preview.summary.local_files_hashed,
+                        "adoption dry-run scan completed"
+                    );
+                    let compacted = compact_preview_within_ipc_limit(&preview);
+                    let mut guard = ctrl.adoption_job.lock().await;
+                    let is_current = guard.as_ref().is_some_and(|job| {
+                        job.job_id == job_id_bg
+                            && matches!(job.outcome, AdoptionJobOutcome::Running)
+                    });
+                    if is_current {
+                        {
+                            let mut cache = ctrl.last_adoption_preview.lock().await;
+                            *cache = Some((Instant::now(), preview));
+                        }
+                        if let Some(ref mut job) = *guard {
+                            job.outcome = AdoptionJobOutcome::ScanCompleted(Box::new(compacted));
+                            job.finished_at = Some(Instant::now());
+                        }
+                    }
+                }
+                Err(AdoptionError::Cancelled) => {
+                    tracing::info!(
+                        job_id = %job_id_bg,
+                        elapsed_secs = started.elapsed().as_secs(),
+                        "adoption dry-run scan cancelled"
+                    );
+                    let mut guard = ctrl.adoption_job.lock().await;
+                    if let Some(ref mut job) = *guard {
+                        if job.job_id == job_id_bg {
+                            job.outcome = AdoptionJobOutcome::Cancelled;
+                            job.finished_at = Some(Instant::now());
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        job_id = %job_id_bg,
+                        elapsed_secs = started.elapsed().as_secs(),
+                        error = %err,
+                        "adoption dry-run scan failed"
+                    );
+                    let mut guard = ctrl.adoption_job.lock().await;
+                    if let Some(ref mut job) = *guard {
+                        if job.job_id == job_id_bg
+                            && matches!(job.outcome, AdoptionJobOutcome::Running)
+                        {
+                            job.outcome = AdoptionJobOutcome::Failed {
+                                code: "adoption_scan_failed".to_string(),
+                                message: err.to_string(),
+                            };
+                            job.finished_at = Some(Instant::now());
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(initial_state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_adoption_execute(
+        self: &Arc<Self>,
+        local_dir: &str,
+        box_folder_id: &str,
+        root_name: Option<&str>,
+        sync_mode: SyncMode,
+        local_override_path: Option<&str>,
+        options: AdoptionScanOptions,
+        plan: AdoptionPlan,
+        reuse_cached_preview: bool,
+    ) -> Result<AdoptionJobState, (&'static str, String)> {
+        {
+            let st = self.state.lock().await;
+            if !st.recovery_issues.is_empty() {
+                return Err((
+                    "recovery_required",
+                    "Resolve startup recovery issues before adopting a folder".to_string(),
+                ));
+            }
+            if st.paused {
+                return Err((
+                    "paused",
+                    "Sync is currently paused; resume before adopting a folder".to_string(),
+                ));
+            }
+        }
+        if sync_mode == SyncMode::OnlineOnly {
+            return Err((
+                "unsupported_mode",
+                "In-place folder adoption requires ActiveTwoWay or LowFreqClone mode".to_string(),
+            ));
+        }
+        let trimmed_dir = local_dir.trim();
+        let trimmed_fid = box_folder_id.trim();
+        if trimmed_dir.is_empty() || trimmed_fid.is_empty() {
+            return Err((
+                "invalid_request",
+                "Both local_dir and box_folder_id are required".to_string(),
+            ));
+        }
+        let effective_path = local_override_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(trimmed_dir));
+
+        let _engine = self.current_engine().await.ok_or((
+            "auth_missing",
+            "Box authentication is required before adopting a folder".to_string(),
+        ))?;
+        let mount_table = self.current_mount_table();
+        let _ = self.validate_adoption_target_and_exclusions(
+            &effective_path,
+            trimmed_fid,
+            sync_mode,
+            &mount_table,
+        )?;
+
+        let job_id = self.next_adoption_job_id();
+        let cancel = CancelSignal::new();
+        let mutations_started = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(StdMutex::new(AdoptionJobProgress {
+            phase: AdoptionJobPhase::WaitingForSyncLock,
+            message: "Preparing folder adoption execution...".to_string(),
+            ..AdoptionJobProgress::default()
+        }));
+
+        let initial_state = {
+            let mut guard = self.adoption_job.lock().await;
+            if let Some(ref existing) = *guard {
+                if matches!(existing.outcome, AdoptionJobOutcome::Running) {
+                    if existing.kind == AdoptionJobKind::Execute {
+                        return Err((
+                            "adoption_busy",
+                            "An adoption execution is already in progress.".to_string(),
+                        ));
+                    }
+                    existing.cancel.cancel();
+                }
+            }
+            let job = ActiveAdoptionJob {
+                job_id: job_id.clone(),
+                kind: AdoptionJobKind::Execute,
+                started_at: Instant::now(),
+                cancel: cancel.clone(),
+                mutations_started: Arc::clone(&mutations_started),
+                progress: Arc::clone(&progress),
+                outcome: AdoptionJobOutcome::Running,
+                finished_at: None,
+            };
+            let state = job.to_state();
+            *guard = Some(job);
+            state
+        };
+
+        tracing::info!(
+            job_id = %job_id,
+            local_dir = %trimmed_dir,
+            box_folder_id = trimmed_fid,
+            sync_mode = ?sync_mode,
+            reuse_cached_preview,
+            "starting background folder adoption execution"
+        );
+
+        let ctrl = Arc::clone(self);
+        let job_id_bg = job_id.clone();
+        let local_dir_bg = trimmed_dir.to_string();
+        let fid_bg = trimmed_fid.to_string();
+        let root_name_bg = root_name.map(str::to_string);
+        let override_bg = local_override_path.map(str::to_string);
+        let progress_bg = Arc::clone(&progress);
+        let cancel_bg = cancel.clone();
+        let mutations_bg = Arc::clone(&mutations_started);
+
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let res = ctrl
+                .execute_adoption_inner(
+                    &local_dir_bg,
+                    &fid_bg,
+                    root_name_bg.as_deref(),
+                    sync_mode,
+                    override_bg.as_deref(),
+                    options,
+                    plan,
+                    reuse_cached_preview,
+                    Some(cancel_bg.clone()),
+                    Some(Arc::clone(&mutations_bg)),
+                    Some(Arc::clone(&progress_bg)),
+                )
+                .await;
+
+            match res {
+                Ok(report) => {
+                    tracing::info!(
+                        job_id = %job_id_bg,
+                        elapsed_secs = started.elapsed().as_secs(),
+                        root_id = report.sync_root.id,
+                        adopted_matched = report.adopted_matched,
+                        uploads = report.uploads,
+                        downloads = report.downloads,
+                        "folder adoption execution completed"
+                    );
+                    let status = ctrl.build_status().await;
+                    let mut guard = ctrl.adoption_job.lock().await;
+                    if let Some(ref mut job) = *guard {
+                        if job.job_id == job_id_bg {
+                            job.outcome = AdoptionJobOutcome::ExecuteCompleted(
+                                Box::new(report),
+                                Box::new(status),
+                            );
+                            job.finished_at = Some(Instant::now());
+                        }
+                    }
+                }
+                Err(("cancelled", _)) => {
+                    tracing::info!(
+                        job_id = %job_id_bg,
+                        elapsed_secs = started.elapsed().as_secs(),
+                        "folder adoption execution cancelled before mutations"
+                    );
+                    let mut guard = ctrl.adoption_job.lock().await;
+                    if let Some(ref mut job) = *guard {
+                        if job.job_id == job_id_bg {
+                            job.outcome = AdoptionJobOutcome::Cancelled;
+                            job.finished_at = Some(Instant::now());
+                        }
+                    }
+                }
+                Err((code, message)) => {
+                    tracing::warn!(
+                        job_id = %job_id_bg,
+                        elapsed_secs = started.elapsed().as_secs(),
+                        code,
+                        error = %message,
+                        "folder adoption execution failed"
+                    );
+                    let mut guard = ctrl.adoption_job.lock().await;
+                    if let Some(ref mut job) = *guard {
+                        if job.job_id == job_id_bg {
+                            job.outcome = AdoptionJobOutcome::Failed {
+                                code: code.to_string(),
+                                message,
+                            };
+                            job.finished_at = Some(Instant::now());
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(initial_state)
+    }
+
+    async fn get_adoption_job(
+        &self,
+        job_id: Option<&str>,
+    ) -> Result<AdoptionJobState, (&'static str, String)> {
+        let guard = self.adoption_job.lock().await;
+        let Some(ref job) = *guard else {
+            return Err((
+                "job_not_found",
+                "No adoption job is currently tracked by the daemon".to_string(),
+            ));
+        };
+        if let Some(expected) = job_id {
+            if job.job_id != expected {
+                return Err((
+                    "job_not_found",
+                    format!("Adoption job `{expected}` is no longer active"),
+                ));
+            }
+        }
+        Ok(job.to_state())
+    }
+
+    async fn cancel_adoption_job(
+        &self,
+        job_id: &str,
+    ) -> Result<AdoptionJobState, (&'static str, String)> {
+        let mut guard = self.adoption_job.lock().await;
+        let Some(ref mut job) = *guard else {
+            return Err((
+                "job_not_found",
+                format!("Adoption job `{job_id}` was not found"),
+            ));
+        };
+        if job.job_id != job_id {
+            return Err((
+                "job_not_found",
+                format!("Adoption job `{job_id}` is no longer active"),
+            ));
+        }
+
+        match job.outcome {
+            AdoptionJobOutcome::Running => {
+                if job.kind == AdoptionJobKind::Execute
+                    && job.mutations_started.load(Ordering::SeqCst)
+                {
+                    return Err((
+                        "cannot_cancel",
+                        "Adoption is already applying changes to disk and Box; wait for safe completion."
+                            .to_string(),
+                    ));
+                }
+                job.cancel.cancel();
+                job.outcome = AdoptionJobOutcome::Cancelled;
+                job.finished_at = Some(Instant::now());
+                Ok(job.to_state())
+            }
+            AdoptionJobOutcome::ScanCompleted(_) => {
+                {
+                    let mut cache = self.last_adoption_preview.lock().await;
+                    *cache = None;
+                }
+                job.outcome = AdoptionJobOutcome::Cancelled;
+                job.finished_at = Some(Instant::now());
+                Ok(job.to_state())
+            }
+            AdoptionJobOutcome::ExecuteCompleted(_, _)
+            | AdoptionJobOutcome::Failed { .. }
+            | AdoptionJobOutcome::Cancelled => Ok(job.to_state()),
+        }
+    }
+
     async fn scan_adoption(
         &self,
         local_dir: &str,
@@ -4793,6 +5664,13 @@ impl DaemonController {
             SyncMode::ActiveTwoWay,
             &mount_table,
         )?;
+        let started = Instant::now();
+        tracing::info!(
+            local_dir = %target_dir.display(),
+            box_folder_id = trimmed_fid,
+            exclude_absent_top_folders = options.exclude_absent_top_folders,
+            "starting adoption dry-run scan"
+        );
         let preview = AdoptionScanner::scan(
             &engine.client,
             target_dir,
@@ -4804,11 +5682,22 @@ impl DaemonController {
         .await
         .map_err(|e| ("adoption_scan_failed", e.to_string()))?;
 
+        tracing::info!(
+            elapsed_secs = started.elapsed().as_secs(),
+            exact_matches = preview.summary.exact_matches,
+            modified = preview.summary.modified_items,
+            local_only = preview.summary.local_only_items,
+            cloud_only = preview.summary.cloud_only_items,
+            files_hashed = preview.summary.local_files_hashed,
+            "adoption dry-run scan completed"
+        );
+
+        let compacted = compact_preview_within_ipc_limit(&preview);
         {
             let mut guard = self.last_adoption_preview.lock().await;
-            *guard = Some((Instant::now(), preview.clone()));
+            *guard = Some((Instant::now(), preview));
         }
-        Ok(preview.compact_for_ipc(MAX_IPC_ADOPTION_PREVIEW_ITEMS))
+        Ok(compacted)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4823,7 +5712,64 @@ impl DaemonController {
         plan: AdoptionPlan,
         reuse_cached_preview: bool,
     ) -> Result<AdoptionReport, (&'static str, String)> {
-        let _sync_guard = self.sync_lock.lock().await;
+        self.execute_adoption_inner(
+            local_dir,
+            box_folder_id,
+            root_name,
+            sync_mode,
+            local_override_path,
+            options,
+            plan,
+            reuse_cached_preview,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_adoption_inner(
+        &self,
+        local_dir: &str,
+        box_folder_id: &str,
+        root_name: Option<&str>,
+        sync_mode: SyncMode,
+        local_override_path: Option<&str>,
+        options: AdoptionScanOptions,
+        plan: AdoptionPlan,
+        reuse_cached_preview: bool,
+        cancel: Option<CancelSignal>,
+        mutations_started: Option<Arc<AtomicBool>>,
+        progress_slot: Option<Arc<StdMutex<AdoptionJobProgress>>>,
+    ) -> Result<AdoptionReport, (&'static str, String)> {
+        let update_prog = |prog: AdoptionJobProgress| {
+            if let Some(ref slot) = progress_slot {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = prog;
+            }
+        };
+
+        update_prog(AdoptionJobProgress {
+            phase: AdoptionJobPhase::WaitingForSyncLock,
+            message: "Waiting for active sync cycle to finish...".to_string(),
+            ..AdoptionJobProgress::default()
+        });
+
+        let _sync_guard = if let Some(ref sig) = cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => return Err(("cancelled", "Adoption execution cancelled".to_string())),
+                guard = self.sync_lock.lock() => guard,
+            }
+        } else {
+            self.sync_lock.lock().await
+        };
+
+        if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(("cancelled", "Adoption execution cancelled".to_string()));
+        }
+
         {
             let st = self.state.lock().await;
             if !st.recovery_issues.is_empty() {
@@ -4873,36 +5819,53 @@ impl DaemonController {
 
         let preview = {
             let cached = if reuse_cached_preview {
-                let mut guard = self.last_adoption_preview.lock().await;
-                let matched = guard.as_ref().is_some_and(|(ts, p)| {
-                    ts.elapsed() <= ADOPTION_PREVIEW_CACHE_TTL
-                        && p.box_folder_id == trimmed_fid
-                        && normalize_lexical_path(&p.local_dir)
-                            == normalize_lexical_path(&effective_path)
-                        && p.options == options
-                });
-                if matched {
-                    guard.take().map(|(_, p)| p)
-                } else {
-                    None
-                }
+                let guard = self.last_adoption_preview.lock().await;
+                guard
+                    .as_ref()
+                    .filter(|(ts, p)| {
+                        ts.elapsed() <= ADOPTION_PREVIEW_CACHE_TTL
+                            && p.box_folder_id == trimmed_fid
+                            && normalize_lexical_path(&p.local_dir)
+                                == normalize_lexical_path(&effective_path)
+                            && p.options == options
+                    })
+                    .map(|(_, p)| p.clone())
             } else {
                 None
             };
             match cached {
                 Some(p) => p,
-                None => AdoptionScanner::scan(
-                    &engine.client,
-                    &effective_path,
-                    trimmed_fid,
-                    &scan_exclusions,
-                    &mount_table,
-                    options,
-                )
-                .await
-                .map_err(|e| ("adoption_scan_failed", e.to_string()))?,
+                None => {
+                    let slot_scan = progress_slot.clone();
+                    AdoptionScanner::scan_with_progress(
+                        &engine.client,
+                        &effective_path,
+                        trimmed_fid,
+                        &scan_exclusions,
+                        &mount_table,
+                        options,
+                        cancel.clone(),
+                        move |prog| {
+                            if let Some(ref slot) = slot_scan {
+                                let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                *g = prog;
+                            }
+                        },
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        AdoptionError::Cancelled => {
+                            ("cancelled", "Adoption execution cancelled".to_string())
+                        }
+                        other => ("adoption_scan_failed", other.to_string()),
+                    })?
+                }
             }
         };
+
+        if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return Err(("cancelled", "Adoption execution cancelled".to_string()));
+        }
 
         let resolved_name = match root_name.map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit) => explicit.to_string(),
@@ -4917,6 +5880,10 @@ impl DaemonController {
                     .to_string(),
             },
         };
+
+        if let Some(ref flag) = mutations_started {
+            flag.store(true, Ordering::SeqCst);
+        }
 
         let executor = AdoptionExecutor::new(
             engine.client.clone(),
@@ -4939,8 +5906,14 @@ impl DaemonController {
             plan,
         };
 
+        let slot_exec = progress_slot.clone();
         let report = executor
-            .execute(&preview, &exec_req)
+            .execute_with_progress(&preview, &exec_req, move |prog| {
+                if let Some(ref slot) = slot_exec {
+                    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    *g = prog;
+                }
+            })
             .await
             .map_err(|e| ("adoption_failed", e.to_string()))?;
 

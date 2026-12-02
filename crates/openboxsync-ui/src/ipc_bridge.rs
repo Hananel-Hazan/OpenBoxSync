@@ -1,4 +1,7 @@
-use openboxsync_core::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
+use openboxsync_core::adopt::{
+    AdoptionJobKind, AdoptionJobProgress, AdoptionPlan, AdoptionPreview, AdoptionReport,
+    AdoptionScanOptions,
+};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig, CliLoginEvent};
 use openboxsync_core::auth::oauth2::{
     parse_loopback_callback_target, sanitize_oauth_input, NativeOAuth2Provider, OAuth2ClientConfig,
@@ -12,9 +15,9 @@ use openboxsync_core::auth::{
 use openboxsync_core::box_api::DEFAULT_BOX_UPLOAD_BASE_URL;
 use openboxsync_core::db::{ActivityEntry, SyncMode};
 use openboxsync_core::ipc::{
-    BadgesStatusDto, BoxFolderListing, ConflictResolutionDto, ConflictSummary, DaemonStatus,
-    DeselectDirtyPolicyDto, HydrationStatusDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
-    PathBadgeEntry, RecoveryAction, RootStatusSummary, SystemCheckInfo,
+    AdoptionJobState, BadgesStatusDto, BoxFolderListing, ConflictResolutionDto, ConflictSummary,
+    DaemonStatus, DeselectDirtyPolicyDto, HydrationStatusDto, IpcClient, IpcPayload, IpcRequest,
+    IpcResponse, PathBadgeEntry, RecoveryAction, RootStatusSummary, SystemCheckInfo,
 };
 use openboxsync_core::paths::{
     open_url_on_host, sanitize_host_command_env, AppPaths, RealUserHome,
@@ -103,6 +106,14 @@ pub enum UiEvent {
     PathBadgesUpdated(Result<Vec<PathBadgeEntry>, String>),
     BadgesStatusUpdated(Result<BadgesStatusDto, String>),
     BadgesToggled(Result<(bool, BadgesStatusDto), String>),
+    AdoptionJobProgress {
+        job_id: String,
+        kind: AdoptionJobKind,
+        progress: AdoptionJobProgress,
+    },
+    AdoptionJobCancelled {
+        kind: AdoptionJobKind,
+    },
     AdoptionPreviewLoaded(Result<Box<AdoptionPreview>, String>),
     AdoptionCompleted(Result<(Box<AdoptionReport>, Box<DaemonStatus>), String>),
     SubtreeOnlineOnlyResult {
@@ -119,6 +130,7 @@ pub enum UiEvent {
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
+const ADOPTION_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 type AuthCancelSlot = Arc<StdMutex<Option<(u64, watch::Sender<bool>)>>>;
 
@@ -131,11 +143,31 @@ pub struct IpcBridge {
     egui_ctx: Arc<OnceLock<egui::Context>>,
     auth_cancel_tx: AuthCancelSlot,
     auth_gen: AtomicU64,
+    adoption_poll_cancel_tx: AuthCancelSlot,
+    adoption_gen: AtomicU64,
+    active_scan_job_id: Arc<StdMutex<Option<String>>>,
 }
 
 impl Drop for IpcBridge {
     fn drop(&mut self) {
         self.cancel_auth_login();
+        self.stop_adoption_poller();
+        let dangling_scan = self
+            .active_scan_job_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(job_id) = dangling_scan {
+            let sock = self.paths.socket_path();
+            let _ = self.rt.block_on(async {
+                IpcClient::send_with_timeout(
+                    &sock,
+                    &IpcRequest::CancelAdoptionJob { job_id },
+                    Duration::from_millis(500),
+                )
+                .await
+            });
+        }
     }
 }
 
@@ -155,7 +187,20 @@ impl IpcBridge {
             egui_ctx: Arc::new(OnceLock::new()),
             auth_cancel_tx: Arc::new(StdMutex::new(None)),
             auth_gen: AtomicU64::new(0),
+            adoption_poll_cancel_tx: Arc::new(StdMutex::new(None)),
+            adoption_gen: AtomicU64::new(0),
+            active_scan_job_id: Arc::new(StdMutex::new(None)),
         })
+    }
+
+    fn stop_adoption_poller(&self) {
+        let mut guard = self
+            .adoption_poll_cancel_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tx)) = guard.take() {
+            let _ = tx.send(true);
+        }
     }
 
     /// Signals any in-flight Native OAuth2 or `@box/cli` login to abort immediately
@@ -647,6 +692,60 @@ impl IpcBridge {
         );
     }
 
+    pub fn include_subtree(
+        &self,
+        root_id: i64,
+        rel_path_prefix: String,
+        box_item_id: Option<String>,
+        trigger_sync: bool,
+    ) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        let notify = |ctx_cell: &Arc<OnceLock<egui::Context>>| {
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        };
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(
+                &sock,
+                &IpcRequest::IncludeSubtree {
+                    root_id,
+                    rel_path_prefix,
+                    box_item_id,
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(p)) => Ok(p),
+                Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                Err(err) => Err(err.to_string()),
+            };
+            let ok = res.is_ok();
+            let _ = tx.send(map_ack_feedback(res));
+            notify(&ctx_cell);
+
+            if ok && trigger_sync {
+                let sync_res = match IpcClient::send_with_timeout(
+                    &sock,
+                    &IpcRequest::SyncNow {
+                        root_id: Some(root_id),
+                    },
+                    Duration::from_secs(600),
+                )
+                .await
+                {
+                    Ok(IpcResponse::Ok(p)) => Ok(p),
+                    Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = tx.send(map_ack_feedback(sync_res));
+                notify(&ctx_cell);
+            }
+        });
+    }
+
     pub fn complete_setup_and_sync(
         &self,
         default_root_path: String,
@@ -830,25 +929,184 @@ impl IpcBridge {
         });
     }
 
+    fn spawn_adoption_job(&self, start_req: IpcRequest, kind: AdoptionJobKind) {
+        self.stop_adoption_poller();
+        let gen = self.adoption_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .adoption_poll_cancel_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some((gen, stop_tx));
+        }
+
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        let cancel_slot = Arc::clone(&self.adoption_poll_cancel_tx);
+        let active_scan_slot = Arc::clone(&self.active_scan_job_id);
+
+        let notify = |ctx_cell: &Arc<OnceLock<egui::Context>>| {
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        };
+
+        self.rt.spawn(async move {
+            let emit_err = |msg: String| {
+                let ev = match kind {
+                    AdoptionJobKind::Scan => UiEvent::AdoptionPreviewLoaded(Err(msg)),
+                    AdoptionJobKind::Execute => UiEvent::AdoptionCompleted(Err(msg)),
+                };
+                let _ = tx.send(ev);
+                notify(&ctx_cell);
+            };
+
+            let start_resp = match IpcClient::send(&sock, &start_req).await {
+                Ok(IpcResponse::Ok(IpcPayload::AdoptionJob(state))) => *state,
+                Ok(IpcResponse::Error { code, message }) => {
+                    emit_err(format!("[{code}] {message}"));
+                    return;
+                }
+                Ok(IpcResponse::Ok(other)) => {
+                    emit_err(format!("unexpected adoption_job payload: {other:?}"));
+                    return;
+                }
+                Err(err) => {
+                    emit_err(err.to_string());
+                    return;
+                }
+            };
+
+            let job_id = start_resp.job_id().to_string();
+            if *stop_rx.borrow() {
+                if kind == AdoptionJobKind::Scan {
+                    let _ = IpcClient::send(
+                        &sock,
+                        &IpcRequest::CancelAdoptionJob {
+                            job_id: job_id.clone(),
+                        },
+                    )
+                    .await;
+                }
+                return;
+            }
+            if kind == AdoptionJobKind::Scan {
+                let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(job_id.clone());
+            }
+
+            let mut current = start_resp;
+            loop {
+                match current {
+                    AdoptionJobState::Running {
+                        job_id: jid,
+                        kind: jkind,
+                        progress,
+                    } => {
+                        let _ = tx.send(UiEvent::AdoptionJobProgress {
+                            job_id: jid,
+                            kind: jkind,
+                            progress,
+                        });
+                        notify(&ctx_cell);
+                    }
+                    AdoptionJobState::ScanCompleted { preview, .. } => {
+                        if kind == AdoptionJobKind::Scan {
+                            let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.as_deref() == Some(job_id.as_str()) {
+                                *g = None;
+                            }
+                        }
+                        let _ = tx.send(UiEvent::AdoptionPreviewLoaded(Ok(preview)));
+                        notify(&ctx_cell);
+                        break;
+                    }
+                    AdoptionJobState::ExecuteCompleted { report, status, .. } => {
+                        let _ = tx.send(UiEvent::AdoptionCompleted(Ok((report, Box::new(status)))));
+                        notify(&ctx_cell);
+                        break;
+                    }
+                    AdoptionJobState::Failed { code, message, .. } => {
+                        if kind == AdoptionJobKind::Scan {
+                            let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.as_deref() == Some(job_id.as_str()) {
+                                *g = None;
+                            }
+                        }
+                        emit_err(format!("[{code}] {message}"));
+                        break;
+                    }
+                    AdoptionJobState::Cancelled { kind: jkind, .. } => {
+                        if kind == AdoptionJobKind::Scan {
+                            let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.as_deref() == Some(job_id.as_str()) {
+                                *g = None;
+                            }
+                        }
+                        let _ = tx.send(UiEvent::AdoptionJobCancelled { kind: jkind });
+                        notify(&ctx_cell);
+                        break;
+                    }
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(ADOPTION_POLL_INTERVAL) => {}
+                }
+
+                match IpcClient::send(
+                    &sock,
+                    &IpcRequest::GetAdoptionJob {
+                        job_id: Some(job_id.clone()),
+                    },
+                )
+                .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::AdoptionJob(state))) => {
+                        current = *state;
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        emit_err(format!("[{code}] {message}"));
+                        break;
+                    }
+                    Ok(IpcResponse::Ok(other)) => {
+                        emit_err(format!("unexpected adoption poll payload: {other:?}"));
+                        break;
+                    }
+                    Err(err) => {
+                        emit_err(err.to_string());
+                        break;
+                    }
+                }
+            }
+
+            let mut guard = cancel_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|(g, _)| *g == gen) {
+                *guard = None;
+            }
+        });
+    }
+
     pub fn scan_adoption(
         &self,
         local_dir: String,
         box_folder_id: String,
         options: AdoptionScanOptions,
     ) {
-        self.spawn_ipc_with_timeout(
-            IpcRequest::ScanAdoption {
+        self.spawn_adoption_job(
+            IpcRequest::StartAdoptionScan {
                 local_dir,
                 box_folder_id,
                 options,
             },
-            LONG_IPC_TIMEOUT,
-            |res| {
-                UiEvent::AdoptionPreviewLoaded(res.and_then(|p| match p {
-                    IpcPayload::AdoptionPreview(preview) => Ok(preview),
-                    other => Err(format!("unexpected adoption_preview payload: {other:?}")),
-                }))
-            },
+            AdoptionJobKind::Scan,
         );
     }
 
@@ -864,8 +1122,8 @@ impl IpcBridge {
         plan: AdoptionPlan,
         reuse_cached_preview: bool,
     ) {
-        self.spawn_ipc_with_timeout(
-            IpcRequest::ExecuteAdoption {
+        self.spawn_adoption_job(
+            IpcRequest::StartAdoptionExecute {
                 local_dir,
                 box_folder_id,
                 root_name,
@@ -875,16 +1133,96 @@ impl IpcBridge {
                 plan,
                 reuse_cached_preview,
             },
-            LONG_IPC_TIMEOUT,
-            |res| {
-                UiEvent::AdoptionCompleted(res.and_then(|p| match p {
-                    IpcPayload::AdoptionCompleted { report, status } => {
-                        Ok((report, Box::new(status)))
-                    }
-                    other => Err(format!("unexpected adoption_completed payload: {other:?}")),
-                }))
-            },
+            AdoptionJobKind::Execute,
         );
+    }
+
+    /// Stops any in-flight scan poller and cancels an active daemon scan (even if `StartAdoptionScan`
+    /// has not returned its `job_id` yet).
+    pub fn cancel_active_adoption_scan(&self, known_job_id: Option<String>) {
+        self.stop_adoption_poller();
+        let resolved_id = known_job_id.or_else(|| {
+            self.active_scan_job_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        });
+        if let Some(job_id) = resolved_id {
+            self.cancel_adoption_job(job_id, AdoptionJobKind::Scan);
+        } else {
+            let _ = self.tx.send(UiEvent::AdoptionJobCancelled {
+                kind: AdoptionJobKind::Scan,
+            });
+            if let Some(ctx) = self.egui_ctx.get() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Quietly releases a completed scan's cached daemon preview when the user dismisses the wizard
+    /// without executing, freeing daemon RAM immediately without flashing a cancel banner.
+    pub fn discard_adoption_preview(&self, job_id: String) {
+        let sock = self.paths.socket_path();
+        self.rt.spawn(async move {
+            let _ = IpcClient::send(&sock, &IpcRequest::CancelAdoptionJob { job_id }).await;
+        });
+    }
+
+    pub fn cancel_adoption_job(&self, job_id: String, kind: AdoptionJobKind) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        let active_scan_slot = Arc::clone(&self.active_scan_job_id);
+        let is_scan = kind == AdoptionJobKind::Scan;
+        if is_scan {
+            self.stop_adoption_poller();
+        }
+        self.rt.spawn(async move {
+            let res = IpcClient::send(
+                &sock,
+                &IpcRequest::CancelAdoptionJob {
+                    job_id: job_id.clone(),
+                },
+            )
+            .await;
+            if is_scan {
+                let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if g.as_deref() == Some(job_id.as_str()) {
+                    *g = None;
+                }
+            }
+            match res {
+                Ok(IpcResponse::Ok(IpcPayload::AdoptionJob(state))) => match *state {
+                    AdoptionJobState::Cancelled { kind: jkind, .. } => {
+                        let _ = tx.send(UiEvent::AdoptionJobCancelled { kind: jkind });
+                    }
+                    AdoptionJobState::ScanCompleted { preview, .. } => {
+                        let _ = tx.send(UiEvent::AdoptionPreviewLoaded(Ok(preview)));
+                    }
+                    AdoptionJobState::ExecuteCompleted { report, status, .. } => {
+                        let _ = tx.send(UiEvent::AdoptionCompleted(Ok((report, Box::new(status)))));
+                    }
+                    _ => {
+                        let _ = tx.send(UiEvent::AdoptionJobCancelled { kind });
+                    }
+                },
+                Ok(IpcResponse::Error { code, .. }) if code == "job_not_found" => {
+                    let _ = tx.send(UiEvent::AdoptionJobCancelled { kind });
+                }
+                Ok(IpcResponse::Error { code, message }) => {
+                    let _ = tx.send(UiEvent::ActionFeedback(Err(format!("[{code}] {message}"))));
+                }
+                Ok(IpcResponse::Ok(_)) => {
+                    let _ = tx.send(UiEvent::AdoptionJobCancelled { kind });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::ActionFeedback(Err(err.to_string())));
+                }
+            }
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub fn make_subtree_online_only(&self, path: String) {

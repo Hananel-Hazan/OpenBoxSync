@@ -2414,3 +2414,268 @@ async fn test_legacy_boxsync_root_marker_allows_safe_sync_and_deletes_without_re
     ));
     assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 0);
 }
+
+#[tokio::test]
+async fn test_resumed_upload_session_merges_server_parts_and_recreates_expired_404_session() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let part_size: usize = 512 * 1024;
+    let total_size = part_size * 2;
+    let payload: Vec<u8> = (0..total_size).map(|i| ((i * 7) % 251) as u8).collect();
+    let file_path = sync_dir.join("server-parts.bin");
+    fs::write(&file_path, &payload).unwrap();
+
+    // Case A: SQLite has 0 parts recorded, but Box's `list_parts` already has part 0 ->
+    // upload_file_smart merges server-side parts and uploads ONLY part 1!
+    let sess_a = "sess-list-merge";
+    let sess_a_url = format!("{}/api/2.0/files/upload_sessions/{sess_a}", server.uri());
+    let persisted_a = serde_json::json!({
+        "endpoints": {
+            "upload_part": sess_a_url,
+            "commit": format!("{sess_a_url}/commit"),
+            "abort": sess_a_url,
+            "list_parts": format!("{sess_a_url}/parts")
+        },
+        "parts": []
+    });
+    let now = Utc::now();
+    store
+        .upsert_transfer_session(&TransferSession {
+            session_id: sess_a.to_string(),
+            sync_root_id: root.id,
+            box_item_id: None,
+            rel_path: "server-parts.bin".to_string(),
+            direction: TransferDirection::Upload,
+            local_temp_path: None,
+            total_size: total_size as i64,
+            part_size: part_size as i64,
+            completed_parts_json: persisted_a.to_string(),
+            etag: None,
+            expires_at: format_utc(now + ChronoDuration::hours(12)),
+            created_at: format_utc(now),
+            updated_at: format_utc(now),
+        })
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_a}/parts"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "part_id": "SRV-0",
+                "offset": 0,
+                "size": part_size,
+                "sha1": hex::encode(Sha1::digest(&payload[..part_size]))
+            }],
+            "offset": 0,
+            "total_count": 1
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/2.0/files/upload_sessions/{sess_a}")))
+        .and(header(
+            "content-range",
+            format!("bytes {part_size}-{}/{total_size}", total_size - 1).as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "part": {
+                "part_id": "SRV-1",
+                "offset": part_size,
+                "size": part_size,
+                "sha1": hex::encode(Sha1::digest(&payload[part_size..]))
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_a}/commit"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-srv-merged",
+                "type": "file",
+                "name": "server-parts.bin",
+                "size": total_size,
+                "etag": "0"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server);
+    let transfer_cfg = TransferConfig {
+        chunked_threshold_bytes: 512 * 1024,
+        hash_buffer_bytes: 64 * 1024,
+        part_upload_concurrency: 2,
+        enable_delta_plan: false,
+    };
+    let out_a = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            rel_path: "server-parts.bin",
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &file_path,
+            content_modified_at: None,
+        },
+        &transfer_cfg,
+    )
+    .await
+    .unwrap();
+    assert!(out_a.resumed_session);
+    assert_eq!(out_a.parts_reused, 1);
+    assert_eq!(out_a.parts_uploaded, 1);
+    assert!(store.get_transfer_session(sess_a).unwrap().is_none());
+
+    // Case B: Persisted session returns 404 on `list_parts` -> deletes stale SQLite session
+    // and transparently creates a fresh Box upload session!
+    let sess_dead = "sess-dead-404";
+    let sess_dead_url = format!("{}/api/2.0/files/upload_sessions/{sess_dead}", server.uri());
+    let persisted_dead = serde_json::json!({
+        "endpoints": {
+            "upload_part": sess_dead_url,
+            "commit": format!("{sess_dead_url}/commit"),
+            "abort": sess_dead_url,
+            "list_parts": format!("{sess_dead_url}/parts")
+        },
+        "parts": []
+    });
+    store
+        .upsert_transfer_session(&TransferSession {
+            session_id: sess_dead.to_string(),
+            sync_root_id: root.id,
+            box_item_id: None,
+            rel_path: "server-parts.bin".to_string(),
+            direction: TransferDirection::Upload,
+            local_temp_path: None,
+            total_size: total_size as i64,
+            part_size: part_size as i64,
+            completed_parts_json: persisted_dead.to_string(),
+            etag: None,
+            expires_at: format_utc(now + ChronoDuration::hours(12)),
+            created_at: format_utc(now),
+            updated_at: format_utc(now),
+        })
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_dead}/parts"
+        )))
+        .respond_with(ResponseTemplate::new(404).set_body_string("session gone"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let sess_fresh = "sess-fresh-new";
+    let sess_fresh_url = format!(
+        "{}/api/2.0/files/upload_sessions/{sess_fresh}",
+        server.uri()
+    );
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/upload_sessions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": sess_fresh,
+            "type": "upload_session",
+            "part_size": part_size,
+            "total_parts": 2,
+            "session_expires_at": format_utc(now + ChronoDuration::hours(12)),
+            "session_endpoints": {
+                "upload_part": sess_fresh_url,
+                "commit": format!("{sess_fresh_url}/commit"),
+                "abort": sess_fresh_url,
+                "list_parts": format!("{sess_fresh_url}/parts")
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/2.0/files/upload_sessions/{sess_fresh}")))
+        .and(header(
+            "content-range",
+            format!("bytes 0-{}/{total_size}", part_size - 1).as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "part": {
+                "part_id": "NEW-0",
+                "offset": 0,
+                "size": part_size,
+                "sha1": hex::encode(Sha1::digest(&payload[..part_size]))
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/2.0/files/upload_sessions/{sess_fresh}")))
+        .and(header(
+            "content-range",
+            format!("bytes {part_size}-{}/{total_size}", total_size - 1).as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "part": {
+                "part_id": "NEW-1",
+                "offset": part_size,
+                "size": part_size,
+                "sha1": hex::encode(Sha1::digest(&payload[part_size..]))
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/api/2.0/files/upload_sessions/{sess_fresh}/commit"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-fresh-ok",
+                "type": "file",
+                "name": "server-parts.bin",
+                "size": total_size,
+                "etag": "0"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out_b = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            rel_path: "server-parts.bin",
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &file_path,
+            content_modified_at: None,
+        },
+        &transfer_cfg,
+    )
+    .await
+    .unwrap();
+    assert!(!out_b.resumed_session);
+    assert_eq!(out_b.parts_reused, 0);
+    assert_eq!(out_b.parts_uploaded, 2);
+    assert!(store.get_transfer_session(sess_dead).unwrap().is_none());
+    assert!(store.get_transfer_session(sess_fresh).unwrap().is_none());
+}

@@ -1,5 +1,6 @@
 use crate::db::{ExclusionRule, ExclusionRuleType};
 use globset::{Glob, GlobMatcher};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -13,19 +14,14 @@ struct BoxIgnoreRule {
     negated: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CompiledExclusion {
-    rule_type: ExclusionRuleType,
-    raw_pattern: String,
-    matcher: Option<GlobMatcher>,
-}
-
 /// Evaluates built-in safety/editor/virtual ignores, `.boxignore` patterns, and SQLite `exclusion_rules`.
 /// Intentionally keeps `.git` synced unless explicitly listed in `.boxignore` or `exclusion_rules`.
 #[derive(Debug, Clone, Default)]
 pub struct IgnoreFilter {
     boxignore_rules: Vec<BoxIgnoreRule>,
-    db_exclusions: Vec<CompiledExclusion>,
+    excluded_box_ids: HashSet<String>,
+    excluded_rel_paths: HashSet<String>,
+    excluded_globs: Vec<GlobMatcher>,
 }
 
 impl IgnoreFilter {
@@ -44,32 +40,34 @@ impl IgnoreFilter {
     }
 
     pub fn from_exclusion_rules(exclusion_rules: &[ExclusionRule]) -> Self {
-        let db_exclusions = exclusion_rules
-            .iter()
-            .filter_map(|rule| match rule.rule_type {
-                ExclusionRuleType::BoxItemId => Some(CompiledExclusion {
-                    rule_type: ExclusionRuleType::BoxItemId,
-                    raw_pattern: rule.pattern.clone(),
-                    matcher: None,
-                }),
-                ExclusionRuleType::RelPath => Some(CompiledExclusion {
-                    rule_type: ExclusionRuleType::RelPath,
-                    raw_pattern: normalize_rel_path(&rule.pattern),
-                    matcher: None,
-                }),
-                ExclusionRuleType::Glob => {
-                    compile_glob_matcher(&rule.pattern).map(|matcher| CompiledExclusion {
-                        rule_type: ExclusionRuleType::Glob,
-                        raw_pattern: rule.pattern.clone(),
-                        matcher: Some(matcher),
-                    })
+        let mut excluded_box_ids = HashSet::new();
+        let mut excluded_rel_paths = HashSet::new();
+        let mut excluded_globs = Vec::new();
+
+        for rule in exclusion_rules {
+            match rule.rule_type {
+                ExclusionRuleType::BoxItemId => {
+                    excluded_box_ids.insert(rule.pattern.clone());
                 }
-            })
-            .collect();
+                ExclusionRuleType::RelPath => {
+                    let norm = normalize_rel_path(&rule.pattern);
+                    if !norm.is_empty() {
+                        excluded_rel_paths.insert(norm);
+                    }
+                }
+                ExclusionRuleType::Glob => {
+                    if let Some(matcher) = compile_glob_matcher(&rule.pattern) {
+                        excluded_globs.push(matcher);
+                    }
+                }
+            }
+        }
 
         Self {
             boxignore_rules: Vec::new(),
-            db_exclusions,
+            excluded_box_ids,
+            excluded_rel_paths,
+            excluded_globs,
         }
     }
 
@@ -142,29 +140,24 @@ impl IgnoreFilter {
     }
 
     fn matches_db_exclusions(&self, box_id: Option<&str>, norm_rel: &str, name: &str) -> bool {
-        for ex in &self.db_exclusions {
-            match ex.rule_type {
-                ExclusionRuleType::BoxItemId => {
-                    if box_id == Some(ex.raw_pattern.as_str()) {
-                        return true;
-                    }
+        if let Some(bid) = box_id {
+            if self.excluded_box_ids.contains(bid) {
+                return true;
+            }
+        }
+        if !self.excluded_rel_paths.is_empty() {
+            if self.excluded_rel_paths.contains(norm_rel) {
+                return true;
+            }
+            for (idx, byte) in norm_rel.bytes().enumerate() {
+                if byte == b'/' && self.excluded_rel_paths.contains(&norm_rel[..idx]) {
+                    return true;
                 }
-                ExclusionRuleType::RelPath => {
-                    if norm_rel == ex.raw_pattern
-                        || norm_rel
-                            .strip_prefix(&ex.raw_pattern)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                    {
-                        return true;
-                    }
-                }
-                ExclusionRuleType::Glob => {
-                    if let Some(matcher) = &ex.matcher {
-                        if matcher.is_match(norm_rel) || matcher.is_match(name) {
-                            return true;
-                        }
-                    }
-                }
+            }
+        }
+        for matcher in &self.excluded_globs {
+            if matcher.is_match(norm_rel) || matcher.is_match(name) {
+                return true;
             }
         }
         false

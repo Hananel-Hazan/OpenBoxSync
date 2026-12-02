@@ -3,8 +3,8 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use openboxsync_core::db::{ExclusionRule, SyncMode, SyncRoot};
 use openboxsync_core::ignore::{is_builtin_local_ignored_name, IgnoreFilter, BOXIGNORE_FILENAME};
 use openboxsync_core::startup::{
-    effective_sync_root_path, is_fuse_fstype, is_strict_subpath, is_virtual_fuse_fstype,
-    normalize_lexical_path, relative_subpath_str, MountTable,
+    effective_sync_root_path, is_strict_subpath, is_virtual_fuse_fstype, normalize_lexical_path,
+    relative_subpath_str, MountTable,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -554,8 +554,9 @@ fn is_dir_watchable(
         }
     }
 
-    // Zero-syscall lexical check against known `fuse*` mountpoints BEFORE `symlink_metadata`.
-    if live_mounts.is_some_and(|mt| mt.is_under_fuse_mount_lexical(&norm_dir)) {
+    // Zero-syscall lexical check against known virtual `fuse*` mountpoints (excluding `fuseblk`
+    // block volumes such as NTFS-3G / VeraCrypt) BEFORE `symlink_metadata`.
+    if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(&norm_dir)) {
         return false;
     }
 
@@ -570,13 +571,13 @@ fn is_dir_watchable(
     if let Some(expected_dev) = root_dev {
         if meta.dev() != expected_dev {
             // Crossing a mount boundary (`st_dev` changed): refresh `/proc/self/mountinfo`
-            // without touching the mounted filesystem and skip any `fuse*` (or unknown) mount.
+            // without touching the mounted filesystem and skip any virtual `fuse*` (or unknown) mount.
             let fresh_mt = MountTable::from_proc_mountinfo().ok();
             let mt_ref = fresh_mt.as_ref().or(live_mounts);
             let is_fuse_or_unknown = match mt_ref {
                 Some(mt) => {
-                    mt.is_under_fuse_mount_lexical(&norm_dir)
-                        || mt.fstype_for(&norm_dir).is_none_or(is_fuse_fstype)
+                    mt.is_under_virtual_fuse_mount_lexical(&norm_dir)
+                        || mt.fstype_for(&norm_dir).is_none_or(is_virtual_fuse_fstype)
                 }
                 None => true,
             };
@@ -1384,6 +1385,26 @@ mod tests {
         assert!(watched.contains(&normalize_lexical_path(&real_sub)));
         assert!(!watched.contains(&normalize_lexical_path(&fake_fuse)));
         assert!(!watched.contains(&normalize_lexical_path(&fake_fuse_child)));
+
+        // Block-backed `fuseblk` volumes (e.g. NTFS-3G / VeraCrypt) MUST still be watchable,
+        // while nested virtual `fuse.openboxsync` carve-outs inside them remain skipped.
+        let mt_fuseblk = MountTable::from_entries([
+            (PathBuf::from("/"), Some("ext4".to_string())),
+            (tmp.path().to_path_buf(), Some("fuseblk".to_string())),
+            (fake_fuse.clone(), Some("fuse.openboxsync".to_string())),
+        ]);
+        let watched_blk = collect_watchable_dirs(
+            &root_dir,
+            &root_dir,
+            None,
+            &IgnoreFilter::empty(),
+            &[],
+            Some(&mt_fuseblk),
+        );
+        assert!(watched_blk.contains(&normalize_lexical_path(&root_dir)));
+        assert!(watched_blk.contains(&normalize_lexical_path(&real_sub)));
+        assert!(!watched_blk.contains(&normalize_lexical_path(&fake_fuse)));
+        assert!(!watched_blk.contains(&normalize_lexical_path(&fake_fuse_child)));
     }
 
     #[test]

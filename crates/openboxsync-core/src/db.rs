@@ -1423,6 +1423,33 @@ impl StateStore {
         Ok(paths)
     }
 
+    /// Lists transfer sessions (upload or download) whose `expires_at > now`, newest first.
+    pub fn list_active_transfer_sessions(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TransferSession>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
+                    local_temp_path, total_size, part_size, completed_parts_json,
+                    etag, expires_at, created_at, updated_at
+             FROM transfer_sessions
+             ORDER BY updated_at DESC;",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut active = Vec::new();
+        while let Some(row) = rows.next()? {
+            let session = row_to_transfer_session(row)?;
+            let is_active = DateTime::parse_from_rfc3339(&session.expires_at)
+                .map(|dt| dt.with_timezone(&Utc) > now)
+                .unwrap_or(false);
+            if is_active {
+                active.push(session);
+            }
+        }
+        Ok(active)
+    }
+
     /// Lists upload sessions whose `expires_at <= now`.
     pub fn list_expired_upload_sessions(
         &self,
@@ -1583,6 +1610,54 @@ impl StateStore {
              LIMIT ?1;",
         )?;
         let mut rows = stmt.query([limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let level_str: String = row.get(2)?;
+            out.push(ActivityEntry {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                level: ActivityLevel::parse(&level_str)?,
+                category: row.get(3)?,
+                sync_root_id: row.get(4)?,
+                box_id: row.get(5)?,
+                rel_path: row.get(6)?,
+                message: row.get(7)?,
+                details_json: row.get(8)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Lists the most recent `activity_log` entries whose `category` matches any element of
+    /// `categories`, ordered newest-first (`id DESC`).
+    pub fn recent_activity_by_categories(
+        &self,
+        categories: &[&str],
+        limit: usize,
+    ) -> Result<Vec<ActivityEntry>, DbError> {
+        if categories.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn();
+        let placeholders = (1..=categories.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let limit_idx = categories.len() + 1;
+        let sql = format!(
+            "SELECT id, created_at, level, category, sync_root_id, box_id, rel_path, message, details_json
+             FROM activity_log
+             WHERE category IN ({placeholders})
+             ORDER BY id DESC
+             LIMIT ?{limit_idx};"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut dyn_params: Vec<rusqlite::types::Value> = categories
+            .iter()
+            .map(|c| rusqlite::types::Value::Text((*c).to_string()))
+            .collect();
+        dyn_params.push(rusqlite::types::Value::Integer(limit as i64));
+        let mut rows = stmt.query(rusqlite::params_from_iter(dyn_params))?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let level_str: String = row.get(2)?;

@@ -2204,3 +2204,430 @@ async fn test_regression_deselect_subtree_enclosing_online_only_remote_trash_and
     daemon.wait().await;
     assert!(wait_for_mount(&ext_dir, false).await);
 }
+
+/// 8. Non-blocking async adoption jobs (`StartAdoptionScan` / `GetAdoptionJob` /
+/// `CancelAdoptionJob` / `StartAdoptionExecute`) with instant return, cancellation of slow crawls,
+/// and cached preview reuse during execution without re-crawling Box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_async_adoption_job_ipc_progress_cancel_and_execute() {
+    use openboxsync_core::adopt::{
+        AdoptionJobKind, AdoptionPlan, AdoptionPolicyPreset, AdoptionScanOptions,
+    };
+    use openboxsync_core::ipc::AdoptionJobState;
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("async-adopt.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let adopt_dir = tmp.path().join("ExistingWork");
+    fs::create_dir_all(adopt_dir.join("Sub")).unwrap();
+    let file_bytes = b"identical-content-for-zero-transfer";
+    fs::write(adopt_dir.join("Sub/readme.txt"), file_bytes).unwrap();
+    fs::write(adopt_dir.join("local_note.txt"), b"keep-local-only").unwrap();
+
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("async-adopt-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    drop(store);
+
+    let mock = MockServer::start().await;
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": "777",
+            "entries": []
+        })))
+        .mount(&mock)
+        .await;
+
+    // Slow Box folder (`999`) to prove StartAdoptionScan returns immediately & CancelAdoptionJob aborts it.
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/999/items"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(json!({ "total_count": 0, "entries": [] })),
+        )
+        .mount(&mock)
+        .await;
+
+    // Fast Box folder (`500`) expected to be crawled ONCE (then reused by StartAdoptionExecute!).
+    let mtime = "2026-10-01T12:00:00Z";
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/500/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [folder_entry("501", "Sub", "500")]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/501/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [file_entry("502", "readme.txt", "501", file_bytes, mtime)]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "async-adopt-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // 1. Start scan on slow folder 999 -> must return immediately as `Running`!
+    let t0 = std::time::Instant::now();
+    let start_slow = IpcClient::send(
+        &sock,
+        &IpcRequest::StartAdoptionScan {
+            local_dir: adopt_dir.display().to_string(),
+            box_folder_id: "999".to_string(),
+            options: AdoptionScanOptions::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "StartAdoptionScan must return immediately without blocking on Box HTTP"
+    );
+    let slow_job_id = match start_slow {
+        IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => match *job {
+            AdoptionJobState::Running { job_id, kind, .. } => {
+                assert_eq!(kind, AdoptionJobKind::Scan);
+                job_id
+            }
+            other => panic!("expected Running slow job, got {other:?}"),
+        },
+        other => panic!("unexpected start_slow response: {other:?}"),
+    };
+
+    // Cancel slow scan immediately -> must report `Cancelled`!
+    let cancel_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::CancelAdoptionJob {
+            job_id: slow_job_id,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            cancel_resp,
+            IpcResponse::Ok(IpcPayload::AdoptionJob(ref j))
+                if matches!(**j, AdoptionJobState::Cancelled { kind: AdoptionJobKind::Scan, .. })
+        ),
+        "expected Cancelled response, got {cancel_resp:?}"
+    );
+
+    // 2. Start scan on fast folder 500 -> poll GetAdoptionJob until ScanCompleted!
+    let start_fast = IpcClient::send(
+        &sock,
+        &IpcRequest::StartAdoptionScan {
+            local_dir: adopt_dir.display().to_string(),
+            box_folder_id: "500".to_string(),
+            options: AdoptionScanOptions::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let fast_job_id = match start_fast {
+        IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => job.job_id().to_string(),
+        other => panic!("unexpected start_fast response: {other:?}"),
+    };
+
+    let mut preview = None;
+    for _ in 0..40 {
+        let poll = IpcClient::send(
+            &sock,
+            &IpcRequest::GetAdoptionJob {
+                job_id: Some(fast_job_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        match poll {
+            IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => match *job {
+                AdoptionJobState::Running { .. } => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                AdoptionJobState::ScanCompleted { preview: p, .. } => {
+                    preview = Some(p);
+                    break;
+                }
+                other => panic!("unexpected poll state: {other:?}"),
+            },
+            other => panic!("unexpected poll response: {other:?}"),
+        }
+    }
+    let preview = preview.expect("async adoption scan should finish within 2s");
+    assert_eq!(preview.summary.exact_matches, 2); // Sub + Sub/readme.txt
+    assert_eq!(preview.summary.local_only_items, 1); // local_note.txt
+
+    // 3. StartAdoptionExecute reusing cached preview (CloudAuthoritative leaves local_note.txt alone -> 0 network calls!)
+    let start_exec = IpcClient::send(
+        &sock,
+        &IpcRequest::StartAdoptionExecute {
+            local_dir: adopt_dir.display().to_string(),
+            box_folder_id: "500".to_string(),
+            root_name: Some("ExistingWork".to_string()),
+            sync_mode: SyncMode::LowFreqClone,
+            local_override_path: None,
+            options: AdoptionScanOptions::default(),
+            plan: AdoptionPlan::new(AdoptionPolicyPreset::CloudAuthoritative),
+            reuse_cached_preview: true,
+        },
+    )
+    .await
+    .unwrap();
+    let exec_job_id = match start_exec {
+        IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => job.job_id().to_string(),
+        other => panic!("unexpected start_exec response: {other:?}"),
+    };
+
+    let mut completed_report = None;
+    for _ in 0..40 {
+        let poll = IpcClient::send(
+            &sock,
+            &IpcRequest::GetAdoptionJob {
+                job_id: Some(exec_job_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        match poll {
+            IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => match *job {
+                AdoptionJobState::Running { .. } => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                AdoptionJobState::ExecuteCompleted { report, .. } => {
+                    completed_report = Some(report);
+                    break;
+                }
+                other => panic!("unexpected exec poll state: {other:?}"),
+            },
+            other => panic!("unexpected exec poll response: {other:?}"),
+        }
+    }
+    let report = completed_report.expect("async adoption execution should finish cleanly");
+    assert_eq!(report.adopted_matched, 2);
+    assert_eq!(report.left_alone_excluded, 1);
+    assert_eq!(report.uploads, 0);
+    assert_eq!(report.downloads, 0);
+    assert!(adopt_dir.join(ROOT_MARKER_FILENAME).is_file());
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+/// Verifies `RootStatusSummary` exposes selective-sync exclusions cleanly (filtering out separate
+/// roots), and `IpcRequest::IncludeSubtree` removes paired `RelPath` + `BoxItemId` exclusion rules
+/// (resolving `box_item_id` remotely when omitted) so previously excluded absent folders can be
+/// re-included and synced later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_include_subtree_ipc_and_status_exclusions_with_separate_root_guard() {
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("include-subtree.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_root_dir = tmp.path().join("BoxRoot");
+    let separate_dir = tmp.path().join("ExternalSeparate");
+    fs::create_dir_all(&box_root_dir).unwrap();
+    fs::create_dir_all(&separate_dir).unwrap();
+
+    let mounts = MountTable::from_mount_points(["/"]);
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("include-sub-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_root_dir,
+        None,
+    )
+    .unwrap();
+    let sep_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "777",
+        "ExternalSeparate",
+        SyncMode::LowFreqClone,
+        &separate_dir,
+        None,
+    )
+    .unwrap();
+    assert_ne!(root.id, sep_root.id);
+
+    // Record exclusions on `Box`: one absent remote subfolder `SharedData/LaterFolder` (`BoxItemId` + `RelPath`),
+    // plus `BoxItemId("777")` for the separate root (which must NOT appear in `excluded_box_ids`!).
+    store
+        .add_exclusion_rule(
+            root.id,
+            ExclusionRuleType::RelPath,
+            "SharedData/LaterFolder",
+        )
+        .unwrap();
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::BoxItemId, "602")
+        .unwrap();
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::BoxItemId, "777")
+        .unwrap();
+    drop(store);
+
+    let mock = MockServer::start().await;
+    let mtime = "2026-10-01T12:00:00Z";
+    let doc_bytes = b"downloaded-after-reinclude";
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": "888",
+            "entries": []
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 2,
+            "entries": [
+                folder_entry("601", "SharedData", "0"),
+                folder_entry("777", "ExternalSeparate", "0")
+            ]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/601/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [folder_entry("602", "LaterFolder", "601")]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/602/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [file_entry("603", "later.txt", "602", doc_bytes, mtime)]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/603/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(doc_bytes.as_slice()))
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "include-sub-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // 1. Verify Status reports `SharedData/LaterFolder` + `602`, and filters out separate root `777`.
+    let status = match IpcClient::send(&sock, &IpcRequest::Status).await.unwrap() {
+        IpcResponse::Ok(IpcPayload::Status(s)) => s,
+        other => panic!("unexpected status: {other:?}"),
+    };
+    let box_summary = status
+        .roots
+        .iter()
+        .find(|r| r.id == root.id)
+        .expect("Box root present");
+    assert_eq!(
+        box_summary.excluded_rel_paths,
+        vec!["SharedData/LaterFolder"]
+    );
+    assert_eq!(box_summary.excluded_box_ids, vec!["602"]);
+
+    // 2. Trying to re-include the separate root `777` on parent `Box` must be rejected cleanly.
+    let err_sep = IpcClient::send(
+        &sock,
+        &IpcRequest::IncludeSubtree {
+            root_id: root.id,
+            rel_path_prefix: "ExternalSeparate".to_string(),
+            box_item_id: Some("777".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        err_sep,
+        IpcResponse::Error { ref code, .. } if code == "already_separate_root"
+    ));
+
+    // 3. Re-include `SharedData/LaterFolder` with `box_item_id: None` — daemon must resolve `602`
+    //    remotely and remove BOTH `RelPath` and `BoxItemId` exclusion rules!
+    let inc_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::IncludeSubtree {
+            root_id: root.id,
+            rel_path_prefix: "SharedData/LaterFolder".to_string(),
+            box_item_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let updated_status = match inc_resp {
+        IpcResponse::Ok(IpcPayload::Ack { status, .. }) => status,
+        other => panic!("unexpected include_subtree response: {other:?}"),
+    };
+    let box_after = updated_status
+        .roots
+        .iter()
+        .find(|r| r.id == root.id)
+        .unwrap();
+    assert!(box_after.excluded_rel_paths.is_empty());
+    assert!(box_after.excluded_box_ids.is_empty());
+
+    // 4. SyncNow on `root.id` now downloads `SharedData/LaterFolder/later.txt` cleanly!
+    let sync_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::SyncNow {
+            root_id: Some(root.id),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(sync_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+    assert_eq!(
+        fs::read(box_root_dir.join("SharedData/LaterFolder/later.txt")).unwrap(),
+        doc_bytes
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

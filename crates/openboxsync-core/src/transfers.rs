@@ -2,7 +2,10 @@ use crate::box_api::{
     BoxApiClient, BoxApiError, BoxEntry, PlanPartInput, UploadPlanResponse, UploadSession,
     UploadSessionEndpoints, UploadedPart,
 };
-use crate::db::{format_utc, DbError, StateStore, TransferDirection, TransferSession};
+use crate::db::{
+    format_utc, ActivityLevel, DbError, NewActivityEntry, StateStore, TransferDirection,
+    TransferSession,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use bytes::Bytes;
@@ -29,6 +32,51 @@ use std::os::unix::fs::MetadataExt;
 pub const DEFAULT_CHUNKED_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_HASH_BUFFER_BYTES: usize = 256 * 1024;
 pub const DEFAULT_PART_UPLOAD_CONCURRENCY: usize = 3;
+pub const ACTIVITY_CATEGORY_FILE_UPLOADED: &str = "file_uploaded";
+pub const ACTIVITY_CATEGORY_FILE_DOWNLOADED: &str = "file_downloaded";
+
+/// Formats a byte count into a compact human-readable string (e.g. `52.3 KB`, `512.0 MiB`, `7.65 GiB`).
+pub fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Parses persisted upload session part state (`PersistedUploadState` or legacy `Vec<UploadedPart>`)
+/// and returns `(completed_parts_count, completed_bytes)`.
+pub fn summarize_persisted_upload_parts(raw: &str) -> (usize, u64) {
+    let parts: Vec<UploadedPart> =
+        if let Ok(state) = serde_json::from_str::<PersistedUploadState>(raw) {
+            state.parts
+        } else {
+            serde_json::from_str::<Vec<UploadedPart>>(raw).unwrap_or_default()
+        };
+    let bytes: u64 = parts.iter().map(|p| p.size).sum();
+    (parts.len(), bytes)
+}
+/// Cap total in-flight chunk upload bytes (`32 MiB`) so large Box part sizes (`32 MiB` / `64 MiB`
+/// on multi-GB files) upload sequentially (`1` chunk at a time), dedicating 100% of uplink
+/// bandwidth to finish & SQLite-checkpoint every part cleanly instead of starving parallel chunks.
+pub const MAX_IN_FLIGHT_UPLOAD_PART_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(crate) fn effective_part_upload_concurrency(configured: usize, part_size: u64) -> usize {
+    let configured = configured.max(1);
+    if part_size == 0 {
+        return configured;
+    }
+    let budget_slots = (MAX_IN_FLIGHT_UPLOAD_PART_BYTES / part_size).max(1) as usize;
+    configured.min(budget_slots)
+}
 
 #[derive(Debug, Error)]
 pub enum TransferError {
@@ -284,6 +332,26 @@ pub async fn upload_file_smart(
                     .await?
             }
         };
+        let _ = store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
+            sync_root_id: Some(req.sync_root_id),
+            box_id: Some(entry.id.clone()),
+            rel_path: Some(req.rel_path.to_string()),
+            message: format!(
+                "Uploaded '{}' ({})",
+                req.rel_path,
+                format_human_bytes(total_size)
+            ),
+            details_json: Some(
+                serde_json::json!({
+                    "size": total_size,
+                    "chunked": false,
+                    "version_update": req.existing_file_id.is_some()
+                })
+                .to_string(),
+            ),
+        });
         return Ok(UploadOutcome {
             entry,
             used_chunked: false,
@@ -387,10 +455,26 @@ async fn upload_file_chunked_delta(
         }
     }
 
-    // Upload only missed parts concurrently using seek+read per chunk.
+    // Upload only missed parts concurrently using seek+read per chunk, bounded by an in-flight
+    // byte budget so large 32/64 MiB parts finish and checkpoint cleanly without uplink starvation.
     let parts_uploaded = misses_to_upload.len();
+    let effective_concurrency =
+        effective_part_upload_concurrency(config.part_upload_concurrency, part_size);
+    tracing::info!(
+        rel_path = req.rel_path,
+        session_id = %session_id,
+        total_size,
+        part_size,
+        total_parts,
+        parts_reused,
+        parts_to_upload = parts_uploaded,
+        concurrency = effective_concurrency,
+        resumed_session,
+        "starting chunked Box upload session"
+    );
+
     if !misses_to_upload.is_empty() {
-        let sem = Arc::new(Semaphore::new(config.part_upload_concurrency.max(1)));
+        let sem = Arc::new(Semaphore::new(effective_concurrency));
         let mut futs = FuturesUnordered::new();
 
         for part in misses_to_upload {
@@ -417,6 +501,8 @@ async fn upload_file_chunked_delta(
             });
         }
 
+        let mut uploaded_so_far = 0usize;
+        let log_every = (parts_uploaded / 10).clamp(1, 10);
         while let Some(res) = futs.next().await {
             let uploaded = match res {
                 Ok(u) => u,
@@ -424,6 +510,12 @@ async fn upload_file_chunked_delta(
                     let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
                     let _ = store.delete_transfer_session(&session_id);
                     return Err(TransferError::Api(api_err));
+                }
+                Err(TransferError::Api(BoxApiError::NotFound(msg))) => {
+                    // Server-side upload session disappeared/expired; drop stale SQLite row so
+                    // the next retry creates a fresh session cleanly.
+                    let _ = store.delete_transfer_session(&session_id);
+                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
                 }
                 Err(err) => return Err(err),
             };
@@ -437,8 +529,23 @@ async fn upload_file_chunked_delta(
                 &endpoints,
                 &part_map,
                 &expires_at,
-                now,
+                Utc::now(),
             )?;
+            uploaded_so_far += 1;
+            if parts_uploaded >= 4
+                && (uploaded_so_far == 1
+                    || uploaded_so_far == parts_uploaded
+                    || uploaded_so_far.is_multiple_of(log_every))
+            {
+                tracing::info!(
+                    rel_path = req.rel_path,
+                    session_id = %session_id,
+                    parts_completed = part_map.len(),
+                    total_parts,
+                    uploaded_this_run = uploaded_so_far,
+                    "chunked upload progress"
+                );
+            }
         }
     }
 
@@ -462,10 +569,43 @@ async fn upload_file_chunked_delta(
             let _ = store.delete_transfer_session(&session_id);
             return Err(TransferError::Api(api_err));
         }
+        Err(BoxApiError::NotFound(msg)) => {
+            let _ = store.delete_transfer_session(&session_id);
+            return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+        }
         Err(api_err) => return Err(TransferError::Api(api_err)),
     };
 
     let _ = store.delete_transfer_session(&session_id);
+    let _ = store.log_activity(&NewActivityEntry {
+        level: ActivityLevel::Info,
+        category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
+        sync_root_id: Some(req.sync_root_id),
+        box_id: Some(entry.id.clone()),
+        rel_path: Some(req.rel_path.to_string()),
+        message: format!(
+            "Uploaded '{}' ({})",
+            req.rel_path,
+            format_human_bytes(total_size)
+        ),
+        details_json: Some(
+            serde_json::json!({
+                "size": total_size,
+                "chunked": true,
+                "version_update": req.existing_file_id.is_some()
+            })
+            .to_string(),
+        ),
+    });
+    tracing::info!(
+        rel_path = req.rel_path,
+        box_id = %entry.id,
+        total_size,
+        total_parts,
+        parts_reused,
+        parts_uploaded,
+        "completed chunked Box upload"
+    );
 
     Ok(UploadOutcome {
         entry,
@@ -508,26 +648,58 @@ async fn resolve_or_create_upload_session(
             && existing.part_size > 0;
 
         if same_target {
-            let (endpoints, parts) = decode_persisted_upload_state(
+            let (endpoints, mut parts) = decode_persisted_upload_state(
                 &existing.completed_parts_json,
                 &existing.session_id,
                 client.config().upload_base_url.as_str(),
             );
-            return Ok((
-                existing.session_id,
-                existing.part_size as u64,
-                endpoints,
-                existing.expires_at,
-                parts,
-                true,
-            ));
+            let mut session_valid = true;
+            if let Some(ref list_url) = endpoints.list_parts {
+                match client.list_upload_session_parts(list_url).await {
+                    Ok(server_parts) => {
+                        let mut by_offset: BTreeMap<u64, UploadedPart> =
+                            parts.into_iter().map(|p| (p.offset, p)).collect();
+                        for sp in server_parts {
+                            by_offset.entry(sp.offset).or_insert(sp);
+                        }
+                        parts = by_offset.into_values().collect();
+                    }
+                    Err(BoxApiError::NotFound(_)) => {
+                        tracing::info!(
+                            rel_path = req.rel_path,
+                            session_id = %existing.session_id,
+                            "persisted Box upload session no longer exists on server (404); recreating"
+                        );
+                        let _ = store.delete_transfer_session(&existing.session_id);
+                        session_valid = false;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            rel_path = req.rel_path,
+                            session_id = %existing.session_id,
+                            error = %err,
+                            "failed to query server-side uploaded parts; resuming from local SQLite checkpoint"
+                        );
+                    }
+                }
+            }
+            if session_valid {
+                return Ok((
+                    existing.session_id,
+                    existing.part_size as u64,
+                    endpoints,
+                    existing.expires_at,
+                    parts,
+                    true,
+                ));
+            }
+        } else {
+            // File changed locally or remotely since interrupted session; clean it up.
+            let _ = client
+                .abort_upload_session_by_id(&existing.session_id)
+                .await;
+            let _ = store.delete_transfer_session(&existing.session_id);
         }
-
-        // File changed locally or remotely since interrupted session; clean it up.
-        let _ = client
-            .abort_upload_session_by_id(&existing.session_id)
-            .await;
-        let _ = store.delete_transfer_session(&existing.session_id);
     }
 
     let session: UploadSession = match req.existing_file_id {
@@ -842,6 +1014,19 @@ pub async fn download_file_resumable(
 
     tokio::fs::rename(&boxpart_path, req.target_path).await?;
     let _ = store.delete_transfer_session(&session_id);
+    let _ = store.log_activity(&NewActivityEntry {
+        level: ActivityLevel::Info,
+        category: ACTIVITY_CATEGORY_FILE_DOWNLOADED.to_string(),
+        sync_root_id: Some(req.sync_root_id),
+        box_id: Some(req.box_file_id.to_string()),
+        rel_path: Some(req.rel_path.to_string()),
+        message: format!(
+            "Downloaded '{}' ({})",
+            req.rel_path,
+            format_human_bytes(actual_size)
+        ),
+        details_json: Some(serde_json::json!({ "size": actual_size }).to_string()),
+    });
 
     let meta = fs::symlink_metadata(req.target_path)?;
     let local_mtime_ns = metadata_mtime_ns(&meta);
@@ -1223,5 +1408,21 @@ mod tests {
             dl.local_mtime_ns,
             Some((expected_secs as i64) * 1_000_000_000)
         );
+    }
+
+    #[test]
+    fn test_effective_part_upload_concurrency_respects_in_flight_byte_budget() {
+        // Small & 8 MiB parts keep full configured concurrency (<= 32 MiB in flight).
+        assert_eq!(effective_part_upload_concurrency(3, 512 * 1024), 3);
+        assert_eq!(effective_part_upload_concurrency(2, 512 * 1024), 2);
+        assert_eq!(effective_part_upload_concurrency(3, 8 * 1024 * 1024), 3);
+        // 16 MiB parts cap at 2 concurrent (32 MiB in flight).
+        assert_eq!(effective_part_upload_concurrency(3, 16 * 1024 * 1024), 2);
+        // 32 MiB and 64 MiB parts upload 1 at a time to avoid uplink starvation & timeouts.
+        assert_eq!(effective_part_upload_concurrency(3, 32 * 1024 * 1024), 1);
+        assert_eq!(effective_part_upload_concurrency(3, 64 * 1024 * 1024), 1);
+        // Never returns 0 even for invalid inputs.
+        assert_eq!(effective_part_upload_concurrency(0, 64 * 1024 * 1024), 1);
+        assert_eq!(effective_part_upload_concurrency(3, 0), 3);
     }
 }

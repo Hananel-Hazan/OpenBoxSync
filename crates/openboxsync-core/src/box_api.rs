@@ -20,6 +20,9 @@ pub const DEFAULT_BOX_API_BASE_URL: &str = "https://api.box.com";
 pub const DEFAULT_BOX_UPLOAD_BASE_URL: &str = "https://upload.box.com";
 pub const DEFAULT_FOLDER_ITEM_FIELDS: &str =
     "id,type,name,size,sha1,etag,modified_at,content_modified_at,parent,item_status";
+const MIN_UPLOAD_FLOOR_BYTES_PER_SEC: u64 = 64 * 1024;
+const MAX_UPLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(1800);
+const SHORT_TEST_TIMEOUT_THRESHOLD: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct BoxApiConfig {
@@ -385,6 +388,17 @@ struct BoxErrorBody {
     context_info: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RequestRetryPolicy {
+    allow_416: bool,
+    /// `true` for idempotent methods (`GET`, `HEAD`, `OPTIONS`, `DELETE`, `PUT`, and `/plan`)
+    /// where mid-flight TCP/HTTP2 resets or broken pipes are safe to retry transparently.
+    idempotent: bool,
+    /// Optional per-request total deadline. `None` for streaming downloads that rely on
+    /// `connect_timeout` + `read_timeout` so multi-GB transfers never abort while actively flowing.
+    total_timeout: Option<Duration>,
+}
+
 /// Box REST v2.0 HTTP/2 client backed by `reqwest` + `rustls` and `AuthProvider`.
 #[derive(Clone)]
 pub struct BoxApiClient {
@@ -395,16 +409,25 @@ pub struct BoxApiClient {
 
 impl BoxApiClient {
     pub fn new(auth: Arc<dyn AuthProvider>, config: BoxApiConfig) -> Result<Self, BoxApiError> {
+        let connect_timeout = config.request_timeout.min(Duration::from_secs(30));
         let http = reqwest::Client::builder()
             .use_rustls_tls()
-            .timeout(config.request_timeout)
+            .connect_timeout(connect_timeout)
+            .read_timeout(config.request_timeout)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(20))
             .build()
-            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+            .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, "")))?;
         Ok(Self { http, auth, config })
     }
 
     pub fn config(&self) -> &BoxApiConfig {
         &self.config
+    }
+
+    pub(crate) fn upload_timeout_for_bytes(&self, payload_bytes: usize) -> Duration {
+        compute_upload_timeout(self.config.request_timeout, payload_bytes)
     }
 
     fn api_url(&self, path: &str) -> String {
@@ -652,14 +675,22 @@ impl BoxApiClient {
         let attrs_json = serde_json::to_string(&attrs)?;
         let file_name_owned = file_name.to_string();
 
+        let upload_timeout = self.upload_timeout_for_bytes(bytes.len());
         let parsed: EntryOrEntries = self
-            .execute_json_with_retry(|| {
-                let form = Form::new().text("attributes", attrs_json.clone()).part(
-                    "file",
-                    Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
-                );
-                Ok(self.http.post(&url).multipart(form))
-            })
+            .execute_json_with_policy(
+                RequestRetryPolicy {
+                    allow_416: false,
+                    idempotent: false,
+                    total_timeout: Some(upload_timeout),
+                },
+                || {
+                    let form = Form::new().text("attributes", attrs_json.clone()).part(
+                        "file",
+                        Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
+                    );
+                    Ok(self.http.post(&url).multipart(form))
+                },
+            )
             .await?;
         parsed.into_single()
     }
@@ -683,19 +714,27 @@ impl BoxApiClient {
         let attrs_json = serde_json::to_string(&attrs)?;
         let file_name_owned = file_name.to_string();
         let headers = if_match_headers(if_match_etag)?;
+        let upload_timeout = self.upload_timeout_for_bytes(bytes.len());
 
         let parsed: EntryOrEntries = self
-            .execute_json_with_retry(|| {
-                let form = Form::new().text("attributes", attrs_json.clone()).part(
-                    "file",
-                    Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
-                );
-                let mut req = self.http.post(&url).multipart(form);
-                if let Some(ref hdrs) = headers {
-                    req = req.headers(hdrs.clone());
-                }
-                Ok(req)
-            })
+            .execute_json_with_policy(
+                RequestRetryPolicy {
+                    allow_416: false,
+                    idempotent: false,
+                    total_timeout: Some(upload_timeout),
+                },
+                || {
+                    let form = Form::new().text("attributes", attrs_json.clone()).part(
+                        "file",
+                        Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
+                    );
+                    let mut req = self.http.post(&url).multipart(form);
+                    if let Some(ref hdrs) = headers {
+                        req = req.headers(hdrs.clone());
+                    }
+                    Ok(req)
+                },
+            )
             .await?;
         parsed.into_single()
     }
@@ -739,8 +778,15 @@ impl BoxApiClient {
         parts: &[PlanPartInput],
     ) -> Result<UploadPlanResponse, BoxApiError> {
         let body = serde_json::json!({ "parts": parts });
-        self.request_json(Method::POST, plan_url, None, Some(body))
-            .await
+        self.execute_json_with_policy(
+            RequestRetryPolicy {
+                allow_416: false,
+                idempotent: true,
+                total_timeout: Some(self.config.request_timeout),
+            },
+            || Ok(self.http.post(plan_url).json(&body)),
+        )
+        .await
     }
 
     pub async fn upload_session_part(
@@ -760,17 +806,25 @@ impl BoxApiClient {
         let end = offset + (chunk.len() as u64) - 1;
         let content_range = format!("bytes {offset}-{end}/{total_size}");
         let digest = format!("sha={part_sha1_base64}");
+        let part_timeout = self.upload_timeout_for_bytes(chunk.len());
 
         let wrapper: UploadPartWrapper = self
-            .execute_json_with_retry(|| {
-                Ok(self
-                    .http
-                    .put(upload_part_url)
-                    .header(CONTENT_TYPE, "application/octet-stream")
-                    .header(CONTENT_RANGE, &content_range)
-                    .header("Digest", &digest)
-                    .body(chunk.clone()))
-            })
+            .execute_json_with_policy(
+                RequestRetryPolicy {
+                    allow_416: false,
+                    idempotent: true,
+                    total_timeout: Some(part_timeout),
+                },
+                || {
+                    Ok(self
+                        .http
+                        .put(upload_part_url)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .header(CONTENT_RANGE, &content_range)
+                        .header("Digest", &digest)
+                        .body(chunk.clone()))
+                },
+            )
             .await?;
         Ok(wrapper.part)
     }
@@ -958,7 +1012,12 @@ impl BoxApiClient {
         headers: Option<HeaderMap>,
         json_body: Option<serde_json::Value>,
     ) -> Result<T, BoxApiError> {
-        self.execute_json_with_retry(|| {
+        let policy = RequestRetryPolicy {
+            allow_416: false,
+            idempotent: is_idempotent_method(&method),
+            total_timeout: Some(self.config.request_timeout),
+        };
+        self.execute_json_with_policy(policy, || {
             let mut req = self.http.request(method.clone(), url);
             if let Some(ref hdrs) = headers {
                 req = req.headers(hdrs.clone());
@@ -978,28 +1037,40 @@ impl BoxApiClient {
         headers: Option<HeaderMap>,
         json_body: Option<serde_json::Value>,
     ) -> Result<(), BoxApiError> {
+        let policy = RequestRetryPolicy {
+            allow_416: false,
+            idempotent: is_idempotent_method(&method),
+            total_timeout: Some(self.config.request_timeout),
+        };
         let resp = self
-            .send_with_retry(|| {
-                let mut req = self.http.request(method.clone(), url);
-                if let Some(ref hdrs) = headers {
-                    req = req.headers(hdrs.clone());
-                }
-                if let Some(ref body) = json_body {
-                    req = req.json(body);
-                }
-                Ok(req)
-            })
+            .send_with_retry_inner(
+                || {
+                    let mut req = self.http.request(method.clone(), url);
+                    if let Some(ref hdrs) = headers {
+                        req = req.headers(hdrs.clone());
+                    }
+                    if let Some(ref body) = json_body {
+                        req = req.json(body);
+                    }
+                    Ok(req)
+                },
+                policy,
+            )
             .await?;
         let _ = resp.bytes().await;
         Ok(())
     }
 
-    async fn execute_json_with_retry<T, F>(&self, build_req: F) -> Result<T, BoxApiError>
+    async fn execute_json_with_policy<T, F>(
+        &self,
+        policy: RequestRetryPolicy,
+        build_req: F,
+    ) -> Result<T, BoxApiError>
     where
         T: serde::de::DeserializeOwned,
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
     {
-        let resp = self.send_with_retry(build_req).await?;
+        let resp = self.send_with_retry_inner(build_req, policy).await?;
         parse_json_response(resp).await
     }
 
@@ -1007,20 +1078,38 @@ impl BoxApiClient {
     where
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
     {
-        self.send_with_retry_inner(build_req, false).await
+        self.send_with_retry_inner(
+            build_req,
+            RequestRetryPolicy {
+                allow_416: false,
+                idempotent: false,
+                total_timeout: Some(self.config.request_timeout),
+            },
+        )
+        .await
     }
 
     async fn send_with_retry_allowing_416<F>(&self, build_req: F) -> Result<Response, BoxApiError>
     where
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
     {
-        self.send_with_retry_inner(build_req, true).await
+        self.send_with_retry_inner(
+            build_req,
+            RequestRetryPolicy {
+                allow_416: true,
+                idempotent: true,
+                // Streaming file downloads use `connect_timeout` + `read_timeout` so multi-GB
+                // downloads never abort mid-stream while data is actively flowing.
+                total_timeout: None,
+            },
+        )
+        .await
     }
 
     async fn send_with_retry_inner<F>(
         &self,
         build_req: F,
-        allow_416: bool,
+        policy: RequestRetryPolicy,
     ) -> Result<Response, BoxApiError>
     where
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
@@ -1029,14 +1118,27 @@ impl BoxApiClient {
         let mut token = self.auth.access_token().await?;
 
         for attempt in 0..=self.config.max_retries {
-            let req = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
+            let mut req = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(total_timeout) = policy.total_timeout {
+                req = req.timeout(total_timeout);
+            }
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(err) => {
-                    let msg = redact_token(&err.to_string(), &token);
-                    if attempt < self.config.max_retries && (err.is_timeout() || err.is_connect()) {
-                        tokio::time::sleep(backoff_delay(self.config.base_retry_delay, attempt))
-                            .await;
+                    let msg = format_reqwest_error(&err, &token);
+                    if attempt < self.config.max_retries
+                        && is_transient_transport_error(&err, policy.idempotent)
+                    {
+                        let delay = backoff_delay(self.config.base_retry_delay, attempt)
+                            .min(Duration::from_secs(30));
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            max_retries = self.config.max_retries,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %msg,
+                            "transient Box API transport error; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
                     return Err(BoxApiError::Http(msg));
@@ -1044,7 +1146,9 @@ impl BoxApiClient {
             };
 
             let status = resp.status();
-            if status.is_success() || (allow_416 && status == StatusCode::RANGE_NOT_SATISFIABLE) {
+            if status.is_success()
+                || (policy.allow_416 && status == StatusCode::RANGE_NOT_SATISFIABLE)
+            {
                 return Ok(resp);
             }
 
@@ -1063,7 +1167,20 @@ impl BoxApiClient {
                 let delay = retry_after
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt));
-                tokio::time::sleep(delay.min(Duration::from_secs(30))).await;
+                let max_cap = if status == StatusCode::TOO_MANY_REQUESTS {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::from_secs(30)
+                };
+                let capped = delay.min(max_cap);
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    max_retries = self.config.max_retries,
+                    status = status.as_u16(),
+                    delay_ms = capped.as_millis() as u64,
+                    "transient Box API HTTP error; retrying"
+                );
+                tokio::time::sleep(capped).await;
                 continue;
             }
 
@@ -1111,7 +1228,7 @@ async fn parse_json_response<T: serde::de::DeserializeOwned>(
     let body = resp
         .text()
         .await
-        .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, "")))?;
     Ok(serde_json::from_str(&body)?)
 }
 
@@ -1214,6 +1331,48 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
 fn backoff_delay(base: Duration, attempt: usize) -> Duration {
     let mult = 1u32.checked_shl(attempt as u32).unwrap_or(16).min(16);
     base.saturating_mul(mult)
+}
+
+fn compute_upload_timeout(base_timeout: Duration, payload_bytes: usize) -> Duration {
+    if base_timeout < SHORT_TEST_TIMEOUT_THRESHOLD {
+        return base_timeout;
+    }
+    let transfer_secs = (payload_bytes as u64).div_ceil(MIN_UPLOAD_FLOOR_BYTES_PER_SEC);
+    base_timeout
+        .saturating_add(Duration::from_secs(transfer_secs))
+        .min(MAX_UPLOAD_CHUNK_TIMEOUT)
+}
+
+fn is_idempotent_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::PUT | Method::DELETE
+    )
+}
+
+fn is_transient_transport_error(err: &reqwest::Error, idempotent: bool) -> bool {
+    if err.is_timeout() || err.is_connect() {
+        return true;
+    }
+    idempotent && !err.is_builder() && !err.is_redirect() && (err.is_request() || err.is_body())
+}
+
+fn format_reqwest_error(err: &reqwest::Error, token: &str) -> String {
+    use std::error::Error as StdError;
+
+    let mut parts = vec![err.to_string()];
+    let mut current: Option<&(dyn StdError + 'static)> = err.source();
+    for _ in 0..8 {
+        let Some(src) = current else {
+            break;
+        };
+        let text = src.to_string();
+        if !text.trim().is_empty() && parts.last().is_none_or(|prev| prev != &text) {
+            parts.push(text);
+        }
+        current = src.source();
+    }
+    redact_token(&parts.join(": "), token)
 }
 
 fn redact_token(input: &str, token: &str) -> String {
@@ -1796,5 +1955,125 @@ mod tests {
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_upload_timeout_scaling_for_chunked_parts_and_short_tests() {
+        // Default 120s base timeout scales up generously for 8 MiB / 20 MiB / 64 MiB chunks
+        // so slow residential uplinks never abort mid-part.
+        let base = Duration::from_secs(120);
+        assert_eq!(
+            compute_upload_timeout(base, 8 * 1024 * 1024),
+            Duration::from_secs(120 + 128)
+        );
+        assert_eq!(
+            compute_upload_timeout(base, 20 * 1024 * 1024),
+            Duration::from_secs(120 + 320)
+        );
+        assert_eq!(
+            compute_upload_timeout(base, 64 * 1024 * 1024),
+            Duration::from_secs(120 + 1024)
+        );
+        // Very large payloads cap cleanly at 30 minutes.
+        assert_eq!(
+            compute_upload_timeout(base, 512 * 1024 * 1024),
+            MAX_UPLOAD_CHUNK_TIMEOUT
+        );
+        // Short test timeouts (< 30s) remain exact so timeout unit tests stay fast.
+        assert_eq!(
+            compute_upload_timeout(Duration::from_secs(5), 64 * 1024 * 1024),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upload_session_part_retries_on_abrupt_connection_reset_and_reports_source_cause()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Bind a raw TCP server that abruptly drops the first connection mid-request
+        // (simulating a transient TCP/HTTP2 reset during a chunk PUT) and succeeds on retry.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv_task = tokio::spawn(async move {
+            for attempt in 0..2usize {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                if attempt == 0 {
+                    // Drop socket immediately without any HTTP response -> transport error.
+                    drop(stream);
+                    continue;
+                }
+                let body = r#"{"part":{"part_id":"P-RETRY","offset":0,"size":11,"sha1":"abc"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let auth = Arc::new(StaticTestAuth::new("secret-tok-xyz", "secret-tok-xyz"));
+        let client = BoxApiClient::new(
+            auth,
+            BoxApiConfig {
+                api_base_url: format!("http://{addr}"),
+                upload_base_url: format!("http://{addr}"),
+                max_retries: 2,
+                base_retry_delay: Duration::from_millis(5),
+                request_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        let part = client
+            .upload_session_part(
+                &format!("http://{addr}/api/2.0/files/upload_sessions/s-reset"),
+                0,
+                11,
+                "Zm9v",
+                Bytes::from_static(b"hello-chunk"),
+            )
+            .await
+            .expect("idempotent chunk PUT must recover from transient socket drop");
+        assert_eq!(part.part_id, "P-RETRY");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        srv_task.await.unwrap();
+
+        // Also verify that non-retried transport errors include underlying root cause
+        // and redact Bearer tokens cleanly.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let no_retry_client = BoxApiClient::new(
+            Arc::new(StaticTestAuth::new("tok-secret", "tok-secret")),
+            BoxApiConfig {
+                api_base_url: format!("http://{closed_addr}"),
+                upload_base_url: format!("http://{closed_addr}"),
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(1),
+                request_timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+        let err = no_retry_client
+            .get_folder_info("0")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("error sending request") && err.contains(':'),
+            "expected chained transport cause in error message, got: {err}"
+        );
+        assert!(!err.contains("tok-secret"));
     }
 }

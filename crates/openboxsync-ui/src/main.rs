@@ -80,18 +80,19 @@ fn main() -> Result<()> {
         .auto_close_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
+    let window_title = format!("OpenBoxSync v{}", env!("CARGO_PKG_VERSION"));
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([920.0, 660.0])
             .with_min_inner_size([680.0, 500.0])
-            .with_title("OpenBoxSync")
+            .with_title(window_title.clone())
             .with_app_id("openboxsync")
             .with_icon(std::sync::Arc::new(build_window_icon())),
         ..Default::default()
     };
 
     eframe::run_native(
-        "OpenBoxSync",
+        &window_title,
         native_options,
         Box::new(move |cc| {
             configure_unicode_fonts(&cc.egui_ctx);
@@ -348,6 +349,32 @@ impl OpenBoxSyncUiApp {
                     self.state.banner =
                         Some((true, format!("File manager badges update failed: {err}")));
                 }
+                UiEvent::AdoptionJobProgress {
+                    job_id,
+                    kind,
+                    progress,
+                } => {
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        modal.active_job_id = Some(job_id);
+                        modal.active_job_kind = Some(kind);
+                        modal.busy_label = Some(progress.message.clone());
+                        modal.job_progress = Some(progress);
+                    }
+                }
+                UiEvent::AdoptionJobCancelled { kind } => {
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        modal.clear_busy();
+                    }
+                    let msg = match kind {
+                        openboxsync_core::adopt::AdoptionJobKind::Scan => {
+                            "Adoption scan cancelled."
+                        }
+                        openboxsync_core::adopt::AdoptionJobKind::Execute => {
+                            "Folder adoption cancelled."
+                        }
+                    };
+                    self.state.banner = Some((false, msg.to_string()));
+                }
                 UiEvent::AdoptionPreviewLoaded(Ok(preview)) => {
                     if let Some(ref mut modal) = self.state.adoption_modal {
                         modal.apply_preview(*preview);
@@ -355,7 +382,7 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::AdoptionPreviewLoaded(Err(err)) => {
                     if let Some(ref mut modal) = self.state.adoption_modal {
-                        modal.busy_label = None;
+                        modal.clear_busy();
                         modal.last_error = Some(err.clone());
                     }
                     self.state.banner = Some((true, format!("Adoption scan failed: {err}")));
@@ -384,7 +411,7 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::AdoptionCompleted(Err(err)) => {
                     if let Some(ref mut modal) = self.state.adoption_modal {
-                        modal.busy_label = None;
+                        modal.clear_busy();
                         modal.last_error = Some(err.clone());
                     }
                     self.state.banner = Some((true, format!("Folder adoption failed: {err}")));
@@ -517,6 +544,28 @@ impl eframe::App for OpenBoxSyncUiApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("OpenBoxSync");
+                let ui_ver = env!("CARGO_PKG_VERSION");
+                let daemon_ver = self
+                    .state
+                    .daemon_status
+                    .as_ref()
+                    .and_then(|s| s.version.as_deref());
+                let ver_tip = match daemon_ver {
+                    Some(dv) if dv != ui_ver => {
+                        format!("UI version: v{ui_ver}\nDaemon version: v{dv} (restart or close/reopen this window if upgraded)")
+                    }
+                    Some(dv) => format!("OpenBoxSync v{ui_ver} (daemon v{dv})"),
+                    None => format!("OpenBoxSync UI v{ui_ver}"),
+                };
+                ui.weak(format!("v{ui_ver}")).on_hover_text(ver_tip);
+                if let Some(dv) = daemon_ver {
+                    if dv != ui_ver {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(245, 158, 11),
+                            format!("(daemon v{dv})"),
+                        );
+                    }
+                }
                 ui.separator();
 
                 let conflict_count = self
@@ -631,9 +680,10 @@ impl eframe::App for OpenBoxSyncUiApp {
         egui::TopBottomPanel::bottom("openboxsync_footer_bar").show(ctx, |ui| {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                ui.weak(
-                    "Unofficial — not affiliated with Box, Inc. • Provided AS IS without warranty • Licensed under GNU AGPL-3.0-or-later",
-                );
+                ui.weak(format!(
+                    "OpenBoxSync v{} • Unofficial — not affiliated with Box, Inc. • Provided AS IS without warranty • Licensed under GNU AGPL-3.0-or-later",
+                    env!("CARGO_PKG_VERSION")
+                ));
             });
             ui.add_space(2.0);
         });

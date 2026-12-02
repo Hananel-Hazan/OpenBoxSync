@@ -15,16 +15,17 @@ use openboxsync_core::badges::{
     BadgesInstallOptions,
 };
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
-use openboxsync_core::db::{StateStore, SyncMode};
+use openboxsync_core::db::{StateStore, SyncMode, TransferDirection};
 use openboxsync_core::ipc::{
-    is_socket_alive, BadgesStatusDto, DaemonStatus, HydrationStatusDto, IpcClient, IpcPayload,
-    IpcRequest, IpcResponse, PathBadgeEntry,
+    is_socket_alive, AdoptionJobState, BadgesStatusDto, DaemonStatus, HydrationStatusDto,
+    IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry,
 };
 use openboxsync_core::logging::init_daemon_logging;
 use openboxsync_core::paths::{AppPaths, RealUserHome};
 use openboxsync_core::startup::{
     validate_cache_path_not_in_sync_roots, StartupEnvironment, StartupMode, StartupValidator,
 };
+use openboxsync_core::transfers::format_human_bytes;
 use openboxsync_core::UNOFFICIAL_NOTICE;
 use openboxsync_daemon::daemon::{resolve_ui_binary_path, start_daemon, DaemonConfig};
 use std::path::PathBuf;
@@ -130,6 +131,8 @@ enum Commands {
     MakeOnlineOnly(SubtreePathArgs),
     /// Restore a carved-out Online-Only subfolder back into regular local sync inside its parent root
     RestoreLocal(SubtreePathArgs),
+    /// Re-include a previously excluded subfolder inside a configured sync root
+    IncludeSubtree(IncludeSubtreeArgs),
     /// Rename (or move) an Online-Only FUSE root cleanly via unmount -> Box PUT -> local rename -> remount
     RenameRoot(RenameRootArgs),
     /// Stop the running daemon cleanly over Unix socket IPC
@@ -325,9 +328,13 @@ struct AdoptArgs {
     #[arg(long)]
     name: Option<String>,
 
-    /// Also download top-level remote Box subfolders absent from this local directory (excluded by default)
+    /// Also crawl and download remote Box folders/subdirectories absent from this local directory (excluded at all depths by default)
     #[arg(long)]
     include_absent_folders: bool,
+
+    /// Exclude all remaining cloud-only items (files/folders only on Box) unless explicitly overridden
+    #[arg(long)]
+    exclude_cloud_only: bool,
 
     /// Per-item action override in `KEY=ACTION` form (repeatable; e.g. `--override notes.txt=use_local`)
     #[arg(long = "override", value_name = "KEY=ACTION")]
@@ -346,6 +353,24 @@ struct AdoptArgs {
 struct SubtreePathArgs {
     /// Local path of the target subfolder
     path: PathBuf,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct IncludeSubtreeArgs {
+    /// Local path of the previously excluded subfolder inside a configured sync root
+    path: PathBuf,
+
+    /// Optional Box folder/file ID to also remove paired BoxItemId exclusion rules offline
+    #[arg(long)]
+    box_item_id: Option<String>,
+
+    /// Trigger an immediate sync on the parent root after removing exclusions
+    #[arg(long)]
+    sync: bool,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -501,6 +526,7 @@ async fn main() -> Result<()> {
         Some(Commands::Adopt(args)) => run_adopt_command(&paths, args).await,
         Some(Commands::MakeOnlineOnly(args)) => run_make_online_only_command(&paths, args).await,
         Some(Commands::RestoreLocal(args)) => run_restore_local_command(&paths, args).await,
+        Some(Commands::IncludeSubtree(args)) => run_include_subtree_command(&paths, args).await,
         Some(Commands::RenameRoot(args)) => run_rename_root_command(&paths, args).await,
         Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
         None => run_daemon_entrypoint(paths, &cli).await,
@@ -675,6 +701,9 @@ async fn run_ipc_command(paths: &AppPaths, req: IpcRequest, as_json: bool) -> Re
 
 fn print_status(status: &DaemonStatus) {
     println!("OpenBoxSync Daemon Status ({UNOFFICIAL_NOTICE})");
+    if let Some(ref ver) = status.version {
+        println!("  Version:          v{ver}");
+    }
     println!("  PID:              {}", status.pid);
     println!("  Uptime:           {}s", status.uptime_secs);
     println!("  State Root:       {}", status.state_root);
@@ -718,6 +747,49 @@ fn print_status(status: &DaemonStatus) {
         println!("  Recovery Issues:");
         for issue in &status.recovery_issues {
             println!("    - {issue:?}");
+        }
+    }
+    if !status.active_transfers.is_empty() {
+        println!("  Active Transfers:");
+        for t in &status.active_transfers {
+            let arrow = match t.direction {
+                TransferDirection::Upload => "↑",
+                TransferDirection::Download => "↓",
+            };
+            if t.total_parts > 0 {
+                println!(
+                    "    - {arrow} {} ({}/{} parts, {} / {})",
+                    t.rel_path,
+                    t.completed_parts,
+                    t.total_parts,
+                    format_human_bytes(t.completed_bytes),
+                    format_human_bytes(t.total_bytes)
+                );
+            } else {
+                println!(
+                    "    - {arrow} {} ({} / {})",
+                    t.rel_path,
+                    format_human_bytes(t.completed_bytes),
+                    format_human_bytes(t.total_bytes)
+                );
+            }
+        }
+    }
+    if !status.recent_transfers.is_empty() {
+        println!("  Recent Transfers:");
+        for t in status.recent_transfers.iter().take(5) {
+            let arrow = match t.direction {
+                TransferDirection::Upload => "↑",
+                TransferDirection::Download => "↓",
+            };
+            let size_txt = t
+                .size_bytes
+                .map(|sz| format!(" ({})", format_human_bytes(sz)))
+                .unwrap_or_default();
+            println!(
+                "    - {arrow} {}{size_txt} [{}]",
+                t.rel_path, t.completed_at
+            );
         }
     }
     if !status.roots.is_empty() {
@@ -1232,6 +1304,91 @@ fn resolve_abs_path(p: &PathBuf) -> Result<PathBuf> {
     }
 }
 
+const ADOPTION_JOB_POLL_INTERVAL: Duration = Duration::from_millis(350);
+
+async fn poll_adoption_job(
+    sock: &std::path::Path,
+    start_req: &IpcRequest,
+    print_progress: bool,
+) -> Result<IpcResponse> {
+    let start_resp = IpcClient::send(sock, start_req)
+        .await
+        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+    let mut state = match start_resp {
+        IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => *job,
+        IpcResponse::Error { code, message } => return Ok(IpcResponse::Error { code, message }),
+        IpcResponse::Ok(other) => bail!("unexpected start adoption response payload: {other:?}"),
+    };
+
+    let job_id = state.job_id().to_string();
+    let mut last_line = String::new();
+
+    loop {
+        match state {
+            AdoptionJobState::Running { progress, .. } => {
+                if print_progress {
+                    let line = format!("[{}s] {}", progress.elapsed_secs, progress.message);
+                    if line != last_line {
+                        eprintln!("{line}");
+                        last_line = line;
+                    }
+                }
+            }
+            AdoptionJobState::ScanCompleted { preview, .. } => {
+                return Ok(IpcResponse::Ok(IpcPayload::AdoptionPreview(preview)));
+            }
+            AdoptionJobState::ExecuteCompleted { report, status, .. } => {
+                return Ok(IpcResponse::Ok(IpcPayload::AdoptionCompleted {
+                    report,
+                    status,
+                }));
+            }
+            AdoptionJobState::Failed { code, message, .. } => {
+                return Ok(IpcResponse::Error { code, message });
+            }
+            AdoptionJobState::Cancelled { .. } => {
+                return Ok(IpcResponse::Error {
+                    code: "cancelled".to_string(),
+                    message: "Adoption operation was cancelled".to_string(),
+                });
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                let _ = IpcClient::send(
+                    sock,
+                    &IpcRequest::CancelAdoptionJob {
+                        job_id: job_id.clone(),
+                    },
+                )
+                .await;
+                return Ok(IpcResponse::Error {
+                    code: "cancelled".to_string(),
+                    message: "Adoption operation cancelled by user".to_string(),
+                });
+            }
+            _ = tokio::time::sleep(ADOPTION_JOB_POLL_INTERVAL) => {}
+        }
+
+        let poll_resp = IpcClient::send(
+            sock,
+            &IpcRequest::GetAdoptionJob {
+                job_id: Some(job_id.clone()),
+            },
+        )
+        .await
+        .with_context(|| format!("failed to poll OpenBoxSync daemon at {}", sock.display()))?;
+        state = match poll_resp {
+            IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => *job,
+            IpcResponse::Error { code, message } => {
+                return Ok(IpcResponse::Error { code, message })
+            }
+            IpcResponse::Ok(other) => bail!("unexpected adoption poll payload: {other:?}"),
+        };
+    }
+}
+
 async fn run_adopt_command(paths: &AppPaths, args: AdoptArgs) -> Result<()> {
     let abs_dir = resolve_abs_path(&args.dir)?;
     let options = AdoptionScanOptions {
@@ -1241,16 +1398,12 @@ async fn run_adopt_command(paths: &AppPaths, args: AdoptArgs) -> Result<()> {
     let sock = paths.socket_path();
 
     if args.dry_run {
-        let req = IpcRequest::ScanAdoption {
+        let req = IpcRequest::StartAdoptionScan {
             local_dir: abs_dir.display().to_string(),
             box_folder_id: args.box_folder_id,
             options,
         };
-        let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
-            .await
-            .with_context(|| {
-                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
-            })?;
+        let resp = poll_adoption_job(&sock, &req, !args.json).await?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&resp)?);
             if matches!(resp, IpcResponse::Error { .. }) {
@@ -1268,7 +1421,8 @@ async fn run_adopt_command(paths: &AppPaths, args: AdoptArgs) -> Result<()> {
         }
     } else {
         let mut plan = AdoptionPlan::new(args.policy.into())
-            .with_confirm_mass_remote_delete(args.confirm_mass_remote_delete);
+            .with_confirm_mass_remote_delete(args.confirm_mass_remote_delete)
+            .with_exclude_all_cloud_only(args.exclude_cloud_only);
         for spec in &args.overrides {
             let Some((raw_key, raw_action)) = spec.rsplit_once('=') else {
                 bail!("invalid --override '{spec}': expected KEY=ACTION");
@@ -1278,7 +1432,7 @@ async fn run_adopt_command(paths: &AppPaths, args: AdoptArgs) -> Result<()> {
             })?;
             plan = plan.with_override(raw_key.trim(), action);
         }
-        let req = IpcRequest::ExecuteAdoption {
+        let req = IpcRequest::StartAdoptionExecute {
             local_dir: abs_dir.display().to_string(),
             box_folder_id: args.box_folder_id,
             root_name: args.name,
@@ -1288,11 +1442,7 @@ async fn run_adopt_command(paths: &AppPaths, args: AdoptArgs) -> Result<()> {
             plan,
             reuse_cached_preview: false,
         };
-        let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
-            .await
-            .with_context(|| {
-                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
-            })?;
+        let resp = poll_adoption_job(&sock, &req, !args.json).await?;
         if args.json {
             println!("{}", serde_json::to_string_pretty(&resp)?);
             if matches!(resp, IpcResponse::Error { .. }) {
@@ -1400,6 +1550,96 @@ async fn run_restore_local_command(paths: &AppPaths, args: SubtreePathArgs) -> R
     }
 }
 
+async fn run_include_subtree_command(paths: &AppPaths, args: IncludeSubtreeArgs) -> Result<()> {
+    let abs_path = resolve_abs_path(&args.path)?;
+    let sock = paths.socket_path();
+    let status_resp = IpcClient::send(&sock, &IpcRequest::Status)
+        .await
+        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+    let status = match status_resp {
+        IpcResponse::Ok(IpcPayload::Status(s)) => s,
+        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        IpcResponse::Ok(other) => bail!("unexpected status response: {other:?}"),
+    };
+
+    let matched = status
+        .roots
+        .iter()
+        .filter_map(|r| {
+            let root_p = PathBuf::from(&r.effective_path);
+            let rel = abs_path.strip_prefix(&root_p).ok()?;
+            let rel_str = openboxsync_core::ignore::normalize_rel_path(rel.to_str()?);
+            if rel_str.is_empty() {
+                None
+            } else {
+                Some((r, rel_str, root_p.components().count()))
+            }
+        })
+        .max_by_key(|(_, _, depth)| *depth);
+
+    let Some((parent_root, rel_path_prefix, _)) = matched else {
+        bail!(
+            "Path '{}' is not a subfolder inside any configured OpenBoxSync sync root",
+            abs_path.display()
+        );
+    };
+
+    let resp = IpcClient::send(
+        &sock,
+        &IpcRequest::IncludeSubtree {
+            root_id: parent_root.id,
+            rel_path_prefix: rel_path_prefix.clone(),
+            box_item_id: args.box_item_id,
+        },
+    )
+    .await
+    .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if matches!(resp, IpcResponse::Error { .. }) {
+            bail!("daemon returned an error");
+        }
+        if args.sync {
+            let _ = IpcClient::send(
+                &sock,
+                &IpcRequest::SyncNow {
+                    root_id: Some(parent_root.id),
+                },
+            )
+            .await;
+        }
+        return Ok(());
+    }
+
+    match resp {
+        IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
+            println!("{message}");
+            if args.sync {
+                let sync_resp = IpcClient::send_with_timeout(
+                    &sock,
+                    &IpcRequest::SyncNow {
+                        root_id: Some(parent_root.id),
+                    },
+                    LONG_IPC_TIMEOUT,
+                )
+                .await
+                .with_context(|| "failed to trigger sync after re-including subtree")?;
+                match sync_resp {
+                    IpcResponse::Ok(IpcPayload::Ack { message: sm, .. }) => println!("{sm}"),
+                    IpcResponse::Error { code, message: em } => {
+                        bail!("sync error [{code}]: {em}")
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+    }
+}
+
 async fn run_rename_root_command(paths: &AppPaths, args: RenameRootArgs) -> Result<()> {
     let target_spec = if args.root_or_path.trim().chars().all(|c| c.is_ascii_digit())
         && !args.root_or_path.trim().is_empty()
@@ -1463,7 +1703,7 @@ fn print_adoption_preview(preview: &AdoptionPreview) {
         preview.summary.cloud_only_items
     );
     println!(
-        "  Excluded Absent Top: {}",
+        "  Absent Folders Excl: {} (use --include-absent-folders to crawl/download absent remote folders)",
         preview.summary.excluded_top_folders
     );
     if preview.bulk_copy_anomaly.detected {
@@ -1528,7 +1768,7 @@ fn print_adoption_report(report: &AdoptionReport) {
         report.uploads, report.downloads, report.conflicts_kept_both
     );
     println!(
-        "  Exclusions/Deletes:  {} left-alone, {} cloud-excluded, {} absent-top-excluded, {} local deletes, {} remote deletes",
+        "  Exclusions/Deletes:  {} left-alone, {} cloud-excluded, {} absent-folders-excluded, {} local deletes, {} remote deletes",
         report.left_alone_excluded,
         report.cloud_excluded,
         report.absent_top_folders_excluded,

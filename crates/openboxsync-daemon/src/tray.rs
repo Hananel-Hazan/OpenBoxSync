@@ -1,8 +1,19 @@
-use ksni::menu::{CheckmarkItem, StandardItem};
+use chrono::{DateTime, Utc};
+use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
-use openboxsync_core::ipc::{DaemonPhase, DaemonStatus};
+use openboxsync_core::db::{StateStore, TransferDirection};
+use openboxsync_core::ipc::{
+    collect_active_and_recent_transfers, ActiveTransferSummary, DaemonPhase, DaemonStatus,
+    RecentTransferSummary,
+};
+use openboxsync_core::transfers::format_human_bytes;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+const MAX_INLINE_ACTIVE_TRANSFERS: usize = 3;
+const MAX_TRAY_RECENT_TRANSFERS: usize = 15;
 
 pub const STATUS_NOTIFIER_WATCHER_BUS_NAMES: &[&str] = &[
     "org.kde.StatusNotifierWatcher",
@@ -71,6 +82,8 @@ pub struct TraySnapshot {
     pub rejected_uploads_count: usize,
     pub recovery_issues_count: usize,
     pub last_error: Option<String>,
+    pub active_transfers: Vec<ActiveTransferSummary>,
+    pub recent_transfers: Vec<RecentTransferSummary>,
 }
 
 impl Default for TraySnapshot {
@@ -88,6 +101,8 @@ impl Default for TraySnapshot {
             rejected_uploads_count: 0,
             recovery_issues_count: 0,
             last_error: None,
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
         }
     }
 }
@@ -107,6 +122,8 @@ impl From<&DaemonStatus> for TraySnapshot {
             rejected_uploads_count: s.rejected_uploads_count,
             recovery_issues_count: s.recovery_issues.len(),
             last_error: s.last_error.clone(),
+            active_transfers: s.active_transfers.clone(),
+            recent_transfers: s.recent_transfers.clone(),
         }
     }
 }
@@ -162,14 +179,31 @@ impl TraySnapshot {
                 }
             }
             TrayVisualState::Syncing => {
-                let total = self.fast_in_flight + self.heavy_in_flight;
-                if total > 0 {
-                    format!(
-                        "Syncing ({total} active: {} fast, {} heavy)",
-                        self.fast_in_flight, self.heavy_in_flight
-                    )
+                if let Some(first) = self.active_transfers.first() {
+                    let arrow = transfer_direction_arrow(first.direction);
+                    let name = truncate_label(leaf_display_name(&first.rel_path), 36);
+                    if first.total_parts > 0 {
+                        let pct = percentage_done(first.completed_bytes, first.total_bytes);
+                        format!(
+                            "Syncing: {arrow} {name} ({}/{} • {pct}%)",
+                            first.completed_parts, first.total_parts
+                        )
+                    } else if first.total_bytes > 0 {
+                        let pct = percentage_done(first.completed_bytes, first.total_bytes);
+                        format!("Syncing: {arrow} {name} ({pct}%)")
+                    } else {
+                        format!("Syncing: {arrow} {name}")
+                    }
                 } else {
-                    "Syncing changes...".to_string()
+                    let total = self.fast_in_flight + self.heavy_in_flight;
+                    if total > 0 {
+                        format!(
+                            "Syncing ({total} active: {} fast, {} heavy)",
+                            self.fast_in_flight, self.heavy_in_flight
+                        )
+                    } else {
+                        "Syncing changes...".to_string()
+                    }
                 }
             }
             TrayVisualState::Paused => "Paused".to_string(),
@@ -211,21 +245,55 @@ pub enum TrayCommand {
     SetDesktopShortcut(bool),
     SetPinTrayIcon(bool),
     OpenUi(&'static str),
+    OpenPath(PathBuf),
     Quit,
 }
 
 pub struct OpenBoxSyncTray {
     pub snapshot: TraySnapshot,
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
+    store: Option<Arc<StateStore>>,
 }
 
 impl OpenBoxSyncTray {
     pub fn new(snapshot: TraySnapshot, cmd_tx: mpsc::UnboundedSender<TrayCommand>) -> Self {
-        Self { snapshot, cmd_tx }
+        Self {
+            snapshot,
+            cmd_tx,
+            store: None,
+        }
+    }
+
+    pub fn with_store(
+        snapshot: TraySnapshot,
+        cmd_tx: mpsc::UnboundedSender<TrayCommand>,
+        store: Option<Arc<StateStore>>,
+    ) -> Self {
+        Self {
+            snapshot,
+            cmd_tx,
+            store,
+        }
     }
 
     fn send_cmd(&self, cmd: TrayCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    fn refresh_transfers_from_store(&mut self) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        if let Ok(roots) = store.list_sync_roots() {
+            let (active, recent) = collect_active_and_recent_transfers(
+                store,
+                &roots,
+                Utc::now(),
+                MAX_TRAY_RECENT_TRANSFERS,
+            );
+            self.snapshot.active_transfers = active;
+            self.snapshot.recent_transfers = recent;
+        }
     }
 }
 
@@ -265,22 +333,144 @@ impl Tray for OpenBoxSyncTray {
         ToolTip {
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
-            title: "OpenBoxSync".to_string(),
+            title: format!("OpenBoxSync v{}", env!("CARGO_PKG_VERSION")),
             description: self.snapshot.status_line(),
         }
     }
 
+    fn menu_about_to_show(&mut self) {
+        self.refresh_transfers_from_store();
+    }
+
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items = Vec::new();
+        let now = Utc::now();
 
         items.push(
             StandardItem {
-                label: format!("OpenBoxSync — {}", self.snapshot.status_line()),
+                label: escape_dbusmenu_label(&format!(
+                    "OpenBoxSync v{} — {}",
+                    env!("CARGO_PKG_VERSION"),
+                    self.snapshot.status_line()
+                )),
                 enabled: false,
                 ..Default::default()
             }
             .into(),
         );
+
+        // Show live active uploads/downloads inline right below the status line.
+        if !self.snapshot.active_transfers.is_empty() {
+            for active in self
+                .snapshot
+                .active_transfers
+                .iter()
+                .take(MAX_INLINE_ACTIVE_TRANSFERS)
+            {
+                let label = escape_dbusmenu_label(&format_active_transfer_label(active));
+                let icon_name = transfer_direction_icon(active.direction).to_string();
+                let target_dir = active.local_dir_path.clone().map(PathBuf::from);
+                let enabled = target_dir.is_some();
+                items.push(
+                    StandardItem {
+                        label,
+                        icon_name,
+                        enabled,
+                        activate: Box::new(move |this: &mut Self| {
+                            if let Some(ref dir) = target_dir {
+                                this.send_cmd(TrayCommand::OpenPath(dir.clone()));
+                            }
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            if self.snapshot.active_transfers.len() > MAX_INLINE_ACTIVE_TRANSFERS {
+                let extra = self.snapshot.active_transfers.len() - MAX_INLINE_ACTIVE_TRANSFERS;
+                items.push(
+                    StandardItem {
+                        label: format!("… and {extra} more active transfer(s)"),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+
+        // Submenu listing recent uploads & downloads (clicking opens the file's containing folder).
+        let mut recent_submenu: Vec<MenuItem<Self>> = Vec::new();
+        if self.snapshot.recent_transfers.is_empty() {
+            recent_submenu.push(
+                StandardItem {
+                    label: "No recent uploads or downloads yet".to_string(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        } else {
+            for rec in self
+                .snapshot
+                .recent_transfers
+                .iter()
+                .take(MAX_TRAY_RECENT_TRANSFERS)
+            {
+                let label = escape_dbusmenu_label(&format_recent_transfer_label(rec, now));
+                let icon_name = transfer_direction_icon(rec.direction).to_string();
+                let target_dir = rec.local_dir_path.clone().map(PathBuf::from);
+                let enabled = target_dir.is_some();
+                recent_submenu.push(
+                    StandardItem {
+                        label,
+                        icon_name,
+                        enabled,
+                        activate: Box::new(move |this: &mut Self| {
+                            if let Some(ref dir) = target_dir {
+                                this.send_cmd(TrayCommand::OpenPath(dir.clone()));
+                            }
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+        recent_submenu.push(MenuItem::Separator);
+        recent_submenu.push(
+            StandardItem {
+                label: "View Full Activity Log...".to_string(),
+                icon_name: "view-list-details".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    this.send_cmd(TrayCommand::OpenUi("--recovery"))
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        let recent_title = if self.snapshot.recent_transfers.is_empty() {
+            "Recent Transfers".to_string()
+        } else {
+            format!(
+                "Recent Transfers ({})",
+                self.snapshot
+                    .recent_transfers
+                    .len()
+                    .min(MAX_TRAY_RECENT_TRANSFERS)
+            )
+        };
+        items.push(
+            SubMenu {
+                label: recent_title,
+                icon_name: "document-open-recent".to_string(),
+                submenu: recent_submenu,
+                ..Default::default()
+            }
+            .into(),
+        );
+
         items.push(MenuItem::Separator);
 
         let can_sync = self.snapshot.recovery_issues_count == 0
@@ -447,8 +637,9 @@ impl Tray for OpenBoxSyncTray {
 pub async fn spawn_tray(
     initial: TraySnapshot,
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
+    store: Option<Arc<StateStore>>,
 ) -> Option<ksni::Handle<OpenBoxSyncTray>> {
-    let tray = OpenBoxSyncTray::new(initial, cmd_tx);
+    let tray = OpenBoxSyncTray::with_store(initial, cmd_tx, store);
     match tray.assume_sni_available(true).spawn().await {
         Ok(handle) => {
             tracing::info!("registered StatusNotifierItem system tray icon");
@@ -458,6 +649,111 @@ pub async fn spawn_tray(
             tracing::warn!(error = %err, "failed to register StatusNotifierItem tray; continuing headless");
             None
         }
+    }
+}
+
+fn transfer_direction_arrow(dir: TransferDirection) -> &'static str {
+    match dir {
+        TransferDirection::Upload => "↑",
+        TransferDirection::Download => "↓",
+    }
+}
+
+fn transfer_direction_icon(dir: TransferDirection) -> &'static str {
+    match dir {
+        TransferDirection::Upload => "go-up",
+        TransferDirection::Download => "go-down",
+    }
+}
+
+fn leaf_display_name(rel_path: &str) -> &str {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(rel_path)
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars || max_chars < 4 {
+        return text.to_string();
+    }
+    let keep = max_chars - 1;
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// DBusMenu treats single `_` characters as mnemonic access keys and hides them;
+/// doubling `_` -> `__` preserves literal underscores in filenames.
+fn escape_dbusmenu_label(label: &str) -> String {
+    label.replace('_', "__")
+}
+
+fn percentage_done(completed: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    completed.saturating_mul(100).min(total.saturating_mul(100)) / total
+}
+
+fn format_relative_age(raw_rfc3339: &str, now: DateTime<Utc>) -> String {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw_rfc3339.trim()) else {
+        return String::new();
+    };
+    let secs = (now - parsed.with_timezone(&Utc)).num_seconds().max(0);
+    if secs < 45 {
+        "just now".to_string()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+fn format_active_transfer_label(active: &ActiveTransferSummary) -> String {
+    let arrow = transfer_direction_arrow(active.direction);
+    let verb = match active.direction {
+        TransferDirection::Upload => "Uploading",
+        TransferDirection::Download => "Downloading",
+    };
+    let name = truncate_label(leaf_display_name(&active.rel_path), 40);
+    if active.total_parts > 0 && active.total_bytes > 0 {
+        let pct = percentage_done(active.completed_bytes, active.total_bytes);
+        format!(
+            "{arrow} {verb} {name} ({}/{} • {} / {} • {pct}%)",
+            active.completed_parts,
+            active.total_parts,
+            format_human_bytes(active.completed_bytes),
+            format_human_bytes(active.total_bytes)
+        )
+    } else if active.total_bytes > 0 {
+        let pct = percentage_done(active.completed_bytes, active.total_bytes);
+        format!(
+            "{arrow} {verb} {name} ({} / {} • {pct}%)",
+            format_human_bytes(active.completed_bytes),
+            format_human_bytes(active.total_bytes)
+        )
+    } else {
+        format!("{arrow} {verb} {name}")
+    }
+}
+
+fn format_recent_transfer_label(rec: &RecentTransferSummary, now: DateTime<Utc>) -> String {
+    let arrow = transfer_direction_arrow(rec.direction);
+    let name = truncate_label(leaf_display_name(&rec.rel_path), 42);
+    let size_part = rec
+        .size_bytes
+        .map(|sz| format!(" ({})", format_human_bytes(sz)))
+        .unwrap_or_default();
+    let age = format_relative_age(&rec.completed_at, now);
+    if age.is_empty() {
+        format!("{arrow} {name}{size_part}")
+    } else {
+        format!("{arrow} {name}{size_part} — {age}")
     }
 }
 
@@ -807,6 +1103,7 @@ mod tests {
                 rejected_uploads_count: 0,
                 recovery_issues_count: 1,
                 last_error: None,
+                ..TraySnapshot::default()
             },
             tx,
         );
@@ -822,6 +1119,13 @@ mod tests {
             })
             .collect();
 
+        assert_eq!(
+            tray.tool_tip().title,
+            format!("OpenBoxSync v{}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(labels.first().is_some_and(
+            |l| l.starts_with(&format!("OpenBoxSync v{} — ", env!("CARGO_PKG_VERSION")))
+        ));
         assert!(labels.iter().any(|l| l == "Resume Sync"));
         assert!(labels.iter().any(|l| l == "Resolve Conflicts (2)..."));
         assert!(labels.iter().any(|l| l == "Open Recovery..."));
@@ -858,5 +1162,169 @@ mod tests {
             "org.freedesktop.DBus",
             "org.gnome.Shell"
         ]));
+    }
+
+    #[test]
+    fn test_tray_active_and_recent_transfers_submenu_escaping_and_open_path() {
+        use openboxsync_core::db::{
+            format_utc, ActivityLevel, NewActivityEntry, NewSyncRoot, SyncMode, TransferSession,
+        };
+        use openboxsync_core::transfers::{
+            ACTIVITY_CATEGORY_FILE_DOWNLOADED, ACTIVITY_CATEGORY_FILE_UPLOADED,
+        };
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+        let root_dir = tmp.path().join("Box");
+        std::fs::create_dir_all(root_dir.join("Backups")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: root_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-tray-1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let now = Utc::now();
+        store
+            .upsert_transfer_session(&TransferSession {
+                session_id: "sess-live-1".to_string(),
+                sync_root_id: root.id,
+                box_item_id: None,
+                rel_path: "Backups/signal_backup_2025.backup".to_string(),
+                direction: TransferDirection::Upload,
+                local_temp_path: None,
+                total_size: 256 * 1024 * 1024,
+                part_size: 64 * 1024 * 1024,
+                completed_parts_json: serde_json::json!({
+                    "endpoints": {
+                        "upload_part": "https://upload.box.com/1",
+                        "commit": "https://upload.box.com/1/commit",
+                        "abort": "https://upload.box.com/1"
+                    },
+                    "parts": [
+                        { "part_id": "p0", "offset": 0, "size": 67108864 }
+                    ]
+                })
+                .to_string(),
+                etag: None,
+                expires_at: format_utc(now + chrono::Duration::hours(6)),
+                created_at: format_utc(now),
+                updated_at: format_utc(now),
+            })
+            .unwrap();
+
+        store
+            .log_activity(&NewActivityEntry {
+                level: ActivityLevel::Info,
+                category: ACTIVITY_CATEGORY_FILE_DOWNLOADED.to_string(),
+                sync_root_id: Some(root.id),
+                box_id: Some("f-dl-1".to_string()),
+                rel_path: Some("Docs/Lab_Policy_2026.pdf".to_string()),
+                message: "Downloaded 'Docs/Lab_Policy_2026.pdf' (2.0 MiB)".to_string(),
+                details_json: Some(serde_json::json!({ "size": 2 * 1024 * 1024 }).to_string()),
+            })
+            .unwrap();
+        store
+            .log_activity(&NewActivityEntry {
+                level: ActivityLevel::Info,
+                category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
+                sync_root_id: Some(root.id),
+                box_id: Some("f-up-1".to_string()),
+                rel_path: Some("Backups/notes_final.txt".to_string()),
+                message: "Uploaded 'Backups/notes_final.txt' (4.0 KiB)".to_string(),
+                details_json: Some(serde_json::json!({ "size": 4096 }).to_string()),
+            })
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tray = OpenBoxSyncTray::with_store(
+            TraySnapshot {
+                phase: DaemonPhase::Syncing,
+                heavy_in_flight: 1,
+                ..TraySnapshot::default()
+            },
+            tx,
+            Some(Arc::clone(&store)),
+        );
+
+        // `menu_about_to_show` refreshes live active & recent transfers directly from SQLite.
+        tray.menu_about_to_show();
+        assert_eq!(tray.snapshot.active_transfers.len(), 1);
+        assert_eq!(tray.snapshot.recent_transfers.len(), 2);
+        assert!(
+            tray.snapshot
+                .status_line()
+                .contains("signal_backup_2025.backup (1/4 • 25%)"),
+            "unexpected status_line: {}",
+            tray.snapshot.status_line()
+        );
+
+        let mut menu = tray.menu();
+        let active_item = menu
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(s) if s.label.contains("Uploading") => Some(s),
+                _ => None,
+            })
+            .expect("inline active transfer item");
+        // Underscores must be doubled for DBusMenu so filenames render intact.
+        assert!(
+            active_item.label.contains("signal__backup__2025.backup")
+                && active_item.label.contains("1/4")
+                && active_item.label.contains("25%"),
+            "unexpected active transfer label: {}",
+            active_item.label
+        );
+        assert_eq!(active_item.icon_name, "go-up");
+
+        let recent_sub = menu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(sub) if sub.label == "Recent Transfers (2)" => Some(sub),
+                _ => None,
+            })
+            .expect("Recent Transfers (2) submenu");
+        assert_eq!(recent_sub.icon_name, "document-open-recent");
+
+        let sub_labels: Vec<String> = recent_sub
+            .submenu
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(s) => Some(s.label.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            sub_labels[0].contains("↑ notes__final.txt (4.0 KiB)"),
+            "expected newest upload first with escaped underscore: {sub_labels:?}"
+        );
+        assert!(
+            sub_labels[1].contains("↓ Lab__Policy__2026.pdf (2.0 MiB)"),
+            "expected download second with escaped underscores: {sub_labels:?}"
+        );
+        assert!(sub_labels.iter().any(|l| l == "View Full Activity Log..."));
+
+        // Clicking a recent transfer emits OpenPath for its local containing directory.
+        let first_recent = recent_sub
+            .submenu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Standard(s) if s.label.contains("notes__final.txt") => Some(s),
+                _ => None,
+            })
+            .expect("notes_final.txt recent transfer entry");
+        (first_recent.activate)(&mut tray);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(TrayCommand::OpenPath(root_dir.join("Backups")))
+        );
     }
 }

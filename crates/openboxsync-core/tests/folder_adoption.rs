@@ -1885,3 +1885,844 @@ async fn test_adoption_regression_guards_case_remap_ignored_delete_413_baseline_
         "local oversized edits must remain untouched on disk"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_remote_crawl_parallel_sha1_progress_and_cancellation() {
+    use openboxsync_core::adopt::{
+        AdoptionJobPhase, AdoptionJobProgress, AdoptionMatchKind, CancelSignal,
+    };
+    use std::sync::Mutex as StdMutex;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let adopt_dir = tmp.path().join("WideFolder");
+    fs::create_dir_all(&adopt_dir).unwrap();
+
+    let server = MockServer::start().await;
+    let ts = "2026-11-25T10:00:00Z";
+
+    // Create 16 top-level folders, each with an identical local/remote file plus a local-only
+    // and modified item so we exercise concurrent Box folder crawling, parallel SHA-1 hashing,
+    // stage progress reporting, and bounded IPC compaction.
+    let mut top_entries = Vec::new();
+    for i in 0..16usize {
+        let dir_name = format!("Dir{i:02}");
+        let fid = format!("fld-{i:02}");
+        let file_id = format!("file-{i:02}");
+        let body = format!("payload-for-folder-{i:02}-{}", "x".repeat(4096)).into_bytes();
+        write_file_with_mtime(&adopt_dir.join(&dir_name).join("data.bin"), &body, ts);
+        top_entries.push(box_folder_json(&fid, "900", &dir_name, "0", ts));
+
+        Mock::given(method("GET"))
+            .and(path(format!("/2.0/folders/{fid}/items")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(120))
+                    .set_body_json(serde_json::json!({
+                        "total_count": 1,
+                        "entries": [
+                            box_file_json(&file_id, &fid, "data.bin", &body, "1", ts)
+                        ]
+                    })),
+            )
+            .mount(&server)
+            .await;
+    }
+    // Add 1 modified file and 3 local-only files at root to verify priority compaction.
+    write_file_with_mtime(&adopt_dir.join("diff.txt"), b"local-modified-body", ts);
+    write_file_with_mtime(&adopt_dir.join("extra_a.txt"), b"extra-a", ts);
+    write_file_with_mtime(&adopt_dir.join("extra_b.txt"), b"extra-b", ts);
+    write_file_with_mtime(&adopt_dir.join("extra_c.txt"), b"extra-c", ts);
+    top_entries.push(box_file_json(
+        "f-diff",
+        "900",
+        "diff.txt",
+        b"remote-original",
+        "1",
+        ts,
+    ));
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/900/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": top_entries.len(),
+            "entries": top_entries
+        })))
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server);
+    let mounts = MountTable::from_mount_points(["/"]);
+    let seen_progress: Arc<StdMutex<Vec<AdoptionJobProgress>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen_progress);
+
+    let started = Instant::now();
+    let preview = AdoptionScanner::scan_with_progress(
+        &client,
+        &adopt_dir,
+        "900",
+        &[],
+        &mounts,
+        AdoptionScanOptions::default(),
+        None,
+        move |prog| {
+            seen_cb.lock().unwrap().push(prog);
+        },
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    // 16 folders × 120ms = 1,920ms sequentially; with 8× concurrent crawling it must complete
+    // well below sequential time!
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "expected concurrent crawl (<1200ms), took {:?}",
+        elapsed
+    );
+    assert_eq!(preview.summary.exact_matches, 32); // 16 folders + 16 identical files
+    assert_eq!(preview.summary.local_files_hashed, 16);
+    assert_eq!(preview.summary.modified_items, 1);
+    assert_eq!(preview.summary.local_only_items, 3);
+
+    {
+        let history = seen_progress.lock().unwrap();
+        assert!(history
+            .iter()
+            .any(|p| p.phase == AdoptionJobPhase::ScanningLocal));
+        assert!(
+            history
+                .iter()
+                .any(|p| p.phase == AdoptionJobPhase::FetchingRemote
+                    && p.remote_folders_scanned >= 16)
+        );
+        assert!(history
+            .iter()
+            .any(|p| p.phase == AdoptionJobPhase::HashingFiles && p.files_to_hash == 16));
+        assert!(history
+            .iter()
+            .any(|p| p.phase == AdoptionJobPhase::BuildingPreview));
+    }
+
+    // Verify bounded IPC compaction drops ExactMatch first, then prioritizes Modified over LocalOnly.
+    let bounded = preview.compact_for_ipc_bounded(1, 2);
+    assert_eq!(bounded.exact_matches_omitted, 32);
+    assert_eq!(bounded.non_exact_items_omitted, 2);
+    assert_eq!(bounded.items.len(), 2);
+    assert!(bounded
+        .items
+        .iter()
+        .any(|it| it.item_key == "diff.txt" && it.match_kind == AdoptionMatchKind::Modified));
+    assert_eq!(
+        bounded
+            .items
+            .iter()
+            .filter(|it| it.match_kind == AdoptionMatchKind::LocalOnly)
+            .count(),
+        1
+    );
+
+    // Verify cooperative CancelSignal aborts an in-flight slow Box crawl immediately!
+    let slow_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/901/items"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(3))
+                .set_body_json(serde_json::json!({
+                    "total_count": 0,
+                    "entries": []
+                })),
+        )
+        .mount(&slow_server)
+        .await;
+
+    let slow_client = make_client(&slow_server);
+    let cancel = CancelSignal::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_trigger.cancel();
+    });
+
+    let cancel_started = Instant::now();
+    let err = AdoptionScanner::scan_with_progress(
+        &slow_client,
+        &adopt_dir,
+        "901",
+        &[],
+        &mounts,
+        AdoptionScanOptions::default(),
+        Some(cancel),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, AdoptionError::Cancelled),
+        "expected AdoptionError::Cancelled, got {err:?}"
+    );
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(1),
+        "cancellation must abort slow HTTP request immediately, took {:?}",
+        cancel_started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn test_recursive_absent_subfolder_pruning_and_case_renamed_parent_remap() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store) = make_state(&tmp);
+    let adopt_dir = tmp.path().join("PartialDiskTree");
+    let ts = "2026-01-10T10:00:00Z";
+
+    let notes_bytes = b"file-inside-head-dir";
+    let kept_csv_bytes = b"kept-nested-csv-data";
+    let spec_bytes = b"case-renamed-parent-spec";
+
+    // Local disk has files directly inside `SharedData` and only ONE nested subfolder `KeptSub`,
+    // plus a lowercase `docs/` folder matching Box's `Docs/`.
+    write_file_with_mtime(&adopt_dir.join("SharedData/notes.txt"), notes_bytes, ts);
+    write_file_with_mtime(
+        &adopt_dir.join("SharedData/KeptSub/a.csv"),
+        kept_csv_bytes,
+        ts,
+    );
+    write_file_with_mtime(&adopt_dir.join("docs/spec.md"), spec_bytes, ts);
+
+    // Intentionally do NOT mount `/items` for ANY absent remote folder (`fld-top-absent`,
+    // `fld-sibling-absent`, `fld-deep-absent`, `fld-docs-absent`) — crawling any of them would fail!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 3,
+            "entries": [
+                box_folder_json("fld-top-absent", "0", "TopAbsent", "0", ts),
+                box_folder_json("fld-shared", "0", "SharedData", "0", ts),
+                box_folder_json("fld-docs", "0", "Docs", "0", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-shared/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 3,
+            "entries": [
+                box_file_json("f-notes", "fld-shared", "notes.txt", notes_bytes, "1", ts),
+                box_folder_json("fld-kept", "fld-shared", "KeptSub", "0", ts),
+                box_folder_json("fld-sibling-absent", "fld-shared", "SiblingAbsent", "0", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-kept/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 2,
+            "entries": [
+                box_file_json("f-csv", "fld-kept", "a.csv", kept_csv_bytes, "1", ts),
+                box_folder_json("fld-deep-absent", "fld-kept", "DeepAbsent", "0", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-docs/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 2,
+            "entries": [
+                box_file_json("f-spec", "fld-docs", "spec.md", spec_bytes, "1", ts),
+                box_folder_json("fld-docs-absent", "fld-docs", "RemoteOnlySub", "0", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let mounts = MountTable::from_mount_points(["/"]);
+    let client = make_client(&server);
+    let preview = AdoptionScanner::scan(
+        &client,
+        &adopt_dir,
+        "0",
+        &[],
+        &mounts,
+        AdoptionScanOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // All 4 absent folders across depths 1, 2, and 3 must be pruned BEFORE crawling!
+    let excluded_rels: Vec<&str> = preview
+        .excluded_absent_top_folders
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
+    assert_eq!(
+        excluded_rels,
+        vec![
+            "Docs/RemoteOnlySub",
+            "SharedData/KeptSub/DeepAbsent",
+            "SharedData/SiblingAbsent",
+            "TopAbsent",
+        ]
+    );
+    assert_eq!(preview.summary.excluded_top_folders, 4);
+    assert_eq!(preview.summary.cloud_only_items, 0);
+    assert_eq!(preview.summary.local_only_items, 0);
+
+    // Override `Docs` -> `UseLocal` so Box renames `Docs` -> `docs`, verifying that nested absent
+    // subfolder `Docs/RemoteOnlySub` has its persisted `RelPath` exclusion remapped to `docs/RemoteOnlySub`.
+    Mock::given(method("PUT"))
+        .and(path("/2.0/folders/fld-docs"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(box_folder_json("fld-docs", "0", "docs", "1", ts)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let exec = make_adopt_executor(&server, Arc::clone(&store), app_paths, mounts.clone());
+    let plan = AdoptionPlan::new(AdoptionPolicyPreset::SmartRecommended)
+        .with_override("Docs", AdoptionAction::UseLocal);
+    let report = exec
+        .execute(
+            &preview,
+            &AdoptionExecuteRequest {
+                box_folder_id: "0".to_string(),
+                root_name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: adopt_dir.clone(),
+                local_override_path: None,
+                plan,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.absent_top_folders_excluded, 4);
+    assert_eq!(report.downloads, 0);
+    assert_eq!(report.uploads, 0);
+    assert!(!adopt_dir.join("TopAbsent").exists());
+    assert!(!adopt_dir.join("SharedData/SiblingAbsent").exists());
+    assert!(!adopt_dir.join("SharedData/KeptSub/DeepAbsent").exists());
+    assert!(!adopt_dir.join("docs/RemoteOnlySub").exists());
+
+    let rules = store.list_exclusion_rules(report.sync_root.id).unwrap();
+    for expected_id in [
+        "fld-top-absent",
+        "fld-sibling-absent",
+        "fld-deep-absent",
+        "fld-docs-absent",
+    ] {
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == expected_id),
+            "missing BoxItemId exclusion for {expected_id}"
+        );
+    }
+    for expected_rel in [
+        "TopAbsent",
+        "SharedData/SiblingAbsent",
+        "SharedData/KeptSub/DeepAbsent",
+        "docs/RemoteOnlySub",
+    ] {
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == expected_rel),
+            "missing RelPath exclusion for {expected_rel}"
+        );
+    }
+
+    // Update mock root listing to reflect renamed `docs`, then verify follow-up sync does ZERO work
+    // and never touches any of the 4 excluded absent folders!
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 3,
+            "entries": [
+                box_folder_json("fld-top-absent", "0", "TopAbsent", "0", ts),
+                box_folder_json("fld-shared", "0", "SharedData", "0", ts),
+                box_folder_json("fld-docs", "0", "docs", "1", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-shared/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 3,
+            "entries": [
+                box_file_json("f-notes", "fld-shared", "notes.txt", notes_bytes, "1", ts),
+                box_folder_json("fld-kept", "fld-shared", "KeptSub", "0", ts),
+                box_folder_json("fld-sibling-absent", "fld-shared", "SiblingAbsent", "0", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-kept/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 2,
+            "entries": [
+                box_file_json("f-csv", "fld-kept", "a.csv", kept_csv_bytes, "1", ts),
+                box_folder_json("fld-deep-absent", "fld-kept", "DeepAbsent", "0", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-docs/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 2,
+            "entries": [
+                box_file_json("f-spec", "fld-docs", "spec.md", spec_bytes, "1", ts),
+                box_folder_json("fld-docs-absent", "fld-docs", "RemoteOnlySub", "0", ts)
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let engine = make_sync_engine(&server, Arc::clone(&store), mounts);
+    assert_eq!(
+        engine
+            .reconcile_and_sync_root(&report.sync_root, true)
+            .await
+            .unwrap(),
+        SyncRunReport::empty_completed()
+    );
+}
+
+#[tokio::test]
+async fn test_head_directory_override_cascades_without_selecting_children_and_exclude_cloud_only() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store) = make_state(&tmp);
+    let adopt_dir = tmp.path().join("CascadeAdopt");
+    let ts_old = "2025-11-01T10:00:00Z";
+    let ts_new = "2025-12-01T10:00:00Z";
+
+    // 1. `SkipMatched` exists on both disk & Box (ExactMatch folder) with Exact, Modified, LocalOnly,
+    //    AND CloudOnly items underneath. Overriding ONLY `SkipMatched=leave_alone` must skip all of them!
+    write_file_with_mtime(
+        &adopt_dir.join("SkipMatched/same.txt"),
+        b"same-body",
+        ts_old,
+    );
+    write_file_with_mtime(
+        &adopt_dir.join("SkipMatched/edited.txt"),
+        b"newer-local-edit",
+        ts_new,
+    );
+    write_file_with_mtime(
+        &adopt_dir.join("SkipMatched/local_new.txt"),
+        b"local-only-inside-matched",
+        ts_new,
+    );
+
+    // 2. `SkipLocal` is LocalOnly with nested children. Overriding ONLY `SkipLocal=leave_alone` must skip all!
+    write_file_with_mtime(
+        &adopt_dir.join("SkipLocal/Sub/child.txt"),
+        b"do-not-upload-me",
+        ts_new,
+    );
+
+    // 3. `UploadDir` is LocalOnly with nested child — tested under `CloudAuthoritative` with ONLY
+    //    `UploadDir=upload_to_box` to confirm inclusion cascade!
+    write_file_with_mtime(
+        &adopt_dir.join("UploadDir/nested.txt"),
+        b"upload-via-parent-override",
+        ts_new,
+    );
+
+    // 4. `keep.txt` is an ExactMatch file at root.
+    write_file_with_mtime(&adopt_dir.join("keep.txt"), b"root-exact", ts_old);
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/800/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 5,
+            "entries": [
+                box_file_json("f-keep", "800", "keep.txt", b"root-exact", "1", ts_old),
+                box_folder_json("fld-skip-matched", "800", "SkipMatched", "0", ts_old),
+                box_folder_json("fld-skip-cloud", "800", "SkipCloud", "0", ts_old),
+                box_file_json("f-skip-root-cloud", "800", "skip_me.txt", b"skip-cloud-file", "1", ts_old),
+                box_file_json("f-want-root-cloud", "800", "want_me.txt", b"want-cloud-file", "1", ts_old)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-skip-matched/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 4,
+            "entries": [
+                box_file_json("f-sm-same", "fld-skip-matched", "same.txt", b"same-body", "1", ts_old),
+                box_file_json("f-sm-edited", "fld-skip-matched", "edited.txt", b"older-cloud-body", "1", ts_old),
+                box_file_json("f-sm-cloud", "fld-skip-matched", "cloud_new.txt", b"must-not-download", "1", ts_old),
+                box_folder_json("fld-sm-csub", "fld-skip-matched", "CloudSub", "0", ts_old)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sm-csub/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [
+                box_file_json("f-sm-deep", "fld-sm-csub", "deep.txt", b"deep-must-not-download", "1", ts_old)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-skip-cloud/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [
+                box_file_json("f-sc-file", "fld-skip-cloud", "never_dl.txt", b"never-download", "1", ts_old)
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // Scan with `exclude_absent_top_folders: false` so `SkipCloud` and `SkipMatched/CloudSub`
+    // appear in the preview and we can verify head-directory overrides cascade cleanly!
+    let mounts = MountTable::from_mount_points(["/"]);
+    let client = make_client(&server);
+    let preview = AdoptionScanner::scan(
+        &client,
+        &adopt_dir,
+        "800",
+        &[],
+        &mounts,
+        AdoptionScanOptions {
+            exclude_absent_top_folders: false,
+            ..AdoptionScanOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Only `want_me.txt` should be downloaded, and only `UploadDir` + `UploadDir/nested.txt` uploaded!
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-want-root-cloud/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"want-cloud-file".as_slice()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(box_folder_json(
+            "fld-upload-dir",
+            "800",
+            "UploadDir",
+            "0",
+            ts_new,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .and(body_string_contains("nested.txt"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [
+                box_file_json("f-up-nested", "fld-upload-dir", "nested.txt", b"upload-via-parent-override", "0", ts_new)
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let plan = AdoptionPlan::new(AdoptionPolicyPreset::CloudAuthoritative)
+        .with_exclude_all_cloud_only(true)
+        .with_override("SkipMatched", AdoptionAction::LeaveAlone)
+        .with_override("SkipLocal", AdoptionAction::LeaveAlone)
+        .with_override("SkipCloud", AdoptionAction::Exclude)
+        .with_override("UploadDir", AdoptionAction::UploadToBox)
+        .with_override("want_me.txt", AdoptionAction::DownloadFromBox);
+
+    let exec = make_adopt_executor(&server, Arc::clone(&store), app_paths, mounts.clone());
+    let report = exec
+        .execute(
+            &preview,
+            &AdoptionExecuteRequest {
+                box_folder_id: "800".to_string(),
+                root_name: "Cascade".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: adopt_dir.clone(),
+                local_override_path: None,
+                plan,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.adopted_matched, 1); // Only `keep.txt`
+    assert_eq!(report.uploads, 1); // Only `UploadDir/nested.txt`
+    assert_eq!(report.downloads, 1); // Only `want_me.txt`
+    assert!(!adopt_dir.join("SkipMatched/cloud_new.txt").exists());
+    assert!(!adopt_dir.join("SkipMatched/CloudSub").exists());
+    assert!(!adopt_dir.join("SkipCloud").exists());
+    assert!(!adopt_dir.join("skip_me.txt").exists());
+    assert_eq!(
+        fs::read(adopt_dir.join("want_me.txt")).unwrap(),
+        b"want-cloud-file"
+    );
+    assert_eq!(
+        fs::read(adopt_dir.join("SkipMatched/edited.txt")).unwrap(),
+        b"newer-local-edit"
+    );
+    assert_eq!(
+        fs::read(adopt_dir.join("SkipLocal/Sub/child.txt")).unwrap(),
+        b"do-not-upload-me"
+    );
+
+    // Verify `SkipMatched` ACTUALLY persisted its RelPath + BoxItemId exclusion rules in SQLite!
+    let rules = store.list_exclusion_rules(report.sync_root.id).unwrap();
+    assert!(rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "SkipMatched"));
+    assert!(rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == "fld-skip-matched"));
+    assert!(rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "SkipLocal"));
+    assert!(rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "SkipCloud"));
+    assert!(rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == "fld-skip-cloud"));
+    assert!(rules
+        .iter()
+        .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "skip_me.txt"));
+    server.verify().await;
+
+    // Follow-up sync must emit ZERO actions (skipping SkipMatched, SkipLocal, SkipCloud, skip_me.txt)!
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/800/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 6,
+            "entries": [
+                box_file_json("f-keep", "800", "keep.txt", b"root-exact", "1", ts_old),
+                box_folder_json("fld-skip-matched", "800", "SkipMatched", "0", ts_old),
+                box_folder_json("fld-skip-cloud", "800", "SkipCloud", "0", ts_old),
+                box_folder_json("fld-upload-dir", "800", "UploadDir", "0", ts_new),
+                box_file_json("f-skip-root-cloud", "800", "skip_me.txt", b"skip-cloud-file", "1", ts_old),
+                box_file_json("f-want-root-cloud", "800", "want_me.txt", b"want-cloud-file", "1", ts_old)
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-upload-dir/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [
+                box_file_json("f-up-nested", "fld-upload-dir", "nested.txt", b"upload-via-parent-override", "0", ts_new)
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let engine = make_sync_engine(&server, Arc::clone(&store), mounts);
+    assert_eq!(
+        engine
+            .reconcile_and_sync_root(&report.sync_root, true)
+            .await
+            .unwrap(),
+        SyncRunReport::empty_completed()
+    );
+}
+
+#[tokio::test]
+async fn test_adoption_retry_412_adopts_identical_sha1_without_conflicted_copy() {
+    let tmp = TempDir::new().unwrap();
+    let adopt_dir = tmp.path().join("Retry412Root");
+    fs::create_dir_all(&adopt_dir).unwrap();
+
+    let ts_old = "2026-11-20T10:00:00Z";
+    let ts_new = "2026-11-28T15:00:00Z";
+
+    let local_a = b"updated-content-already-uploaded-on-run-1";
+    let local_b = b"local-divergent-version-b";
+    let remote_b_newer = b"remote-concurrent-edit-from-another-device";
+
+    write_file_with_mtime(&adopt_dir.join("already_uploaded.txt"), local_a, ts_new);
+    write_file_with_mtime(&adopt_dir.join("real_race.txt"), local_b, ts_new);
+
+    let server = MockServer::start().await;
+    // Initial dry-run scan sees older etag="0" on both files.
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/950/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 2,
+            "entries": [
+                box_file_json("f-same", "950", "already_uploaded.txt", b"old-remote-a", "0", ts_old),
+                box_file_json("f-race", "950", "real_race.txt", b"old-remote-b", "0", ts_old)
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server);
+    let mounts = MountTable::from_mount_points(["/"]);
+    let preview = AdoptionScanner::scan(
+        &client,
+        &adopt_dir,
+        "950",
+        &[],
+        &mounts,
+        AdoptionScanOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview.summary.modified_items, 2);
+
+    // During retry execution against the cached preview, both uploads receive 412 PreconditionFailed:
+    // - `f-same` already holds `local_a` on Box (`etag="1"`, identical SHA-1) -> adopt cleanly with ZERO conflicted copy!
+    // - `f-race` genuinely diverged on Box (`remote_b_newer`) -> fall back to KeepBoth safely!
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "pos-412",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-same/content"))
+        .respond_with(ResponseTemplate::new(412).set_body_json(serde_json::json!({
+            "type": "error",
+            "status": 412,
+            "code": "precondition_failed",
+            "message": "etag mismatch"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-same"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(box_file_json(
+            "f-same",
+            "950",
+            "already_uploaded.txt",
+            local_a,
+            "1",
+            ts_new,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-race/content"))
+        .respond_with(ResponseTemplate::new(412).set_body_json(serde_json::json!({
+            "type": "error",
+            "status": 412,
+            "code": "precondition_failed",
+            "message": "etag mismatch"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-race"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(box_file_json(
+            "f-race",
+            "950",
+            "real_race.txt",
+            remote_b_newer,
+            "2",
+            ts_new,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-race/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_b_newer.as_slice()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [box_file_json(
+                "f-race-conflict",
+                "950",
+                "real_race (conflicted copy 2026-11-30 testhost).txt",
+                local_b,
+                "0",
+                ts_new
+            )]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (app_paths, store) = make_state(&tmp);
+    let executor = make_adopt_executor(&server, Arc::clone(&store), app_paths, mounts);
+    let report = executor
+        .execute(
+            &preview,
+            &AdoptionExecuteRequest {
+                box_folder_id: "950".to_string(),
+                root_name: "Retry412Root".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: adopt_dir.clone(),
+                local_override_path: None,
+                plan: AdoptionPlan::new(AdoptionPolicyPreset::LocalAuthoritative),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report.adopted_matched, 1,
+        "identical 412 file must be adopted cleanly"
+    );
+    assert_eq!(
+        report.conflicts_kept_both, 1,
+        "genuinely diverged 412 file must keep both"
+    );
+    assert_eq!(
+        fs::read(adopt_dir.join("already_uploaded.txt")).unwrap(),
+        local_a
+    );
+    assert_eq!(
+        fs::read(adopt_dir.join("real_race.txt")).unwrap(),
+        remote_b_newer
+    );
+
+    let entries: Vec<String> = fs::read_dir(&adopt_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries
+            .iter()
+            .any(|n| n.starts_with("already_uploaded (conflicted copy")),
+        "must NOT create conflicted copy when Box already has identical SHA-1: {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|n| n.starts_with("real_race (conflicted copy")),
+        "must preserve conflicted copy when remote diverged: {entries:?}"
+    );
+    server.verify().await;
+}

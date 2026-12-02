@@ -20,6 +20,9 @@ struct EnclosingRootCtx<'a> {
     effective_root_path: &'a str,
     sync_mode: SyncMode,
     rel_prefix: &'a str,
+    excluded_rel_paths: &'a [String],
+    excluded_box_ids: &'a [String],
+    ancestor_excluded: bool,
 }
 
 pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
@@ -413,6 +416,62 @@ fn render_configured_root_row(
             );
         }
     });
+
+    if !root.excluded_rel_paths.is_empty() {
+        egui::CollapsingHeader::new(format!(
+            "Excluded Subfolders / Paths ({}) — click to re-include or mount Online-Only",
+            root.excluded_rel_paths.len()
+        ))
+        .id_salt(("root_excluded_paths", root.id))
+        .default_open(false)
+        .show(ui, |ui| {
+            let max_h = (root.excluded_rel_paths.len() as f32 * 26.0).clamp(40.0, 180.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("root_excluded_scroll", root.id))
+                .max_height(max_h)
+                .show(ui, |ui| {
+                    for rel in &root.excluded_rel_paths {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(bidi_display(rel).as_ref());
+                            if ui
+                                .small_button("Include in Sync")
+                                .on_hover_text(
+                                    "Removes this Selective Sync exclusion and starts syncing this path inside its parent folder.",
+                                )
+                                .clicked()
+                            {
+                                bridge.include_subtree(
+                                    root.id,
+                                    rel.clone(),
+                                    None,
+                                    root.sync_mode != SyncMode::OnlineOnly,
+                                );
+                            }
+                            if root.sync_mode != SyncMode::OnlineOnly {
+                                let target_sub = Path::new(&root.effective_path)
+                                    .join(rel)
+                                    .display()
+                                    .to_string();
+                                if ui
+                                    .add_enabled(
+                                        fuse_available,
+                                        egui::Button::new("+ Online-Only (0 B)").small(),
+                                    )
+                                    .on_hover_text(if fuse_available {
+                                        "Mounts this excluded Box subfolder on demand as a 0 B Online-Only FUSE carve-out."
+                                    } else {
+                                        "Requires /dev/fuse + fusermount3 (`fuse3` package) on the host."
+                                    })
+                                    .clicked()
+                                {
+                                    bridge.make_subtree_online_only(target_sub);
+                                }
+                            }
+                        });
+                    }
+                });
+        });
+    }
 }
 
 fn render_hydration_and_badges_panel(
@@ -750,8 +809,7 @@ pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
     let box_root_owned = state
         .daemon_status
         .as_ref()
-        .and_then(|s| s.roots.iter().find(|r| r.box_folder_id == "0"))
-        .map(|r| (r.id, r.name.clone(), r.effective_path.clone(), r.sync_mode));
+        .and_then(|s| s.roots.iter().find(|r| r.box_folder_id == "0").cloned());
 
     let fuse_available = state
         .system_info
@@ -763,15 +821,16 @@ pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
         .id_salt("box_lazy_folder_tree_scroll")
         .max_height(320.0)
         .show(ui, |ui| {
-            let root_ctx = box_root_owned
-                .as_ref()
-                .map(|(id, name, eff, mode)| EnclosingRootCtx {
-                    root_id: *id,
-                    root_name: name.as_str(),
-                    effective_root_path: eff.as_str(),
-                    sync_mode: *mode,
-                    rel_prefix: "",
-                });
+            let root_ctx = box_root_owned.as_ref().map(|r| EnclosingRootCtx {
+                root_id: r.id,
+                root_name: r.name.as_str(),
+                effective_root_path: r.effective_path.as_str(),
+                sync_mode: r.sync_mode,
+                rel_prefix: "",
+                excluded_rel_paths: r.excluded_rel_paths.as_slice(),
+                excluded_box_ids: r.excluded_box_ids.as_slice(),
+                ancestor_excluded: false,
+            });
             render_folder_node(
                 ui,
                 state,
@@ -907,6 +966,20 @@ fn render_file_row(
     enclosing_root: Option<EnclosingRootCtx<'_>>,
     depth: usize,
 ) {
+    let file_rel = enclosing_root.map(|enc| {
+        if enc.rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{}/{}", enc.rel_prefix, entry.name)
+        }
+    });
+    let directly_excluded = enclosing_root.is_some_and(|enc| {
+        enc.excluded_box_ids.iter().any(|id| id == &entry.id)
+            || file_rel
+                .as_deref()
+                .is_some_and(|rel| enc.excluded_rel_paths.iter().any(|p| p == rel))
+    });
+    let ancestor_excluded = enclosing_root.is_some_and(|enc| enc.ancestor_excluded);
     let local_file_path = enclosing_root.map(|enc| {
         let mut p = PathBuf::from(enc.effective_root_path);
         if !enc.rel_prefix.is_empty() {
@@ -915,10 +988,14 @@ fn render_file_row(
         p.push(&entry.name);
         p.display().to_string()
     });
-    let badge_opt = local_file_path
-        .as_deref()
-        .and_then(|p| state.badge_for_path(p))
-        .cloned();
+    let badge_opt = if ancestor_excluded || directly_excluded {
+        None
+    } else {
+        local_file_path
+            .as_deref()
+            .and_then(|p| state.badge_for_path(p))
+            .cloned()
+    };
 
     ui.horizontal_wrapped(|ui| {
         ui.add_space((depth * 18 + 20) as f32);
@@ -929,27 +1006,51 @@ fn render_file_row(
             render_inline_badge_pill(ui, b);
         }
 
-        if let (Some(enc), Some(ref path_str)) = (enclosing_root, &local_file_path) {
-            if enc.sync_mode == SyncMode::OnlineOnly {
-                let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
-                if is_pinned {
+        if let Some(enc) = enclosing_root {
+            if ancestor_excluded {
+                ui.colored_label(
+                    egui::Color32::from_rgb(148, 163, 184),
+                    "(excluded via parent)",
+                );
+            } else if directly_excluded {
+                ui.colored_label(egui::Color32::from_rgb(245, 158, 11), "[Excluded]")
+                    .on_hover_text("This file is currently excluded via Selective Sync.");
+                if let Some(ref rel) = file_rel {
                     if ui
-                        .small_button("Make Online-Only")
+                        .small_button("Include")
+                        .on_hover_text("Removes the exclusion and starts syncing this file.")
+                        .clicked()
+                    {
+                        bridge.include_subtree(
+                            enc.root_id,
+                            rel.clone(),
+                            Some(entry.id.clone()),
+                            enc.sync_mode != SyncMode::OnlineOnly,
+                        );
+                    }
+                }
+            } else if let Some(ref path_str) = local_file_path {
+                if enc.sync_mode == SyncMode::OnlineOnly {
+                    let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                    if is_pinned {
+                        if ui
+                            .small_button("Make Online-Only")
+                            .on_hover_text(
+                                "Removes the clean offline copy from local disk so this file uses 0 B locally (stays safe in Box).",
+                            )
+                            .clicked()
+                        {
+                            bridge.set_path_pinned(path_str.clone(), false);
+                        }
+                    } else if ui
+                        .small_button("Keep Offline")
                         .on_hover_text(
-                            "Removes the clean offline copy from local disk so this file uses 0 B locally (stays safe in Box).",
+                            "Downloads and pins this file offline so it stays available without internet and is never evicted when idle.",
                         )
                         .clicked()
                     {
-                        bridge.set_path_pinned(path_str.clone(), false);
+                        bridge.set_path_pinned(path_str.clone(), true);
                     }
-                } else if ui
-                    .small_button("Keep Offline")
-                    .on_hover_text(
-                        "Downloads and pins this file offline so it stays available without internet and is never evicted when idle.",
-                    )
-                    .clicked()
-                {
-                    bridge.set_path_pinned(path_str.clone(), true);
                 }
             }
         }
@@ -1000,10 +1101,24 @@ fn render_child_folder_row(
         None
     };
 
-    let badge_opt = folder_local_path
-        .as_deref()
-        .and_then(|p| state.badge_for_path(p))
-        .cloned();
+    let directly_excluded = matched_selected_root.is_none()
+        && enclosing_root.is_some_and(|enc| {
+            enc.excluded_box_ids.iter().any(|id| id == &entry.id)
+                || child_rel_prefix
+                    .as_deref()
+                    .is_some_and(|rel| enc.excluded_rel_paths.iter().any(|p| p == rel))
+        });
+    let is_excluded_here = matched_selected_root.is_none()
+        && enclosing_root.is_some_and(|enc| enc.ancestor_excluded || directly_excluded);
+
+    let badge_opt = if is_excluded_here {
+        None
+    } else {
+        folder_local_path
+            .as_deref()
+            .and_then(|p| state.badge_for_path(p))
+            .cloned()
+    };
 
     ui.horizontal_wrapped(|ui| {
         ui.add_space((depth * 18) as f32);
@@ -1098,84 +1213,173 @@ fn render_child_folder_row(
             }
             _ => {
                 if let Some(enc) = enclosing_root {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(148, 163, 184),
-                        format!("(in {})", bidi_display(enc.root_name)),
-                    )
-                    .on_hover_text(
-                        "Included inside an active parent sync folder.",
-                    );
-
-                    if enc.sync_mode == SyncMode::OnlineOnly {
-                        if let Some(ref dir_path) = folder_local_path {
-                            let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
-                            if is_pinned {
+                    if enc.ancestor_excluded {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(148, 163, 184),
+                            "(excluded via parent)",
+                        )
+                        .on_hover_text(
+                            "An ancestor folder is excluded via Selective Sync. Re-include the parent folder or map this folder to a separate drive.",
+                        );
+                        if ui
+                            .small_button("Map Drive...")
+                            .on_hover_text(
+                                "Sync or mount this subfolder on a separate external drive or directory outside its parent sync folder.",
+                            )
+                            .clicked()
+                        {
+                            state.custom_select_modal = Some(CustomSelectModal {
+                                box_folder_id: entry.id.clone(),
+                                name: entry.name.clone(),
+                                sync_mode: if fuse_available {
+                                    SyncMode::OnlineOnly
+                                } else {
+                                    SyncMode::LowFreqClone
+                                },
+                                local_path: target_default,
+                                override_path: String::new(),
+                                use_override: true,
+                            });
+                        }
+                    } else if directly_excluded {
+                        ui.colored_label(egui::Color32::from_rgb(245, 158, 11), "[Excluded]")
+                            .on_hover_text(format!(
+                                "Excluded via Selective Sync inside `{}` (not downloaded locally).",
+                                enc.root_name
+                            ));
+                        if let Some(ref rel_pfx) = child_rel_prefix {
+                            if ui
+                                .small_button("Include in Sync")
+                                .on_hover_text(format!(
+                                    "Removes this exclusion and starts syncing this subfolder locally inside `{}`.",
+                                    enc.root_name
+                                ))
+                                .clicked()
+                            {
+                                bridge.include_subtree(
+                                    enc.root_id,
+                                    rel_pfx.clone(),
+                                    Some(entry.id.clone()),
+                                    enc.sync_mode != SyncMode::OnlineOnly,
+                                );
+                            }
+                        }
+                        if enc.sync_mode != SyncMode::OnlineOnly {
+                            if let Some(ref dir_path) = folder_local_path {
                                 if ui
-                                    .small_button("Make Online-Only")
+                                    .add_enabled(
+                                        fuse_available,
+                                        egui::Button::new("+ Online-Only (0 B)").small(),
+                                    )
+                                    .on_hover_text(if fuse_available {
+                                        "Mounts this excluded Box subfolder on demand as a 0 B Online-Only FUSE carve-out inside its parent folder."
+                                    } else {
+                                        "Requires /dev/fuse + fusermount3 (`fuse3` package) on the host."
+                                    })
+                                    .clicked()
+                                {
+                                    bridge.make_subtree_online_only(dir_path.clone());
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button("Map Drive...")
+                            .on_hover_text(
+                                "Sync or mount this subfolder on a separate external drive or directory outside its parent sync folder.",
+                            )
+                            .clicked()
+                        {
+                            state.custom_select_modal = Some(CustomSelectModal {
+                                box_folder_id: entry.id.clone(),
+                                name: entry.name.clone(),
+                                sync_mode: if fuse_available {
+                                    SyncMode::OnlineOnly
+                                } else {
+                                    SyncMode::LowFreqClone
+                                },
+                                local_path: target_default,
+                                override_path: String::new(),
+                                use_override: true,
+                            });
+                        }
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(148, 163, 184),
+                            format!("(in {})", bidi_display(enc.root_name)),
+                        )
+                        .on_hover_text("Included inside an active parent sync folder.");
+
+                        if enc.sync_mode == SyncMode::OnlineOnly {
+                            if let Some(ref dir_path) = folder_local_path {
+                                let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                                if is_pinned {
+                                    if ui
+                                        .small_button("Make Online-Only")
+                                        .on_hover_text(
+                                            "Unpins this subfolder and frees clean offline copies back to 0 B.",
+                                        )
+                                        .clicked()
+                                    {
+                                        bridge.set_path_pinned(dir_path.clone(), false);
+                                    }
+                                } else if ui
+                                    .small_button("Keep Offline")
                                     .on_hover_text(
-                                        "Unpins this subfolder and frees clean offline copies back to 0 B.",
+                                        "Recursively pins and downloads all files in this subfolder for offline access.",
                                     )
                                     .clicked()
                                 {
-                                    bridge.set_path_pinned(dir_path.clone(), false);
+                                    bridge.set_path_pinned(dir_path.clone(), true);
                                 }
-                            } else if ui
-                                .small_button("Keep Offline")
+                            }
+                        } else if let Some(ref dir_path) = folder_local_path {
+                            if ui
+                                .add_enabled(
+                                    fuse_available,
+                                    egui::Button::new("Make Online-Only (0 B)").small(),
+                                )
+                                .on_hover_text(if fuse_available {
+                                    "Carves out this subfolder as a 0 B Online-Only FUSE mount inside its synced parent folder (requires zero unsynced edits)."
+                                } else {
+                                    "Requires /dev/fuse + fusermount3 (`fuse3` package) on the host."
+                                })
+                                .clicked()
+                            {
+                                bridge.make_subtree_online_only(dir_path.clone());
+                            }
+                        }
+
+                        if ui
+                            .small_button("Map Drive...")
+                            .on_hover_text(
+                                "Sync or mount this subfolder on a separate external drive or directory outside its parent sync folder.",
+                            )
+                            .clicked()
+                        {
+                            state.custom_select_modal = Some(CustomSelectModal {
+                                box_folder_id: entry.id.clone(),
+                                name: entry.name.clone(),
+                                sync_mode: SyncMode::LowFreqClone,
+                                local_path: target_default,
+                                override_path: String::new(),
+                                use_override: true,
+                            });
+                        }
+                        if let Some(ref rel_pfx) = child_rel_prefix {
+                            if ui
+                                .small_button("Exclude Subfolder")
                                 .on_hover_text(
-                                    "Recursively pins and downloads all files in this subfolder for offline access.",
+                                    "Selective Sync exclude: skips this subfolder inside its parent folder, removes clean local copies, and leaves Box untouched.",
                                 )
                                 .clicked()
                             {
-                                bridge.set_path_pinned(dir_path.clone(), true);
+                                bridge.deselect_subtree(
+                                    enc.root_id,
+                                    enc.root_name.to_string(),
+                                    rel_pfx.clone(),
+                                    DeselectDirtyPolicyDto::AbortIfDirty,
+                                );
                             }
-                        }
-                    } else if let Some(ref dir_path) = folder_local_path {
-                        if ui
-                            .add_enabled(
-                                fuse_available,
-                                egui::Button::new("Make Online-Only (0 B)").small(),
-                            )
-                            .on_hover_text(if fuse_available {
-                                "Carves out this subfolder as a 0 B Online-Only FUSE mount inside its synced parent folder (requires zero unsynced edits)."
-                            } else {
-                                "Requires /dev/fuse + fusermount3 (`fuse3` package) on the host."
-                            })
-                            .clicked()
-                        {
-                            bridge.make_subtree_online_only(dir_path.clone());
-                        }
-                    }
-
-                    if ui
-                        .small_button("Map Drive...")
-                        .on_hover_text(
-                            "Sync or mount this subfolder on a separate external drive or directory outside its parent sync folder.",
-                        )
-                        .clicked()
-                    {
-                        state.custom_select_modal = Some(CustomSelectModal {
-                            box_folder_id: entry.id.clone(),
-                            name: entry.name.clone(),
-                            sync_mode: SyncMode::LowFreqClone,
-                            local_path: target_default,
-                            override_path: String::new(),
-                            use_override: true,
-                        });
-                    }
-                    if let Some(ref rel_pfx) = child_rel_prefix {
-                        if ui
-                            .small_button("Exclude Subfolder")
-                            .on_hover_text(
-                                "Selective Sync exclude: skips this subfolder inside its parent folder, removes clean local copies, and leaves Box untouched.",
-                            )
-                            .clicked()
-                        {
-                            bridge.deselect_subtree(
-                                enc.root_id,
-                                enc.root_name.to_string(),
-                                rel_pfx.clone(),
-                                DeselectDirtyPolicyDto::AbortIfDirty,
-                            );
                         }
                     }
                 } else {
@@ -1298,6 +1502,9 @@ fn render_child_folder_row(
                         effective_root_path: sel_root.effective_path.as_str(),
                         sync_mode: sel_root.sync_mode,
                         rel_prefix: "",
+                        excluded_rel_paths: sel_root.excluded_rel_paths.as_slice(),
+                        excluded_box_ids: sel_root.excluded_box_ids.as_slice(),
+                        ancestor_excluded: false,
                     })
                 } else if let (Some(enc), Some(ref rel_pfx)) = (enclosing_root, &child_rel_prefix) {
                     Some(EnclosingRootCtx {
@@ -1306,6 +1513,9 @@ fn render_child_folder_row(
                         effective_root_path: enc.effective_root_path,
                         sync_mode: enc.sync_mode,
                         rel_prefix: rel_pfx.as_str(),
+                        excluded_rel_paths: enc.excluded_rel_paths,
+                        excluded_box_ids: enc.excluded_box_ids,
+                        ancestor_excluded: enc.ancestor_excluded || directly_excluded,
                     })
                 } else {
                     None

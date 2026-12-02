@@ -17,14 +17,17 @@ use crate::transfers::{
     DownloadRequest, TransferConfig, TransferError, UploadRequest, DEFAULT_HASH_BUFFER_BYTES,
 };
 use chrono::{DateTime, NaiveDate, Utc};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use sha1::{Digest as _, Sha1};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::sync::Notify;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -32,6 +35,56 @@ use std::os::unix::fs::MetadataExt;
 pub const DEFAULT_LARGE_CONFLICT_BYTES: u64 = 500 * 1024 * 1024;
 pub const DEFAULT_MAX_LOCAL_DELETES_PER_BATCH: usize = 50;
 pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const DEFAULT_REMOTE_CRAWL_CONCURRENCY: usize = 8;
+
+/// Thread-safe cooperative cancellation signal usable in both async (`tokio::select!`)
+/// and synchronous `spawn_blocking` loops.
+#[derive(Debug, Clone, Default)]
+pub struct CancelSignal {
+    inner: Arc<(AtomicBool, Notify)>,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        if !self.inner.0.swap(true, Ordering::SeqCst) {
+            self.inner.1.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.0.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.inner.1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalScanProgress {
+    pub dirs_scanned: usize,
+    pub entries_found: usize,
+    pub total_bytes: u64,
+    pub current_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteCrawlProgress {
+    pub folders_completed: usize,
+    pub folders_queued: usize,
+    pub items_discovered: usize,
+    pub current_path: Option<String>,
+}
 
 #[derive(Debug, Error)]
 pub enum ReconcileError {
@@ -61,6 +114,9 @@ pub enum ReconcileError {
 
     #[error("tracked item `{0}` not found")]
     TrackedItemNotFound(String),
+
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -488,10 +544,39 @@ pub fn scan_local_subtree_checked(
     tracked_rel_paths: Option<&HashSet<String>>,
     trust_posix_inodes: bool,
 ) -> Result<LocalScanOutput, ReconcileError> {
+    scan_local_subtree_checked_with_progress(
+        root_dir,
+        start_rel,
+        base_ignore,
+        tracked_rel_paths,
+        trust_posix_inodes,
+        None,
+        |_| {},
+    )
+}
+
+/// Scans a single relative subtree with optional cooperative cancellation and live directory progress.
+pub(crate) fn scan_local_subtree_checked_with_progress<F>(
+    root_dir: &Path,
+    start_rel: &str,
+    base_ignore: &IgnoreFilter,
+    tracked_rel_paths: Option<&HashSet<String>>,
+    trust_posix_inodes: bool,
+    cancel: Option<&CancelSignal>,
+    mut on_progress: F,
+) -> Result<LocalScanOutput, ReconcileError>
+where
+    F: FnMut(LocalScanProgress),
+{
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return Err(ReconcileError::Cancelled);
+    }
     let norm_start = normalize_rel_path(start_rel);
     let mut entries = Vec::new();
     let mut case_collisions = Vec::new();
     let mut stack: Vec<(PathBuf, String, IgnoreFilter)> = Vec::new();
+    let mut dirs_scanned = 0usize;
+    let mut total_bytes = 0u64;
 
     if norm_start.is_empty() {
         stack.push((root_dir.to_path_buf(), String::new(), base_ignore.clone()));
@@ -585,6 +670,9 @@ pub fn scan_local_subtree_checked(
     }
 
     while let Some((dir_path, dir_rel, mut dir_ignore)) = stack.pop() {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(ReconcileError::Cancelled);
+        }
         let local_boxignore = dir_path.join(BOXIGNORE_FILENAME);
         if !dir_rel.is_empty() {
             if let Ok(content) = fs::read_to_string(&local_boxignore) {
@@ -603,12 +691,23 @@ pub fn scan_local_subtree_checked(
 
         for (full_path, snap) in kept_children {
             let is_dir = snap.item_type == ItemType::Folder;
+            if !is_dir {
+                total_bytes = total_bytes.saturating_add(snap.size);
+            }
             let rel_path = snap.rel_path.clone();
             entries.push(snap);
             if is_dir {
                 stack.push((full_path, rel_path, dir_ignore.clone()));
             }
         }
+
+        dirs_scanned += 1;
+        on_progress(LocalScanProgress {
+            dirs_scanned,
+            entries_found: entries.len(),
+            total_bytes,
+            current_path: (!dir_rel.is_empty()).then_some(dir_rel),
+        });
     }
 
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -875,19 +974,117 @@ pub async fn fetch_remote_tree(
     fetch_remote_subtree(client, root_box_folder_id, "", ignore).await
 }
 
-/// Lazily fetches active remote Box descendants starting at `(start_folder_id, start_rel)`.
+/// Lazily fetches active remote Box descendants starting at `(start_folder_id, start_rel)`
+/// using bounded HTTP/2 concurrency.
 pub(crate) async fn fetch_remote_subtree(
     client: &BoxApiClient,
     start_folder_id: &str,
     start_rel: &str,
     ignore: &IgnoreFilter,
 ) -> Result<Vec<RemoteSnapshotEntry>, ReconcileError> {
-    let mut out = Vec::new();
-    let mut queue: VecDeque<(String, String)> = VecDeque::new();
-    queue.push_back((start_folder_id.to_string(), normalize_rel_path(start_rel)));
+    fetch_remote_subtrees_concurrent(
+        client,
+        vec![(start_folder_id.to_string(), normalize_rel_path(start_rel))],
+        ignore,
+        DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+        None,
+        |_| {},
+    )
+    .await
+}
 
-    while let Some((folder_id, prefix)) = queue.pop_front() {
-        let items = client.list_all_folder_items(&folder_id).await?;
+/// Crawls one or more remote Box folder seeds with bounded HTTP/2 concurrency, optional
+/// cooperative cancellation, and live folder/item discovery progress.
+pub(crate) async fn fetch_remote_subtrees_concurrent<F>(
+    client: &BoxApiClient,
+    seeds: Vec<(String, String)>,
+    ignore: &IgnoreFilter,
+    concurrency: usize,
+    cancel: Option<&CancelSignal>,
+    on_progress: F,
+) -> Result<Vec<RemoteSnapshotEntry>, ReconcileError>
+where
+    F: FnMut(RemoteCrawlProgress),
+{
+    fetch_remote_subtrees_concurrent_with_folder_filter(
+        client,
+        seeds,
+        ignore,
+        concurrency,
+        cancel,
+        |_, _| true,
+        on_progress,
+    )
+    .await
+}
+
+/// Crawls one or more remote Box folder seeds with bounded HTTP/2 concurrency, optional
+/// cooperative cancellation, live progress, and a per-folder inclusion predicate invoked before
+/// recording or recursing into each discovered subfolder.
+pub(crate) async fn fetch_remote_subtrees_concurrent_with_folder_filter<F, P>(
+    client: &BoxApiClient,
+    seeds: Vec<(String, String)>,
+    ignore: &IgnoreFilter,
+    concurrency: usize,
+    cancel: Option<&CancelSignal>,
+    mut include_folder: P,
+    mut on_progress: F,
+) -> Result<Vec<RemoteSnapshotEntry>, ReconcileError>
+where
+    F: FnMut(RemoteCrawlProgress),
+    P: FnMut(&BoxEntry, &str) -> bool,
+{
+    let max_concurrency = concurrency.max(1);
+    let mut out = Vec::new();
+    let mut pending: VecDeque<(String, String)> = seeds
+        .into_iter()
+        .map(|(fid, rel)| (fid, normalize_rel_path(&rel)))
+        .collect();
+    let mut in_flight = FuturesUnordered::new();
+    let mut folders_completed = 0usize;
+
+    if !pending.is_empty() {
+        on_progress(RemoteCrawlProgress {
+            folders_completed: 0,
+            folders_queued: pending.len(),
+            items_discovered: 0,
+            current_path: pending
+                .front()
+                .and_then(|(_, p)| (!p.is_empty()).then(|| p.clone())),
+        });
+    }
+
+    while !pending.is_empty() || !in_flight.is_empty() {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(ReconcileError::Cancelled);
+        }
+
+        while in_flight.len() < max_concurrency {
+            let Some((folder_id, prefix)) = pending.pop_front() else {
+                break;
+            };
+            let cli = client.clone();
+            in_flight.push(async move {
+                let res = cli.list_all_folder_items(&folder_id).await;
+                (folder_id, prefix, res)
+            });
+        }
+
+        let next = if let Some(sig) = cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => return Err(ReconcileError::Cancelled),
+                item = in_flight.next() => item,
+            }
+        } else {
+            in_flight.next().await
+        };
+
+        let Some((folder_id, prefix, res)) = next else {
+            break;
+        };
+        let items = res?;
+
         for entry in items {
             if entry.item_status.as_deref().is_some_and(|s| s != "active") {
                 continue;
@@ -908,6 +1105,10 @@ pub(crate) async fn fetch_remote_subtree(
                 _ => continue,
             };
 
+            if item_type == ItemType::Folder && !include_folder(&entry, &rel_path) {
+                continue;
+            }
+
             let box_id = entry.id.clone();
             out.push(RemoteSnapshotEntry {
                 box_id: entry.id,
@@ -927,9 +1128,17 @@ pub(crate) async fn fetch_remote_subtree(
             });
 
             if item_type == ItemType::Folder {
-                queue.push_back((box_id, rel_path));
+                pending.push_back((box_id, rel_path));
             }
         }
+
+        folders_completed += 1;
+        on_progress(RemoteCrawlProgress {
+            folders_completed,
+            folders_queued: pending.len() + in_flight.len(),
+            items_discovered: out.len(),
+            current_path: (!prefix.is_empty()).then_some(prefix),
+        });
     }
 
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -6365,17 +6574,38 @@ fn any_inode_present_in_root(
 }
 
 pub(crate) fn compute_sha1_hex_sync(path: &Path) -> io::Result<String> {
+    compute_sha1_hex_cancellable(path, || false, |_| {})?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            "SHA-1 computation unexpectedly cancelled",
+        )
+    })
+}
+
+pub(crate) fn compute_sha1_hex_cancellable<C, F>(
+    path: &Path,
+    is_cancelled: C,
+    mut on_bytes: F,
+) -> io::Result<Option<String>>
+where
+    C: Fn() -> bool,
+    F: FnMut(u64),
+{
     let mut file = File::open(path)?;
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; DEFAULT_HASH_BUFFER_BYTES];
     loop {
+        if is_cancelled() {
+            return Ok(None);
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        on_bytes(n as u64);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(Some(hex::encode(hasher.finalize())))
 }
 
 fn detect_hostname() -> String {
