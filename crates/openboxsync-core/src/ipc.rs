@@ -267,6 +267,78 @@ pub fn collect_active_and_recent_transfers(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonOperationSummary {
+    pub id: i64,
+    pub op_kind: String,
+    pub priority: i32,
+    pub label: String,
+    pub status: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub completed: Option<usize>,
+    #[serde(default)]
+    pub total: Option<usize>,
+    #[serde(default)]
+    pub attempts: i64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// `app_meta` key storing the serialized active [`CircuitBreakerReport`] across daemon restarts.
+pub const META_CIRCUIT_BREAKER_REPORT_JSON: &str = "circuit_breaker_report_json";
+
+/// Summary of missing files grouped by folder inside a tripped mass-delete circuit breaker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircuitBreakerFolderSummary {
+    pub folder_path: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+/// Detailed persisted report captured when the `> 50` local deletion circuit breaker trips,
+/// enabling the GUI/CLI to display exact affected folders/files and resolve them explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CircuitBreakerReport {
+    pub sync_root_id: i64,
+    pub root_name: String,
+    pub local_root_path: String,
+    pub detected_file_deletes: usize,
+    pub total_bytes: u64,
+    pub limit: usize,
+    pub tripped_at: String,
+    #[serde(default)]
+    pub topmost_missing_prefixes: Vec<String>,
+    #[serde(default)]
+    pub folder_summaries: Vec<CircuitBreakerFolderSummary>,
+    #[serde(default)]
+    pub sample_paths: Vec<String>,
+}
+
+/// Loads any persisted active [`CircuitBreakerReport`] from SQLite `app_meta`.
+pub fn load_circuit_breaker_report(store: &StateStore) -> Option<CircuitBreakerReport> {
+    let raw = store.get_meta(META_CIRCUIT_BREAKER_REPORT_JSON).ok()??;
+    serde_json::from_str::<CircuitBreakerReport>(&raw).ok()
+}
+
+/// Persists an active [`CircuitBreakerReport`] into SQLite `app_meta` so it survives restarts.
+pub fn save_circuit_breaker_report(
+    store: &StateStore,
+    report: &CircuitBreakerReport,
+) -> Result<(), crate::db::DbError> {
+    if let Ok(json) = serde_json::to_string(report) {
+        store.set_meta(META_CIRCUIT_BREAKER_REPORT_JSON, &json)?;
+    }
+    Ok(())
+}
+
+/// Clears any persisted [`CircuitBreakerReport`] from SQLite `app_meta`.
+pub fn clear_circuit_breaker_report(store: &StateStore) -> Result<(), crate::db::DbError> {
+    let _ = store.delete_meta(META_CIRCUIT_BREAKER_REPORT_JSON)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
     #[serde(default)]
@@ -289,12 +361,20 @@ pub struct DaemonStatus {
     pub active_transfers: Vec<ActiveTransferSummary>,
     #[serde(default)]
     pub recent_transfers: Vec<RecentTransferSummary>,
+    #[serde(default)]
+    pub active_operation: Option<DaemonOperationSummary>,
+    #[serde(default)]
+    pub queued_operations: Vec<DaemonOperationSummary>,
+    #[serde(default)]
+    pub queued_operations_total: usize,
     pub pending_conflicts: usize,
     #[serde(default)]
     pub rejected_uploads_count: usize,
     #[serde(default)]
     pub warnings: Vec<String>,
     pub recovery_issues: Vec<RecoveryIssue>,
+    #[serde(default)]
+    pub circuit_breaker: Option<CircuitBreakerReport>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
 }
@@ -358,11 +438,34 @@ impl From<DeselectDirtyPolicyDto> for DeselectDirtyPolicy {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecoveryAction {
     AcceptNewMachineId,
-    RelinkRoot { root_id: i64, new_path: String },
-    RecreateRootMarker { root_id: i64 },
-    DisableRoot { root_id: i64 },
+    RelinkRoot {
+        root_id: i64,
+        new_path: String,
+    },
+    RecreateRootMarker {
+        root_id: i64,
+    },
+    DisableRoot {
+        root_id: i64,
+    },
     Revalidate,
     ClearCircuitBreakerAndResume,
+    /// Explicitly approves the currently paused bulk deletion batch for `sync_root_id`, running a
+    /// single authorized reconciliation pass that propagates those deletes to Box Trash while
+    /// keeping the normal 50-file safety limit active for all subsequent syncs.
+    ApproveCircuitBreakerDeletes {
+        sync_root_id: i64,
+    },
+    /// Re-downloads the missing files from Box back onto this computer without deleting anything
+    /// on Box, then resumes normal syncing.
+    RestoreCircuitBreakerFiles {
+        sync_root_id: i64,
+    },
+    /// Adds local selective-sync exclusion rules for the topmost missing folders/files so they
+    /// stay safe on Box and stop triggering deletion checks locally, then resumes syncing.
+    SkipCircuitBreakerPaths {
+        sync_root_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,6 +673,10 @@ pub enum IpcRequest {
         rel_path_prefix: String,
         #[serde(default)]
         box_item_id: Option<String>,
+        /// When `true`, immediately hydrate/reconcile ONLY this re-included file or subfolder
+        /// against Box (instead of forcing a full-root sync crawl).
+        #[serde(default)]
+        hydrate: bool,
     },
     ResolveConflict {
         box_id: String,
@@ -917,6 +1024,7 @@ mod tests {
                 root_id: 1,
                 rel_path_prefix: "Archive".to_string(),
                 box_item_id: Some("fld-arch".to_string()),
+                hydrate: true,
             },
             IpcRequest::ResolveConflict {
                 box_id: "999".to_string(),
@@ -1043,10 +1151,14 @@ mod tests {
             queue: QueueMetricsDto::default(),
             active_transfers: Vec::new(),
             recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
             pending_conflicts: 0,
             rejected_uploads_count: 1,
             warnings: vec!["[413 File Size Limit] video.mp4: exceeds account limit".to_string()],
             recovery_issues: Vec::new(),
+            circuit_breaker: None,
             last_sync_at: None,
             last_error: None,
         };

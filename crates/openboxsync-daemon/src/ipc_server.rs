@@ -3,16 +3,21 @@ use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 128;
+const IPC_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const IPC_ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum IpcServerError {
@@ -51,8 +56,10 @@ where
     F: Fn(IpcRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = IpcResponse> + Send + 'static,
 {
-    let handler = std::sync::Arc::new(handler);
+    let handler = Arc::new(handler);
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNECTIONS));
     tokio::spawn(async move {
+        let mut last_accept_warn: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -63,15 +70,33 @@ where
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _addr)) => {
-                            let h = std::sync::Arc::clone(&handler);
+                            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                tokio::spawn(async move {
+                                    let (_, mut writer) = stream.into_split();
+                                    let resp = IpcResponse::Error {
+                                        code: "daemon_busy".to_string(),
+                                        message: "Too many concurrent IPC requests; retry shortly".to_string(),
+                                    };
+                                    let _ = write_response(&mut writer, &resp).await;
+                                });
+                                continue;
+                            };
+                            let h = Arc::clone(&handler);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 if let Err(err) = handle_connection(stream, h).await {
                                     tracing::debug!(error = %err, "IPC connection closed with error");
                                 }
                             });
                         }
                         Err(err) => {
-                            tracing::warn!(error = %err, "IPC accept error");
+                            let should_log = last_accept_warn
+                                .is_none_or(|ts| ts.elapsed() >= IPC_ACCEPT_WARN_INTERVAL);
+                            if should_log {
+                                last_accept_warn = Some(Instant::now());
+                                tracing::warn!(error = %err, "IPC accept error; backing off briefly");
+                            }
+                            tokio::time::sleep(IPC_ACCEPT_ERROR_BACKOFF).await;
                         }
                     }
                 }

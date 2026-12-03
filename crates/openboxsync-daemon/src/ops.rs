@@ -1,0 +1,742 @@
+use crate::watcher::coalesce_dirty_prefixes;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use openboxsync_core::db::{
+    NewPendingOperation, PendingOpStatus, PendingOperation, StateStore, SyncMode,
+    OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_INCREMENTAL_SYNC, OP_PRIORITY_INTERACTIVE,
+};
+use openboxsync_core::ipc::{
+    ConflictResolutionDto, DaemonOperationSummary, DeselectDirtyPolicyDto, IpcResponse,
+    RecoveryAction,
+};
+use openboxsync_core::reconciler::{CancelSignal, SyncProgressCallback, SyncProgressUpdate};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{oneshot, Notify};
+
+/// Maximum queued operation summaries returned in `DaemonStatus` snapshots.
+pub const MAX_STATUS_QUEUED_OPS: usize = 25;
+/// Maximum dirty prefixes merged into a single `LocalWatchSync` before promoting to full local diff.
+const MAX_MERGED_WATCH_PREFIXES: usize = 64;
+/// Maximum consecutive transient retries for a background operation before logging and clearing.
+pub const MAX_BACKGROUND_OP_ATTEMPTS: i64 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreemptReason {
+    HigherPriority,
+    Paused,
+    Shutdown,
+}
+
+/// Typed durable payload persisted in SQLite `pending_operations.payload_json` so queued and
+/// interrupted operations across local files, Online-Only FUSE mounts, remote Box events, and
+/// interactive UI/CLI tree changes coordinate cleanly and survive daemon restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DurableOpPayload {
+    // Priority 2: Incremental sync (local inotify, remote Box events, FUSE dirty staging uploads)
+    LocalWatchSync {
+        root_id: i64,
+        #[serde(default)]
+        dirty_prefixes: Vec<String>,
+        #[serde(default)]
+        full_root_scan: bool,
+    },
+    RemoteEventsSync,
+    FlushOnlineDirty,
+
+    // Priority 3: Heavy background work (preemptible by Priority 1 interactive ops)
+    LowFreqScan {
+        root_id: i64,
+    },
+    SyncNow {
+        root_id: Option<i64>,
+    },
+    ScanLocalNow {
+        root_id: Option<i64>,
+    },
+
+    // Priority 1: Interactive user operations (preempt Priority 2/3 within <1s)
+    MakeSubtreeOnlineOnly {
+        path: String,
+    },
+    RestoreSubtreeLocal {
+        path: String,
+    },
+    DeselectSubtree {
+        root_id: i64,
+        rel_path_prefix: String,
+        dirty_policy: DeselectDirtyPolicyDto,
+    },
+    IncludeSubtree {
+        root_id: i64,
+        rel_path_prefix: String,
+        box_item_id: Option<String>,
+        hydrate: bool,
+    },
+    UpsertSyncRoot {
+        box_folder_id: String,
+        name: String,
+        sync_mode: SyncMode,
+        local_path: String,
+        local_override_path: Option<String>,
+    },
+    MoveSyncRoot {
+        root_id: i64,
+        new_path: String,
+        as_override: bool,
+        move_existing_files: bool,
+    },
+    DeselectSyncRoot {
+        root_id: i64,
+        dirty_policy: DeselectDirtyPolicyDto,
+        delete_local_files: bool,
+    },
+    RenameOnlineOnlyRoot {
+        root_or_path: String,
+        new_name: String,
+        new_parent_path: Option<String>,
+    },
+    SetPathPinned {
+        path: String,
+        pinned: bool,
+    },
+    ResolveConflict {
+        box_id: String,
+        choice: ConflictResolutionDto,
+    },
+    ApplyRecovery {
+        action: RecoveryAction,
+    },
+}
+
+impl DurableOpPayload {
+    pub fn op_kind(&self) -> &'static str {
+        match self {
+            Self::LocalWatchSync { .. } => "local_watch_sync",
+            Self::RemoteEventsSync => "remote_events_sync",
+            Self::FlushOnlineDirty => "flush_online_dirty",
+            Self::LowFreqScan { .. } => "low_freq_scan",
+            Self::SyncNow { .. } => "sync_now",
+            Self::ScanLocalNow { .. } => "scan_local_now",
+            Self::MakeSubtreeOnlineOnly { .. } => "make_subtree_online_only",
+            Self::RestoreSubtreeLocal { .. } => "restore_subtree_local",
+            Self::DeselectSubtree { .. } => "deselect_subtree",
+            Self::IncludeSubtree { .. } => "include_subtree",
+            Self::UpsertSyncRoot { .. } => "upsert_sync_root",
+            Self::MoveSyncRoot { .. } => "move_sync_root",
+            Self::DeselectSyncRoot { .. } => "deselect_sync_root",
+            Self::RenameOnlineOnlyRoot { .. } => "rename_online_only_root",
+            Self::SetPathPinned { .. } => "set_path_pinned",
+            Self::ResolveConflict { .. } => "resolve_conflict",
+            Self::ApplyRecovery { .. } => "apply_recovery",
+        }
+    }
+
+    pub fn priority(&self) -> i32 {
+        match self {
+            Self::MakeSubtreeOnlineOnly { .. }
+            | Self::RestoreSubtreeLocal { .. }
+            | Self::DeselectSubtree { .. }
+            | Self::IncludeSubtree { .. }
+            | Self::UpsertSyncRoot { .. }
+            | Self::MoveSyncRoot { .. }
+            | Self::DeselectSyncRoot { .. }
+            | Self::RenameOnlineOnlyRoot { .. }
+            | Self::SetPathPinned { .. }
+            | Self::ResolveConflict { .. }
+            | Self::ApplyRecovery { .. } => OP_PRIORITY_INTERACTIVE,
+            Self::LocalWatchSync { .. } | Self::RemoteEventsSync | Self::FlushOnlineDirty => {
+                OP_PRIORITY_INCREMENTAL_SYNC
+            }
+            Self::LowFreqScan { .. } | Self::SyncNow { .. } | Self::ScanLocalNow { .. } => {
+                OP_PRIORITY_HEAVY_BACKGROUND
+            }
+        }
+    }
+
+    pub fn sync_root_id(&self) -> Option<i64> {
+        match self {
+            Self::LocalWatchSync { root_id, .. }
+            | Self::LowFreqScan { root_id }
+            | Self::DeselectSubtree { root_id, .. }
+            | Self::IncludeSubtree { root_id, .. }
+            | Self::MoveSyncRoot { root_id, .. }
+            | Self::DeselectSyncRoot { root_id, .. } => Some(*root_id),
+            Self::SyncNow { root_id } | Self::ScanLocalNow { root_id } => *root_id,
+            _ => None,
+        }
+    }
+
+    pub fn default_label(&self) -> String {
+        match self {
+            Self::LocalWatchSync {
+                dirty_prefixes,
+                full_root_scan,
+                ..
+            } => {
+                if *full_root_scan || dirty_prefixes.is_empty() {
+                    "Sync local changes".to_string()
+                } else if dirty_prefixes.len() == 1 {
+                    format!("Sync local changes in '{}'", dirty_prefixes[0])
+                } else {
+                    format!("Sync local changes ({} folders)", dirty_prefixes.len())
+                }
+            }
+            Self::RemoteEventsSync => "Sync remote Box updates".to_string(),
+            Self::FlushOnlineDirty => "Upload Online-Only edits".to_string(),
+            Self::LowFreqScan { .. } => "Scheduled local scan".to_string(),
+            Self::SyncNow { .. } => "Sync now".to_string(),
+            Self::ScanLocalNow { .. } => "Scan local folder".to_string(),
+            Self::MakeSubtreeOnlineOnly { path } => {
+                format!("Make '{}' Online-Only", leaf_name(path))
+            }
+            Self::RestoreSubtreeLocal { path } => {
+                format!("Restore '{}' to Local Sync", leaf_name(path))
+            }
+            Self::DeselectSubtree {
+                rel_path_prefix, ..
+            } => format!("Skip '{}'", leaf_name(rel_path_prefix)),
+            Self::IncludeSubtree {
+                rel_path_prefix, ..
+            } => format!("Sync '{}' locally", leaf_name(rel_path_prefix)),
+            Self::UpsertSyncRoot { name, .. } => format!("Update folder '{name}'"),
+            Self::MoveSyncRoot { .. } => "Change folder location".to_string(),
+            Self::DeselectSyncRoot { .. } => "Stop syncing folder".to_string(),
+            Self::RenameOnlineOnlyRoot { new_name, .. } => {
+                format!("Rename Online-Only folder to '{new_name}'")
+            }
+            Self::SetPathPinned { path, pinned } => {
+                if *pinned {
+                    format!("Keep '{}' offline", leaf_name(path))
+                } else {
+                    format!("Make '{}' Online-Only", leaf_name(path))
+                }
+            }
+            Self::ResolveConflict { .. } => "Resolve file conflict".to_string(),
+            Self::ApplyRecovery { action } => match action {
+                RecoveryAction::ApproveCircuitBreakerDeletes { .. } => {
+                    "Delete confirmed missing files on Box".to_string()
+                }
+                RecoveryAction::RestoreCircuitBreakerFiles { .. } => {
+                    "Restore missing files from Box".to_string()
+                }
+                RecoveryAction::SkipCircuitBreakerPaths { .. } => {
+                    "Keep missing folders on Box (skip locally)".to_string()
+                }
+                _ => "Apply recovery action".to_string(),
+            },
+        }
+    }
+
+    pub fn is_background_retrying_op(&self) -> bool {
+        matches!(
+            self,
+            Self::LocalWatchSync { .. }
+                | Self::RemoteEventsSync
+                | Self::FlushOnlineDirty
+                | Self::LowFreqScan { .. }
+        )
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+}
+
+fn leaf_name(path: &str) -> &str {
+    Path::new(path.trim_end_matches('/'))
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+#[derive(Debug, Clone)]
+struct ActiveOperationState {
+    id: i64,
+    op_kind: String,
+    priority: i32,
+    label: String,
+    detail: Option<String>,
+    completed: Option<usize>,
+    total: Option<usize>,
+    attempts: i64,
+    cancel: CancelSignal,
+    preempt_reason: Option<PreemptReason>,
+}
+
+/// Coordinates all mutating daemon operations across local disk changes, remote Box events,
+/// Online-Only FUSE dirty uploads, scheduled scans, and interactive GUI/CLI mutations.
+///
+/// Backed by SQLite `pending_operations` so queued and interrupted operations survive restarts,
+/// while Priority 1 interactive commands cooperatively preempt Priority 2/3 background work in
+/// under a second instead of failing with `[sync_busy]`.
+pub struct OperationCoordinator {
+    store: Arc<StateStore>,
+    wake_notify: Notify,
+    active: StdMutex<Option<ActiveOperationState>>,
+    waiters: StdMutex<HashMap<i64, oneshot::Sender<IpcResponse>>>,
+    seq: AtomicU64,
+}
+
+impl OperationCoordinator {
+    pub fn new(store: Arc<StateStore>) -> Self {
+        Self {
+            store,
+            wake_notify: Notify::new(),
+            active: StdMutex::new(None),
+            waiters: StdMutex::new(HashMap::new()),
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Wakes the coordinator loop immediately (e.g. after `Resume`, drive mount, or new enqueue).
+    pub fn wake(&self) {
+        self.wake_notify.notify_one();
+    }
+
+    /// Waits for a wakeup notification from `wake()`.
+    pub async fn wait_for_wake(&self) {
+        self.wake_notify.notified().await;
+    }
+
+    /// Recovers interrupted SQLite operations and Online-Only dirty uploads after a daemon
+    /// restart or crash, automatically enqueueing follow-up work for any unfinished uploads/syncs.
+    pub fn recover_on_startup(&self) -> (usize, usize) {
+        let reset_ops = self
+            .store
+            .reset_interrupted_pending_operations_on_startup()
+            .unwrap_or(0);
+        let reset_dirty = self
+            .store
+            .reset_uploading_dirty_staging_to_pending()
+            .unwrap_or(0);
+
+        // If any Online-Only dirty staging files are pending upload (either newly reset from
+        // `uploading` or already `pending_upload`), ensure a durable FlushOnlineDirty op exists.
+        if let Ok(dirty_rows) = self.store.list_all_dirty_staging_files() {
+            if dirty_rows
+                .iter()
+                .any(|d| d.dirty_state == openboxsync_core::db::DirtyStagingState::PendingUpload)
+            {
+                let _ = self.enqueue_flush_online_dirty();
+            }
+        }
+
+        // If any enabled disk root has tracked_items left in pending_upload / pending_download
+        // from an interrupted sync, enqueue a scoped LocalWatchSync for those paths.
+        if let Ok(pending_roots) = self
+            .store
+            .list_roots_with_pending_tracked_items(MAX_MERGED_WATCH_PREFIXES)
+        {
+            for (root_id, rel_paths) in pending_roots {
+                let full_scan = rel_paths.len() >= MAX_MERGED_WATCH_PREFIXES;
+                let _ = self.enqueue_local_watch_sync(root_id, rel_paths, full_scan, None);
+            }
+        }
+
+        if reset_ops > 0 || reset_dirty > 0 {
+            tracing::info!(
+                reset_ops,
+                reset_dirty,
+                "recovered interrupted durable operations on daemon startup"
+            );
+        }
+        (reset_ops, reset_dirty)
+    }
+
+    /// Enqueues (or coalesces) a durable local `inotify` watch sync for `root_id`.
+    pub fn enqueue_local_watch_sync(
+        &self,
+        root_id: i64,
+        dirty_prefixes: Vec<String>,
+        full_root_scan: bool,
+        root_name: Option<&str>,
+    ) -> Result<PendingOperation, String> {
+        let payload = DurableOpPayload::LocalWatchSync {
+            root_id,
+            dirty_prefixes,
+            full_root_scan,
+        };
+        let label = match root_name {
+            Some(name) => format!("Sync local changes in '{name}'"),
+            None => payload.default_label(),
+        };
+        let new_op = NewPendingOperation {
+            priority: OP_PRIORITY_INCREMENTAL_SYNC,
+            op_kind: payload.op_kind().to_string(),
+            dedup_key: format!("local_watch:root={root_id}"),
+            sync_root_id: Some(root_id),
+            label: label.clone(),
+            payload_json: payload.to_json(),
+        };
+        let row = self
+            .store
+            .enqueue_or_coalesce_pending_operation(&new_op, |existing_raw, incoming_raw| {
+                let merged = merge_local_watch_payloads(existing_raw, incoming_raw);
+                (merged.to_json(), label.clone())
+            })
+            .map_err(|e| e.to_string())?;
+        self.preempt_if_lower_priority_active(row.priority, PreemptReason::HigherPriority);
+        self.wake();
+        Ok(row)
+    }
+
+    /// Enqueues (or coalesces) a durable remote Box event stream sync pass.
+    pub fn enqueue_remote_events_sync(&self) -> Result<PendingOperation, String> {
+        let payload = DurableOpPayload::RemoteEventsSync;
+        let label = payload.default_label();
+        let new_op = NewPendingOperation {
+            priority: OP_PRIORITY_INCREMENTAL_SYNC,
+            op_kind: payload.op_kind().to_string(),
+            dedup_key: "remote_events".to_string(),
+            sync_root_id: None,
+            label: label.clone(),
+            payload_json: payload.to_json(),
+        };
+        let row = self
+            .store
+            .enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
+                (incoming.to_string(), label.clone())
+            })
+            .map_err(|e| e.to_string())?;
+        self.preempt_if_lower_priority_active(row.priority, PreemptReason::HigherPriority);
+        self.wake();
+        Ok(row)
+    }
+
+    /// Enqueues (or coalesces) a durable flush of pending Online-Only FUSE dirty staging uploads.
+    pub fn enqueue_flush_online_dirty(&self) -> Result<PendingOperation, String> {
+        let payload = DurableOpPayload::FlushOnlineDirty;
+        let label = payload.default_label();
+        let new_op = NewPendingOperation {
+            priority: OP_PRIORITY_INCREMENTAL_SYNC,
+            op_kind: payload.op_kind().to_string(),
+            dedup_key: "flush_online_dirty".to_string(),
+            sync_root_id: None,
+            label: label.clone(),
+            payload_json: payload.to_json(),
+        };
+        let row = self
+            .store
+            .enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
+                (incoming.to_string(), label.clone())
+            })
+            .map_err(|e| e.to_string())?;
+        self.preempt_if_lower_priority_active(row.priority, PreemptReason::HigherPriority);
+        self.wake();
+        Ok(row)
+    }
+
+    /// Enqueues (or coalesces) a scheduled `LowFreqClone` local scan for `root_id`.
+    pub fn enqueue_low_freq_scan(
+        &self,
+        root_id: i64,
+        root_name: &str,
+    ) -> Result<PendingOperation, String> {
+        let payload = DurableOpPayload::LowFreqScan { root_id };
+        let label = format!("Scheduled local scan of '{root_name}'");
+        let new_op = NewPendingOperation {
+            priority: OP_PRIORITY_HEAVY_BACKGROUND,
+            op_kind: payload.op_kind().to_string(),
+            dedup_key: format!("low_freq_scan:root={root_id}"),
+            sync_root_id: Some(root_id),
+            label: label.clone(),
+            payload_json: payload.to_json(),
+        };
+        let row = self
+            .store
+            .enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
+                (incoming.to_string(), label.clone())
+            })
+            .map_err(|e| e.to_string())?;
+        self.wake();
+        Ok(row)
+    }
+
+    /// Persists an interactive (or explicit user-triggered) operation in SQLite, preempts any
+    /// lower-priority background sync currently running, and awaits its `IpcResponse`.
+    /// Even if the caller disconnects or the daemon restarts before execution, the persisted row
+    /// survives in SQLite and resumes automatically.
+    pub async fn submit_and_wait(
+        &self,
+        payload: DurableOpPayload,
+        label_override: Option<String>,
+    ) -> IpcResponse {
+        let priority = payload.priority();
+        let label = label_override.unwrap_or_else(|| payload.default_label());
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let unique_dedup = format!(
+            "ipc:{}:{}:{}:{seq}",
+            payload.op_kind(),
+            std::process::id(),
+            Utc::now().timestamp_millis(),
+        );
+        let new_op = NewPendingOperation {
+            priority,
+            op_kind: payload.op_kind().to_string(),
+            dedup_key: unique_dedup,
+            sync_root_id: payload.sync_root_id(),
+            label,
+            payload_json: payload.to_json(),
+        };
+
+        let row = match self.store.enqueue_pending_operation(&new_op) {
+            Ok(r) => r,
+            Err(err) => {
+                return IpcResponse::Error {
+                    code: "db_error".to_string(),
+                    message: format!("Failed to persist operation: {err}"),
+                };
+            }
+        };
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            w.insert(row.id, tx);
+        }
+
+        // If a lower-priority background op is running right now, preempt it immediately!
+        self.preempt_if_lower_priority_active(priority, PreemptReason::HigherPriority);
+        self.wake();
+
+        match rx.await {
+            Ok(resp) => resp,
+            Err(_) => IpcResponse::Error {
+                code: "daemon_shutting_down".to_string(),
+                message: "OpenBoxSync daemon is restarting; this operation has been saved and will resume automatically.".to_string(),
+            },
+        }
+    }
+
+    /// Preempts any currently active operation whose priority is strictly worse (`> threshold`)
+    /// than `threshold` (e.g., passing `OP_PRIORITY_INTERACTIVE` preempts Priority 2 and 3 work).
+    pub fn preempt_if_lower_priority_active(&self, threshold: i32, reason: PreemptReason) -> bool {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut act) = *guard {
+            if act.priority > threshold {
+                if act.preempt_reason.is_none() {
+                    act.preempt_reason = Some(reason);
+                }
+                act.cancel.cancel();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Signals cancellation to ANY currently active operation (used on daemon shutdown).
+    pub fn cancel_active_for_shutdown(&self) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut act) = *guard {
+            act.preempt_reason = Some(PreemptReason::Shutdown);
+            act.cancel.cancel();
+        }
+        self.wake();
+    }
+
+    /// Drops all pending IPC waiters during shutdown (leaving persisted rows safely in SQLite).
+    pub fn drop_all_waiters_on_shutdown(&self) {
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        w.clear();
+    }
+
+    /// Marks `op` as the active running operation and returns `(CancelSignal, SyncProgressCallback)`.
+    pub fn begin_active(
+        self: &Arc<Self>,
+        op: &PendingOperation,
+    ) -> (CancelSignal, SyncProgressCallback) {
+        let cancel = CancelSignal::new();
+        {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ActiveOperationState {
+                id: op.id,
+                op_kind: op.op_kind.clone(),
+                priority: op.priority,
+                label: op.label.clone(),
+                detail: None,
+                completed: None,
+                total: None,
+                attempts: op.attempts,
+                cancel: cancel.clone(),
+                preempt_reason: None,
+            });
+        }
+
+        // Check immediately whether a higher-priority op already arrived right after claim!
+        if op.priority > OP_PRIORITY_INTERACTIVE
+            && self
+                .store
+                .has_pending_operation_with_priority_lte(OP_PRIORITY_INTERACTIVE)
+                .unwrap_or(false)
+        {
+            self.preempt_if_lower_priority_active(
+                OP_PRIORITY_INTERACTIVE,
+                PreemptReason::HigherPriority,
+            );
+        }
+
+        let op_id = op.id;
+        let coord = Arc::clone(self);
+        let progress_cb: SyncProgressCallback = Arc::new(move |upd: SyncProgressUpdate| {
+            let mut guard = coord.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut act) = *guard {
+                if act.id == op_id {
+                    act.detail = Some(upd.detail);
+                    act.completed = upd.completed;
+                    act.total = upd.total;
+                }
+            }
+        });
+
+        (cancel, progress_cb)
+    }
+
+    /// Updates the live detail string of the currently running operation (for short interactive ops).
+    pub fn update_active_detail(&self, op_id: i64, detail: impl Into<String>) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut act) = *guard {
+            if act.id == op_id {
+                act.detail = Some(detail.into());
+            }
+        }
+    }
+
+    /// Clears the active operation state and returns any recorded `PreemptReason`.
+    pub fn finish_active(&self, op_id: i64) -> Option<PreemptReason> {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|a| a.id == op_id) {
+            guard.take().and_then(|a| a.preempt_reason)
+        } else {
+            None
+        }
+    }
+
+    /// Delivers an `IpcResponse` to the live IPC caller waiting on `op_id` (if still connected).
+    pub fn resolve_waiter(&self, op_id: i64, resp: IpcResponse) {
+        let tx = {
+            let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            w.remove(&op_id)
+        };
+        if let Some(sender) = tx {
+            let _ = sender.send(resp);
+        }
+    }
+
+    /// Returns whether an IPC caller is currently awaiting `op_id`.
+    pub fn has_live_waiter(&self, op_id: i64) -> bool {
+        let w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        w.contains_key(&op_id)
+    }
+
+    /// Returns a lock-free snapshot of the currently running operation for `DaemonStatus`.
+    pub fn active_operation_summary(&self) -> Option<DaemonOperationSummary> {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|a| DaemonOperationSummary {
+            id: a.id,
+            op_kind: a.op_kind.clone(),
+            priority: a.priority,
+            label: a.label.clone(),
+            status: "running".to_string(),
+            detail: a.detail.clone(),
+            completed: a.completed,
+            total: a.total,
+            attempts: a.attempts,
+            last_error: None,
+        })
+    }
+
+    /// Collects `(active_operation, queued_operations, queued_operations_total)` for `DaemonStatus`.
+    pub fn status_snapshot(
+        &self,
+    ) -> (
+        Option<DaemonOperationSummary>,
+        Vec<DaemonOperationSummary>,
+        usize,
+    ) {
+        let active = self.active_operation_summary();
+        let active_id = active.as_ref().map(|a| a.id);
+        let queued_total = self.store.count_queued_pending_operations().unwrap_or(0);
+        let queued: Vec<DaemonOperationSummary> = self
+            .store
+            .list_pending_operations(MAX_STATUS_QUEUED_OPS + 1)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| Some(row.id) != active_id && row.status != PendingOpStatus::Running)
+            .take(MAX_STATUS_QUEUED_OPS)
+            .map(|row| DaemonOperationSummary {
+                id: row.id,
+                op_kind: row.op_kind,
+                priority: row.priority,
+                label: row.label,
+                status: row.status.as_str().to_string(),
+                detail: None,
+                completed: None,
+                total: None,
+                attempts: row.attempts,
+                last_error: row.last_error,
+            })
+            .collect();
+        (active, queued, queued_total)
+    }
+
+    /// Computes exponential retry backoff for transient background operation failures.
+    pub fn compute_retry_not_before(attempts: i64) -> DateTime<Utc> {
+        let exp = (attempts.saturating_sub(1)).clamp(0, 4) as u32;
+        let secs = (5i64 * (1i64 << exp)).min(60);
+        Utc::now() + ChronoDuration::seconds(secs)
+    }
+}
+
+fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> DurableOpPayload {
+    let existing = DurableOpPayload::from_json(existing_raw).ok();
+    let incoming = DurableOpPayload::from_json(incoming_raw).ok();
+    match (existing, incoming) {
+        (
+            Some(DurableOpPayload::LocalWatchSync {
+                root_id,
+                dirty_prefixes: p1,
+                full_root_scan: f1,
+            }),
+            Some(DurableOpPayload::LocalWatchSync {
+                dirty_prefixes: p2,
+                full_root_scan: f2,
+                ..
+            }),
+        ) => {
+            if f1 || f2 {
+                DurableOpPayload::LocalWatchSync {
+                    root_id,
+                    dirty_prefixes: Vec::new(),
+                    full_root_scan: true,
+                }
+            } else {
+                let merged = coalesce_dirty_prefixes(p1.into_iter().chain(p2));
+                if merged.len() > MAX_MERGED_WATCH_PREFIXES || merged.is_empty() {
+                    DurableOpPayload::LocalWatchSync {
+                        root_id,
+                        dirty_prefixes: Vec::new(),
+                        full_root_scan: true,
+                    }
+                } else {
+                    DurableOpPayload::LocalWatchSync {
+                        root_id,
+                        dirty_prefixes: merged,
+                        full_root_scan: false,
+                    }
+                }
+            }
+        }
+        (_, Some(inc)) => inc,
+        (Some(ex), None) => ex,
+        (None, None) => DurableOpPayload::RemoteEventsSync,
+    }
+}

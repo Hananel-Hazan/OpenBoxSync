@@ -18,10 +18,13 @@ use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BAS
 use openboxsync_core::db::{StateStore, SyncMode, TransferDirection};
 use openboxsync_core::ipc::{
     is_socket_alive, AdoptionJobState, BadgesStatusDto, DaemonStatus, HydrationStatusDto,
-    IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry,
+    IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry, RecoveryAction,
 };
 use openboxsync_core::logging::init_daemon_logging;
-use openboxsync_core::paths::{AppPaths, RealUserHome};
+use openboxsync_core::paths::{
+    ensure_not_running_as_root, format_state_root_permission_hint, spawn_detached_daemon, AppPaths,
+    DetachedDaemonLaunch, RealUserHome,
+};
 use openboxsync_core::startup::{
     validate_cache_path_not_in_sync_roots, StartupEnvironment, StartupMode, StartupValidator,
 };
@@ -73,6 +76,10 @@ struct Cli {
     /// Do not automatically open --ui on first-run or recovery startup
     #[arg(long, global = true)]
     no_ui_on_startup: bool,
+
+    /// Do not automatically start the background sync daemon when launching --ui
+    #[arg(long, hide = true, global = true)]
+    no_auto_start_daemon: bool,
 
     /// Automatically close the --ui helper window after N milliseconds (testing helper)
     #[arg(long, hide = true, global = true)]
@@ -135,8 +142,35 @@ enum Commands {
     IncludeSubtree(IncludeSubtreeArgs),
     /// Rename (or move) an Online-Only FUSE root cleanly via unmount -> Box PUT -> local rename -> remount
     RenameRoot(RenameRootArgs),
+    /// Review or resolve a tripped mass-deletion circuit breaker (`approve`, `restore`, or `skip`)
+    CircuitBreaker(CircuitBreakerArgs),
     /// Stop the running daemon cleanly over Unix socket IPC
     Quit(OutputArgs),
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CircuitBreakerResolutionArg {
+    /// Confirm the bulk deletion and move those files to Box Trash too (keeps 50-file protection active afterward)
+    Approve,
+    /// Re-download missing files from Box back onto this PC without deleting anything on Box
+    Restore,
+    /// Keep files safe on Box and add local skip/exclusion rules for the missing paths
+    Skip,
+}
+
+#[derive(Args, Debug)]
+struct CircuitBreakerArgs {
+    /// Resolution action: `approve`, `restore`, or `skip`
+    #[arg(value_enum)]
+    action: CircuitBreakerResolutionArg,
+
+    /// Target sync root ID (defaults to the active circuit breaker's root ID)
+    #[arg(long)]
+    root_id: Option<i64>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -472,13 +506,40 @@ struct AuthTestArgs {
     api_base_url: String,
 }
 
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    const TARGET_SOFT_NOFILE: libc::rlim_t = 65_536;
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid stack-allocated `libc::rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        let target = if lim.rlim_max == libc::RLIM_INFINITY {
+            TARGET_SOFT_NOFILE
+        } else {
+            lim.rlim_max.min(TARGET_SOFT_NOFILE)
+        };
+        if lim.rlim_cur < target {
+            lim.rlim_cur = target;
+            // Best-effort bump; ignore permission/limit errors cleanly.
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() {}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    raise_open_file_limit();
     let cli = Cli::parse();
+    ensure_not_running_as_root()?;
     let paths = AppPaths::resolve(cli.home.clone())?;
 
     if cli.ui {
-        return exec_ui_helper(&paths, &cli);
+        return exec_ui_helper(&paths, &cli).await;
     }
 
     match cli.command {
@@ -528,28 +589,70 @@ async fn main() -> Result<()> {
         Some(Commands::RestoreLocal(args)) => run_restore_local_command(&paths, args).await,
         Some(Commands::IncludeSubtree(args)) => run_include_subtree_command(&paths, args).await,
         Some(Commands::RenameRoot(args)) => run_rename_root_command(&paths, args).await,
+        Some(Commands::CircuitBreaker(args)) => run_circuit_breaker_command(&paths, args).await,
         Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
         None => run_daemon_entrypoint(paths, &cli).await,
     }
 }
 
+fn is_permission_denied_anyhow(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            return io_err.kind() == std::io::ErrorKind::PermissionDenied;
+        }
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("permission denied") || msg.contains("readonly database")
+    })
+}
+
+fn attach_permission_hint(err: anyhow::Error, state_root: &std::path::Path) -> anyhow::Error {
+    if is_permission_denied_anyhow(&err) {
+        err.context(format_state_root_permission_hint(state_root))
+    } else {
+        err
+    }
+}
+
+fn should_auto_start_daemon_for_ui(cli: &Cli) -> bool {
+    !cli.smoke_check && cli.auto_close_ms.is_none() && !cli.no_auto_start_daemon
+}
+
+fn should_open_ui_when_already_running(cli: &Cli, has_graphical_display: bool) -> bool {
+    !cli.no_tray && !cli.no_ui_on_startup && has_graphical_display
+}
+
 async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
-    paths.ensure_dirs()?;
-    init_daemon_logging(&paths, true)?;
+    let has_graphical_display =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+
+    // Deterministic activation: if the user launches the AppImage / `openboxsync` directly in a
+    // desktop session while the background daemon is already active, open the UI window connected
+    // to the running daemon instead of failing with AlreadyRunning.
+    if should_open_ui_when_already_running(cli, has_graphical_display)
+        && is_socket_alive(&paths.socket_path()).await
+    {
+        return exec_ui_helper(&paths, cli).await;
+    }
+
+    paths
+        .ensure_dirs()
+        .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
+    init_daemon_logging(&paths, true)
+        .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
     let env = StartupEnvironment::from_host(paths.clone())?;
 
-    let mut cfg = DaemonConfig::new(paths, env);
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
     cfg.enable_tray = !cli.no_tray;
     cfg.enable_notifications = !cli.no_notifications;
     cfg.use_live_mount_table = true;
-    cfg.spawn_ui_on_startup = !cli.no_ui_on_startup
-        && !cli.no_tray
-        && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some());
+    cfg.spawn_ui_on_startup = !cli.no_ui_on_startup && !cli.no_tray && has_graphical_display;
     cfg.settle_debounce = Duration::from_millis(cli.debounce_ms.max(50));
     cfg.api_base_url = cli.api_base_url.clone();
     cfg.upload_base_url = cli.upload_base_url.clone();
 
-    let handle = start_daemon(cfg).await?;
+    let handle = start_daemon(cfg)
+        .await
+        .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
     let shutdown_tx = handle.shutdown_sender();
     let ctrl_socket = handle.socket_path.clone();
     tokio::spawn(async move {
@@ -565,7 +668,32 @@ async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
+async fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
+    let mut daemon_starting = false;
+    if should_auto_start_daemon_for_ui(cli) && !is_socket_alive(&paths.socket_path()).await {
+        let launch = DetachedDaemonLaunch {
+            state_root: paths.root().to_path_buf(),
+            api_base_url: cli.api_base_url.clone(),
+            upload_base_url: cli.upload_base_url.clone(),
+            no_tray: cli.no_tray,
+            no_notifications: cli.no_notifications,
+        };
+        match spawn_detached_daemon(&launch) {
+            Ok(_pid) => {
+                daemon_starting = true;
+                for _ in 0..12 {
+                    if is_socket_alive(&paths.socket_path()).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            Err(err) => {
+                eprintln!("Warning: could not auto-start OpenBoxSync background daemon: {err}");
+            }
+        }
+    }
+
     let ui_bin = resolve_ui_binary_path();
     let mode_flag = if cli.recovery {
         Some("--recovery")
@@ -590,6 +718,9 @@ fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
         .arg(&cli.api_base_url)
         .arg("--upload-base-url")
         .arg(&cli.upload_base_url);
+    if daemon_starting {
+        cmd.arg("--daemon-starting");
+    }
     if let Some(ms) = cli.auto_close_ms {
         cmd.arg("--auto-close-ms").arg(ms.to_string());
     }
@@ -730,6 +861,24 @@ fn print_status(status: &DaemonStatus) {
         status.queue.heavy_completed,
         status.queue.heavy_failed
     );
+    if let Some(ref op) = status.active_operation {
+        let detail = op
+            .detail
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map(|d| format!(" — {d}"))
+            .unwrap_or_default();
+        println!("  Active Operation: {}{detail}", op.label);
+    }
+    if status.queued_operations_total > 0 {
+        println!(
+            "  Queued Operations:{} pending",
+            status.queued_operations_total
+        );
+        for q in status.queued_operations.iter().take(5) {
+            println!("    - [{}] {}", q.status, q.label);
+        }
+    }
     println!("  Pending Conflicts:{}", status.pending_conflicts);
     if status.rejected_uploads_count > 0 {
         println!("  Skipped Uploads:  {}", status.rejected_uploads_count);
@@ -750,6 +899,24 @@ fn print_status(status: &DaemonStatus) {
         println!("  Recovery Issues:");
         for issue in &status.recovery_issues {
             println!("    - {issue:?}");
+        }
+    }
+    if let Some(ref cb) = status.circuit_breaker {
+        println!(
+            "  Circuit Breaker:  {} missing file(s) ({}) in '{}' (root_id={}, limit={})",
+            cb.detected_file_deletes,
+            format_human_bytes(cb.total_bytes),
+            cb.root_name,
+            cb.sync_root_id,
+            cb.limit
+        );
+        for grp in cb.folder_summaries.iter().take(10) {
+            println!(
+                "    - {} ({} file(s), {})",
+                grp.folder_path,
+                grp.file_count,
+                format_human_bytes(grp.total_bytes)
+            );
         }
     }
     if !status.active_transfers.is_empty() {
@@ -836,11 +1003,24 @@ async fn run_health_check(paths: &AppPaths) -> Result<()> {
         pragmas.journal_mode, pragmas.auto_vacuum, pragmas.foreign_keys
     );
     println!(
-        "DB Integrity:     {}",
+        "DB Integrity:     {}{}",
         if report.db_integrity_ok {
             "ok"
         } else {
             "FAILED"
+        },
+        if report.deep_integrity_check_ran {
+            " (full PRAGMA integrity_check after unclean previous stop)"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "Previous Run:     {}",
+        if report.previous_run_unclean {
+            "unclean stop detected (integrity reassessed)"
+        } else {
+            "clean"
         }
     );
     println!("Startup Mode:     {:?}", report.mode);
@@ -1587,15 +1767,17 @@ async fn run_include_subtree_command(paths: &AppPaths, args: IncludeSubtreeArgs)
         );
     };
 
-    let resp = IpcClient::send(
-        &sock,
-        &IpcRequest::IncludeSubtree {
-            root_id: parent_root.id,
-            rel_path_prefix: rel_path_prefix.clone(),
-            box_item_id: args.box_item_id,
-        },
-    )
-    .await
+    let req = IpcRequest::IncludeSubtree {
+        root_id: parent_root.id,
+        rel_path_prefix: rel_path_prefix.clone(),
+        box_item_id: args.box_item_id,
+        hydrate: args.sync,
+    };
+    let resp = if args.sync {
+        IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT).await
+    } else {
+        IpcClient::send(&sock, &req).await
+    }
     .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
 
     if args.json {
@@ -1603,39 +1785,12 @@ async fn run_include_subtree_command(paths: &AppPaths, args: IncludeSubtreeArgs)
         if matches!(resp, IpcResponse::Error { .. }) {
             bail!("daemon returned an error");
         }
-        if args.sync {
-            let _ = IpcClient::send(
-                &sock,
-                &IpcRequest::SyncNow {
-                    root_id: Some(parent_root.id),
-                },
-            )
-            .await;
-        }
         return Ok(());
     }
 
     match resp {
         IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
             println!("{message}");
-            if args.sync {
-                let sync_resp = IpcClient::send_with_timeout(
-                    &sock,
-                    &IpcRequest::SyncNow {
-                        root_id: Some(parent_root.id),
-                    },
-                    LONG_IPC_TIMEOUT,
-                )
-                .await
-                .with_context(|| "failed to trigger sync after re-including subtree")?;
-                match sync_resp {
-                    IpcResponse::Ok(IpcPayload::Ack { message: sm, .. }) => println!("{sm}"),
-                    IpcResponse::Error { code, message: em } => {
-                        bail!("sync error [{code}]: {em}")
-                    }
-                    _ => {}
-                }
-            }
             Ok(())
         }
         IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
@@ -1813,6 +1968,58 @@ fn print_badges_status(dto: &BadgesStatusDto) {
     }
 }
 
+async fn run_circuit_breaker_command(paths: &AppPaths, args: CircuitBreakerArgs) -> Result<()> {
+    let sock = paths.socket_path();
+    let target_root_id = match args.root_id {
+        Some(id) => id,
+        None => match IpcClient::send(&sock, &IpcRequest::Status).await? {
+            IpcResponse::Ok(IpcPayload::Status(st)) => match st.circuit_breaker {
+                Some(cb) => cb.sync_root_id,
+                None => bail!(
+                    "No active circuit breaker report found; pass --root-id <ID> explicitly if needed"
+                ),
+            },
+            IpcResponse::Error { code, message } => bail!("[{code}] {message}"),
+            other => bail!("unexpected status response: {other:?}"),
+        },
+    };
+    let recovery = match args.action {
+        CircuitBreakerResolutionArg::Approve => RecoveryAction::ApproveCircuitBreakerDeletes {
+            sync_root_id: target_root_id,
+        },
+        CircuitBreakerResolutionArg::Restore => RecoveryAction::RestoreCircuitBreakerFiles {
+            sync_root_id: target_root_id,
+        },
+        CircuitBreakerResolutionArg::Skip => RecoveryAction::SkipCircuitBreakerPaths {
+            sync_root_id: target_root_id,
+        },
+    };
+    let resp = IpcClient::send_with_timeout(
+        &sock,
+        &IpcRequest::ApplyRecovery { action: recovery },
+        Duration::from_secs(600),
+    )
+    .await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return match resp {
+            IpcResponse::Ok(_) => Ok(()),
+            IpcResponse::Error { code, message } => bail!("[{code}] {message}"),
+        };
+    }
+    match resp {
+        IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
+            println!("{message}");
+            Ok(())
+        }
+        IpcResponse::Ok(other) => {
+            println!("{other:?}");
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => bail!("[{code}] {message}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1905,5 +2112,51 @@ mod tests {
         };
         assert_eq!(rr_args.root_or_path, "/tmp/Box/Archive");
         assert_eq!(rr_args.new_name, "ColdArchive");
+
+        for (sub, expected) in [
+            ("approve", CircuitBreakerResolutionArg::Approve),
+            ("restore", CircuitBreakerResolutionArg::Restore),
+            ("skip", CircuitBreakerResolutionArg::Skip),
+        ] {
+            let p_cb =
+                Cli::try_parse_from(["openboxsync", "circuit-breaker", sub, "--root-id", "3"])
+                    .unwrap();
+            let Some(Commands::CircuitBreaker(cb_args)) = p_cb.command else {
+                panic!("expected CircuitBreaker subcommand");
+            };
+            assert_eq!(cb_args.action, expected);
+            assert_eq!(cb_args.root_id, Some(3));
+        }
+    }
+
+    #[test]
+    fn test_ui_auto_start_policy_and_permission_denied_hint() {
+        let normal_ui = Cli::try_parse_from(["openboxsync", "--ui", "--folders"]).unwrap();
+        assert!(should_auto_start_daemon_for_ui(&normal_ui));
+
+        let smoke_ui =
+            Cli::try_parse_from(["openboxsync", "--ui", "--folders", "--smoke-check"]).unwrap();
+        assert!(!should_auto_start_daemon_for_ui(&smoke_ui));
+
+        let auto_close_ui =
+            Cli::try_parse_from(["openboxsync", "--ui", "--auto-close-ms", "500"]).unwrap();
+        assert!(!should_auto_start_daemon_for_ui(&auto_close_ui));
+
+        let opt_out_ui =
+            Cli::try_parse_from(["openboxsync", "--ui", "--no-auto-start-daemon"]).unwrap();
+        assert!(!should_auto_start_daemon_for_ui(&opt_out_ui));
+
+        let io_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        let hinted = attach_permission_hint(io_err, std::path::Path::new("/tmp/obs.AppImage.home"));
+        assert!(hinted.to_string().contains("chown -R"));
+
+        let other_err =
+            anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        let plain =
+            attach_permission_hint(other_err, std::path::Path::new("/tmp/obs.AppImage.home"));
+        assert!(!plain.to_string().contains("chown -R"));
     }
 }

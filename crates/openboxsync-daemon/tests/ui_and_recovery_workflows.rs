@@ -1185,3 +1185,147 @@ async fn test_nested_sync_root_rejected_child_auto_excluded_and_accept_new_machi
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_ui_launcher_auto_starts_background_daemon_and_reuses_running_instance() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("auto-start.home");
+    let fake_appdir = tmp.path().join("fake-appdir");
+    let fake_bin_dir = fake_appdir.join("usr/bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+
+    let openboxsync_bin = PathBuf::from(env!("CARGO_BIN_EXE_openboxsync"));
+    std::os::unix::fs::symlink(&openboxsync_bin, fake_bin_dir.join("openboxsync")).unwrap();
+
+    // Lightweight stand-in for `openboxsync-ui` that echoes its CLI arguments and exits cleanly.
+    let fake_ui_path = fake_bin_dir.join("openboxsync-ui");
+    fs::write(&fake_ui_path, "#!/bin/sh\necho \"FAKE_UI_ARGS:$*\"\n").unwrap();
+    fs::set_permissions(&fake_ui_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sock = home.join("run.sock");
+
+    // 1. `--ui --smoke-check` must NOT auto-start a daemon or create `run.sock`.
+    let smoke_out = std::process::Command::new(&openboxsync_bin)
+        .env_remove("APPIMAGE")
+        .env("APPDIR", &fake_appdir)
+        .arg("--home")
+        .arg(&home)
+        .arg("--ui")
+        .arg("--folders")
+        .arg("--smoke-check")
+        .output()
+        .unwrap();
+    assert!(smoke_out.status.success());
+    let smoke_stdout = String::from_utf8_lossy(&smoke_out.stdout);
+    assert!(smoke_stdout.contains("--smoke-check"));
+    assert!(!smoke_stdout.contains("--daemon-starting"));
+    assert!(!sock.exists());
+
+    // 2. Normal `--ui --folders` when no daemon is running auto-starts the detached daemon,
+    //    passes `--daemon-starting` to `openboxsync-ui`, and brings up a live `run.sock`.
+    let launch1 = std::process::Command::new(&openboxsync_bin)
+        .env_remove("APPIMAGE")
+        .env("APPDIR", &fake_appdir)
+        .arg("--home")
+        .arg(&home)
+        .arg("--ui")
+        .arg("--folders")
+        .arg("--no-tray")
+        .arg("--no-notifications")
+        .output()
+        .unwrap();
+    assert!(
+        launch1.status.success(),
+        "first --ui launch failed: {}",
+        String::from_utf8_lossy(&launch1.stderr)
+    );
+    let stdout1 = String::from_utf8_lossy(&launch1.stdout);
+    assert!(
+        stdout1.contains("--folders") && stdout1.contains("--daemon-starting"),
+        "expected auto-started UI launch to pass --folders and --daemon-starting, got: {stdout1}"
+    );
+
+    // Wait briefly (in case the daemon is still finishing initialization) and query live status.
+    let mut connected_pid = None;
+    for _ in 0..60 {
+        if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+            IpcClient::send(&sock, &IpcRequest::Status).await
+        {
+            connected_pid = Some(st.pid);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let daemon_pid = connected_pid.expect("auto-started background daemon did not answer Status");
+
+    // 3. A second `--ui --folders` while the daemon is already alive must NOT respawn it or pass `--daemon-starting`.
+    let launch2 = std::process::Command::new(&openboxsync_bin)
+        .env_remove("APPIMAGE")
+        .env("APPDIR", &fake_appdir)
+        .arg("--home")
+        .arg(&home)
+        .arg("--ui")
+        .arg("--folders")
+        .arg("--no-tray")
+        .arg("--no-notifications")
+        .output()
+        .unwrap();
+    assert!(launch2.status.success());
+    let stdout2 = String::from_utf8_lossy(&launch2.stdout);
+    assert!(stdout2.contains("--folders"));
+    assert!(
+        !stdout2.contains("--daemon-starting"),
+        "running daemon should be reused without --daemon-starting, got: {stdout2}"
+    );
+
+    let status2 = IpcClient::send(&sock, &IpcRequest::Status).await.unwrap();
+    let IpcResponse::Ok(IpcPayload::Status(st2)) = status2 else {
+        panic!("expected Status from reused daemon, got {status2:?}");
+    };
+    assert_eq!(st2.pid, daemon_pid);
+
+    // 4. Launching bare `openboxsync` (no `--ui`, simulating double-clicking the AppImage directly)
+    //    in a graphical desktop session while the daemon is already active deterministically opens
+    //    the UI reusing the running daemon instead of failing with AlreadyRunning.
+    let launch_bare = std::process::Command::new(&openboxsync_bin)
+        .env_remove("APPIMAGE")
+        .env("APPDIR", &fake_appdir)
+        .env("DISPLAY", ":99")
+        .arg("--home")
+        .arg(&home)
+        .output()
+        .unwrap();
+    assert!(
+        launch_bare.status.success(),
+        "bare launch against active daemon should open UI cleanly: {}",
+        String::from_utf8_lossy(&launch_bare.stderr)
+    );
+    let stdout_bare = String::from_utf8_lossy(&launch_bare.stdout);
+    assert!(
+        stdout_bare.contains("FAKE_UI_ARGS:") && !stdout_bare.contains("--daemon-starting"),
+        "expected bare launch to exec openboxsync-ui reusing live daemon, got: {stdout_bare}"
+    );
+
+    // Cleanly shut down the detached daemon and verify socket cleanup + clean shutdown marker.
+    let quit_resp = IpcClient::send(&sock, &IpcRequest::Quit).await.unwrap();
+    assert!(matches!(quit_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+    for _ in 0..60 {
+        if !sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !sock.exists(),
+        "detached daemon should remove run.sock cleanly on Quit"
+    );
+    let post_store = StateStore::open_in_app_paths(&AppPaths::from_root(&home)).unwrap();
+    let prev_run = post_store.inspect_previous_daemon_run().unwrap();
+    assert!(
+        !prev_run.unclean_shutdown,
+        "graceful Quit must mark daemon_run_state = clean_shutdown"
+    );
+}

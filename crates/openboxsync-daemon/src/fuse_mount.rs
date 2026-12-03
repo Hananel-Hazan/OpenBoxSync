@@ -3411,7 +3411,8 @@ impl OnlineOnlyFs {
         }
 
         // If `ino` is an un-cached folder that has pinned descendants beneath it, load its
-        // immediate children once (cached in `dir_cache`) so `Offline` vs `PartialOffline` is exact.
+        // immediate children once (bounded timeout so badge queries never stall Dolphin/UI on
+        // slow Box API responses) so `Offline` vs `PartialOffline` roll-up is accurate.
         let maybe_preload_rel = {
             let meta = self.meta.lock().await;
             match meta.get(ino) {
@@ -3431,7 +3432,9 @@ impl OnlineOnlyFs {
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
             if has_pins {
-                let _ = self.ensure_folder_loaded(ino).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), self.ensure_folder_loaded(ino))
+                        .await;
             }
         }
 
@@ -3443,30 +3446,6 @@ impl OnlineOnlyFs {
                 .map(|(k, _)| k.clone())
                 .collect()
         };
-
-        // If `ino` is a RemoteFolder whose immediate listing is not cached yet, and `pinned_items`
-        // has explicit pins inside it, load `ino`'s listing once so directory roll-up accurately
-        // distinguishes 100% pinned (`Offline`) from mixed (`PartialOffline`).
-        let should_preload_dir = {
-            let meta = self.meta.lock().await;
-            match meta.get(ino) {
-                Some(rec)
-                    if matches!(rec.backing, NodeBacking::RemoteFolder { .. })
-                        && !meta.dir_cache.contains_key(&ino) =>
-                {
-                    let rel_pfx = rec.rel_path.clone();
-                    !self
-                        .store
-                        .list_pinned_items_by_prefix(self.root.id, &rel_pfx)
-                        .unwrap_or_default()
-                        .is_empty()
-                }
-                _ => false,
-            }
-        };
-        if should_preload_dir {
-            let _ = self.ensure_folder_loaded(ino).await;
-        }
 
         let meta = self.meta.lock().await;
         let rec = meta.get(ino).ok_or(libc::ENOENT)?;

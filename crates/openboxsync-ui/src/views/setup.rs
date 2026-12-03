@@ -1,8 +1,8 @@
 use crate::fonts::bidi_display;
-use crate::ipc_bridge::{DirPickTarget, IpcBridge};
+use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
-    dir_has_non_ignored_entries, validate_sync_path_not_in_state_root, AdoptionModalState,
-    AuthMethodTab, UiAppState,
+    dir_has_non_ignored_entries, path_action_key, validate_sync_path_not_in_state_root,
+    AdoptionModalState, AuthMethodTab, UiAppState,
 };
 use crate::theme::{
     callout_frame, card_frame, muted_text, primary_button, section_title, status_pill, Tone,
@@ -807,7 +807,7 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
         muted_text(
             ui,
             palette,
-            "You can choose folders now or change them anytime later from Browse Box.",
+            "You can choose folders now or change them anytime later from My Folders.",
         );
         ui.add_space(density.row_gap());
 
@@ -823,25 +823,47 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
                 .unwrap_or(true);
             ui.horizontal_wrapped(|ui| {
                 let root_path = state.effective_default_sync_root();
-                if ui.button("Sync Everything Locally").clicked() {
-                    bridge.upsert_sync_root(
-                        "0".to_string(),
+                let root_key = path_action_key(&root_path);
+                let root_busy = state.action_queue.active_for_target(&root_key).is_some();
+                if ui
+                    .add_enabled(!root_busy, egui::Button::new("Sync Everything Locally"))
+                    .clicked()
+                {
+                    state.enqueue_status_action(
+                        bridge,
+                        root_key.clone(),
                         "Box".to_string(),
-                        SyncMode::ActiveTwoWay,
-                        root_path.clone(),
-                        None,
+                        "Sync Everything Locally",
+                        "Adding sync",
+                        StatusActionSpec::UpsertSyncRoot {
+                            box_folder_id: "0".to_string(),
+                            name: "Box".to_string(),
+                            sync_mode: SyncMode::ActiveTwoWay,
+                            local_path: root_path.clone(),
+                            local_override_path: None,
+                        },
                     );
                 }
                 if ui
-                    .add_enabled(fuse_ok, egui::Button::new("All Files Online-Only (0 B)"))
+                    .add_enabled(
+                        fuse_ok && !root_busy,
+                        egui::Button::new("All Files Online-Only (0 B)"),
+                    )
                     .clicked()
                 {
-                    bridge.upsert_sync_root(
-                        "0".to_string(),
+                    state.enqueue_status_action(
+                        bridge,
+                        root_key,
                         "Box".to_string(),
-                        SyncMode::OnlineOnly,
-                        root_path.clone(),
-                        None,
+                        "Add All Files Online-Only",
+                        "Adding Online-Only",
+                        StatusActionSpec::UpsertSyncRoot {
+                            box_folder_id: "0".to_string(),
+                            name: "Box".to_string(),
+                            sync_mode: SyncMode::OnlineOnly,
+                            local_path: root_path.clone(),
+                            local_override_path: None,
+                        },
                     );
                 }
                 if ui.button("Link Existing Folder...").clicked() {

@@ -151,6 +151,60 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 });
             });
 
+            // Prominent bulk-deletion safety callout when circuit breaker is active
+            if let Some(ref cb) = status.circuit_breaker {
+                ui.add_space(density.section_gap());
+                callout_frame(palette, density, Tone::Danger).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "⚠ Safety Pause — {} Local Files Missing ({})",
+                                    cb.detected_file_deletes,
+                                    format_bytes(cb.total_bytes as i64)
+                                ))
+                                .color(palette.danger)
+                                .strong(),
+                            );
+                            ui.label(
+                                format!(
+                                    "OpenBoxSync paused before deleting >{} files from '{}' so nothing has been removed from Box yet.",
+                                    cb.limit, cb.root_name
+                                ),
+                            );
+                            if let Some(top) = cb.folder_summaries.first() {
+                                let more = cb.folder_summaries.len().saturating_sub(1);
+                                let suffix = if more > 0 {
+                                    format!(" (+{more} more folder group{})", if more == 1 { "" } else { "s" })
+                                } else {
+                                    String::new()
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Affected: {} ({} files, {}){suffix}",
+                                        bidi_display(&top.folder_path),
+                                        top.file_count,
+                                        format_bytes(top.total_bytes as i64)
+                                    ))
+                                    .color(palette.text_muted)
+                                    .small(),
+                                );
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(primary_button(palette, "Review Missing Files & Choose Action"))
+                                .clicked()
+                            {
+                                state.active_tab = ActiveTab::Recovery;
+                                bridge.refresh_activity();
+                            }
+                        });
+                    });
+                });
+            }
+
             // Optional warnings callout
             if !status.warnings.is_empty() {
                 ui.add_space(density.section_gap());
@@ -167,6 +221,95 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                     ui.add_space(2.0);
                     for warn in &status.warnings {
                         ui.label(format!("• {}", bidi_display(warn)));
+                    }
+                });
+            }
+
+            // 1b. Live Daemon Operation Queue Card (local sync, remote updates, FUSE uploads, user actions)
+            if status.active_operation.is_some() || status.queued_operations_total > 0 {
+                ui.add_space(density.section_gap());
+                card_frame(palette, density).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        section_title(ui, density, "Operation Queue");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if status.queued_operations_total > 0 {
+                                status_pill(
+                                    ui,
+                                    palette,
+                                    Tone::Neutral,
+                                    format!("{} queued", status.queued_operations_total),
+                                );
+                            }
+                            if status.active_operation.is_some() {
+                                status_pill(ui, palette, Tone::Info, "↻ Running");
+                            } else if status.paused {
+                                status_pill(ui, palette, Tone::Warning, "⏸ Waiting for Resume");
+                            }
+                        });
+                    });
+                    ui.add_space(density.row_gap());
+
+                    if let Some(ref op) = status.active_operation {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            ui.strong(bidi_display(&op.label));
+                            if let Some(ref detail) = op.detail {
+                                if !detail.is_empty() && detail != &op.label {
+                                    ui.label(
+                                        egui::RichText::new(format!("— {}", bidi_display(detail)))
+                                            .color(palette.text_muted),
+                                    );
+                                }
+                            }
+                        });
+                        if let (Some(done), Some(total)) = (op.completed, op.total) {
+                            if total > 0 {
+                                ui.add_space(4.0);
+                                let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_height(8.0)
+                                        .text(format!("{done} / {total}")),
+                                );
+                            }
+                        }
+                    }
+
+                    if !status.queued_operations.is_empty() {
+                        if status.active_operation.is_some() {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        }
+                        for q in status.queued_operations.iter().take(5) {
+                            ui.horizontal_wrapped(|ui| {
+                                let badge = if q.status == "preempted" {
+                                    "⏸ Resuming next"
+                                } else {
+                                    "• Queued"
+                                };
+                                status_pill(ui, palette, Tone::Neutral, badge);
+                                ui.label(bidi_display(&q.label));
+                                if let Some(ref err) = q.last_error {
+                                    ui.label(
+                                        egui::RichText::new(format!("(retrying: {err})"))
+                                            .color(palette.warning)
+                                            .small(),
+                                    );
+                                }
+                            });
+                        }
+                        if status.queued_operations_total > 5 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "+ {} more queued operation(s) persisted safely across restarts",
+                                    status.queued_operations_total - 5
+                                ))
+                                .color(palette.text_muted)
+                                .small(),
+                            );
+                        }
                     }
                 });
             }
@@ -221,13 +364,14 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
             // 3. Summary Metric Cards (3 columns)
             ui.add_space(density.section_gap());
-            let total_roots = status.roots.len();
-            let online_only_roots = status
-                .roots
+            let top_roots = crate::state::top_level_sync_roots(&status.roots);
+            let top_root_count = top_roots.len();
+            let carved_online_subfolders = status.roots.len().saturating_sub(top_root_count);
+            let standalone_online_roots = top_roots
                 .iter()
                 .filter(|r| r.sync_mode == SyncMode::OnlineOnly)
                 .count();
-            let local_roots = total_roots.saturating_sub(online_only_roots);
+            let local_mount_points = top_root_count.saturating_sub(standalone_online_roots);
             let total_items: i64 = status.roots.iter().map(|r| r.tracked_items).sum();
             let cache_bytes = state
                 .hydration_status
@@ -240,25 +384,30 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 .is_some_and(|h| h.clean_cache_bytes > 0 || h.clean_block_count > 0);
 
             ui.columns(3, |cols| {
-                // Card A: Synced Folders
+                // Card A: Mount Points
                 card_frame(palette, density).show(&mut cols[0], |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(
-                        egui::RichText::new("Synced Folders")
+                        egui::RichText::new("Mount Points")
                             .color(palette.text_muted)
                             .small()
                             .strong(),
                     );
                     ui.add_space(2.0);
                     ui.label(
-                        egui::RichText::new(total_roots.to_string())
+                        egui::RichText::new(top_root_count.to_string())
                             .size(density.heading_size() + 2.0)
                             .strong(),
                     );
-                    let detail = if total_roots == 0 {
-                        "No folders added yet".to_string()
+                    let detail = if top_root_count == 0 {
+                        "No mount points added yet".to_string()
+                    } else if carved_online_subfolders > 0 {
+                        format!(
+                            "{local_mount_points} local • {carved_online_subfolders} Online-Only subfolder{}",
+                            if carved_online_subfolders == 1 { "" } else { "s" }
+                        )
                     } else {
-                        format!("{local_roots} local • {online_only_roots} online-only")
+                        format!("{local_mount_points} local • {standalone_online_roots} Online-Only")
                     };
                     ui.label(
                         egui::RichText::new(detail)
@@ -266,7 +415,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                             .small(),
                     );
                     ui.add_space(6.0);
-                    if ui.small_button("Manage Folders ->").clicked() {
+                    if ui.small_button("Open My Folders ->").clicked() {
                         state.active_tab = ActiveTab::Folders;
                     }
                 });
@@ -292,8 +441,16 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                             .small(),
                     );
                     ui.add_space(6.0);
-                    if ui.small_button("Browse Box ->").clicked() {
-                        state.open_browse_for_root(None, "0");
+                    if ui.small_button("Browse Folder Tree ->").clicked() {
+                        if let Some(first) = top_roots.first() {
+                            state.open_mount_tree(
+                                first.id,
+                                &first.box_folder_id,
+                                crate::state::MountTreeFilter::All,
+                            );
+                        } else {
+                            state.open_add_mount_modal();
+                        }
                     }
                 });
 
@@ -364,10 +521,10 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                                 ));
                             }
                             if ui
-                                .add(primary_button(palette, "Browse Box Folders"))
+                                .add(primary_button(palette, "+ Add Mount Point"))
                                 .clicked()
                             {
-                                state.active_tab = ActiveTab::BrowseBox;
+                                state.open_add_mount_modal();
                             }
                         });
                     });

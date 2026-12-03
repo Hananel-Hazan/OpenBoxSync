@@ -3,7 +3,10 @@ name = "openboxsync-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "On-demand lightweight egui graphical interface for OpenBoxSync (Setup Wizard, Folder Manager, Folder Adoption, and Recovery)."
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "openboxsync-ui"

@@ -2114,6 +2114,10 @@ pub struct SweepReport {
 pub struct StartupReport {
     pub mode: StartupMode,
     pub db_integrity_ok: bool,
+    #[serde(default)]
+    pub previous_run_unclean: bool,
+    #[serde(default)]
+    pub deep_integrity_check_ran: bool,
     pub autostart: AutostartAction,
     pub desktop_shortcut: AutostartAction,
     pub auth_health: AuthHealth,
@@ -2276,8 +2280,16 @@ impl StartupValidator {
     ) -> Result<StartupReport, StartupError> {
         let mut issues = Vec::new();
         let mut db_integrity_ok = true;
+        let prev_run = store.inspect_previous_daemon_run()?;
+        let previous_run_unclean = prev_run.unclean_shutdown;
+        let deep_integrity_check_ran = previous_run_unclean;
 
-        if let Err(DbError::IntegrityFailed(lines)) = store.quick_check() {
+        let integrity_res = if previous_run_unclean {
+            store.integrity_check()
+        } else {
+            store.quick_check()
+        };
+        if let Err(DbError::IntegrityFailed(lines)) = integrity_res {
             db_integrity_ok = false;
             issues.push(RecoveryIssue::DbIntegrityFailed(lines));
         }
@@ -2286,6 +2298,8 @@ impl StartupValidator {
             return Ok(StartupReport {
                 mode: StartupMode::NeedsFirstRunSetup,
                 db_integrity_ok,
+                previous_run_unclean,
+                deep_integrity_check_ran,
                 autostart: AutostartAction::DisabledNoOp,
                 desktop_shortcut: AutostartAction::DisabledNoOp,
                 auth_health: AuthHealth::NotChecked,
@@ -2373,9 +2387,48 @@ impl StartupValidator {
             StartupMode::PausedNeedsRecovery(issues)
         };
 
+        if previous_run_unclean {
+            let pid_label = prev_run
+                .previous_pid
+                .map(|p| format!(" (PID {p})"))
+                .unwrap_or_default();
+            let (level, summary) = match &mode {
+                StartupMode::Ready => (
+                    crate::db::ActivityLevel::Info,
+                    format!(
+                        "Previous background sync service stopped unexpectedly{pid_label}; completed full database & mount integrity check and started cleanly."
+                    ),
+                ),
+                StartupMode::PausedNeedsRecovery(found) => (
+                    crate::db::ActivityLevel::Warn,
+                    format!(
+                        "Previous background sync service stopped unexpectedly{pid_label}; integrity check paused syncing for {} issue(s).",
+                        found.len()
+                    ),
+                ),
+                StartupMode::NeedsFirstRunSetup => (
+                    crate::db::ActivityLevel::Info,
+                    format!(
+                        "Previous background sync service stopped unexpectedly{pid_label}; setup still required."
+                    ),
+                ),
+            };
+            let _ = store.log_activity(&crate::db::NewActivityEntry {
+                level,
+                category: "startup_recovery".to_string(),
+                sync_root_id: None,
+                box_id: None,
+                rel_path: None,
+                message: summary,
+                details_json: None,
+            });
+        }
+
         Ok(StartupReport {
             mode,
             db_integrity_ok,
+            previous_run_unclean,
+            deep_integrity_check_ran,
             autostart,
             desktop_shortcut,
             auth_health,

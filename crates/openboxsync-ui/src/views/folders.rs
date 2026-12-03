@@ -1,10 +1,12 @@
 use crate::fonts::bidi_display;
-use crate::ipc_bridge::{DirPickTarget, IpcBridge};
+use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
-    dir_has_non_ignored_entries, find_enclosing_disk_root_summary, format_bytes,
-    validate_sync_path_no_root_overlap_for_mode, validate_sync_path_not_in_state_root, ActiveTab,
-    AdoptionModalState, CustomSelectModal, FolderChildrenState, MoveRootModal,
-    RenameOnlineOnlyModal, UiAppState,
+    box_action_key, child_online_only_roots, dir_has_non_ignored_entries,
+    find_enclosing_disk_root_summary, format_bytes, path_action_key, relative_display_in_parent,
+    top_level_sync_roots, validate_sync_path_no_root_overlap_for_mode,
+    validate_sync_path_not_in_state_root, ActiveTab, AdoptionModalState, CustomSelectModal,
+    FolderChildrenState, MountTreeFilter, MoveRootModal, RenameOnlineOnlyModal, StatusActionState,
+    UiAppState,
 };
 use crate::theme::{
     callout_frame, card_frame, friendly_sync_mode_label, friendly_sync_mode_tooltip, muted_text,
@@ -31,7 +33,79 @@ struct EnclosingRootCtx<'a> {
     ancestor_excluded: bool,
 }
 
-/// Renders the "My Folders" view showing all currently configured sync folders as clean cards.
+/// Renders any active (`Queued` / `Running`) or latest-issue (`NeedsDecision` / `Failed`) status
+/// indicator for `target_key` right on the item row. Returns `true` when the item currently has
+/// an active queued or running operation so the caller disables conflicting buttons on that row.
+fn render_row_action_indicator(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    palette: ThemePalette,
+    target_key: &str,
+) -> bool {
+    if let Some((id, short_lbl, is_queued, detail)) = state
+        .action_queue
+        .active_for_target(target_key)
+        .map(|rec| match &rec.state {
+            StatusActionState::Queued => (rec.id, rec.short_working_label.clone(), true, None),
+            StatusActionState::Running { detail } => (
+                rec.id,
+                rec.short_working_label.clone(),
+                false,
+                detail.clone(),
+            ),
+            _ => (rec.id, rec.short_working_label.clone(), false, None),
+        })
+    {
+        if is_queued {
+            status_pill(ui, palette, Tone::Info, format!("• Queued: {short_lbl}")).on_hover_text(
+                "Waiting in queue — will run automatically as soon as the current change finishes.",
+            );
+            if ui
+                .small_button("Cancel")
+                .on_hover_text("Remove this pending change from the queue.")
+                .clicked()
+            {
+                state.cancel_queued_status_action(bridge, id);
+            }
+        } else {
+            let tip = detail
+                .as_deref()
+                .unwrap_or("Applying this status change now...");
+            status_pill(ui, palette, Tone::Info, format!("↻ {short_lbl}...")).on_hover_text(tip);
+        }
+        return true;
+    }
+
+    if let Some((id, is_failed, tip)) =
+        state
+            .action_queue
+            .latest_issue_for_target(target_key)
+            .map(|rec| match &rec.state {
+                StatusActionState::NeedsDecision { reason } => (rec.id, false, reason.clone()),
+                StatusActionState::Failed { summary, .. } => (rec.id, true, summary.clone()),
+                _ => (rec.id, false, String::new()),
+            })
+    {
+        if is_failed {
+            status_pill(ui, palette, Tone::Danger, "⚠ Failed").on_hover_text(&tip);
+            if ui
+                .small_button("Retry")
+                .on_hover_text("Retry this status change.")
+                .clicked()
+            {
+                state.retry_status_action(bridge, id);
+            }
+        } else {
+            status_pill(ui, palette, Tone::Warning, "⚠ Needs choice").on_hover_text(&tip);
+        }
+    }
+
+    false
+}
+
+/// Renders the unified "My Folders" view showing only top-level mount points, each expanding in
+/// place into its full Box folder & file tree with instant Local / Online-Only / Skipped filters.
 pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     let palette = state.palette();
     let density = state.density();
@@ -43,7 +117,7 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
             muted_text(
                 ui,
                 palette,
-                "Each card below is a synced connection between a Box cloud folder and a folder on this computer. Click \"Browse Subfolders\" on any card to choose which subfolders or files inside it stay offline, Online-Only, or skipped.",
+                "Your synced mount points on this computer. Expand any mount point below to browse its folders and files right in place — local, Online-Only (0 B), or skipped.",
             );
             ui.add_space(density.row_gap());
 
@@ -54,11 +128,20 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
                     .as_ref()
                     .is_some_and(|s| s.auth_configured);
                 if ui
-                    .add_enabled(auth_ok, primary_button(palette, "+ Add from Box"))
-                    .on_hover_text("Browse all your Box cloud folders and choose what to sync.")
+                    .add_enabled(auth_ok, primary_button(palette, "+ Add Mount Point"))
+                    .on_hover_text(
+                        "Pick a Box cloud folder to mount to a new location or secondary drive on this computer.",
+                    )
                     .clicked()
                 {
-                    state.open_browse_for_root(None, "0");
+                    state.open_add_mount_modal();
+                    if matches!(
+                        state.folder_cache.state_for("0"),
+                        FolderChildrenState::NotLoaded
+                    ) {
+                        state.folder_cache.set_loading("0");
+                        bridge.load_box_folder("0".to_string(), None, false);
+                    }
                 }
                 if ui
                     .add_enabled(auth_ok, egui::Button::new("Link Existing Folder..."))
@@ -137,260 +220,138 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
                 .as_ref()
                 .map(|s| s.fuse_available)
                 .unwrap_or(true);
+            let auth_ok = state
+                .daemon_status
+                .as_ref()
+                .is_some_and(|s| s.auth_configured);
 
             let roots = state
                 .daemon_status
                 .as_ref()
                 .map(|s| s.roots.clone())
                 .unwrap_or_default();
+            let top_roots: Vec<RootStatusSummary> = top_level_sync_roots(&roots)
+                .into_iter()
+                .cloned()
+                .collect();
 
-            if roots.is_empty() {
+            if top_roots.is_empty() {
                 card_frame(palette, density).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    section_title(ui, density, "No folders synced yet");
+                    section_title(ui, density, "No mount points configured yet");
                     ui.add_space(4.0);
                     muted_text(
                         ui,
                         palette,
-                        "Click \"+ Add from Box\" to pick folders from your Box account, or \"Link Existing Folder...\" to connect a folder already on your drive.",
+                        "Click \"+ Add Mount Point\" to pick folders from your Box account, or \"Link Existing Folder...\" to connect a folder already on your drive.",
                     );
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add(primary_button(palette, "Browse Box Folders"))
-                            .clicked()
-                        {
-                            state.active_tab = ActiveTab::BrowseBox;
+                        if auth_ok {
+                            if ui
+                                .add(primary_button(palette, "+ Add Mount Point"))
+                                .clicked()
+                            {
+                                state.open_add_mount_modal();
+                                if matches!(
+                                    state.folder_cache.state_for("0"),
+                                    FolderChildrenState::NotLoaded
+                                ) {
+                                    state.folder_cache.set_loading("0");
+                                    bridge.load_box_folder("0".to_string(), None, false);
+                                }
+                            }
+                        } else if ui.add(primary_button(palette, "Sign In to Box")).clicked() {
+                            state.setup.step = 1;
+                            state.active_tab = ActiveTab::Setup;
                         }
                     });
                 });
             } else {
-                for (idx, root) in roots.iter().enumerate() {
+                let single_mount = top_roots.len() == 1;
+                for (idx, root) in top_roots.iter().enumerate() {
                     if idx > 0 {
                         ui.add_space(density.section_gap());
                     }
-                    render_configured_root_card(ui, state, bridge, root, &roots, fuse_available);
+                    render_mount_point_card(
+                        ui,
+                        state,
+                        bridge,
+                        root,
+                        &roots,
+                        fuse_available,
+                        auth_ok,
+                        single_mount,
+                    );
                 }
             }
         });
 }
 
-/// Renders the dedicated "Browse Box" cloud folder explorer with mount-point scope switching,
-/// clear local-path connections, and search.
-pub fn render_browse_box(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
-    let palette = state.palette();
-    let density = state.density();
-
-    let auth_ok = state
-        .daemon_status
-        .as_ref()
-        .is_some_and(|s| s.auth_configured);
-    if !auth_ok {
-        callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Sign in to your Box account to browse your cloud folders.");
-                if ui.add(primary_button(palette, "Sign In to Box")).clicked() {
-                    state.setup.step = 1;
-                    state.active_tab = ActiveTab::Setup;
-                }
-            });
-        });
-        return;
-    }
-
-    let roots = state
-        .daemon_status
-        .as_ref()
-        .map(|s| s.roots.clone())
-        .unwrap_or_default();
-
-    // Clear stale scope if that root was removed
-    if let Some(scoped_id) = state.browse_scope_root_id {
-        if !roots.iter().any(|r| r.id == scoped_id) {
-            state.browse_scope_root_id = None;
-        }
-    }
-
-    // 1. Mount-point scope switcher bar
-    if !roots.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Viewing:");
-            let all_selected = state.browse_scope_root_id.is_none();
-            if ui
-                .selectable_label(all_selected, "☁ All Box Files")
-                .on_hover_text(
-                    "Show your entire Box cloud tree and see where each synced folder is connected on this computer.",
-                )
-                .clicked()
-            {
-                state.browse_scope_root_id = None;
-                state.expanded_folders.insert("0".to_string());
-            }
-            for root in &roots {
-                let selected = state.browse_scope_root_id == Some(root.id);
-                let icon = if root.sync_mode == SyncMode::OnlineOnly {
-                    "☁"
-                } else {
-                    "📁"
-                };
-                if ui
-                    .selectable_label(selected, format!("{icon} {}", bidi_display(&root.name)))
-                    .on_hover_text(format!(
-                        "View & manage subfolders and files inside \"{}\" (connected to {}).",
-                        root.name, root.effective_path
-                    ))
-                    .clicked()
-                {
-                    state.browse_scope_root_id = Some(root.id);
-                    state.expanded_folders.insert(root.box_folder_id.clone());
-                    if matches!(
-                        state.folder_cache.state_for(&root.box_folder_id),
-                        FolderChildrenState::NotLoaded
-                    ) {
-                        state.folder_cache.set_loading(&root.box_folder_id);
-                        bridge.load_box_folder(root.box_folder_id.clone(), None, false);
-                    }
-                }
-            }
-        });
-        ui.add_space(density.row_gap());
-    }
-
-    let scoped_root = state
-        .browse_scope_root_id
-        .and_then(|rid| roots.iter().find(|r| r.id == rid).cloned());
-
-    // 2. Context banner explaining what is being shown & where it is connected on Linux
-    if let Some(ref root) = scoped_root {
-        let tone = if root.sync_mode == SyncMode::OnlineOnly {
-            Tone::Info
-        } else {
-            Tone::Neutral
-        };
-        callout_frame(palette, density, tone).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(format!("📁 {}", bidi_display(&root.name)));
-                status_pill(
-                    ui,
-                    palette,
-                    if root.sync_mode == SyncMode::OnlineOnly {
-                        Tone::Info
-                    } else {
-                        Tone::Success
-                    },
-                    friendly_sync_mode_label(root.sync_mode),
-                );
-                muted_text(
-                    ui,
-                    palette,
-                    format!("💻 Connected to: {}", bidi_display(&root.effective_path)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Show All Box Files").clicked() {
-                        state.browse_scope_root_id = None;
-                        state.expanded_folders.insert("0".to_string());
-                    }
-                    if ui.small_button("Open Folder").clicked() {
-                        if let Err(err) =
-                            open_url_on_host(&root.effective_path, Some(state.paths.root()))
-                        {
-                            state.banner = Some((true, format!("Could not open folder: {err}")));
-                        }
-                    }
-                });
-            });
-            ui.add_space(2.0);
-            if root.sync_mode == SyncMode::OnlineOnly {
-                muted_text(
-                    ui,
-                    palette,
-                    "Online-Only folder: toggle any individual folder or file below between Online-Only (0 B) and Keep Offline.",
-                );
-            } else {
-                muted_text(
-                    ui,
-                    palette,
-                    "Local disk folder: any subfolder below can be switched to Online-Only (0 B) or Skipped. Individual files can be Skipped (kept in Box only) — to stream individual files Online-Only, switch this folder's mode to Online-Only in My Folders.",
-                );
-            }
-        });
-    } else {
-        muted_text(
-            ui,
-            palette,
-            "Your Box cloud tree — folders synced to this computer show their local path (💻) inline. Pick any synced folder above to manage its tree directly.",
-        );
-    }
-
-    ui.add_space(density.row_gap());
-
-    // 3. Search & refresh bar
-    let refresh_folder_id = scoped_root
-        .as_ref()
-        .map(|r| r.box_folder_id.clone())
-        .unwrap_or_else(|| "0".to_string());
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut state.browse_search)
-                .hint_text("🔍 Filter loaded folders & files...")
-                .desired_width((ui.available_width() - 200.0).clamp(200.0, 420.0)),
-        );
-        if !state.browse_search.is_empty() && ui.small_button("Clear").clicked() {
-            state.browse_search.clear();
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button("↻ Refresh")
-                .on_hover_text("Reload folder listings from Box.")
-                .clicked()
-            {
-                state.folder_cache.clear();
-                state.folder_cache.set_loading(&refresh_folder_id);
-                bridge.load_box_folder(refresh_folder_id.clone(), None, false);
-            }
-        });
-    });
-
-    ui.add_space(density.row_gap());
-
-    card_frame(palette, density).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        let avail_h = (ui.available_height() - 16.0).max(240.0);
-        render_scoped_tree(ui, state, bridge, scoped_root.as_ref(), avail_h);
-    });
-}
-
-/// Renders all folder-related modals globally so they work from Overview, My Folders, Browse Box, and Setup.
+/// Renders all folder-related modals globally so they work from Overview, My Folders, and Setup.
 pub fn render_modals(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBridge) {
+    render_add_mount_modal(ctx, state, bridge);
     render_move_modal(ctx, state, bridge);
     render_custom_select_modal(ctx, state, bridge);
     render_dirty_modal(ctx, state, bridge);
 }
 
-fn render_configured_root_card(
+#[allow(clippy::too_many_arguments)]
+fn render_mount_point_card(
     ui: &mut egui::Ui,
     state: &mut UiAppState,
     bridge: &IpcBridge,
     root: &RootStatusSummary,
     all_roots: &[RootStatusSummary],
     fuse_available: bool,
+    auth_ok: bool,
+    single_mount: bool,
 ) {
     let palette = state.palette();
     let density = state.density();
     let show_tech = state.show_technical();
     let badge_opt = state.badge_for_path(&root.effective_path).cloned();
-    let enclosing_parent = find_enclosing_disk_root_summary(all_roots, root);
-    let is_active = root.sync_mode == SyncMode::ActiveTwoWay;
-    let is_clone = root.sync_mode == SyncMode::LowFreqClone;
     let is_online = root.sync_mode == SyncMode::OnlineOnly;
+    let root_key = path_action_key(&root.effective_path);
+    let child_online: Vec<RootStatusSummary> = child_online_only_roots(all_roots, root)
+        .into_iter()
+        .cloned()
+        .collect();
+    let is_mount_expanded = state.expanded_mount_points.contains(&root.id);
 
     card_frame(palette, density).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
 
-        // Header row: icon + name + status badge + right-aligned Open & More menu
+        // Header row: expand toggle + icon + name + live status + quick-filter summary pills + actions
+        let mut root_busy = false;
         ui.horizontal_wrapped(|ui| {
+            let expand_arrow = if is_mount_expanded { "v" } else { "▶" };
+            if ui
+                .small_button(expand_arrow)
+                .on_hover_text(if is_mount_expanded {
+                    "Collapse this mount point's folder tree."
+                } else {
+                    "Expand to browse and manage subfolders and files inside this mount point."
+                })
+                .clicked()
+            {
+                if is_mount_expanded {
+                    state.expanded_mount_points.remove(&root.id);
+                } else {
+                    state.expanded_mount_points.insert(root.id);
+                    state.expanded_folders.insert(root.box_folder_id.clone());
+                    if auth_ok
+                        && matches!(
+                            state.folder_cache.state_for(&root.box_folder_id),
+                            FolderChildrenState::NotLoaded
+                        )
+                    {
+                        state.folder_cache.set_loading(&root.box_folder_id);
+                        bridge.load_box_folder(root.box_folder_id.clone(), None, false);
+                    }
+                }
+            }
+
             let icon = if is_online { "☁" } else { "📁" };
             ui.label(
                 egui::RichText::new(format!("{icon} {}", bidi_display(&root.name)))
@@ -398,99 +359,125 @@ fn render_configured_root_card(
                     .strong(),
             );
 
-            if let Some(ref b) = badge_opt {
-                render_inline_badge_pill(ui, palette, b);
-            } else {
-                let mode_tone = if is_online { Tone::Info } else { Tone::Success };
-                status_pill(
-                    ui,
-                    palette,
-                    mode_tone,
-                    friendly_sync_mode_label(root.sync_mode),
-                );
+            root_busy = render_row_action_indicator(ui, state, bridge, palette, &root_key);
+
+            if !root_busy {
+                if let Some(ref b) = badge_opt {
+                    render_inline_badge_pill(ui, palette, b);
+                } else {
+                    let mode_tone = if is_online { Tone::Info } else { Tone::Success };
+                    status_pill(
+                        ui,
+                        palette,
+                        mode_tone,
+                        friendly_sync_mode_label(root.sync_mode),
+                    );
+                }
             }
 
-            if let Some(parent) = enclosing_parent {
-                status_pill(
-                    ui,
-                    palette,
-                    Tone::Info,
-                    format!("Subfolder of {}", bidi_display(&parent.name)),
-                )
-                .on_hover_text(
-                    "This subfolder is set to Online-Only inside a locally synced folder to save disk space.",
-                );
+            if !child_online.is_empty()
+                && ui
+                    .small_button(format!("☁ {} Online-Only", child_online.len()))
+                    .on_hover_text("Click to view all Online-Only (0 B) subfolders inside this mount point.")
+                    .clicked()
+            {
+                state.open_mount_tree(root.id, &root.box_folder_id, MountTreeFilter::OnlineOnly);
+            }
+
+            if !root.excluded_rel_paths.is_empty()
+                && ui
+                    .small_button(format!("{} Skipped", root.excluded_rel_paths.len()))
+                    .on_hover_text("Click to view all skipped folders & files inside this mount point.")
+                    .clicked()
+            {
+                state.open_mount_tree(root.id, &root.box_folder_id, MountTreeFilter::Skipped);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Overflow "More" menu for secondary actions
-                ui.menu_button("More...", |ui| {
-                    ui.set_min_width(185.0);
-                    if is_online {
-                        let root_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
-                        if root_pinned {
-                            if ui.button("☁ Make Online-Only").clicked() {
-                                bridge.set_path_pinned(root.effective_path.clone(), false);
+                ui.add_enabled_ui(!root_busy, |ui| {
+                    ui.menu_button("More...", |ui| {
+                        ui.set_min_width(195.0);
+                        if is_online {
+                            let root_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                            if root_pinned {
+                                if ui.button("☁ Make Online-Only").clicked() {
+                                    state.enqueue_status_action(
+                                        bridge,
+                                        root_key.clone(),
+                                        root.name.clone(),
+                                        "Make Online-Only",
+                                        "Online-Only",
+                                        StatusActionSpec::SetPathPinned {
+                                            path: root.effective_path.clone(),
+                                            pinned: false,
+                                        },
+                                    );
+                                    ui.close_menu();
+                                }
+                            } else if ui.button("⬇ Keep All Offline").clicked() {
+                                state.enqueue_status_action(
+                                    bridge,
+                                    root_key.clone(),
+                                    root.name.clone(),
+                                    "Keep All Offline",
+                                    "Keeping offline",
+                                    StatusActionSpec::SetPathPinned {
+                                        path: root.effective_path.clone(),
+                                        pinned: true,
+                                    },
+                                );
                                 ui.close_menu();
                             }
-                        } else if ui.button("⬇ Keep All Offline").clicked() {
-                            bridge.set_path_pinned(root.effective_path.clone(), true);
+                            if root.box_folder_id != "0" && ui.button("✏ Rename / Move...").clicked() {
+                                state.rename_online_only_modal = Some(RenameOnlineOnlyModal::open(root));
+                                ui.close_menu();
+                            }
+                        } else if ui.button("↻ Scan Folder Now").clicked() {
+                            bridge.scan_now(Some(root.id));
                             ui.close_menu();
                         }
-                        if root.box_folder_id != "0" && ui.button("✏ Rename / Move...").clicked() {
-                            state.rename_online_only_modal = Some(RenameOnlineOnlyModal::open(root));
-                            ui.close_menu();
-                        }
-                    } else if ui.button("↻ Scan Folder Now").clicked() {
-                        bridge.scan_now(Some(root.id));
-                        ui.close_menu();
-                    }
 
-                    if let Some(parent) = enclosing_parent {
+                        if ui.button("📂 Change Location...").clicked() {
+                            state.move_modal = Some(MoveRootModal {
+                                root_id: root.id,
+                                box_folder_id: root.box_folder_id.clone(),
+                                root_name: root.name.clone(),
+                                sync_mode: root.sync_mode,
+                                current_path: root.effective_path.clone(),
+                                new_path: root.effective_path.clone(),
+                                as_override: root.box_folder_id != "0",
+                                move_existing_files: root.sync_mode != SyncMode::OnlineOnly,
+                            });
+                            ui.close_menu();
+                        }
+
+                        ui.separator();
                         if ui
-                            .button("📁 Restore to Local Sync")
-                            .on_hover_text(format!(
-                                "Switches this subfolder back to normal local sync inside \"{}\".",
-                                parent.name
-                            ))
+                            .button(
+                                egui::RichText::new("Stop Syncing This Folder...")
+                                    .color(palette.danger),
+                            )
+                            .on_hover_text(
+                                "Stops syncing this mount point and removes clean local copies to free disk space. Your files in Box are never deleted.",
+                            )
                             .clicked()
                         {
-                            bridge.restore_subtree_local(root.effective_path.clone());
+                            state.enqueue_status_action(
+                                bridge,
+                                root_key.clone(),
+                                root.name.clone(),
+                                "Stop Syncing",
+                                "Stopping sync",
+                                StatusActionSpec::DeselectSyncRoot {
+                                    root_id: root.id,
+                                    root_name: root.name.clone(),
+                                    dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                                    delete_local_files: true,
+                                },
+                            );
                             ui.close_menu();
                         }
-                    } else if ui.button("📂 Change Location...").clicked() {
-                        state.move_modal = Some(MoveRootModal {
-                            root_id: root.id,
-                            box_folder_id: root.box_folder_id.clone(),
-                            root_name: root.name.clone(),
-                            sync_mode: root.sync_mode,
-                            current_path: root.effective_path.clone(),
-                            new_path: root.effective_path.clone(),
-                            as_override: root.box_folder_id != "0",
-                            move_existing_files: root.sync_mode != SyncMode::OnlineOnly,
-                        });
-                        ui.close_menu();
-                    }
-
-                    ui.separator();
-                    if ui
-                        .button(
-                            egui::RichText::new("Stop Syncing This Folder...")
-                                .color(palette.danger),
-                        )
-                        .on_hover_text(
-                            "Stops syncing this folder and removes clean local copies to free disk space. Your files in Box are never deleted.",
-                        )
-                        .clicked()
-                    {
-                        bridge.deselect_sync_root(
-                            root.id,
-                            root.name.clone(),
-                            DeselectDirtyPolicyDto::AbortIfDirty,
-                            true,
-                        );
-                        ui.close_menu();
-                    }
+                    });
                 });
 
                 if ui
@@ -502,24 +489,6 @@ fn render_configured_root_card(
                         open_url_on_host(&root.effective_path, Some(state.paths.root()))
                     {
                         state.banner = Some((true, format!("Could not open folder: {err}")));
-                    }
-                }
-
-                if ui
-                    .button("Browse Subfolders")
-                    .on_hover_text(format!(
-                        "Open Browse Box focused directly on \"{}\" to choose which subfolders or files inside it are synced, skipped, or Online-Only.",
-                        root.name
-                    ))
-                    .clicked()
-                {
-                    state.open_browse_for_root(Some(root.id), &root.box_folder_id);
-                    if matches!(
-                        state.folder_cache.state_for(&root.box_folder_id),
-                        FolderChildrenState::NotLoaded
-                    ) {
-                        state.folder_cache.set_loading(&root.box_folder_id);
-                        bridge.load_box_folder(root.box_folder_id.clone(), None, false);
                     }
                 }
             });
@@ -534,6 +503,7 @@ fn render_configured_root_card(
             format!("☁ Box: {}", bidi_display(&root.name))
         };
         ui.horizontal_wrapped(|ui| {
+            ui.add_space(24.0);
             muted_text(ui, palette, cloud_label);
             muted_text(ui, palette, "->");
             ui.label(
@@ -547,7 +517,7 @@ fn render_configured_root_card(
                     ui,
                     palette,
                     format!(
-                        "• {} synced item{}",
+                        "• {} local item{}",
                         format_with_commas(root.tracked_items.max(0) as u64),
                         if root.tracked_items == 1 { "" } else { "s" }
                     ),
@@ -572,164 +542,739 @@ fn render_configured_root_card(
             }
         });
 
-        ui.add_space(density.row_gap());
+        ui.add_space(4.0);
 
-        // Mode switcher (or restore button for carved-out subfolder)
+        // Compact sync mode switcher row
         ui.horizontal_wrapped(|ui| {
-            if let Some(parent) = enclosing_parent {
+            ui.add_space(24.0);
+            muted_text(ui, palette, "Sync mode:");
+            for mode in [
+                SyncMode::ActiveTwoWay,
+                SyncMode::LowFreqClone,
+                SyncMode::OnlineOnly,
+            ] {
+                let selected = root.sync_mode == mode;
+                let enabled =
+                    !root_busy && (mode != SyncMode::OnlineOnly || fuse_available || is_online);
+                let tip = if mode == SyncMode::OnlineOnly && !fuse_available {
+                    "Online-Only requires Linux fuse3 (/dev/fuse + fusermount3)."
+                } else {
+                    friendly_sync_mode_tooltip(mode)
+                };
                 if ui
-                    .button("Restore to Local Sync")
-                    .on_hover_text(format!(
-                        "Moves this subfolder back into normal offline sync inside \"{}\".",
-                        parent.name
-                    ))
+                    .add_enabled(
+                        enabled,
+                        egui::SelectableLabel::new(selected, friendly_sync_mode_label(mode)),
+                    )
+                    .on_hover_text(tip)
                     .clicked()
+                    && !selected
                 {
-                    bridge.restore_subtree_local(root.effective_path.clone());
-                }
-            } else {
-                muted_text(ui, palette, "Sync mode:");
-                for mode in [
-                    SyncMode::ActiveTwoWay,
-                    SyncMode::LowFreqClone,
-                    SyncMode::OnlineOnly,
-                ] {
-                    let selected = root.sync_mode == mode;
-                    let enabled = mode != SyncMode::OnlineOnly || fuse_available || is_online;
-                    let tip = if mode == SyncMode::OnlineOnly && !fuse_available {
-                        "Online-Only requires Linux fuse3 (/dev/fuse + fusermount3)."
-                    } else {
-                        friendly_sync_mode_tooltip(mode)
-                    };
-                    if ui
-                        .add_enabled(
-                            enabled,
-                            egui::SelectableLabel::new(selected, friendly_sync_mode_label(mode)),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
-                        && !selected
-                    {
-                        bridge.upsert_sync_root(
-                            root.box_folder_id.clone(),
-                            root.name.clone(),
-                            mode,
-                            root.effective_path.clone(),
-                            None,
-                        );
-                    }
+                    state.enqueue_status_action(
+                        bridge,
+                        root_key.clone(),
+                        root.name.clone(),
+                        format!("Switch to {}", friendly_sync_mode_label(mode)),
+                        "Switching mode",
+                        StatusActionSpec::UpsertSyncRoot {
+                            box_folder_id: root.box_folder_id.clone(),
+                            name: root.name.clone(),
+                            sync_mode: mode,
+                            local_path: root.effective_path.clone(),
+                            local_override_path: None,
+                        },
+                    );
                 }
             }
 
-            // Keep handy primary action for Online-Only roots right beside the mode toggle
             if is_online {
                 let root_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
                 if root_pinned {
-                    if ui.small_button("Make Online-Only").clicked() {
-                        bridge.set_path_pinned(root.effective_path.clone(), false);
+                    if ui
+                        .add_enabled(!root_busy, egui::Button::new("Make Online-Only").small())
+                        .clicked()
+                    {
+                        state.enqueue_status_action(
+                            bridge,
+                            root_key.clone(),
+                            root.name.clone(),
+                            "Make Online-Only",
+                            "Online-Only",
+                            StatusActionSpec::SetPathPinned {
+                                path: root.effective_path.clone(),
+                                pinned: false,
+                            },
+                        );
                     }
-                } else if ui.small_button("Keep All Offline").clicked() {
-                    bridge.set_path_pinned(root.effective_path.clone(), true);
+                } else if ui
+                    .add_enabled(!root_busy, egui::Button::new("Keep All Offline").small())
+                    .clicked()
+                {
+                    state.enqueue_status_action(
+                        bridge,
+                        root_key.clone(),
+                        root.name.clone(),
+                        "Keep All Offline",
+                        "Keeping offline",
+                        StatusActionSpec::SetPathPinned {
+                            path: root.effective_path.clone(),
+                            pinned: true,
+                        },
+                    );
                 }
-            } else if is_active || is_clone {
-                // Keep card calm — Scan Now is in More ▾ menu (and Scan All Local at top)
             }
         });
 
-        // Excluded subfolders collapsible list (with search when large!)
-        if !root.excluded_rel_paths.is_empty() {
+        // Inline interactive mount-point tree
+        if is_mount_expanded {
             ui.add_space(density.row_gap());
-            egui::CollapsingHeader::new(format!(
-                "Skipped subfolders ({}) — click to re-include or make Online-Only",
-                root.excluded_rel_paths.len()
-            ))
-            .id_salt(("root_excluded_paths", root.id))
-            .default_open(false)
-            .show(ui, |ui| {
-                if root.excluded_rel_paths.len() > 8 {
-                    let query = state.excluded_search.entry(root.id).or_default();
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(query)
-                                .hint_text("🔍 Filter skipped subfolders...")
-                                .desired_width(260.0),
-                        );
-                        if !query.is_empty() && ui.small_button("Clear").clicked() {
-                            query.clear();
-                        }
-                    });
-                    ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(density.row_gap());
+
+            let active_filter = state.mount_filter_for(root.id);
+
+            // Filter chips + Search + Refresh toolbar
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(active_filter == MountTreeFilter::All, "All Items")
+                    .on_hover_text("Browse the entire Box folder and file tree inside this mount point.")
+                    .clicked()
+                {
+                    state.mount_tree_filters.insert(root.id, MountTreeFilter::All);
                 }
 
-                let filter_lower = state
-                    .excluded_search
-                    .get(&root.id)
-                    .map(|q| q.trim().to_lowercase())
-                    .unwrap_or_default();
-                let filtered: Vec<&String> = root
-                    .excluded_rel_paths
-                    .iter()
-                    .filter(|p| {
-                        filter_lower.is_empty() || p.to_lowercase().contains(&filter_lower)
-                    })
-                    .collect();
-
-                if filtered.is_empty() {
-                    muted_text(ui, palette, "No skipped subfolders match your filter.");
+                let local_lbl = if is_online {
+                    "Pinned Offline"
                 } else {
-                    let max_h = (filtered.len() as f32 * 28.0).clamp(42.0, 200.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("root_excluded_scroll", root.id))
-                        .max_height(max_h)
-                        .show(ui, |ui| {
-                            for rel in filtered {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(format!("📁 {}", bidi_display(rel)));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if root.sync_mode != SyncMode::OnlineOnly {
-                                                let target_sub = Path::new(&root.effective_path)
-                                                    .join(rel)
-                                                    .display()
-                                                    .to_string();
-                                                if ui
-                                                    .add_enabled(
-                                                        fuse_available,
-                                                        egui::Button::new("Online-Only (0 B)")
-                                                            .small(),
-                                                    )
-                                                    .on_hover_text(
-                                                        "Show this subfolder on demand without downloading it until you open files.",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    bridge.make_subtree_online_only(target_sub);
-                                                }
-                                            }
-                                            if ui
-                                                .small_button("Sync Locally")
-                                                .on_hover_text(
-                                                    "Download and keep this subfolder synced on disk.",
-                                                )
-                                                .clicked()
-                                            {
-                                                bridge.include_subtree(
-                                                    root.id,
-                                                    rel.clone(),
-                                                    None,
-                                                    root.sync_mode != SyncMode::OnlineOnly,
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                        });
+                    "Local Only"
+                };
+                if ui
+                    .selectable_label(active_filter == MountTreeFilter::LocalOnly, local_lbl)
+                    .on_hover_text(if is_online {
+                        "Show loaded folders and files currently pinned offline."
+                    } else {
+                        "Show only locally synced folders and files (hiding Online-Only and skipped items)."
+                    })
+                    .clicked()
+                {
+                    state
+                        .mount_tree_filters
+                        .insert(root.id, MountTreeFilter::LocalOnly);
                 }
+
+                if !is_online
+                    && (!child_online.is_empty() || active_filter == MountTreeFilter::OnlineOnly)
+                    && ui
+                        .selectable_label(
+                            active_filter == MountTreeFilter::OnlineOnly,
+                            format!("☁ Online-Only ({})", child_online.len()),
+                        )
+                        .on_hover_text(
+                            "List all Online-Only (0 B) subfolders inside this mount point (including nested ones).",
+                        )
+                        .clicked()
+                {
+                    state
+                        .mount_tree_filters
+                        .insert(root.id, MountTreeFilter::OnlineOnly);
+                }
+
+                if (!root.excluded_rel_paths.is_empty() || active_filter == MountTreeFilter::Skipped)
+                    && ui
+                        .selectable_label(
+                            active_filter == MountTreeFilter::Skipped,
+                            format!("Skipped ({})", root.excluded_rel_paths.len()),
+                        )
+                        .on_hover_text(
+                            "List all skipped folders and files inside this mount point (kept safely in Box).",
+                        )
+                        .clicked()
+                {
+                    state
+                        .mount_tree_filters
+                        .insert(root.id, MountTreeFilter::Skipped);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if matches!(
+                        active_filter,
+                        MountTreeFilter::All | MountTreeFilter::LocalOnly
+                    ) && ui
+                        .small_button("↻ Refresh")
+                        .on_hover_text("Reload folder listing from Box.")
+                        .clicked()
+                    {
+                        state.folder_cache.clear();
+                        if auth_ok {
+                            state.folder_cache.set_loading(&root.box_folder_id);
+                            bridge.load_box_folder(root.box_folder_id.clone(), None, false);
+                        }
+                    }
+
+                    let search_buf = state.mount_tree_searches.entry(root.id).or_default();
+                    if !search_buf.is_empty() && ui.small_button("Clear").clicked() {
+                        search_buf.clear();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(search_buf)
+                            .hint_text("🔍 Filter folders & files...")
+                            .desired_width(210.0),
+                    );
+                });
+            });
+
+            ui.add_space(6.0);
+
+            let search_lower = state
+                .mount_tree_searches
+                .get(&root.id)
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_default();
+            let tree_height = if single_mount {
+                (ui.available_height() - 12.0).clamp(240.0, 560.0)
+            } else {
+                320.0
+            };
+
+            match active_filter {
+                MountTreeFilter::OnlineOnly => {
+                    render_mount_online_only_list(
+                        ui,
+                        state,
+                        bridge,
+                        root,
+                        &child_online,
+                        &search_lower,
+                        tree_height,
+                    );
+                }
+                MountTreeFilter::Skipped => {
+                    render_mount_skipped_list(
+                        ui,
+                        state,
+                        bridge,
+                        root,
+                        fuse_available,
+                        &search_lower,
+                        tree_height,
+                    );
+                }
+                MountTreeFilter::All | MountTreeFilter::LocalOnly => {
+                    if !auth_ok {
+                        muted_text(
+                            ui,
+                            palette,
+                            "Sign in to your Box account to browse folders and files inside this mount point.",
+                        );
+                    } else {
+                        render_mount_inline_tree(
+                            ui,
+                            state,
+                            bridge,
+                            root,
+                            fuse_available,
+                            active_filter,
+                            &search_lower,
+                            tree_height,
+                        );
+                    }
+                }
+            }
+        } else {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                muted_text(
+                    ui,
+                    palette,
+                    "Collapsed — click ▶ above to browse or change subfolders and files inside this mount point.",
+                );
             });
         }
     });
+}
+
+fn render_mount_online_only_list(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    parent: &RootStatusSummary,
+    children: &[RootStatusSummary],
+    search_lower: &str,
+    max_height: f32,
+) {
+    let palette = state.palette();
+    let filtered: Vec<&RootStatusSummary> = children
+        .iter()
+        .filter(|child| {
+            if search_lower.is_empty() {
+                return true;
+            }
+            let rel = relative_display_in_parent(parent, child);
+            rel.to_lowercase().contains(search_lower)
+                || child.name.to_lowercase().contains(search_lower)
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            let msg = if children.is_empty() {
+                "No Online-Only (0 B) subfolders inside this mount point."
+            } else {
+                "No Online-Only subfolders match your filter."
+            };
+            muted_text(ui, palette, msg);
+            if children.is_empty() && ui.small_button("Show All Items").clicked() {
+                state
+                    .mount_tree_filters
+                    .insert(parent.id, MountTreeFilter::All);
+            }
+        });
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt(("mount_online_only_scroll", parent.id))
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for child in filtered {
+                let rel_display = relative_display_in_parent(parent, child);
+                let child_key = path_action_key(&child.effective_path);
+                let badge_opt = state.badge_for_path(&child.effective_path).cloned();
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("☁ {}", bidi_display(&rel_display)));
+                    let row_busy =
+                        render_row_action_indicator(ui, state, bridge, palette, &child_key);
+                    if !row_busy {
+                        if let Some(ref b) = badge_opt {
+                            render_inline_badge_pill(ui, palette, b);
+                        } else {
+                            status_pill(ui, palette, Tone::Info, "☁ Online-Only (0 B)");
+                        }
+                        muted_text(ui, palette, "0 B when idle");
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.menu_button("More...", |ui| {
+                                if ui.button("📂 Open Local Folder").clicked() {
+                                    if let Err(err) = open_url_on_host(
+                                        &child.effective_path,
+                                        Some(state.paths.root()),
+                                    ) {
+                                        state.banner =
+                                            Some((true, format!("Could not open folder: {err}")));
+                                    }
+                                    ui.close_menu();
+                                }
+                                if child.box_folder_id != "0"
+                                    && ui.button("✏ Rename / Move...").clicked()
+                                {
+                                    state.rename_online_only_modal =
+                                        Some(RenameOnlineOnlyModal::open(child));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(egui::RichText::new("Stop Syncing").color(palette.danger))
+                                    .clicked()
+                                {
+                                    state.enqueue_status_action(
+                                        bridge,
+                                        child_key.clone(),
+                                        child.name.clone(),
+                                        "Stop Syncing",
+                                        "Stopping sync",
+                                        StatusActionSpec::DeselectSyncRoot {
+                                            root_id: child.id,
+                                            root_name: child.name.clone(),
+                                            dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                                            delete_local_files: true,
+                                        },
+                                    );
+                                    ui.close_menu();
+                                }
+                            });
+
+                            if ui
+                                .small_button("Restore Local")
+                                .on_hover_text(format!(
+                                    "Switch this subfolder back to normal offline sync inside \"{}\".",
+                                    parent.name
+                                ))
+                                .clicked()
+                            {
+                                state.enqueue_status_action(
+                                    bridge,
+                                    child_key.clone(),
+                                    child.name.clone(),
+                                    "Restore to Local Sync",
+                                    "Restoring locally",
+                                    StatusActionSpec::RestoreSubtreeLocal {
+                                        path: child.effective_path.clone(),
+                                    },
+                                );
+                            }
+
+                            let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                            if is_pinned {
+                                if ui.small_button("Make Online-Only").clicked() {
+                                    state.enqueue_status_action(
+                                        bridge,
+                                        child_key.clone(),
+                                        child.name.clone(),
+                                        "Make Online-Only",
+                                        "Online-Only",
+                                        StatusActionSpec::SetPathPinned {
+                                            path: child.effective_path.clone(),
+                                            pinned: false,
+                                        },
+                                    );
+                                }
+                            } else if ui.small_button("Keep Offline").clicked() {
+                                state.enqueue_status_action(
+                                    bridge,
+                                    child_key.clone(),
+                                    child.name.clone(),
+                                    "Keep Offline",
+                                    "Keeping offline",
+                                    StatusActionSpec::SetPathPinned {
+                                        path: child.effective_path.clone(),
+                                        pinned: true,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+        });
+}
+
+fn render_mount_skipped_list(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    root: &RootStatusSummary,
+    fuse_available: bool,
+    search_lower: &str,
+    max_height: f32,
+) {
+    let palette = state.palette();
+    let filtered: Vec<&String> = root
+        .excluded_rel_paths
+        .iter()
+        .filter(|p| search_lower.is_empty() || p.to_lowercase().contains(search_lower))
+        .collect();
+
+    if filtered.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            let msg = if root.excluded_rel_paths.is_empty() {
+                "No skipped folders or files inside this mount point."
+            } else {
+                "No skipped items match your filter."
+            };
+            muted_text(ui, palette, msg);
+            if root.excluded_rel_paths.is_empty() && ui.small_button("Show All Items").clicked() {
+                state
+                    .mount_tree_filters
+                    .insert(root.id, MountTreeFilter::All);
+            }
+        });
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt(("mount_skipped_scroll", root.id))
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for rel in filtered {
+                let target_sub = Path::new(&root.effective_path)
+                    .join(rel)
+                    .display()
+                    .to_string();
+                let sub_key = path_action_key(&target_sub);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("📁 {}", bidi_display(rel)));
+                    let sub_busy =
+                        render_row_action_indicator(ui, state, bridge, palette, &sub_key);
+                    if !sub_busy {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if root.sync_mode != SyncMode::OnlineOnly
+                                && ui
+                                    .add_enabled(
+                                        fuse_available,
+                                        egui::Button::new("Online-Only (0 B)").small(),
+                                    )
+                                    .on_hover_text(
+                                        "Show this subfolder on demand without downloading it until you open files.",
+                                    )
+                                    .clicked()
+                            {
+                                state.enqueue_status_action(
+                                    bridge,
+                                    sub_key.clone(),
+                                    rel.clone(),
+                                    "Make Online-Only",
+                                    "Online-Only",
+                                    StatusActionSpec::MakeSubtreeOnlineOnly {
+                                        path: target_sub.clone(),
+                                    },
+                                );
+                            }
+                            if ui
+                                .small_button("Sync Locally")
+                                .on_hover_text(
+                                    "Download and keep this folder or file synced on disk.",
+                                )
+                                .clicked()
+                            {
+                                state.enqueue_status_action(
+                                    bridge,
+                                    sub_key.clone(),
+                                    rel.clone(),
+                                    "Sync Locally",
+                                    "Syncing locally",
+                                    StatusActionSpec::IncludeSubtree {
+                                        root_id: root.id,
+                                        rel_path_prefix: rel.clone(),
+                                        box_item_id: None,
+                                        hydrate: root.sync_mode != SyncMode::OnlineOnly,
+                                    },
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mount_inline_tree(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    root: &RootStatusSummary,
+    fuse_available: bool,
+    filter: MountTreeFilter,
+    search_lower: &str,
+    max_height: f32,
+) {
+    let palette = state.palette();
+    state.expanded_folders.insert(root.box_folder_id.clone());
+
+    if matches!(
+        state.folder_cache.state_for(&root.box_folder_id),
+        FolderChildrenState::NotLoaded
+    ) {
+        state.folder_cache.set_loading(&root.box_folder_id);
+        bridge.load_box_folder(root.box_folder_id.clone(), None, false);
+    }
+
+    let root_ctx = EnclosingRootCtx {
+        root_id: root.id,
+        root_name: root.name.as_str(),
+        effective_root_path: root.effective_path.as_str(),
+        sync_mode: root.sync_mode,
+        rel_prefix: "",
+        excluded_rel_paths: root.excluded_rel_paths.as_slice(),
+        excluded_box_ids: root.excluded_box_ids.as_slice(),
+        ancestor_excluded: false,
+    };
+
+    egui::ScrollArea::vertical()
+        .id_salt(("mount_inline_tree_scroll", root.id))
+        .max_height(max_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let node_state = state.folder_cache.state_for(&root.box_folder_id).clone();
+            match node_state {
+                FolderChildrenState::NotLoaded => {}
+                FolderChildrenState::Loading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        muted_text(ui, palette, "Loading folders from Box...");
+                    });
+                }
+                FolderChildrenState::Error(err) => {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(palette.danger, &err);
+                        if ui.small_button("Retry").clicked() {
+                            state.folder_cache.set_loading(&root.box_folder_id);
+                            bridge.load_box_folder(root.box_folder_id.clone(), None, false);
+                        }
+                    });
+                }
+                FolderChildrenState::Loaded {
+                    entries,
+                    next_marker,
+                    total_count,
+                } => {
+                    let mut rendered_any = false;
+                    for entry in &entries {
+                        if !folder_item_matches_search(state, entry, search_lower) {
+                            continue;
+                        }
+                        if filter == MountTreeFilter::LocalOnly
+                            && !entry_matches_local_only_filter(state, entry, Some(root_ctx))
+                        {
+                            continue;
+                        }
+                        rendered_any = true;
+                        if entry.item_type == "folder" {
+                            render_child_folder_row(
+                                ui,
+                                state,
+                                bridge,
+                                entry,
+                                &root.effective_path,
+                                Some(root_ctx),
+                                fuse_available,
+                                filter,
+                                search_lower,
+                                0,
+                            );
+                        } else {
+                            render_file_row(ui, state, bridge, entry, Some(root_ctx), 0);
+                        }
+                    }
+
+                    if !rendered_any {
+                        let empty_msg = if !search_lower.is_empty() {
+                            "No loaded items match your filter."
+                        } else if filter == MountTreeFilter::LocalOnly {
+                            if root.sync_mode == SyncMode::OnlineOnly {
+                                "No loaded items are pinned offline."
+                            } else {
+                                "No locally synced items at this level."
+                            }
+                        } else {
+                            "(empty folder)"
+                        };
+                        muted_text(ui, palette, empty_msg);
+                    }
+
+                    if let Some(marker) = next_marker {
+                        let total_hint = total_count
+                            .map(|t| format!(" ({} of {t})", entries.len()))
+                            .unwrap_or_default();
+                        if ui.button(format!("Load More...{total_hint}")).clicked() {
+                            bridge.load_box_folder(root.box_folder_id.clone(), Some(marker), true);
+                        }
+                    }
+                }
+            }
+        });
+}
+
+fn entry_matches_local_only_filter(
+    state: &UiAppState,
+    entry: &BoxFolderItemDto,
+    enclosing_root: Option<EnclosingRootCtx<'_>>,
+) -> bool {
+    let Some(enc) = enclosing_root else {
+        return true;
+    };
+    let rel = if enc.rel_prefix.is_empty() {
+        entry.name.clone()
+    } else {
+        format!("{}/{}", enc.rel_prefix, entry.name)
+    };
+    let directly_excluded = enc.excluded_box_ids.iter().any(|id| id == &entry.id)
+        || enc.excluded_rel_paths.iter().any(|p| p == &rel);
+    if enc.ancestor_excluded || directly_excluded {
+        return false;
+    }
+
+    if entry.item_type == "folder" && entry.sync_mode == Some(SyncMode::OnlineOnly) {
+        return false;
+    }
+
+    if enc.sync_mode == SyncMode::OnlineOnly {
+        let local_path = Path::new(enc.effective_root_path)
+            .join(&rel)
+            .display()
+            .to_string();
+        if state.badge_for_path(&local_path).is_some_and(|b| b.pinned) {
+            return true;
+        }
+        if entry.item_type == "folder" {
+            if let FolderChildrenState::Loaded { entries, .. } =
+                state.folder_cache.state_for(&entry.id)
+            {
+                let child_ctx = EnclosingRootCtx {
+                    rel_prefix: rel.as_str(),
+                    ..enc
+                };
+                return entries
+                    .iter()
+                    .any(|sub| entry_matches_local_only_filter(state, sub, Some(child_ctx)));
+            }
+        }
+        return false;
+    }
+
+    true
+}
+
+fn render_add_mount_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBridge) {
+    if !state.add_mount_modal_open {
+        return;
+    }
+    let palette = state.palette();
+    let mut keep_open = true;
+
+    egui::Window::new("Add Mount Point from Box")
+        .id(egui::Id::new("openboxsync_add_mount_modal"))
+        .collapsible(false)
+        .resizable(true)
+        .default_size([720.0, 500.0])
+        .min_size([520.0, 360.0])
+        .open(&mut keep_open)
+        .show(ctx, |ui| {
+            muted_text(
+                ui,
+                palette,
+                "Pick any Box cloud folder to mount to this computer (for example, syncing a specific folder onto a secondary drive). Folders already connected show their local path (💻).",
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.add_mount_search)
+                        .hint_text("🔍 Filter loaded Box folders...")
+                        .desired_width((ui.available_width() - 160.0).clamp(180.0, 380.0)),
+                );
+                if !state.add_mount_search.is_empty() && ui.small_button("Clear").clicked() {
+                    state.add_mount_search.clear();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("↻ Refresh").clicked() {
+                        state.folder_cache.clear();
+                        state.folder_cache.set_loading("0");
+                        bridge.load_box_folder("0".to_string(), None, false);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            let search_lower = state.add_mount_search.trim().to_lowercase();
+            let max_h = (ui.available_height() - 40.0).max(200.0);
+            render_cloud_picker_tree(ui, state, bridge, &search_lower, max_h);
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    state.add_mount_modal_open = false;
+                }
+            });
+        });
+
+    if !keep_open {
+        state.add_mount_modal_open = false;
+    }
 }
 
 fn render_inline_badge_pill(ui: &mut egui::Ui, palette: ThemePalette, badge: &PathBadgeEntry) {
@@ -782,30 +1327,19 @@ fn render_inline_badge_pill(ui: &mut egui::Ui, palette: ThemePalette, badge: &Pa
 
 /// Renders the Box cloud tree with default compact height (used by Setup Wizard Step 3).
 pub fn render_lazy_tree_only(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
-    render_scoped_tree(ui, state, bridge, None, 300.0);
+    render_cloud_picker_tree(ui, state, bridge, "", 300.0);
 }
 
-fn render_scoped_tree(
+fn render_cloud_picker_tree(
     ui: &mut egui::Ui,
     state: &mut UiAppState,
     bridge: &IpcBridge,
-    scoped_root: Option<&RootStatusSummary>,
+    search_lower: &str,
     max_height: f32,
 ) {
     let default_root = state.effective_default_sync_root();
-    let start_folder_id = scoped_root.map(|r| r.box_folder_id.as_str()).unwrap_or("0");
-    let start_label = scoped_root
-        .map(|r| {
-            if r.box_folder_id == "0" {
-                format!("All Files ({})", r.name)
-            } else {
-                r.name.clone()
-            }
-        })
-        .unwrap_or_else(|| "All Files (Box)".to_string());
-    let start_local_base = scoped_root
-        .map(|r| r.effective_path.clone())
-        .unwrap_or_else(|| default_root.clone());
+    let start_folder_id = "0";
+    let start_label = "All Files (Box)";
 
     if matches!(
         state.folder_cache.state_for(start_folder_id),
@@ -819,12 +1353,10 @@ fn render_scoped_tree(
         bridge.load_box_folder(start_folder_id.to_string(), None, false);
     }
 
-    let effective_root_owned = scoped_root.cloned().or_else(|| {
-        state
-            .daemon_status
-            .as_ref()
-            .and_then(|s| s.roots.iter().find(|r| r.box_folder_id == "0").cloned())
-    });
+    let root_zero_owned = state
+        .daemon_status
+        .as_ref()
+        .and_then(|s| s.roots.iter().find(|r| r.box_folder_id == "0").cloned());
 
     let fuse_available = state
         .system_info
@@ -832,14 +1364,12 @@ fn render_scoped_tree(
         .map(|s| s.fuse_available)
         .unwrap_or(true);
 
-    let search_lower = state.browse_search.trim().to_lowercase();
-
     egui::ScrollArea::vertical()
-        .id_salt(("box_lazy_folder_tree_scroll", start_folder_id))
+        .id_salt(("box_cloud_picker_tree_scroll", start_folder_id))
         .max_height(max_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let root_ctx = effective_root_owned.as_ref().map(|r| EnclosingRootCtx {
+            let root_ctx = root_zero_owned.as_ref().map(|r| EnclosingRootCtx {
                 root_id: r.id,
                 root_name: r.name.as_str(),
                 effective_root_path: r.effective_path.as_str(),
@@ -854,11 +1384,11 @@ fn render_scoped_tree(
                 state,
                 bridge,
                 start_folder_id,
-                &start_label,
-                &start_local_base,
+                start_label,
+                &default_root,
                 root_ctx,
                 fuse_available,
-                &search_lower,
+                search_lower,
                 0,
             );
         });
@@ -991,6 +1521,7 @@ fn render_folder_node(
                         default_local_root,
                         enclosing_root,
                         fuse_available,
+                        MountTreeFilter::All,
                         search_lower,
                         depth + 1,
                     );
@@ -1066,6 +1597,11 @@ fn render_file_row(
             .cloned()
     };
 
+    let file_key = local_file_path
+        .as_deref()
+        .map(path_action_key)
+        .unwrap_or_else(|| box_action_key(&entry.id));
+
     ui.horizontal_wrapped(|ui| {
         ui.add_space((depth * 18 + 24) as f32);
         ui.label(format!("📄 {}", bidi_display(&entry.name)));
@@ -1077,22 +1613,35 @@ fn render_file_row(
             );
         }
 
-        if let Some(ref b) = badge_opt {
-            render_inline_badge_pill(ui, palette, b);
+        let row_busy = render_row_action_indicator(ui, state, bridge, palette, &file_key);
+
+        if !row_busy {
+            if let Some(ref b) = badge_opt {
+                render_inline_badge_pill(ui, palette, b);
+            }
         }
 
         if let Some(enc) = enclosing_root {
-            if ancestor_excluded {
+            if row_busy {
+                // Active indicator already rendered above; prevent duplicate clicks.
+            } else if ancestor_excluded {
                 muted_text(ui, palette, "(skipped via parent)");
             } else if directly_excluded {
                 status_pill(ui, palette, Tone::Warning, "Skipped");
                 if let Some(ref rel) = file_rel {
                     if ui.small_button("Include").clicked() {
-                        bridge.include_subtree(
-                            enc.root_id,
-                            rel.clone(),
-                            Some(entry.id.clone()),
-                            enc.sync_mode != SyncMode::OnlineOnly,
+                        state.enqueue_status_action(
+                            bridge,
+                            file_key.clone(),
+                            entry.name.clone(),
+                            "Include File",
+                            "Syncing file",
+                            StatusActionSpec::IncludeSubtree {
+                                root_id: enc.root_id,
+                                rel_path_prefix: rel.clone(),
+                                box_item_id: Some(entry.id.clone()),
+                                hydrate: enc.sync_mode != SyncMode::OnlineOnly,
+                            },
                         );
                     }
                 }
@@ -1101,10 +1650,30 @@ fn render_file_row(
                     let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
                     if is_pinned {
                         if ui.small_button("Make Online-Only").clicked() {
-                            bridge.set_path_pinned(path_str.clone(), false);
+                            state.enqueue_status_action(
+                                bridge,
+                                file_key.clone(),
+                                entry.name.clone(),
+                                "Make Online-Only",
+                                "Online-Only",
+                                StatusActionSpec::SetPathPinned {
+                                    path: path_str.clone(),
+                                    pinned: false,
+                                },
+                            );
                         }
                     } else if ui.small_button("Keep Offline").clicked() {
-                        bridge.set_path_pinned(path_str.clone(), true);
+                        state.enqueue_status_action(
+                            bridge,
+                            file_key.clone(),
+                            entry.name.clone(),
+                            "Keep Offline",
+                            "Keeping offline",
+                            StatusActionSpec::SetPathPinned {
+                                path: path_str.clone(),
+                                pinned: true,
+                            },
+                        );
                     }
                 } else if let Some(ref rel) = file_rel {
                     if ui
@@ -1114,11 +1683,18 @@ fn render_file_row(
                         )
                         .clicked()
                     {
-                        bridge.deselect_subtree(
-                            enc.root_id,
-                            enc.root_name.to_string(),
-                            rel.clone(),
-                            DeselectDirtyPolicyDto::AbortIfDirty,
+                        state.enqueue_status_action(
+                            bridge,
+                            file_key.clone(),
+                            entry.name.clone(),
+                            "Skip on This PC",
+                            "Skipping",
+                            StatusActionSpec::DeselectSubtree {
+                                root_id: enc.root_id,
+                                root_name: enc.root_name.to_string(),
+                                rel_path_prefix: rel.clone(),
+                                dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                            },
                         );
                     }
                     ui.label(egui::RichText::new("ℹ").color(palette.text_muted).small())
@@ -1143,6 +1719,7 @@ fn render_child_folder_row(
     default_local_root: &str,
     enclosing_root: Option<EnclosingRootCtx<'_>>,
     fuse_available: bool,
+    filter: MountTreeFilter,
     search_lower: &str,
     depth: usize,
 ) {
@@ -1199,6 +1776,11 @@ fn render_child_folder_row(
             .cloned()
     };
 
+    let folder_key = folder_local_path
+        .as_deref()
+        .map(path_action_key)
+        .unwrap_or_else(|| box_action_key(&entry.id));
+
     ui.horizontal_wrapped(|ui| {
         ui.add_space((depth * 18) as f32);
         let arrow = if is_expanded { "v" } else { "▶" };
@@ -1231,293 +1813,464 @@ fn render_child_folder_row(
                     .monospace(),
             );
         }
-        if let Some(ref b) = badge_opt {
-            render_inline_badge_pill(ui, palette, b);
+
+        let row_busy = render_row_action_indicator(ui, state, bridge, palette, &folder_key);
+
+        if !row_busy {
+            if let Some(ref b) = badge_opt {
+                render_inline_badge_pill(ui, palette, b);
+            }
         }
 
-        match (entry.selected_root_id, entry.sync_mode) {
-            (Some(rid), Some(mode)) => {
-                let tone = if mode == SyncMode::OnlineOnly {
-                    Tone::Info
-                } else {
-                    Tone::Success
-                };
-                status_pill(ui, palette, tone, friendly_sync_mode_label(mode));
-                if let Some(ref sel_root) = matched_selected_root {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "💻 {}",
-                            bidi_display(&sel_root.effective_path)
-                        ))
-                        .color(palette.text_muted)
-                        .small(),
-                    )
-                    .on_hover_text(format!(
-                        "Connected to local folder: {}",
-                        sel_root.effective_path
-                    ));
-                }
-
-                if mode == SyncMode::OnlineOnly {
-                    if let Some(ref dir_path) = folder_local_path {
-                        let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
-                        if is_pinned {
-                            if ui.small_button("Make Online-Only").clicked() {
-                                bridge.set_path_pinned(dir_path.clone(), false);
-                            }
-                        } else if ui.small_button("Keep Offline").clicked() {
-                            bridge.set_path_pinned(dir_path.clone(), true);
-                        }
-                    }
-                }
-
-                ui.menu_button("More...", |ui| {
+        if !row_busy {
+            match (entry.selected_root_id, entry.sync_mode) {
+                (Some(rid), Some(mode)) => {
+                    let tone = if mode == SyncMode::OnlineOnly {
+                        Tone::Info
+                    } else {
+                        Tone::Success
+                    };
+                    status_pill(ui, palette, tone, friendly_sync_mode_label(mode));
                     if let Some(ref sel_root) = matched_selected_root {
-                        if ui.button("📂 Open Local Folder").clicked() {
-                            if let Err(err) =
-                                open_url_on_host(&sel_root.effective_path, Some(state.paths.root()))
-                            {
-                                state.banner =
-                                    Some((true, format!("Could not open folder: {err}")));
-                            }
-                            ui.close_menu();
-                        }
-                        if ui.button("🔍 Focus on This Folder").clicked() {
-                            state.open_browse_for_root(Some(sel_root.id), &sel_root.box_folder_id);
-                            if matches!(
-                                state.folder_cache.state_for(&sel_root.box_folder_id),
-                                FolderChildrenState::NotLoaded
-                            ) {
-                                state.folder_cache.set_loading(&sel_root.box_folder_id);
-                                bridge.load_box_folder(sel_root.box_folder_id.clone(), None, false);
-                            }
-                            ui.close_menu();
-                        }
-                    }
-                    if mode == SyncMode::OnlineOnly {
-                        if let Some(ref sel_root) = matched_selected_root {
-                            let is_carved_out = state.daemon_status.as_ref().is_some_and(|st| {
-                                find_enclosing_disk_root_summary(&st.roots, sel_root).is_some()
-                            });
-                            if is_carved_out && ui.button("Restore to Local Sync").clicked() {
-                                bridge.restore_subtree_local(sel_root.effective_path.clone());
-                                ui.close_menu();
-                            }
-                            if sel_root.box_folder_id != "0"
-                                && ui.button("Rename / Move...").clicked()
-                            {
-                                state.rename_online_only_modal =
-                                    Some(RenameOnlineOnlyModal::open(sel_root));
-                                ui.close_menu();
-                            }
-                        }
-                    }
-                    ui.separator();
-                    if ui
-                        .button(
-                            egui::RichText::new("Stop Syncing").color(palette.danger),
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "💻 {}",
+                                bidi_display(&sel_root.effective_path)
+                            ))
+                            .color(palette.text_muted)
+                            .small(),
                         )
-                        .clicked()
-                    {
-                        bridge.deselect_sync_root(
-                            rid,
-                            entry.name.clone(),
-                            DeselectDirtyPolicyDto::AbortIfDirty,
-                            true,
-                        );
-                        ui.close_menu();
+                        .on_hover_text(format!(
+                            "Connected to local folder: {}",
+                            sel_root.effective_path
+                        ));
                     }
-                });
-            }
-            _ => {
-                if let Some(enc) = enclosing_root {
-                    if enc.ancestor_excluded {
-                        muted_text(ui, palette, "(skipped via parent)");
-                        if ui.small_button("Choose Drive...").clicked() {
-                            state.custom_select_modal = Some(CustomSelectModal {
-                                box_folder_id: entry.id.clone(),
-                                name: entry.name.clone(),
-                                sync_mode: if fuse_available {
-                                    SyncMode::OnlineOnly
-                                } else {
-                                    SyncMode::LowFreqClone
-                                },
-                                local_path: target_default,
-                                override_path: String::new(),
-                                use_override: true,
-                            });
-                        }
-                    } else if directly_excluded {
-                        status_pill(ui, palette, Tone::Warning, "Skipped");
-                        if let Some(ref rel_pfx) = child_rel_prefix {
-                            if ui.small_button("Sync Locally").clicked() {
-                                bridge.include_subtree(
-                                    enc.root_id,
-                                    rel_pfx.clone(),
-                                    Some(entry.id.clone()),
-                                    enc.sync_mode != SyncMode::OnlineOnly,
+
+                    let is_carved_out = mode == SyncMode::OnlineOnly
+                        && matched_selected_root.as_ref().is_some_and(|sel_root| {
+                            state.daemon_status.as_ref().is_some_and(|st| {
+                                find_enclosing_disk_root_summary(&st.roots, sel_root).is_some()
+                            })
+                        });
+
+                    if mode == SyncMode::OnlineOnly {
+                        if let Some(ref dir_path) = folder_local_path {
+                            let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                            if is_pinned {
+                                if ui.small_button("Make Online-Only").clicked() {
+                                    state.enqueue_status_action(
+                                        bridge,
+                                        folder_key.clone(),
+                                        entry.name.clone(),
+                                        "Make Online-Only",
+                                        "Online-Only",
+                                        StatusActionSpec::SetPathPinned {
+                                            path: dir_path.clone(),
+                                            pinned: false,
+                                        },
+                                    );
+                                }
+                            } else if ui.small_button("Keep Offline").clicked() {
+                                state.enqueue_status_action(
+                                    bridge,
+                                    folder_key.clone(),
+                                    entry.name.clone(),
+                                    "Keep Offline",
+                                    "Keeping offline",
+                                    StatusActionSpec::SetPathPinned {
+                                        path: dir_path.clone(),
+                                        pinned: true,
+                                    },
+                                );
+                            }
+                            if is_carved_out
+                                && ui
+                                    .small_button("Restore Local")
+                                    .on_hover_text(
+                                        "Switch this subfolder back to normal local sync inside its mount point.",
+                                    )
+                                    .clicked()
+                            {
+                                state.enqueue_status_action(
+                                    bridge,
+                                    folder_key.clone(),
+                                    entry.name.clone(),
+                                    "Restore to Local Sync",
+                                    "Restoring locally",
+                                    StatusActionSpec::RestoreSubtreeLocal {
+                                        path: dir_path.clone(),
+                                    },
                                 );
                             }
                         }
-                        if enc.sync_mode != SyncMode::OnlineOnly {
-                            if let Some(ref dir_path) = folder_local_path {
-                                if ui
-                                    .add_enabled(
-                                        fuse_available,
-                                        egui::Button::new("Online-Only (0 B)").small(),
-                                    )
-                                    .clicked()
-                                {
-                                    bridge.make_subtree_online_only(dir_path.clone());
-                                }
-                            }
-                        }
-                        if ui.small_button("Choose Drive...").clicked() {
-                            state.custom_select_modal = Some(CustomSelectModal {
-                                box_folder_id: entry.id.clone(),
-                                name: entry.name.clone(),
-                                sync_mode: if fuse_available {
-                                    SyncMode::OnlineOnly
-                                } else {
-                                    SyncMode::LowFreqClone
-                                },
-                                local_path: target_default,
-                                override_path: String::new(),
-                                use_override: true,
-                            });
-                        }
-                    } else {
-                        muted_text(ui, palette, format!("(in {})", bidi_display(enc.root_name)));
+                    }
 
-                        if enc.sync_mode == SyncMode::OnlineOnly {
-                            if let Some(ref dir_path) = folder_local_path {
-                                let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
-                                if is_pinned {
-                                    if ui.small_button("Make Online-Only").clicked() {
-                                        bridge.set_path_pinned(dir_path.clone(), false);
-                                    }
-                                } else if ui.small_button("Keep Offline").clicked() {
-                                    bridge.set_path_pinned(dir_path.clone(), true);
+                    ui.menu_button("More...", |ui| {
+                        if let Some(ref sel_root) = matched_selected_root {
+                            if ui.button("📂 Open Local Folder").clicked() {
+                                if let Err(err) = open_url_on_host(
+                                    &sel_root.effective_path,
+                                    Some(state.paths.root()),
+                                ) {
+                                    state.banner =
+                                        Some((true, format!("Could not open folder: {err}")));
                                 }
+                                ui.close_menu();
                             }
-                        } else if let Some(ref dir_path) = folder_local_path {
-                            if ui
-                                .add_enabled(
-                                    fuse_available,
-                                    egui::Button::new("Make Online-Only").small(),
-                                )
-                                .on_hover_text(
-                                    "Frees local disk space by switching just this subfolder to Online-Only (0 B).",
-                                )
-                                .clicked()
+                            if state.add_mount_modal_open
+                                && ui.button("📁 Show in My Folders").clicked()
                             {
-                                bridge.make_subtree_online_only(dir_path.clone());
+                                let (target_id, target_box_id) = state
+                                    .daemon_status
+                                    .as_ref()
+                                    .and_then(|st| {
+                                        find_enclosing_disk_root_summary(&st.roots, sel_root)
+                                            .map(|parent| (parent.id, parent.box_folder_id.clone()))
+                                    })
+                                    .unwrap_or_else(|| {
+                                        (sel_root.id, sel_root.box_folder_id.clone())
+                                    });
+                                state.add_mount_modal_open = false;
+                                state.open_mount_tree(
+                                    target_id,
+                                    &target_box_id,
+                                    MountTreeFilter::All,
+                                );
+                                if matches!(
+                                    state.folder_cache.state_for(&target_box_id),
+                                    FolderChildrenState::NotLoaded
+                                ) {
+                                    state.folder_cache.set_loading(&target_box_id);
+                                    bridge.load_box_folder(target_box_id, None, false);
+                                }
+                                ui.close_menu();
                             }
                         }
-
-                        ui.menu_button("More...", |ui| {
-                            if ui.button("Sync to Another Drive...").clicked() {
+                        if mode == SyncMode::OnlineOnly {
+                            if let Some(ref sel_root) = matched_selected_root {
+                                if sel_root.box_folder_id != "0"
+                                    && ui.button("Rename / Move...").clicked()
+                                {
+                                    state.rename_online_only_modal =
+                                        Some(RenameOnlineOnlyModal::open(sel_root));
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .button(egui::RichText::new("Stop Syncing").color(palette.danger))
+                            .clicked()
+                        {
+                            state.enqueue_status_action(
+                                bridge,
+                                folder_key.clone(),
+                                entry.name.clone(),
+                                "Stop Syncing",
+                                "Stopping sync",
+                                StatusActionSpec::DeselectSyncRoot {
+                                    root_id: rid,
+                                    root_name: entry.name.clone(),
+                                    dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                                    delete_local_files: true,
+                                },
+                            );
+                            ui.close_menu();
+                        }
+                    });
+                }
+                _ => {
+                    if let Some(enc) = enclosing_root {
+                        if enc.ancestor_excluded {
+                            muted_text(ui, palette, "(skipped via parent)");
+                            if ui.small_button("Choose Drive...").clicked() {
                                 state.custom_select_modal = Some(CustomSelectModal {
                                     box_folder_id: entry.id.clone(),
                                     name: entry.name.clone(),
-                                    sync_mode: SyncMode::LowFreqClone,
-                                    local_path: target_default.clone(),
+                                    sync_mode: if fuse_available {
+                                        SyncMode::OnlineOnly
+                                    } else {
+                                        SyncMode::LowFreqClone
+                                    },
+                                    local_path: target_default,
                                     override_path: String::new(),
+                                    use_override: true,
+                                });
+                            }
+                        } else if directly_excluded {
+                            status_pill(ui, palette, Tone::Warning, "Skipped");
+                            if let Some(ref rel_pfx) = child_rel_prefix {
+                                if ui.small_button("Sync Locally").clicked() {
+                                    state.enqueue_status_action(
+                                        bridge,
+                                        folder_key.clone(),
+                                        entry.name.clone(),
+                                        "Sync Locally",
+                                        "Syncing locally",
+                                        StatusActionSpec::IncludeSubtree {
+                                            root_id: enc.root_id,
+                                            rel_path_prefix: rel_pfx.clone(),
+                                            box_item_id: Some(entry.id.clone()),
+                                            hydrate: enc.sync_mode != SyncMode::OnlineOnly,
+                                        },
+                                    );
+                                }
+                            }
+                            if enc.sync_mode != SyncMode::OnlineOnly {
+                                if let Some(ref dir_path) = folder_local_path {
+                                    if ui
+                                        .add_enabled(
+                                            fuse_available,
+                                            egui::Button::new("Online-Only (0 B)").small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.enqueue_status_action(
+                                            bridge,
+                                            folder_key.clone(),
+                                            entry.name.clone(),
+                                            "Make Online-Only",
+                                            "Online-Only",
+                                            StatusActionSpec::MakeSubtreeOnlineOnly {
+                                                path: dir_path.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            if ui.small_button("Choose Drive...").clicked() {
+                                state.custom_select_modal = Some(CustomSelectModal {
+                                    box_folder_id: entry.id.clone(),
+                                    name: entry.name.clone(),
+                                    sync_mode: if fuse_available {
+                                        SyncMode::OnlineOnly
+                                    } else {
+                                        SyncMode::LowFreqClone
+                                    },
+                                    local_path: target_default,
+                                    override_path: String::new(),
+                                    use_override: true,
+                                });
+                            }
+                        } else {
+                            muted_text(ui, palette, format!("(in {})", bidi_display(enc.root_name)));
+
+                            if enc.sync_mode == SyncMode::OnlineOnly {
+                                if let Some(ref dir_path) = folder_local_path {
+                                    let is_pinned = badge_opt.as_ref().is_some_and(|b| b.pinned);
+                                    if is_pinned {
+                                        if ui.small_button("Make Online-Only").clicked() {
+                                            state.enqueue_status_action(
+                                                bridge,
+                                                folder_key.clone(),
+                                                entry.name.clone(),
+                                                "Make Online-Only",
+                                                "Online-Only",
+                                                StatusActionSpec::SetPathPinned {
+                                                    path: dir_path.clone(),
+                                                    pinned: false,
+                                                },
+                                            );
+                                        }
+                                    } else if ui.small_button("Keep Offline").clicked() {
+                                        state.enqueue_status_action(
+                                            bridge,
+                                            folder_key.clone(),
+                                            entry.name.clone(),
+                                            "Keep Offline",
+                                            "Keeping offline",
+                                            StatusActionSpec::SetPathPinned {
+                                                path: dir_path.clone(),
+                                                pinned: true,
+                                            },
+                                        );
+                                    }
+                                }
+                            } else if let Some(ref dir_path) = folder_local_path {
+                                if ui
+                                    .add_enabled(
+                                        fuse_available,
+                                        egui::Button::new("Make Online-Only").small(),
+                                    )
+                                    .on_hover_text(
+                                        "Frees local disk space by switching just this subfolder to Online-Only (0 B).",
+                                    )
+                                    .clicked()
+                                {
+                                    state.enqueue_status_action(
+                                        bridge,
+                                        folder_key.clone(),
+                                        entry.name.clone(),
+                                        "Make Online-Only",
+                                        "Online-Only",
+                                        StatusActionSpec::MakeSubtreeOnlineOnly {
+                                            path: dir_path.clone(),
+                                        },
+                                    );
+                                }
+                                if let Some(ref rel_pfx) = child_rel_prefix {
+                                    if ui
+                                        .small_button("Skip")
+                                        .on_hover_text(
+                                            "Stops syncing this subfolder locally (never deletes from Box).",
+                                        )
+                                        .clicked()
+                                    {
+                                        state.enqueue_status_action(
+                                            bridge,
+                                            folder_key.clone(),
+                                            entry.name.clone(),
+                                            "Skip Subfolder",
+                                            "Skipping",
+                                            StatusActionSpec::DeselectSubtree {
+                                                root_id: enc.root_id,
+                                                root_name: enc.root_name.to_string(),
+                                                rel_path_prefix: rel_pfx.clone(),
+                                                dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+
+                            ui.menu_button("More...", |ui| {
+                                if ui.button("Sync to Another Drive...").clicked() {
+                                    state.custom_select_modal = Some(CustomSelectModal {
+                                        box_folder_id: entry.id.clone(),
+                                        name: entry.name.clone(),
+                                        sync_mode: SyncMode::LowFreqClone,
+                                        local_path: target_default.clone(),
+                                        override_path: String::new(),
+                                        use_override: true,
+                                    });
+                                    ui.close_menu();
+                                }
+                                if enc.sync_mode == SyncMode::OnlineOnly {
+                                    if let Some(ref rel_pfx) = child_rel_prefix {
+                                        if ui
+                                            .button("Skip This Subfolder")
+                                            .on_hover_text(
+                                                "Stops syncing this subfolder locally (never deletes from Box).",
+                                            )
+                                            .clicked()
+                                        {
+                                            state.enqueue_status_action(
+                                                bridge,
+                                                folder_key.clone(),
+                                                entry.name.clone(),
+                                                "Skip Subfolder",
+                                                "Skipping",
+                                                StatusActionSpec::DeselectSubtree {
+                                                    root_id: enc.root_id,
+                                                    root_name: enc.root_name.to_string(),
+                                                    rel_path_prefix: rel_pfx.clone(),
+                                                    dirty_policy:
+                                                        DeselectDirtyPolicyDto::AbortIfDirty,
+                                                },
+                                            );
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    } else {
+                        // Unselected Box folder: tidy 3-action row (Sync, Online-Only, More ▾)
+                        if ui
+                            .small_button("+ Sync")
+                            .on_hover_text(friendly_sync_mode_tooltip(SyncMode::ActiveTwoWay))
+                            .clicked()
+                        {
+                            state.enqueue_status_action(
+                                bridge,
+                                folder_key.clone(),
+                                entry.name.clone(),
+                                "Sync Locally",
+                                "Adding sync",
+                                StatusActionSpec::UpsertSyncRoot {
+                                    box_folder_id: entry.id.clone(),
+                                    name: entry.name.clone(),
+                                    sync_mode: SyncMode::ActiveTwoWay,
+                                    local_path: target_default.clone(),
+                                    local_override_path: None,
+                                },
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                fuse_available,
+                                egui::Button::new("+ Online-Only").small(),
+                            )
+                            .on_hover_text(if fuse_available {
+                                friendly_sync_mode_tooltip(SyncMode::OnlineOnly)
+                            } else {
+                                "Requires Linux fuse3 (/dev/fuse + fusermount3)."
+                            })
+                            .clicked()
+                        {
+                            state.enqueue_status_action(
+                                bridge,
+                                folder_key.clone(),
+                                entry.name.clone(),
+                                "Add Online-Only",
+                                "Adding Online-Only",
+                                StatusActionSpec::UpsertSyncRoot {
+                                    box_folder_id: entry.id.clone(),
+                                    name: entry.name.clone(),
+                                    sync_mode: SyncMode::OnlineOnly,
+                                    local_path: target_default.clone(),
+                                    local_override_path: None,
+                                },
+                            );
+                        }
+                        ui.menu_button("More...", |ui| {
+                            if ui
+                                .button("Daily Archive (24h)")
+                                .on_hover_text(friendly_sync_mode_tooltip(SyncMode::LowFreqClone))
+                                .clicked()
+                            {
+                                state.enqueue_status_action(
+                                    bridge,
+                                    folder_key.clone(),
+                                    entry.name.clone(),
+                                    "Add Daily Archive",
+                                    "Adding archive",
+                                    StatusActionSpec::UpsertSyncRoot {
+                                        box_folder_id: entry.id.clone(),
+                                        name: entry.name.clone(),
+                                        sync_mode: SyncMode::LowFreqClone,
+                                        local_path: target_default.clone(),
+                                        local_override_path: None,
+                                    },
+                                );
+                                ui.close_menu();
+                            }
+                            if ui.button("Choose Custom Location / Drive...").clicked() {
+                                state.custom_select_modal = Some(CustomSelectModal {
+                                    box_folder_id: entry.id.clone(),
+                                    name: entry.name.clone(),
+                                    sync_mode: if fuse_available {
+                                        SyncMode::OnlineOnly
+                                    } else {
+                                        SyncMode::LowFreqClone
+                                    },
+                                    local_path: target_default.clone(),
+                                    override_path: target_default.clone(),
                                     use_override: true,
                                 });
                                 ui.close_menu();
                             }
-                            if let Some(ref rel_pfx) = child_rel_prefix {
-                                if ui
-                                    .button("Skip This Subfolder")
-                                    .on_hover_text(
-                                        "Stops syncing this subfolder locally (never deletes from Box).",
-                                    )
-                                    .clicked()
-                                {
-                                    bridge.deselect_subtree(
-                                        enc.root_id,
-                                        enc.root_name.to_string(),
-                                        rel_pfx.clone(),
-                                        DeselectDirtyPolicyDto::AbortIfDirty,
-                                    );
-                                    ui.close_menu();
-                                }
+                            if ui.button("Link Existing Local Folder...").clicked() {
+                                state.adoption_modal = Some(AdoptionModalState::open(
+                                    target_default.clone(),
+                                    entry.id.clone(),
+                                    entry.name.clone(),
+                                    SyncMode::ActiveTwoWay,
+                                ));
+                                ui.close_menu();
                             }
                         });
                     }
-                } else {
-                    // Unselected Box folder: tidy 3-action row (Sync, Online-Only, More ▾)
-                    if ui
-                        .small_button("+ Sync")
-                        .on_hover_text(friendly_sync_mode_tooltip(SyncMode::ActiveTwoWay))
-                        .clicked()
-                    {
-                        bridge.upsert_sync_root(
-                            entry.id.clone(),
-                            entry.name.clone(),
-                            SyncMode::ActiveTwoWay,
-                            target_default.clone(),
-                            None,
-                        );
-                    }
-                    if ui
-                        .add_enabled(fuse_available, egui::Button::new("+ Online-Only").small())
-                        .on_hover_text(if fuse_available {
-                            friendly_sync_mode_tooltip(SyncMode::OnlineOnly)
-                        } else {
-                            "Requires Linux fuse3 (/dev/fuse + fusermount3)."
-                        })
-                        .clicked()
-                    {
-                        bridge.upsert_sync_root(
-                            entry.id.clone(),
-                            entry.name.clone(),
-                            SyncMode::OnlineOnly,
-                            target_default.clone(),
-                            None,
-                        );
-                    }
-                    ui.menu_button("More...", |ui| {
-                        if ui
-                            .button("Daily Archive (24h)")
-                            .on_hover_text(friendly_sync_mode_tooltip(SyncMode::LowFreqClone))
-                            .clicked()
-                        {
-                            bridge.upsert_sync_root(
-                                entry.id.clone(),
-                                entry.name.clone(),
-                                SyncMode::LowFreqClone,
-                                target_default.clone(),
-                                None,
-                            );
-                            ui.close_menu();
-                        }
-                        if ui.button("Choose Custom Location / Drive...").clicked() {
-                            state.custom_select_modal = Some(CustomSelectModal {
-                                box_folder_id: entry.id.clone(),
-                                name: entry.name.clone(),
-                                sync_mode: if fuse_available {
-                                    SyncMode::OnlineOnly
-                                } else {
-                                    SyncMode::LowFreqClone
-                                },
-                                local_path: target_default.clone(),
-                                override_path: target_default.clone(),
-                                use_override: true,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Link Existing Local Folder...").clicked() {
-                            state.adoption_modal = Some(AdoptionModalState::open(
-                                target_default.clone(),
-                                entry.id.clone(),
-                                entry.name.clone(),
-                                SyncMode::ActiveTwoWay,
-                            ));
-                            ui.close_menu();
-                        }
-                    });
                 }
             }
         }
@@ -1575,10 +2328,17 @@ fn render_child_folder_row(
                     None
                 };
 
+                let mut rendered_any = false;
                 for sub in &entries {
                     if !folder_item_matches_search(state, sub, search_lower) {
                         continue;
                     }
+                    if filter == MountTreeFilter::LocalOnly
+                        && !entry_matches_local_only_filter(state, sub, next_enclosing)
+                    {
+                        continue;
+                    }
+                    rendered_any = true;
                     if sub.item_type == "folder" {
                         render_child_folder_row(
                             ui,
@@ -1588,12 +2348,25 @@ fn render_child_folder_row(
                             &child_base,
                             next_enclosing,
                             fuse_available,
+                            filter,
                             search_lower,
                             depth + 1,
                         );
                     } else {
                         render_file_row(ui, state, bridge, sub, next_enclosing, depth + 1);
                     }
+                }
+                if !rendered_any {
+                    ui.horizontal(|ui| {
+                        ui.add_space(((depth + 1) * 18) as f32);
+                        let empty_msg =
+                            if !search_lower.is_empty() || filter == MountTreeFilter::LocalOnly {
+                                "No loaded items match your filter."
+                            } else {
+                                "(empty folder)"
+                            };
+                        muted_text(ui, palette, empty_msg);
+                    });
                 }
                 if let Some(m) = next_marker {
                     ui.horizontal(|ui| {
@@ -1700,11 +2473,18 @@ fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
                 .add_enabled(check.is_ok(), primary_button(palette, "Move Folder"))
                 .clicked()
             {
-                bridge.move_sync_root(
-                    modal.root_id,
-                    modal.new_path.clone(),
-                    modal.as_override,
-                    modal.move_existing_files,
+                state.enqueue_status_action(
+                    bridge,
+                    path_action_key(&modal.current_path),
+                    modal.root_name.clone(),
+                    "Change Location",
+                    "Moving folder",
+                    StatusActionSpec::MoveSyncRoot {
+                        root_id: modal.root_id,
+                        new_path: modal.new_path.clone(),
+                        as_override: modal.as_override,
+                        move_existing_files: modal.move_existing_files,
+                    },
                 );
                 state.move_modal = None;
                 return;
@@ -1820,15 +2600,27 @@ fn render_custom_select_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
                 .add_enabled(check.is_ok(), primary_button(palette, "Start Syncing Folder"))
                 .clicked()
             {
-                bridge.upsert_sync_root(
-                    modal.box_folder_id.clone(),
+                let target_key = if modal.use_override && !modal.override_path.trim().is_empty() {
+                    path_action_key(&modal.override_path)
+                } else {
+                    box_action_key(&modal.box_folder_id)
+                };
+                state.enqueue_status_action(
+                    bridge,
+                    target_key,
                     modal.name.clone(),
-                    modal.sync_mode,
-                    modal.local_path.clone(),
-                    if modal.use_override {
-                        Some(modal.override_path.clone())
-                    } else {
-                        None
+                    format!("Add ({})", friendly_sync_mode_label(modal.sync_mode)),
+                    "Adding folder",
+                    StatusActionSpec::UpsertSyncRoot {
+                        box_folder_id: modal.box_folder_id.clone(),
+                        name: modal.name.clone(),
+                        sync_mode: modal.sync_mode,
+                        local_path: modal.local_path.clone(),
+                        local_override_path: if modal.use_override {
+                            Some(modal.override_path.clone())
+                        } else {
+                            None
+                        },
                     },
                 );
                 state.custom_select_modal = None;
@@ -1852,7 +2644,25 @@ fn render_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcB
         return;
     };
     let palette = state.palette();
+    let remaining_queued = state.dirty_modal_queue.len();
     let mut keep_open = true;
+    let mut close_now = false;
+
+    let target_key = state
+        .daemon_status
+        .as_ref()
+        .and_then(|st| st.roots.iter().find(|r| r.id == modal.root_id))
+        .map(|r| match modal.rel_path_prefix.as_deref() {
+            Some(pfx) => {
+                path_action_key(&Path::new(&r.effective_path).join(pfx).display().to_string())
+            }
+            None => path_action_key(&r.effective_path),
+        })
+        .unwrap_or_else(|| format!("root:{}", modal.root_id));
+    let item_label = modal
+        .rel_path_prefix
+        .clone()
+        .unwrap_or_else(|| modal.root_name.clone());
 
     egui::Window::new("Unsynced Local Changes Found")
         .collapsible(false)
@@ -1876,28 +2686,47 @@ fn render_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcB
                         ui.label(format!("📄 {}", bidi_display(p)));
                     }
                 });
+            if remaining_queued > 0 {
+                ui.add_space(4.0);
+                muted_text(
+                    ui,
+                    palette,
+                    format!(
+                        "{remaining_queued} more item{} also waiting for your choice after this one.",
+                        if remaining_queued == 1 { "" } else { "s" }
+                    ),
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add(primary_button(palette, "Upload Changes First"))
                     .clicked()
                 {
-                    if let Some(ref pfx) = modal.rel_path_prefix {
-                        bridge.deselect_subtree(
-                            modal.root_id,
-                            modal.root_name.clone(),
-                            pfx.clone(),
-                            DeselectDirtyPolicyDto::UploadDirtyThenRemove,
-                        );
+                    let spec = if let Some(ref pfx) = modal.rel_path_prefix {
+                        StatusActionSpec::DeselectSubtree {
+                            root_id: modal.root_id,
+                            root_name: modal.root_name.clone(),
+                            rel_path_prefix: pfx.clone(),
+                            dirty_policy: DeselectDirtyPolicyDto::UploadDirtyThenRemove,
+                        }
                     } else {
-                        bridge.deselect_sync_root(
-                            modal.root_id,
-                            modal.root_name.clone(),
-                            DeselectDirtyPolicyDto::UploadDirtyThenRemove,
-                            true,
-                        );
-                    }
-                    state.dirty_modal = None;
+                        StatusActionSpec::DeselectSyncRoot {
+                            root_id: modal.root_id,
+                            root_name: modal.root_name.clone(),
+                            dirty_policy: DeselectDirtyPolicyDto::UploadDirtyThenRemove,
+                            delete_local_files: true,
+                        }
+                    };
+                    state.enqueue_status_action(
+                        bridge,
+                        target_key.clone(),
+                        item_label.clone(),
+                        "Upload & Skip",
+                        "Uploading & skipping",
+                        spec,
+                    );
+                    close_now = true;
                     return;
                 }
                 if ui
@@ -1906,31 +2735,39 @@ fn render_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcB
                     )
                     .clicked()
                 {
-                    if let Some(ref pfx) = modal.rel_path_prefix {
-                        bridge.deselect_subtree(
-                            modal.root_id,
-                            modal.root_name.clone(),
-                            pfx.clone(),
-                            DeselectDirtyPolicyDto::DiscardLocalEdits,
-                        );
+                    let spec = if let Some(ref pfx) = modal.rel_path_prefix {
+                        StatusActionSpec::DeselectSubtree {
+                            root_id: modal.root_id,
+                            root_name: modal.root_name.clone(),
+                            rel_path_prefix: pfx.clone(),
+                            dirty_policy: DeselectDirtyPolicyDto::DiscardLocalEdits,
+                        }
                     } else {
-                        bridge.deselect_sync_root(
-                            modal.root_id,
-                            modal.root_name.clone(),
-                            DeselectDirtyPolicyDto::DiscardLocalEdits,
-                            true,
-                        );
-                    }
-                    state.dirty_modal = None;
+                        StatusActionSpec::DeselectSyncRoot {
+                            root_id: modal.root_id,
+                            root_name: modal.root_name.clone(),
+                            dirty_policy: DeselectDirtyPolicyDto::DiscardLocalEdits,
+                            delete_local_files: true,
+                        }
+                    };
+                    state.enqueue_status_action(
+                        bridge,
+                        target_key.clone(),
+                        item_label.clone(),
+                        "Discard & Skip",
+                        "Skipping",
+                        spec,
+                    );
+                    close_now = true;
                     return;
                 }
                 if ui.button("Cancel").clicked() {
-                    state.dirty_modal = None;
+                    close_now = true;
                 }
             });
         });
 
-    if !keep_open {
-        state.dirty_modal = None;
+    if !keep_open || close_now {
+        state.close_dirty_modal();
     }
 }

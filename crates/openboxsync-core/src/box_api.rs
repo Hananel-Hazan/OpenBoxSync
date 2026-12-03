@@ -403,6 +403,13 @@ struct RequestRetryPolicy {
     total_timeout: Option<Duration>,
 }
 
+#[derive(Debug, Default)]
+struct RateLimitThrottleState {
+    cooldown_until: Option<tokio::time::Instant>,
+    recent_429_count: u32,
+    last_429_at: Option<tokio::time::Instant>,
+}
+
 /// Box REST v2.0 HTTP/2 client backed by `reqwest` + `rustls` and `AuthProvider`.
 #[derive(Clone)]
 pub struct BoxApiClient {
@@ -412,9 +419,9 @@ pub struct BoxApiClient {
     long_poll_http: reqwest::Client,
     auth: Arc<dyn AuthProvider>,
     config: BoxApiConfig,
-    /// Shared client-wide `429 Retry-After` cooldown deadline so concurrent workers pause
-    /// cooperatively instead of hammering Box in lockstep during rate-limit bursts.
-    rate_limit_until: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// Shared client-wide `429 Retry-After` cooldown deadline and adaptive concurrency state so
+    /// concurrent workers pause and throttle cooperatively during rate-limit bursts.
+    rate_limit_state: Arc<Mutex<RateLimitThrottleState>>,
 }
 
 impl BoxApiClient {
@@ -442,12 +449,17 @@ impl BoxApiClient {
             long_poll_http,
             auth,
             config,
-            rate_limit_until: Arc::new(Mutex::new(None)),
+            rate_limit_state: Arc::new(Mutex::new(RateLimitThrottleState::default())),
         })
     }
 
     async fn wait_for_rate_limit_cooldown(&self) {
-        let deadline = { self.rate_limit_until.lock().ok().and_then(|guard| *guard) };
+        let deadline = {
+            self.rate_limit_state
+                .lock()
+                .ok()
+                .and_then(|guard| guard.cooldown_until)
+        };
         if let Some(until) = deadline {
             let now = tokio::time::Instant::now();
             if until > now {
@@ -459,12 +471,54 @@ impl BoxApiClient {
     }
 
     fn record_rate_limit_cooldown(&self, delay: Duration) {
-        let until = tokio::time::Instant::now() + delay;
-        if let Ok(mut guard) = self.rate_limit_until.lock() {
-            let should_extend = guard.is_none_or(|existing| until > existing);
+        let now = tokio::time::Instant::now();
+        let until = now + delay;
+        if let Ok(mut guard) = self.rate_limit_state.lock() {
+            let should_extend = guard.cooldown_until.is_none_or(|existing| until > existing);
             if should_extend {
-                *guard = Some(until);
+                guard.cooldown_until = Some(until);
             }
+            if guard
+                .last_429_at
+                .is_some_and(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(60))
+            {
+                guard.recent_429_count = 0;
+            }
+            guard.recent_429_count = guard.recent_429_count.saturating_add(1).min(10);
+            guard.last_429_at = Some(now);
+        }
+    }
+
+    /// Computes an adaptive crawl concurrency limit that steps down (`max -> 3 -> 2 -> 1`)
+    /// during Box HTTP `429` bursts and smoothly recovers after 30–60s of quiet traffic.
+    pub fn effective_crawl_concurrency(&self, max_concurrency: usize) -> usize {
+        let cap = max_concurrency.max(1);
+        if cap <= 1 {
+            return 1;
+        }
+        let now = tokio::time::Instant::now();
+        let Ok(mut guard) = self.rate_limit_state.lock() else {
+            return cap;
+        };
+        let Some(last) = guard.last_429_at else {
+            return cap;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed >= Duration::from_secs(60) {
+            guard.recent_429_count = 0;
+            guard.last_429_at = None;
+            return cap;
+        }
+        let effective_hits = if elapsed >= Duration::from_secs(30) {
+            guard.recent_429_count / 2
+        } else {
+            guard.recent_429_count
+        };
+        match effective_hits {
+            0 => cap,
+            1..=2 => cap.min(3),
+            3..=4 => cap.min(2),
+            _ => 1,
         }
     }
 
@@ -2263,5 +2317,35 @@ mod tests {
             .await
             .expect("idle long-poll timeout should return reconnect cleanly");
         assert_eq!(idle_res.message, "reconnect");
+    }
+
+    #[tokio::test]
+    async fn test_adaptive_429_crawl_concurrency_step_down_and_recovery() {
+        let client = BoxApiClient::new(
+            Arc::new(StaticTestAuth::new("tok", "tok2")),
+            BoxApiConfig::default(),
+        )
+        .expect("client");
+        assert_eq!(client.effective_crawl_concurrency(8), 8);
+
+        // First 429 hit steps down from 8 -> 3.
+        client.record_rate_limit_cooldown(Duration::from_millis(50));
+        assert_eq!(client.effective_crawl_concurrency(8), 3);
+
+        // Sustained 429 burst steps down 3 -> 2 -> 1.
+        client.record_rate_limit_cooldown(Duration::from_millis(50));
+        assert_eq!(client.effective_crawl_concurrency(8), 3);
+        client.record_rate_limit_cooldown(Duration::from_millis(50));
+        assert_eq!(client.effective_crawl_concurrency(8), 2);
+        client.record_rate_limit_cooldown(Duration::from_millis(50));
+        client.record_rate_limit_cooldown(Duration::from_millis(50));
+        assert_eq!(client.effective_crawl_concurrency(8), 1);
+
+        // Aging past 60s restores full concurrency.
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            guard.last_429_at = Some(tokio::time::Instant::now() - Duration::from_secs(61));
+        }
+        assert_eq!(client.effective_crawl_concurrency(8), 8);
     }
 }

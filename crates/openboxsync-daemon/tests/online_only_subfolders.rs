@@ -2580,6 +2580,7 @@ async fn test_include_subtree_ipc_and_status_exclusions_with_separate_root_guard
             root_id: root.id,
             rel_path_prefix: "ExternalSeparate".to_string(),
             box_item_id: Some("777".to_string()),
+            hydrate: false,
         },
     )
     .await
@@ -2589,14 +2590,16 @@ async fn test_include_subtree_ipc_and_status_exclusions_with_separate_root_guard
         IpcResponse::Error { ref code, .. } if code == "already_separate_root"
     ));
 
-    // 3. Re-include `SharedData/LaterFolder` with `box_item_id: None` — daemon must resolve `602`
-    //    remotely and remove BOTH `RelPath` and `BoxItemId` exclusion rules!
+    // 3. Re-include `SharedData/LaterFolder` with `box_item_id: None` and `hydrate: true` —
+    //    daemon must resolve `602`, remove BOTH `RelPath` and `BoxItemId` exclusion rules, and
+    //    download `SharedData/LaterFolder/later.txt` directly in a single scoped pass!
     let inc_resp = IpcClient::send(
         &sock,
         &IpcRequest::IncludeSubtree {
             root_id: root.id,
             rel_path_prefix: "SharedData/LaterFolder".to_string(),
             box_item_id: None,
+            hydrate: true,
         },
     )
     .await
@@ -2612,21 +2615,41 @@ async fn test_include_subtree_ipc_and_status_exclusions_with_separate_root_guard
         .unwrap();
     assert!(box_after.excluded_rel_paths.is_empty());
     assert!(box_after.excluded_box_ids.is_empty());
-
-    // 4. SyncNow on `root.id` now downloads `SharedData/LaterFolder/later.txt` cleanly!
-    let sync_resp = IpcClient::send(
-        &sock,
-        &IpcRequest::SyncNow {
-            root_id: Some(root.id),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(matches!(sync_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
     assert_eq!(
         fs::read(box_root_dir.join("SharedData/LaterFolder/later.txt")).unwrap(),
         doc_bytes
     );
+
+    // 4. Deselecting `SharedData/LaterFolder` again removes local copy, records `subtree_deselected`
+    //    in `activity_log`, and does not fail or leave stale tracking rows.
+    let desel_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::DeselectSubtree {
+            root_id: root.id,
+            rel_path_prefix: "SharedData/LaterFolder".to_string(),
+            dirty_policy: openboxsync_core::ipc::DeselectDirtyPolicyDto::AbortIfDirty,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        desel_resp,
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+    assert!(!box_root_dir.join("SharedData/LaterFolder").exists());
+    let acts = IpcClient::send(&sock, &IpcRequest::RecentActivity { limit: 20 })
+        .await
+        .unwrap();
+    match acts {
+        IpcResponse::Ok(IpcPayload::Activity(entries)) => {
+            assert!(
+                entries.iter().any(|e| e.category == "subtree_deselected"
+                    && e.rel_path.as_deref() == Some("SharedData/LaterFolder")),
+                "expected subtree_deselected activity entry, got: {entries:?}"
+            );
+        }
+        other => panic!("unexpected activity response: {other:?}"),
+    }
 
     daemon.shutdown();
     daemon.wait().await;

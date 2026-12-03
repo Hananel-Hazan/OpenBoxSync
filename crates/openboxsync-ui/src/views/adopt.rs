@@ -1,8 +1,8 @@
 use crate::fonts::bidi_display;
-use crate::ipc_bridge::{DirPickTarget, IpcBridge};
+use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
     describe_recommendation_reason, dir_has_non_ignored_entries, format_bytes,
-    format_delta_size_bytes, format_delta_time_secs, format_elapsed_duration,
+    format_delta_size_bytes, format_delta_time_secs, format_elapsed_duration, path_action_key,
     validate_sync_path_no_root_overlap_for_mode, validate_sync_path_not_in_state_root,
     AdoptionDiffFilter, AdoptionModalState, AdoptionWizardStep, UiAppState,
 };
@@ -375,7 +375,7 @@ fn render_step_configure(
             } else {
                 ui.colored_label(
                     palette.warning,
-                    "Notice: This folder looks empty; you can still continue, or pick folders directly from Browse Box.",
+                    "Notice: This folder looks empty; you can still continue, or add folders directly from My Folders.",
                 );
             }
         }
@@ -976,7 +976,7 @@ fn build_item_detail_tooltip(item: &AdoptionItem) -> String {
 
 fn render_step_post_adopt(
     ui: &mut egui::Ui,
-    state: &UiAppState,
+    state: &mut UiAppState,
     bridge: &IpcBridge,
     modal: &mut AdoptionModalState,
     close_now: &mut bool,
@@ -1064,7 +1064,16 @@ fn render_step_post_adopt(
                                     && r.effective_path == full_sub_path
                             })
                         });
-                    let pending = modal.pending_subfolder_paths.contains(&full_sub_path);
+                    let sub_key = path_action_key(&full_sub_path);
+                    let active_label = state
+                        .action_queue
+                        .active_for_target(&sub_key)
+                        .map(|j| match j.state {
+                            crate::state::StatusActionState::Queued => "Queued...",
+                            _ => "↻ Converting...",
+                        });
+                    let pending =
+                        modal.pending_subfolder_paths.contains(&full_sub_path) || active_label.is_some();
 
                     ui.horizontal(|ui| {
                         ui.label(format!("📁 {}", bidi_display(&sf.rel_path)));
@@ -1078,8 +1087,7 @@ fn render_step_post_adopt(
                             if already_converted {
                                 ui.colored_label(palette.success, "✔ Online-Only (0 B)");
                             } else if pending {
-                                ui.spinner();
-                                ui.weak("Converting...");
+                                ui.weak(active_label.unwrap_or("↻ Converting..."));
                             } else if ui
                                 .add_enabled(
                                     fuse_available,
@@ -1093,7 +1101,16 @@ fn render_step_post_adopt(
                                 .clicked()
                             {
                                 modal.pending_subfolder_paths.insert(full_sub_path.clone());
-                                bridge.make_subtree_online_only(full_sub_path);
+                                state.enqueue_status_action(
+                                    bridge,
+                                    sub_key,
+                                    sf.rel_path.clone(),
+                                    "Make Online-Only",
+                                    "Online-Only",
+                                    StatusActionSpec::MakeSubtreeOnlineOnly {
+                                        path: full_sub_path,
+                                    },
+                                );
                             }
                         });
                     });
@@ -1250,6 +1267,7 @@ fn render_subtree_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
         return;
     };
 
+    let remaining_queued = state.subtree_dirty_modal_queue.len();
     let mut keep_open = true;
     let mut close_now = false;
     let action_title = if modal.is_restore {
@@ -1282,6 +1300,13 @@ fn render_subtree_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
                         ui.weak(format!("... and {} more file(s)", modal.dirty_paths.len() - 50));
                     }
                 });
+            if remaining_queued > 0 {
+                ui.add_space(4.0);
+                ui.weak(format!(
+                    "{remaining_queued} more folder{} also waiting for your review after this one.",
+                    if remaining_queued == 1 { "" } else { "s" }
+                ));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Sync Now").clicked() {
@@ -1295,6 +1320,6 @@ fn render_subtree_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
         });
 
     if !keep_open || close_now {
-        state.subtree_dirty_modal = None;
+        state.close_subtree_dirty_modal();
     }
 }

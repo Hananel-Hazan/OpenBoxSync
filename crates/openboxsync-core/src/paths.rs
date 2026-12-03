@@ -12,6 +12,12 @@ use std::ffi::CStr;
 use std::os::unix::ffi::OsStringExt;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+/// Environment variable that explicitly opts into allowing OpenBoxSync to run as `root` (`uid 0`),
+/// intended strictly for isolated containers or specialized non-desktop setups.
+pub const ALLOW_ROOT_ENV_VAR: &str = "OPENBOXSYNC_ALLOW_ROOT";
 
 /// Real OS user home directory resolved from `/etc/passwd` (`getpwuid_r`),
 /// bypassing `$HOME` so `.AppImage.home` overrides never bury synced data inside `.AppImage.home`.
@@ -616,6 +622,224 @@ pub fn open_url_on_host(url: &str, state_root: Option<&Path>) -> io::Result<()> 
     Ok(())
 }
 
+/// Pure, testable check ensuring OpenBoxSync is not accidentally invoked as `root` (`euid == 0`).
+///
+/// Running as `root` resolves `/root/.local/share/openboxsync` instead of the user's configuration
+/// (or creates `root:root` `0600`/`0700` files inside `.AppImage.home` and sync folders, locking
+/// the desktop user out). Setting `OPENBOXSYNC_ALLOW_ROOT=1` explicitly overrides this guard.
+pub fn check_not_running_as_root_with(
+    euid: u32,
+    allow_root_val: Option<&str>,
+    sudo_user: Option<&str>,
+) -> io::Result<()> {
+    if euid != 0 {
+        return Ok(());
+    }
+    let explicitly_allowed = allow_root_val
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if explicitly_allowed {
+        return Ok(());
+    }
+
+    let user_hint = sudo_user
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && *u != "root")
+        .map(|u| format!(" (detected SUDO_USER={u}; run without sudo as `{u}`)"))
+        .unwrap_or_default();
+
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "Refusing to run OpenBoxSync as root (uid 0){user_hint}.\n\
+             Running as root looks under /root instead of your regular user configuration and can \
+             leave root-owned files inside .AppImage.home or your sync folders.\n\
+             Exit your root shell (or drop sudo) and run OpenBoxSync as your regular user.\n\
+             (To override in an isolated container, set {ALLOW_ROOT_ENV_VAR}=1.)"
+        ),
+    ))
+}
+
+/// Refuses to run OpenBoxSync when invoked with effective UID `0` on Unix unless
+/// `OPENBOXSYNC_ALLOW_ROOT=1` is explicitly set.
+pub fn ensure_not_running_as_root() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid()` is always safe and has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let allow_root = env::var(ALLOW_ROOT_ENV_VAR).ok();
+        let sudo_user = env::var("SUDO_USER").ok();
+        check_not_running_as_root_with(euid, allow_root.as_deref(), sudo_user.as_deref())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
+/// Formats an actionable recovery hint when accessing `state_root` fails with `PermissionDenied`.
+pub fn format_state_root_permission_hint(state_root: &Path) -> String {
+    format!(
+        "Permission denied accessing OpenBoxSync state directory '{}'. \
+         If OpenBoxSync was previously run as root, restore ownership with: \
+         sudo chown -R \"$USER:$USER\" \"{}\"",
+        state_root.display(),
+        state_root.display()
+    )
+}
+
+/// Resolved target executable for launching the background `openboxsync` daemon process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonLaunchExecutable {
+    pub program: PathBuf,
+    /// `true` when `program` is an outer `.AppImage` bundle that should be invoked with a
+    /// sanitized host environment so it mounts its own independent runtime independent of the UI.
+    pub is_appimage: bool,
+}
+
+/// Pure resolver for the executable that starts the background `openboxsync` daemon:
+/// 1. `$APPIMAGE` when present and pointing to an existing file (so the detached daemon outlives
+///    the `--ui` process's temporary `/tmp/.mount_*` mount cleanly).
+/// 2. `$APPDIR/usr/bin/openboxsync` when present as a file.
+/// 3. Sibling `openboxsync` next to `current_exe` (covering both `openboxsync` and `openboxsync-ui`).
+/// 4. `PATH` fallback `"openboxsync"`.
+pub fn resolve_daemon_executable_with(
+    appimage_env: Option<&Path>,
+    appdir_env: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> DaemonLaunchExecutable {
+    if let Some(appimage) = appimage_env.filter(|p| !p.as_os_str().is_empty() && p.is_file()) {
+        return DaemonLaunchExecutable {
+            program: appimage.to_path_buf(),
+            is_appimage: true,
+        };
+    }
+
+    if let Some(appdir) = appdir_env.filter(|p| !p.as_os_str().is_empty()) {
+        let candidate = appdir.join("usr/bin/openboxsync");
+        if candidate.is_file() {
+            return DaemonLaunchExecutable {
+                program: candidate,
+                is_appimage: false,
+            };
+        }
+    }
+
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("openboxsync");
+            if sibling.is_file() {
+                return DaemonLaunchExecutable {
+                    program: sibling,
+                    is_appimage: false,
+                };
+            }
+        }
+        if exe.file_name() == Some(OsStr::new("openboxsync")) && exe.is_file() {
+            return DaemonLaunchExecutable {
+                program: exe.to_path_buf(),
+                is_appimage: false,
+            };
+        }
+    }
+
+    DaemonLaunchExecutable {
+        program: PathBuf::from("openboxsync"),
+        is_appimage: false,
+    }
+}
+
+/// Resolves the background `openboxsync` daemon executable for the current process.
+pub fn resolve_daemon_executable() -> DaemonLaunchExecutable {
+    let appimage = env::var_os("APPIMAGE").map(PathBuf::from);
+    let appdir = env::var_os("APPDIR").map(PathBuf::from);
+    let current_exe = env::current_exe().ok();
+    resolve_daemon_executable_with(
+        appimage.as_deref(),
+        appdir.as_deref(),
+        current_exe.as_deref(),
+    )
+}
+
+/// Launch parameters for starting a detached background `openboxsync` daemon process.
+#[derive(Debug, Clone)]
+pub struct DetachedDaemonLaunch {
+    pub state_root: PathBuf,
+    pub api_base_url: String,
+    pub upload_base_url: String,
+    pub no_tray: bool,
+    pub no_notifications: bool,
+}
+
+/// Builds the detached daemon `Command` using `target` and an explicit environment snapshot.
+pub fn build_detached_daemon_command_with<I, K, V>(
+    target: &DaemonLaunchExecutable,
+    launch: &DetachedDaemonLaunch,
+    env_vars: I,
+    real_home: Option<&RealUserHome>,
+) -> Command
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    let mut cmd = Command::new(&target.program);
+    if target.is_appimage {
+        if let Some(rh) = real_home {
+            sanitize_host_command_env_from_vars(&mut cmd, env_vars, rh, Some(&launch.state_root));
+        } else {
+            for key in APPIMAGE_STRIP_ENV_KEYS {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    cmd.arg("--home")
+        .arg(&launch.state_root)
+        .arg("--no-ui-on-startup")
+        .arg("--api-base-url")
+        .arg(&launch.api_base_url)
+        .arg("--upload-base-url")
+        .arg(&launch.upload_base_url);
+    if launch.no_tray {
+        cmd.arg("--no-tray");
+    }
+    if launch.no_notifications {
+        cmd.arg("--no-notifications");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Spawns the background `openboxsync` daemon detached in its own session (`setsid()` on Unix)
+/// and reaps the child handle on a background helper thread so closing the UI never terminates
+/// the daemon and stopping the daemon never leaves a zombie process.
+pub fn spawn_detached_daemon(launch: &DetachedDaemonLaunch) -> io::Result<u32> {
+    let target = resolve_daemon_executable();
+    let real_home = RealUserHome::resolve().ok();
+    let mut cmd =
+        build_detached_daemon_command_with(&target, launch, env::vars_os(), real_home.as_ref());
+
+    #[cfg(unix)]
+    // SAFETY: `libc::setsid()` is async-signal-safe and called inside `pre_exec` immediately after `fork`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,5 +1179,146 @@ mod tests {
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn test_root_user_guard_blocks_euid_zero_unless_explicitly_allowed() {
+        assert!(check_not_running_as_root_with(1000, None, None).is_ok());
+        assert!(check_not_running_as_root_with(1000, Some("0"), Some("alice")).is_ok());
+
+        let err_plain = check_not_running_as_root_with(0, None, None).unwrap_err();
+        assert_eq!(err_plain.kind(), io::ErrorKind::PermissionDenied);
+        let msg_plain = err_plain.to_string();
+        assert!(msg_plain.contains("Refusing to run OpenBoxSync as root"));
+        assert!(msg_plain.contains(ALLOW_ROOT_ENV_VAR));
+        assert!(!msg_plain.contains("SUDO_USER"));
+
+        let err_sudo = check_not_running_as_root_with(0, Some("0"), Some("alice")).unwrap_err();
+        assert_eq!(err_sudo.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_sudo.to_string().contains("SUDO_USER=alice"));
+
+        assert!(check_not_running_as_root_with(0, Some("1"), Some("alice")).is_ok());
+        assert!(check_not_running_as_root_with(0, Some("true"), None).is_ok());
+        assert!(check_not_running_as_root_with(0, Some("false"), None).is_err());
+
+        let hint = format_state_root_permission_hint(Path::new("/opt/OpenBoxSync.AppImage.home"));
+        assert!(hint.contains("/opt/OpenBoxSync.AppImage.home"));
+        assert!(hint.contains("chown -R"));
+    }
+
+    #[test]
+    fn test_resolve_daemon_executable_prefers_appimage_then_appdir_then_sibling() {
+        let tmp = TempDir::new().unwrap();
+        let fake_appimage = tmp.path().join("OpenBoxSync-x86_64.AppImage");
+        let fake_appdir = tmp.path().join("mount");
+        let appdir_bin = fake_appdir.join("usr/bin/openboxsync");
+        let target_dir = tmp.path().join("target/debug");
+        let sibling_daemon = target_dir.join("openboxsync");
+        let sibling_ui = target_dir.join("openboxsync-ui");
+
+        fs::create_dir_all(appdir_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(&fake_appimage, b"appimage").unwrap();
+        fs::write(&appdir_bin, b"daemon").unwrap();
+        fs::write(&sibling_daemon, b"daemon").unwrap();
+        fs::write(&sibling_ui, b"ui").unwrap();
+
+        // 1. Existing APPIMAGE wins over APPDIR and sibling
+        let res1 = resolve_daemon_executable_with(
+            Some(&fake_appimage),
+            Some(&fake_appdir),
+            Some(&sibling_ui),
+        );
+        assert_eq!(res1.program, fake_appimage);
+        assert!(res1.is_appimage);
+
+        // 2. Non-existent APPIMAGE falls back to APPDIR/usr/bin/openboxsync
+        let missing_appimage = tmp.path().join("missing.AppImage");
+        let res2 = resolve_daemon_executable_with(
+            Some(&missing_appimage),
+            Some(&fake_appdir),
+            Some(&sibling_ui),
+        );
+        assert_eq!(res2.program, appdir_bin);
+        assert!(!res2.is_appimage);
+
+        // 3. Without APPIMAGE/APPDIR, openboxsync-ui resolves sibling openboxsync
+        let res3 = resolve_daemon_executable_with(None, None, Some(&sibling_ui));
+        assert_eq!(res3.program, sibling_daemon);
+        assert!(!res3.is_appimage);
+
+        // 4. Fallback to PATH when nothing exists
+        let res4 = resolve_daemon_executable_with(None, None, None);
+        assert_eq!(res4.program, PathBuf::from("openboxsync"));
+        assert!(!res4.is_appimage);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_build_detached_daemon_command_sanitizes_appimage_env_and_forwards_flags() {
+        let tmp = TempDir::new().unwrap();
+        let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+        let state_root = tmp.path().join("OpenBoxSync-x86_64.AppImage.home");
+        let target = DaemonLaunchExecutable {
+            program: PathBuf::from("/usr/bin/env"),
+            is_appimage: true,
+        };
+        let launch = DetachedDaemonLaunch {
+            state_root: state_root.clone(),
+            api_base_url: "https://api.box.com".to_string(),
+            upload_base_url: "https://upload.box.com".to_string(),
+            no_tray: true,
+            no_notifications: true,
+        };
+        let env_vars = vec![
+            ("HOME".to_string(), state_root.display().to_string()),
+            (
+                "APPIMAGE".to_string(),
+                "/opt/OpenBoxSync-x86_64.AppImage".to_string(),
+            ),
+            ("APPDIR".to_string(), "/tmp/.mount_OpenBoTEST".to_string()),
+            (
+                "LD_LIBRARY_PATH".to_string(),
+                "/tmp/.mount_OpenBoTEST/usr/lib".to_string(),
+            ),
+            ("DISPLAY".to_string(), ":0".to_string()),
+        ];
+
+        let cmd = build_detached_daemon_command_with(&target, &launch, env_vars, Some(&real_home));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--home",
+                state_root.to_str().unwrap(),
+                "--no-ui-on-startup",
+                "--api-base-url",
+                "https://api.box.com",
+                "--upload-base-url",
+                "https://upload.box.com",
+                "--no-tray",
+                "--no-notifications",
+            ]
+        );
+
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("HOME"),
+            Some(&Some(real_home.path().to_string_lossy().into_owned()))
+        );
+        assert_eq!(envs.get("APPIMAGE"), Some(&None));
+        assert_eq!(envs.get("APPDIR"), Some(&None));
+        assert_eq!(envs.get("LD_LIBRARY_PATH"), Some(&None));
     }
 }

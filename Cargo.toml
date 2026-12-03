@@ -7,10 +7,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.4"
 edition = "2021"
 license = "AGPL-3.0-or-later"
+description = "Unofficial, lightweight, portable Rust sync client for Box on Linux with 0 B Online-Only FUSE mounts, delta transfers, and data-safety guardrails."
 repository = "https://github.com/Hananel-Hazan/OpenBoxSync"
+keywords = ["box", "cloud-storage", "file-sync", "backup", "fuse"]
+categories = ["command-line-utilities", "filesystem", "network-programming"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time", "io-util", "fs"] }

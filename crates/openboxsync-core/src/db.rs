@@ -527,6 +527,76 @@ pub struct NewDirtyStagingFile {
     pub last_error: Option<String>,
 }
 
+/// Priority tier for interactive user commands (preempts background sync).
+pub const OP_PRIORITY_INTERACTIVE: i32 = 1;
+/// Priority tier for incremental local/remote/FUSE sync operations.
+pub const OP_PRIORITY_INCREMENTAL_SYNC: i32 = 2;
+/// Priority tier for heavy background work (scheduled scans, full sync).
+pub const OP_PRIORITY_HEAVY_BACKGROUND: i32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingOpStatus {
+    Queued,
+    Running,
+    Preempted,
+}
+
+impl PendingOpStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Preempted => "preempted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "preempted" => Ok(Self::Preempted),
+            other => Err(DbError::InvalidEnum(format!("pending_op_status `{other}`"))),
+        }
+    }
+}
+
+/// Lifecycle snapshot of the previous `openboxsync` daemon run persisted in SQLite `meta`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviousDaemonRun {
+    pub unclean_shutdown: bool,
+    pub previous_pid: Option<u32>,
+    pub started_at: Option<String>,
+    pub last_clean_shutdown_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOperation {
+    pub id: i64,
+    pub priority: i32,
+    pub op_kind: String,
+    pub dedup_key: String,
+    pub sync_root_id: Option<i64>,
+    pub label: String,
+    pub payload_json: String,
+    pub status: PendingOpStatus,
+    pub attempts: i64,
+    pub not_before: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPendingOperation {
+    pub priority: i32,
+    pub op_kind: String,
+    pub dedup_key: String,
+    pub sync_root_id: Option<i64>,
+    pub label: String,
+    pub payload_json: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeselectReport {
     pub deleted_items: usize,
@@ -658,6 +728,27 @@ impl StateStore {
         }
     }
 
+    /// Runs full `PRAGMA integrity_check;` (validating B-trees, indexes, and constraints)
+    /// and verifies every returned row is `"ok"`. Used automatically when recovering from an
+    /// unclean previous daemon shutdown.
+    pub fn integrity_check(&self) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("PRAGMA integrity_check;")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut failures = Vec::new();
+        for row in rows {
+            let line = row?;
+            if !line.eq_ignore_ascii_case("ok") {
+                failures.push(line);
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(DbError::IntegrityFailed(failures))
+        }
+    }
+
     /// Reclaims freelist pages via `PRAGMA incremental_vacuum;` and truncates the WAL file.
     /// Returns the number of freelist pages reclaimed.
     pub fn reclaim_space(&self) -> Result<i64, DbError> {
@@ -732,6 +823,43 @@ impl StateStore {
 
     pub fn file_manager_badges_enabled(&self) -> Result<bool, DbError> {
         Ok(self.get_meta("file_manager_badges_enabled")?.as_deref() == Some("true"))
+    }
+
+    /// Inspects lifecycle metadata left by the previous daemon run to distinguish a clean
+    /// shutdown from an unexpected termination (`SIGKILL`, crash, power loss).
+    pub fn inspect_previous_daemon_run(&self) -> Result<PreviousDaemonRun, DbError> {
+        let run_state = self.get_meta("daemon_run_state")?;
+        let previous_pid = self
+            .get_meta("daemon_last_pid")?
+            .and_then(|s| s.parse::<u32>().ok());
+        let started_at = self.get_meta("daemon_last_started_at")?;
+        let last_clean_shutdown_at = self.get_meta("daemon_last_clean_shutdown_at")?;
+        Ok(PreviousDaemonRun {
+            unclean_shutdown: run_state.as_deref() == Some("running"),
+            previous_pid,
+            started_at,
+            last_clean_shutdown_at,
+        })
+    }
+
+    /// Marks the daemon as actively running in SQLite `meta` so an ungraceful exit is detected
+    /// on the next startup.
+    pub fn mark_daemon_started(&self, pid: u32) -> Result<(), DbError> {
+        let now = format_utc(Utc::now());
+        self.set_meta("daemon_run_state", "running")?;
+        self.set_meta("daemon_last_pid", &pid.to_string())?;
+        self.set_meta("daemon_last_started_at", &now)?;
+        Ok(())
+    }
+
+    /// Marks a clean daemon shutdown in SQLite `meta` so the next launch can fast-path normal
+    /// startup validation.
+    pub fn mark_daemon_clean_shutdown(&self, reason: &str) -> Result<(), DbError> {
+        let now = format_utc(Utc::now());
+        self.set_meta("daemon_run_state", "clean_shutdown")?;
+        self.set_meta("daemon_last_clean_shutdown_at", &now)?;
+        self.set_meta("daemon_last_shutdown_reason", reason)?;
+        Ok(())
     }
 
     pub fn set_file_manager_badges_enabled_meta(&self, enabled: bool) -> Result<(), DbError> {
@@ -3014,6 +3142,374 @@ impl StateStore {
         tx.commit()?;
         Ok((updated, superseded_staging_path))
     }
+
+    /// Resets any `dirty_staging_files` left in `uploading` state after an unexpected shutdown or
+    /// crash back to `pending_upload` so Online-Only file edits resume uploading cleanly on restart.
+    pub fn reset_uploading_dirty_staging_to_pending(&self) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let n = conn.execute(
+            "UPDATE dirty_staging_files
+             SET dirty_state = 'pending_upload', updated_at = ?1
+             WHERE dirty_state = 'uploading';",
+            [&now],
+        )?;
+        Ok(n)
+    }
+
+    /// Resets any `pending_operations` left in `running` or `preempted` state after a restart/crash
+    /// back to `queued` (clearing any retry backoff) so pending work resumes cleanly on startup.
+    pub fn reset_interrupted_pending_operations_on_startup(&self) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let n = conn.execute(
+            "UPDATE pending_operations
+             SET status = 'queued', not_before = NULL, updated_at = ?1
+             WHERE status IN ('running', 'preempted');",
+            [&now],
+        )?;
+        Ok(n)
+    }
+
+    /// Persists a new durable operation into `pending_operations` in `queued` state.
+    pub fn enqueue_pending_operation(
+        &self,
+        op: &NewPendingOperation,
+    ) -> Result<PendingOperation, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        conn.execute(
+            "INSERT INTO pending_operations
+                (priority, op_kind, dedup_key, sync_root_id, label, payload_json, status, attempts, not_before, last_error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, NULL, NULL, ?7, ?7);",
+            params![
+                op.priority,
+                op.op_kind,
+                op.dedup_key,
+                op.sync_root_id,
+                op.label,
+                op.payload_json,
+                now,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.query_row(
+            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+             FROM pending_operations WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_pending_operation(row)),
+        )?
+    }
+
+    /// Enqueues a durable operation, atomically coalescing into an existing `queued` or `preempted`
+    /// row with the same `dedup_key` (never mutating a currently `running` row so changes that
+    /// arrive mid-run are guaranteed to trigger a follow-up pass).
+    pub fn enqueue_or_coalesce_pending_operation<F>(
+        &self,
+        op: &NewPendingOperation,
+        merge_payload: F,
+    ) -> Result<PendingOperation, DbError>
+    where
+        F: FnOnce(&str, &str) -> (String, String),
+    {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = format_utc(Utc::now());
+
+        let existing: Option<(i64, i32, String)> = tx
+            .query_row(
+                "SELECT id, priority, payload_json
+                 FROM pending_operations
+                 WHERE dedup_key = ?1 AND status IN ('queued', 'preempted')
+                 ORDER BY id ASC
+                 LIMIT 1;",
+                [&op.dedup_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let target_id = if let Some((existing_id, existing_priority, existing_payload)) = existing {
+            let (merged_payload, merged_label) = merge_payload(&existing_payload, &op.payload_json);
+            let best_priority = existing_priority.min(op.priority);
+            tx.execute(
+                "UPDATE pending_operations
+                 SET priority = ?1,
+                     label = ?2,
+                     payload_json = ?3,
+                     not_before = NULL,
+                     updated_at = ?4
+                 WHERE id = ?5;",
+                params![
+                    best_priority,
+                    merged_label,
+                    merged_payload,
+                    now,
+                    existing_id
+                ],
+            )?;
+            existing_id
+        } else {
+            tx.execute(
+                "INSERT INTO pending_operations
+                    (priority, op_kind, dedup_key, sync_root_id, label, payload_json, status, attempts, not_before, last_error, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, NULL, NULL, ?7, ?7);",
+                params![
+                    op.priority,
+                    op.op_kind,
+                    op.dedup_key,
+                    op.sync_root_id,
+                    op.label,
+                    op.payload_json,
+                    now,
+                ],
+            )?;
+            tx.last_insert_rowid()
+        };
+
+        let row = tx.query_row(
+            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+             FROM pending_operations WHERE id = ?1;",
+            [target_id],
+            |row| Ok(row_to_pending_operation(row)),
+        )??;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// Atomically claims the highest-priority runnable pending operation (`priority <= max_priority`
+    /// and `not_before <= now`), preferring previously preempted work within the same priority tier.
+    pub fn claim_next_pending_operation(
+        &self,
+        max_priority: i32,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PendingOperation>, DbError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now_str = format_utc(now);
+
+        let next_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM pending_operations
+                 WHERE priority <= ?1
+                   AND status IN ('queued', 'preempted')
+                   AND (not_before IS NULL OR not_before <= ?2)
+                 ORDER BY priority ASC,
+                          CASE status WHEN 'preempted' THEN 0 ELSE 1 END ASC,
+                          id ASC
+                 LIMIT 1;",
+                params![max_priority, now_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let Some(id) = next_id else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        tx.execute(
+            "UPDATE pending_operations
+             SET status = 'running',
+                 attempts = attempts + 1,
+                 not_before = NULL,
+                 updated_at = ?1
+             WHERE id = ?2;",
+            params![now_str, id],
+        )?;
+
+        let row = tx.query_row(
+            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+             FROM pending_operations WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_pending_operation(row)),
+        )??;
+        tx.commit()?;
+        Ok(Some(row))
+    }
+
+    /// Marks an active operation as `preempted` (reverting its attempt counter since cooperative
+    /// preemption is not a failure) so it resumes automatically once higher-priority work finishes.
+    pub fn mark_pending_operation_preempted(&self, id: i64) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        conn.execute(
+            "UPDATE pending_operations
+             SET status = 'preempted',
+                 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                 not_before = NULL,
+                 updated_at = ?1
+             WHERE id = ?2;",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Re-queues a failed background operation with a retry backoff timestamp (`not_before`).
+    pub fn requeue_pending_operation_with_backoff(
+        &self,
+        id: i64,
+        last_error: &str,
+        not_before: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let nb = format_utc(not_before);
+        conn.execute(
+            "UPDATE pending_operations
+             SET status = 'queued',
+                 last_error = ?1,
+                 not_before = ?2,
+                 updated_at = ?3
+             WHERE id = ?4;",
+            params![last_error, nb, now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a completed (or permanently terminated) operation from `pending_operations` so the
+    /// table stays at zero rows whenever the daemon is idle.
+    pub fn complete_pending_operation(&self, id: i64) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let n = conn.execute("DELETE FROM pending_operations WHERE id = ?1;", [id])?;
+        Ok(n > 0)
+    }
+
+    /// Removes non-running queued/preempted background operations targeting a removed sync root.
+    pub fn delete_pending_background_operations_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let n = conn.execute(
+            "DELETE FROM pending_operations
+             WHERE sync_root_id = ?1
+               AND priority > ?2
+               AND status IN ('queued', 'preempted');",
+            params![sync_root_id, OP_PRIORITY_INTERACTIVE],
+        )?;
+        Ok(n)
+    }
+
+    /// Returns up to `limit` pending operations ordered by priority and scheduling order.
+    pub fn list_pending_operations(&self, limit: usize) -> Result<Vec<PendingOperation>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+             FROM pending_operations
+             ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'preempted' THEN 1 ELSE 2 END ASC,
+                      priority ASC,
+                      id ASC
+             LIMIT ?1;",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| Ok(row_to_pending_operation(row)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    /// Counts all currently queued/preempted operations (excluding any single `running` row).
+    pub fn count_queued_pending_operations(&self) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pending_operations WHERE status IN ('queued', 'preempted');",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Returns `true` if any `queued`/`preempted` operation exists with `priority <= max_priority`.
+    pub fn has_pending_operation_with_priority_lte(
+        &self,
+        max_priority: i32,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pending_operations
+                 WHERE priority <= ?1 AND status IN ('queued', 'preempted')
+                 LIMIT 1;",
+                [max_priority],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// Returns the earliest `not_before` timestamp among deferred operations (`priority <= max_priority`)
+    /// so the coordinator sleeps precisely until the next retry is due.
+    pub fn next_pending_operation_not_before(
+        &self,
+        max_priority: i32,
+    ) -> Result<Option<String>, DbError> {
+        let conn = self.lock_conn();
+        let next: Option<String> = conn
+            .query_row(
+                "SELECT MIN(not_before) FROM pending_operations
+                 WHERE priority <= ?1
+                   AND status IN ('queued', 'preempted')
+                   AND not_before IS NOT NULL;",
+                [max_priority],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(next)
+    }
+
+    /// Returns `(sync_root_id, pending_rel_paths)` for any enabled disk root that has `tracked_items`
+    /// left in `pending_upload` or `pending_download` state (for crash-safe startup resume).
+    pub fn list_roots_with_pending_tracked_items(
+        &self,
+        max_paths_per_root: usize,
+    ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT t.sync_root_id, t.rel_path
+             FROM tracked_items t
+             JOIN sync_roots r ON r.id = t.sync_root_id
+             WHERE r.enabled = 1
+               AND r.sync_mode != 'online_only'
+               AND t.sync_state IN ('pending_upload', 'pending_download')
+             ORDER BY t.sync_root_id ASC, t.rel_path ASC;",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut grouped: std::collections::BTreeMap<i64, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (rid, rel) = row?;
+            let entry = grouped.entry(rid).or_default();
+            if entry.len() < max_paths_per_root {
+                entry.push(rel);
+            }
+        }
+        Ok(grouped.into_iter().collect())
+    }
+}
+
+fn row_to_pending_operation(row: &rusqlite::Row<'_>) -> Result<PendingOperation, DbError> {
+    let status_raw: String = row.get(7)?;
+    Ok(PendingOperation {
+        id: row.get(0)?,
+        priority: row.get(1)?,
+        op_kind: row.get(2)?,
+        dedup_key: row.get(3)?,
+        sync_root_id: row.get(4)?,
+        label: row.get(5)?,
+        payload_json: row.get(6)?,
+        status: PendingOpStatus::parse(&status_raw)?,
+        attempts: row.get(8)?,
+        not_before: row.get(9)?,
+        last_error: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
 }
 
 fn normalize_db_path(path: &Path) -> PathBuf {
@@ -3485,6 +3981,26 @@ BEGIN
         LIMIT -1 OFFSET 1000
     );
 END;
+
+CREATE TABLE IF NOT EXISTS pending_operations (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    priority     INTEGER NOT NULL,
+    op_kind      TEXT NOT NULL,
+    dedup_key    TEXT NOT NULL,
+    sync_root_id INTEGER REFERENCES sync_roots(id) ON DELETE CASCADE,
+    label        TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'queued'
+                 CHECK (status IN ('queued', 'running', 'preempted')),
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    not_before   TEXT,
+    last_error   TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_ops_sched ON pending_operations(priority ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_pending_ops_dedup ON pending_operations(dedup_key, status);
 ";
 
 #[cfg(test)]
@@ -4537,5 +5053,167 @@ mod tests {
         assert!(!store
             .has_tracked_file_under_prefix(root.id, "only_dirs")
             .unwrap());
+    }
+
+    #[test]
+    fn test_pending_operations_priority_coalescing_preemption_and_crash_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Box").display().to_string(),
+                local_override_path: None,
+                expected_device_id: None,
+                expected_mount_point: None,
+                root_marker_uuid: "uuid-ops".to_string(),
+                enabled: true,
+            })
+            .unwrap();
+
+        // 1. Coalescing merges queued rows with identical dedup_key.
+        let op_bg1 = store
+            .enqueue_or_coalesce_pending_operation(
+                &NewPendingOperation {
+                    priority: OP_PRIORITY_INCREMENTAL_SYNC,
+                    op_kind: "local_watch_sync".to_string(),
+                    dedup_key: format!("local_watch:root={}", root.id),
+                    sync_root_id: Some(root.id),
+                    label: "Sync A".to_string(),
+                    payload_json: r#"{"dirs":["A"]}"#.to_string(),
+                },
+                |a, b| (format!("{a}+{b}"), "Merged".to_string()),
+            )
+            .unwrap();
+        let op_bg1_merged = store
+            .enqueue_or_coalesce_pending_operation(
+                &NewPendingOperation {
+                    priority: OP_PRIORITY_INCREMENTAL_SYNC,
+                    op_kind: "local_watch_sync".to_string(),
+                    dedup_key: format!("local_watch:root={}", root.id),
+                    sync_root_id: Some(root.id),
+                    label: "Sync B".to_string(),
+                    payload_json: r#"{"dirs":["B"]}"#.to_string(),
+                },
+                |a, b| (format!("{a}+{b}"), "Merged A+B".to_string()),
+            )
+            .unwrap();
+        assert_eq!(op_bg1.id, op_bg1_merged.id);
+        assert_eq!(op_bg1_merged.label, "Merged A+B");
+        assert_eq!(store.count_queued_pending_operations().unwrap(), 1);
+
+        // 2. Claiming marks row running; new work with same dedup_key creates a SECOND queued row
+        //    instead of mutating the currently running row.
+        let now = Utc::now();
+        let claimed = store
+            .claim_next_pending_operation(OP_PRIORITY_HEAVY_BACKGROUND, now)
+            .unwrap()
+            .expect("should claim bg op");
+        assert_eq!(claimed.id, op_bg1.id);
+        assert_eq!(claimed.status, PendingOpStatus::Running);
+        assert_eq!(claimed.attempts, 1);
+
+        let op_bg2 = store
+            .enqueue_or_coalesce_pending_operation(
+                &NewPendingOperation {
+                    priority: OP_PRIORITY_INCREMENTAL_SYNC,
+                    op_kind: "local_watch_sync".to_string(),
+                    dedup_key: format!("local_watch:root={}", root.id),
+                    sync_root_id: Some(root.id),
+                    label: "Sync C".to_string(),
+                    payload_json: r#"{"dirs":["C"]}"#.to_string(),
+                },
+                |a, b| (format!("{a}+{b}"), "Merged".to_string()),
+            )
+            .unwrap();
+        assert_ne!(op_bg2.id, claimed.id);
+
+        // 3. Priority 1 interactive op beats Priority 2 even when enqueued later, and preempted
+        //    Priority 2 resumes before newly queued Priority 2.
+        let op_p1 = store
+            .enqueue_pending_operation(&NewPendingOperation {
+                priority: OP_PRIORITY_INTERACTIVE,
+                op_kind: "deselect_subtree".to_string(),
+                dedup_key: "ipc:deselect:1".to_string(),
+                sync_root_id: Some(root.id),
+                label: "Skip Archive".to_string(),
+                payload_json: "{}".to_string(),
+            })
+            .unwrap();
+        store.mark_pending_operation_preempted(claimed.id).unwrap();
+
+        let next1 = store
+            .claim_next_pending_operation(OP_PRIORITY_HEAVY_BACKGROUND, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next1.id, op_p1.id);
+        store.complete_pending_operation(next1.id).unwrap();
+
+        let next2 = store
+            .claim_next_pending_operation(OP_PRIORITY_HEAVY_BACKGROUND, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next2.id, claimed.id,
+            "preempted op must resume before newer queued op"
+        );
+        assert_eq!(next2.attempts, 1, "preemption must not burn retry attempts");
+
+        // 4. Backoff requeue defers until `not_before`; startup crash recovery resets both
+        //    interrupted running/preempted ops AND `uploading` dirty_staging_files rows.
+        store
+            .requeue_pending_operation_with_backoff(
+                op_bg2.id,
+                "network down",
+                now + chrono::Duration::seconds(30),
+            )
+            .unwrap();
+        assert!(store
+            .claim_next_pending_operation(OP_PRIORITY_HEAVY_BACKGROUND, now)
+            .unwrap()
+            .is_none());
+
+        let dirty = store
+            .upsert_dirty_staging_file(&NewDirtyStagingFile {
+                sync_root_id: root.id,
+                rel_path: "Notes/draft.txt".to_string(),
+                parent_box_id: "0".to_string(),
+                box_file_id: None,
+                base_etag: None,
+                base_sha1: None,
+                content_modified_at: None,
+                staging_path: tmp.path().join("stg.tmp").display().to_string(),
+                size: 12,
+                local_mtime_ns: 1,
+                dirty_state: DirtyStagingState::Uploading,
+                rejection_reason: None,
+                last_error: None,
+            })
+            .unwrap();
+        assert_eq!(dirty.dirty_state, DirtyStagingState::Uploading);
+
+        assert_eq!(
+            store
+                .reset_interrupted_pending_operations_on_startup()
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.reset_uploading_dirty_staging_to_pending().unwrap(), 1);
+        let recovered_dirty = store
+            .get_dirty_staging_by_rel_path(root.id, "Notes/draft.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovered_dirty.dirty_state,
+            DirtyStagingState::PendingUpload
+        );
+
+        // Complete all rows -> 0 rows remain (zero DB bloat).
+        store.complete_pending_operation(claimed.id).unwrap();
+        store.complete_pending_operation(op_bg2.id).unwrap();
+        assert_eq!(store.count_queued_pending_operations().unwrap(), 0);
+        assert!(store.list_pending_operations(10).unwrap().is_empty());
     }
 }

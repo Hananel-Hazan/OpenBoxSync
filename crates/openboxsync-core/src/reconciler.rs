@@ -7,6 +7,7 @@ use crate::db::{
 use crate::ignore::{
     is_builtin_local_ignored_name, normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME,
 };
+use crate::ipc::{save_circuit_breaker_report, CircuitBreakerFolderSummary, CircuitBreakerReport};
 use crate::queue::{TransferLane, TwoLaneExecutor};
 use crate::startup::{
     effective_sync_root_path, is_virtual_fuse_fstype, nested_online_only_children,
@@ -84,6 +85,57 @@ pub struct RemoteCrawlProgress {
     pub folders_queued: usize,
     pub items_discovered: usize,
     pub current_path: Option<String>,
+}
+
+/// Live progress update reported by long-running sync operations to the daemon coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncProgressUpdate {
+    pub detail: String,
+    pub completed: Option<usize>,
+    pub total: Option<usize>,
+}
+
+pub type SyncProgressCallback = Arc<dyn Fn(SyncProgressUpdate) + Send + Sync>;
+
+fn emit_progress(
+    cb: Option<&SyncProgressCallback>,
+    detail: impl Into<String>,
+    completed: Option<usize>,
+    total: Option<usize>,
+) {
+    if let Some(f) = cb {
+        f(SyncProgressUpdate {
+            detail: detail.into(),
+            completed,
+            total,
+        });
+    }
+}
+
+fn check_cancelled(cancel: Option<&CancelSignal>) -> Result<(), ReconcileError> {
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        Err(ReconcileError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+async fn await_cancellable_api<T, F>(
+    cancel: Option<&CancelSignal>,
+    fut: F,
+) -> Result<T, ReconcileError>
+where
+    F: std::future::Future<Output = Result<T, BoxApiError>>,
+{
+    if let Some(sig) = cancel {
+        tokio::select! {
+            biased;
+            _ = sig.cancelled() => Err(ReconcileError::Cancelled),
+            res = fut => res.map_err(ReconcileError::Api),
+        }
+    } else {
+        fut.await.map_err(ReconcileError::Api)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -262,7 +314,10 @@ pub enum ReconcileOutcome {
     CircuitBreakerTripped {
         sync_root_id: i64,
         detected_file_deletes: usize,
+        total_bytes: u64,
         limit: usize,
+        topmost_missing_prefixes: Vec<String>,
+        folder_summaries: Vec<CircuitBreakerFolderSummary>,
         sample_paths: Vec<String>,
     },
 }
@@ -1059,7 +1114,8 @@ where
             return Err(ReconcileError::Cancelled);
         }
 
-        while in_flight.len() < max_concurrency {
+        let target_concurrency = client.effective_crawl_concurrency(max_concurrency);
+        while in_flight.len() < target_concurrency {
             let Some((folder_id, prefix)) = pending.pop_front() else {
                 break;
             };
@@ -1595,29 +1651,94 @@ where
     }
 
     // 5. Mass-delete circuit breaker (`> 50` local file deletions in one batch).
-    let deleted_file_paths: Vec<String> = actions
+    let deleted_files: Vec<(String, u64)> = actions
         .iter()
         .filter_map(|a| match a {
             SyncAction::DeleteRemote {
                 rel_path,
                 item_type: ItemType::File,
                 ..
-            } => Some(rel_path.clone()),
+            } => {
+                let bytes = base_by_rel
+                    .get(rel_path.as_str())
+                    .map(|b| b.size.max(0) as u64)
+                    .or_else(|| remote_by_rel.get(rel_path.as_str()).map(|r| r.size))
+                    .unwrap_or(0);
+                Some((rel_path.clone(), bytes))
+            }
             _ => None,
         })
         .collect();
 
-    if deleted_file_paths.len() > policy.max_local_deletes_per_batch {
-        let sample_paths = deleted_file_paths.iter().take(10).cloned().collect();
+    if deleted_files.len() > policy.max_local_deletes_per_batch {
+        let mut all_deleted_paths: Vec<String> = actions
+            .iter()
+            .filter_map(|a| match a {
+                SyncAction::DeleteRemote { rel_path, .. } => Some(rel_path.clone()),
+                _ => None,
+            })
+            .collect();
+        all_deleted_paths.sort();
+        let topmost_missing_prefixes =
+            coalesce_rel_prefixes(&all_deleted_paths).unwrap_or_default();
+
+        let mut total_bytes = 0u64;
+        let mut by_folder: HashMap<String, (usize, u64)> = HashMap::new();
+        for (rel_path, sz) in &deleted_files {
+            total_bytes = total_bytes.saturating_add(*sz);
+            let folder_key = circuit_breaker_folder_group_key(rel_path);
+            let entry = by_folder.entry(folder_key).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(*sz);
+        }
+        let mut folder_summaries: Vec<CircuitBreakerFolderSummary> = by_folder
+            .into_iter()
+            .map(
+                |(folder_path, (file_count, folder_bytes))| CircuitBreakerFolderSummary {
+                    folder_path,
+                    file_count,
+                    total_bytes: folder_bytes,
+                },
+            )
+            .collect();
+        folder_summaries.sort_by(|a, b| {
+            b.file_count
+                .cmp(&a.file_count)
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                .then_with(|| a.folder_path.cmp(&b.folder_path))
+        });
+        folder_summaries.truncate(50);
+
+        let sample_paths = deleted_files
+            .iter()
+            .take(50)
+            .map(|(p, _)| p.clone())
+            .collect();
         return ReconcileOutcome::CircuitBreakerTripped {
             sync_root_id,
-            detected_file_deletes: deleted_file_paths.len(),
+            detected_file_deletes: deleted_files.len(),
+            total_bytes,
             limit: policy.max_local_deletes_per_batch,
+            topmost_missing_prefixes,
+            folder_summaries,
             sample_paths,
         };
     }
 
     ReconcileOutcome::Planned { actions }
+}
+
+fn circuit_breaker_folder_group_key(rel_path: &str) -> String {
+    let trimmed = rel_path.trim_matches('/');
+    let Some((parent, _)) = trimmed.rsplit_once('/') else {
+        return "<root>".to_string();
+    };
+    let mut parts = parent.split('/').filter(|s| !s.is_empty());
+    match (parts.next(), parts.next()) {
+        (Some(p1), Some(p2)) => format!("{p1}/{p2}"),
+        (Some(p1), None) => p1.to_string(),
+        _ => "<root>".to_string(),
+    }
 }
 
 fn emit_local_move_actions<F>(
@@ -1726,6 +1847,9 @@ pub struct RemoteEventsCycleOutcome {
     pub reports: Vec<(i64, SyncRunReport)>,
     pub events: Vec<BoxEvent>,
     pub full_invalidation: bool,
+    /// `true` when pagination stopped at the per-batch cap and successfully advanced
+    /// `event_stream_position`, signalling the caller to schedule another incremental batch.
+    pub has_more_pages: bool,
 }
 
 /// Orchestrates 3-way reconciliation, two-lane transfer execution, event-stream updates,
@@ -1762,6 +1886,24 @@ impl SyncEngine {
         self
     }
 
+    /// Returns a lightweight cloned engine handle with a custom one-shot `ReconcilePolicy`
+    /// (for example, after explicit user confirmation of a >50 bulk deletion batch) without
+    /// altering this engine's persistent safety policy.
+    pub fn with_policy_override(&self, policy: ReconcilePolicy) -> Self {
+        Self {
+            client: self.client.clone(),
+            store: Arc::clone(&self.store),
+            executor: self.executor.clone(),
+            transfer_config: self.transfer_config.clone(),
+            policy,
+            mount_table_override: self.mount_table_override.clone(),
+        }
+    }
+
+    pub fn policy(&self) -> &ReconcilePolicy {
+        &self.policy
+    }
+
     pub fn set_mount_table_override(&mut self, mount_table: Option<MountTable>) {
         self.mount_table_override = mount_table;
     }
@@ -1783,9 +1925,23 @@ impl SyncEngine {
         root: &SyncRoot,
         scan_local: bool,
     ) -> Result<SyncRunReport, ReconcileError> {
+        self.reconcile_and_sync_root_with_hooks(root, scan_local, None, None)
+            .await
+    }
+
+    /// Runs a full remote + optional local reconcile pass with cooperative cancellation and live
+    /// progress reporting so interactive user operations can preempt long background scans.
+    pub async fn reconcile_and_sync_root_with_hooks(
+        &self,
+        root: &SyncRoot,
+        scan_local: bool,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
         if root.sync_mode == SyncMode::OnlineOnly {
             return Ok(SyncRunReport::empty_completed());
         }
+        check_cancelled(cancel)?;
         let root_dir = effective_sync_root_path(root).to_path_buf();
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
@@ -1793,13 +1949,82 @@ impl SyncEngine {
         let exclusions = self.store.list_exclusion_rules(root.id)?;
         let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
 
-        let remote = fetch_remote_tree(&self.client, &root.box_folder_id, &ignore).await?;
+        emit_progress(
+            progress,
+            format!("Scanning Box folders in '{}'", root.name),
+            Some(0),
+            None,
+        );
+        let root_name_for_cb = root.name.clone();
+        let remote = fetch_remote_subtrees_concurrent(
+            &self.client,
+            vec![(root.box_folder_id.clone(), String::new())],
+            &ignore,
+            DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+            cancel,
+            |p| {
+                if p.folders_completed == 0 || p.folders_completed % 5 == 0 {
+                    let detail = match p.current_path.as_deref() {
+                        Some(cur) if !cur.is_empty() => {
+                            format!("Scanning Box ({} folders): {cur}", p.folders_completed)
+                        }
+                        _ => format!(
+                            "Scanning Box folders in '{}' ({} folders)",
+                            root_name_for_cb, p.folders_completed
+                        ),
+                    };
+                    emit_progress(
+                        progress,
+                        detail,
+                        Some(p.folders_completed),
+                        Some(p.folders_completed + p.folders_queued),
+                    );
+                }
+            },
+        )
+        .await?;
+        check_cancelled(cancel)?;
+
         let baseline = self.store.list_tracked_items_for_root(root.id)?;
         let tracked_rels: HashSet<String> = baseline.iter().map(|b| b.rel_path.clone()).collect();
 
         let (local, case_collisions_skipped) = if scan_local {
-            let scan_out =
-                scan_local_tree_checked(&root_dir, &ignore, Some(&tracked_rels), trust_inodes)?;
+            emit_progress(
+                progress,
+                format!("Scanning local disk in '{}'", root.name),
+                None,
+                None,
+            );
+            let scan_root_dir = root_dir.clone();
+            let scan_ignore = ignore.clone();
+            let scan_cancel = cancel.cloned();
+            let scan_progress = progress.cloned();
+            let scan_root_name = root.name.clone();
+            let scan_out = tokio::task::spawn_blocking(move || {
+                scan_local_subtree_checked_with_progress(
+                    &scan_root_dir,
+                    "",
+                    &scan_ignore,
+                    Some(&tracked_rels),
+                    trust_inodes,
+                    scan_cancel.as_ref(),
+                    |p| {
+                        if p.dirs_scanned > 0 && p.dirs_scanned % 200 == 0 {
+                            emit_progress(
+                                scan_progress.as_ref(),
+                                format!(
+                                    "Scanning local disk in '{}' ({} folders)",
+                                    scan_root_name, p.dirs_scanned
+                                ),
+                                Some(p.dirs_scanned),
+                                None,
+                            );
+                        }
+                    },
+                )
+            })
+            .await
+            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
             let existing_rejected = self.store.list_rejected_uploads_for_root(root.id)?;
             let skipped =
                 self.sync_case_collisions(root.id, &existing_rejected, &scan_out.case_collisions)?;
@@ -1807,6 +2032,7 @@ impl SyncEngine {
         } else {
             (None, 0)
         };
+        check_cancelled(cancel)?;
 
         let outcome = reconcile_three_way_with_inode_policy(
             root.id,
@@ -1823,14 +2049,20 @@ impl SyncEngine {
 
         match outcome {
             ReconcileOutcome::CircuitBreakerTripped {
-                sync_root_id,
+                sync_root_id: _,
                 detected_file_deletes,
+                total_bytes,
                 limit,
+                topmost_missing_prefixes,
+                folder_summaries,
                 sample_paths,
             } => Ok(self.record_circuit_breaker(
-                sync_root_id,
+                root,
                 detected_file_deletes,
+                total_bytes,
                 limit,
+                topmost_missing_prefixes,
+                folder_summaries,
                 sample_paths,
             )),
             ReconcileOutcome::Planned { actions } => {
@@ -1846,18 +2078,548 @@ impl SyncEngine {
                     actions
                 };
                 let report = self
-                    .execute_plan(
+                    .execute_plan_with_hooks(
                         root,
                         &root_dir,
                         trust_inodes,
                         case_collisions_skipped,
                         filtered_actions,
+                        cancel,
+                        progress,
                     )
                     .await?;
                 if scan_local {
                     self.store
                         .update_sync_root_last_full_scan(root.id, Utc::now())?;
                 }
+                Ok(report)
+            }
+        }
+    }
+
+    /// Reconciles local disk changes across `root` by diffing the full local tree against SQLite
+    /// `tracked_items` first and querying Box API ONLY for locally added, modified, moved, or
+    /// deleted items (never crawling untouched remote Box folders).
+    pub async fn reconcile_local_full_disk_diff(
+        &self,
+        root: &SyncRoot,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        self.reconcile_local_full_disk_diff_with_hooks(root, None, None)
+            .await
+    }
+
+    /// Local-first full-disk delta reconciliation with cooperative cancellation and live progress.
+    /// Safe on non-POSIX-inode volumes (`fuseblk` / VeraCrypt / exFAT / NTFS): detects moves via
+    /// local size + SHA-1 matching and enforces the `>50` mass-delete circuit breaker without ever
+    /// issuing a full remote Box folder crawl.
+    pub async fn reconcile_local_full_disk_diff_with_hooks(
+        &self,
+        root: &SyncRoot,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        if root.sync_mode == SyncMode::OnlineOnly {
+            return Ok(SyncRunReport::empty_completed());
+        }
+        check_cancelled(cancel)?;
+
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+        let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+
+        let exclusions = self.store.list_exclusion_rules(root.id)?;
+        let base_ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let all_baseline = self.store.list_tracked_items_for_root(root.id)?;
+        let tracked_rels: HashSet<String> =
+            all_baseline.iter().map(|b| b.rel_path.clone()).collect();
+
+        emit_progress(
+            progress,
+            format!("Checking local changes in '{}'", root.name),
+            None,
+            None,
+        );
+
+        // 1. Scan local disk off Tokio async workers (metadata-only, zero Box API calls).
+        let scan_root_dir = root_dir.clone();
+        let scan_ignore = base_ignore.clone();
+        let scan_cancel = cancel.cloned();
+        let scan_progress = progress.cloned();
+        let scan_root_name = root.name.clone();
+        let scan_out = tokio::task::spawn_blocking(move || {
+            scan_local_subtree_checked_with_progress(
+                &scan_root_dir,
+                "",
+                &scan_ignore,
+                Some(&tracked_rels),
+                trust_inodes,
+                scan_cancel.as_ref(),
+                |p| {
+                    if p.dirs_scanned > 0 && p.dirs_scanned % 250 == 0 {
+                        emit_progress(
+                            scan_progress.as_ref(),
+                            format!(
+                                "Checking local changes in '{}' ({} folders)",
+                                scan_root_name, p.dirs_scanned
+                            ),
+                            Some(p.dirs_scanned),
+                            None,
+                        );
+                    }
+                },
+            )
+        })
+        .await
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+        check_cancelled(cancel)?;
+
+        let existing_rejected = self.store.list_rejected_uploads_for_root(root.id)?;
+        let case_collisions_skipped =
+            self.sync_case_collisions(root.id, &existing_rejected, &scan_out.case_collisions)?;
+
+        let local_entries_all = scan_out.entries;
+        let local_by_rel: HashMap<&str, &LocalSnapshotEntry> = local_entries_all
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e))
+            .collect();
+        let baseline_by_rel: HashMap<&str, &TrackedItem> = all_baseline
+            .iter()
+            .map(|b| (b.rel_path.as_str(), b))
+            .collect();
+
+        // 2. Compute exact local-vs-baseline diff in memory (0 Box API calls for unchanged files).
+        let mut scoped_baseline_by_id: HashMap<String, TrackedItem> = HashMap::new();
+        let mut scoped_local_by_rel: HashMap<String, LocalSnapshotEntry> = HashMap::new();
+        let mut missing_folders: Vec<&TrackedItem> = Vec::new();
+        let mut missing_or_modified_files: Vec<&TrackedItem> = Vec::new();
+        let mut added_local_rels: Vec<String> = Vec::new();
+
+        for base in &all_baseline {
+            if base_ignore.should_ignore_local(&base.rel_path, base.item_type == ItemType::Folder) {
+                // Newly ignored by `.boxignore` or exclusion rule: untrack cleanly without
+                // fetching remotely (never emit DeleteRemote for ignored items).
+                scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                continue;
+            }
+            if let Some(loc) = local_by_rel.get(base.rel_path.as_str()) {
+                let unchanged_locally = base.item_type == loc.item_type
+                    && matches!(
+                        base.sync_state,
+                        SyncState::Synced | SyncState::ConflictPendingUser
+                    )
+                    && (base.item_type == ItemType::Folder
+                        || (base.size == loc.size as i64
+                            && base.local_mtime_ns == Some(loc.mtime_ns)));
+                if !unchanged_locally {
+                    scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                    scoped_local_by_rel.insert(loc.rel_path.clone(), (*loc).clone());
+                    if base.item_type == ItemType::File {
+                        missing_or_modified_files.push(base);
+                    } else {
+                        missing_folders.push(base);
+                    }
+                }
+            } else {
+                // Present in SQLite baseline, missing on local disk (deleted or moved locally).
+                scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                match base.item_type {
+                    ItemType::Folder => missing_folders.push(base),
+                    ItemType::File => missing_or_modified_files.push(base),
+                }
+            }
+        }
+
+        for loc in &local_entries_all {
+            if !baseline_by_rel.contains_key(loc.rel_path.as_str()) {
+                scoped_local_by_rel.insert(loc.rel_path.clone(), loc.clone());
+                added_local_rels.push(loc.rel_path.clone());
+            }
+        }
+
+        if scoped_baseline_by_id.is_empty() && scoped_local_by_rel.is_empty() {
+            self.store
+                .update_sync_root_last_full_scan(root.id, Utc::now())?;
+            return Ok(SyncRunReport::Completed {
+                actions_executed: 0,
+                uploads: 0,
+                downloads: 0,
+                remote_moves: 0,
+                local_moves: 0,
+                remote_deletes: 0,
+                local_deletes: 0,
+                small_conflicts_resolved: 0,
+                large_conflicts_flagged: 0,
+                read_only_preserved: 0,
+                read_only_restored: 0,
+                uploads_rejected: 0,
+                case_collisions_skipped,
+            });
+        }
+
+        // 3. Verify ONLY the affected items against Box API (O(changed), zero untouched siblings).
+        let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
+        let mut parent_listing_cache: HashMap<String, Vec<BoxEntry>> = HashMap::new();
+
+        // 3a. Topmost missing/type-changed folders: verify folder & fetch strictly that deleted subtree.
+        let missing_folder_rels: Vec<String> =
+            missing_folders.iter().map(|f| f.rel_path.clone()).collect();
+        let topmost_missing_folder_rels: Vec<String> =
+            coalesce_rel_prefixes(&missing_folder_rels).unwrap_or_default();
+        let mut covered_folder_prefixes: Vec<String> = Vec::new();
+
+        for (idx, rel) in topmost_missing_folder_rels.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let Some(tracked) = baseline_by_rel.get(rel.as_str()).copied() else {
+                continue;
+            };
+            emit_progress(
+                progress,
+                format!(
+                    "Checking removed folder ({}/{}): {rel}",
+                    idx + 1,
+                    topmost_missing_folder_rels.len()
+                ),
+                Some(idx + 1),
+                Some(topmost_missing_folder_rels.len()),
+            );
+            match await_cancellable_api(cancel, self.client.get_folder_info(&tracked.box_id)).await
+            {
+                Ok(entry) => {
+                    let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                    if is_active {
+                        let pfx_ignore = ignore_for_rel_prefix(&root_dir, rel, &base_ignore);
+                        remote_by_id.insert(
+                            entry.id.clone(),
+                            RemoteSnapshotEntry {
+                                box_id: entry.id.clone(),
+                                parent_box_id: entry
+                                    .parent
+                                    .as_ref()
+                                    .map(|p| p.id.clone())
+                                    .or_else(|| tracked.parent_box_id.clone()),
+                                rel_path: rel.clone(),
+                                name: entry.name.clone(),
+                                item_type: ItemType::Folder,
+                                size: 0,
+                                sha1: None,
+                                etag: entry.etag.clone(),
+                                modified_at: entry.modified_at.clone(),
+                                content_modified_at: entry.content_modified_at.clone(),
+                            },
+                        );
+                        let sub_entries = fetch_remote_subtrees_concurrent(
+                            &self.client,
+                            vec![(tracked.box_id.clone(), rel.clone())],
+                            &pfx_ignore,
+                            DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                            cancel,
+                            |_| {},
+                        )
+                        .await?;
+                        for sub in sub_entries {
+                            remote_by_id.insert(sub.box_id.clone(), sub);
+                        }
+                    }
+                    covered_folder_prefixes.push(rel.clone());
+                }
+                Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                    covered_folder_prefixes.push(rel.clone());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // 3b. Missing or modified tracked files NOT already covered by a fetched missing folder.
+        // Group by parent folder: if >= 2 changed files share a tracked parent (or that parent
+        // was already listed), verify them all in 1 `list_all_folder_items` call instead of N
+        // `get_file_info` calls; for a single changed file in an unlisted parent (such as a huge
+        // Box root "0"), issue a single `get_file_info` call so we never paginate untouched siblings.
+        let remaining_files: Vec<&TrackedItem> = missing_or_modified_files
+            .into_iter()
+            .filter(|f| !is_equal_or_under_any_prefix(&f.rel_path, &covered_folder_prefixes))
+            .collect();
+        let total_files_to_check = remaining_files.len();
+        let mut parent_counts: HashMap<String, usize> = HashMap::new();
+        let mut resolved_parents: Vec<(&TrackedItem, Option<String>)> =
+            Vec::with_capacity(remaining_files.len());
+        for tracked in remaining_files {
+            let parent_box_id = tracked.parent_box_id.clone().or_else(|| {
+                let p_rel = parent_rel_of(&tracked.rel_path);
+                if p_rel.is_empty() {
+                    Some(root.box_folder_id.clone())
+                } else {
+                    baseline_by_rel.get(p_rel).map(|b| b.box_id.clone())
+                }
+            });
+            if let Some(ref pid) = parent_box_id {
+                *parent_counts.entry(pid.clone()).or_insert(0) += 1;
+            }
+            resolved_parents.push((tracked, parent_box_id));
+        }
+
+        for (idx, (tracked, parent_box_id_opt)) in resolved_parents.into_iter().enumerate() {
+            check_cancelled(cancel)?;
+            if total_files_to_check > 1 && (idx == 0 || (idx + 1) % 5 == 0) {
+                emit_progress(
+                    progress,
+                    format!(
+                        "Verifying changed file ({}/{}): {}",
+                        idx + 1,
+                        total_files_to_check,
+                        tracked.name
+                    ),
+                    Some(idx + 1),
+                    Some(total_files_to_check),
+                );
+            }
+
+            let mut resolved_via_parent = false;
+            if let Some(ref pid) = parent_box_id_opt {
+                let batch_this_parent = parent_listing_cache.contains_key(pid)
+                    || parent_counts.get(pid).copied().unwrap_or(0) >= 2;
+                if batch_this_parent {
+                    if !parent_listing_cache.contains_key(pid) {
+                        let entries = match await_cancellable_api(
+                            cancel,
+                            self.client.list_all_folder_items(pid),
+                        )
+                        .await
+                        {
+                            Ok(list) => list,
+                            Err(ReconcileError::Api(BoxApiError::NotFound(_))) => Vec::new(),
+                            Err(err) => return Err(err),
+                        };
+                        parent_listing_cache.insert(pid.clone(), entries);
+                    }
+                    if let Some(entry) = parent_listing_cache
+                        .get(pid)
+                        .and_then(|list| list.iter().find(|e| e.id == tracked.box_id))
+                        .cloned()
+                    {
+                        resolved_via_parent = true;
+                        let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                        if is_active {
+                            if entry.name != tracked.name {
+                                return self
+                                    .reconcile_and_sync_root_with_hooks(
+                                        root, true, cancel, progress,
+                                    )
+                                    .await;
+                            }
+                            remote_by_id.insert(
+                                entry.id.clone(),
+                                remote_snapshot_from_entry(
+                                    &entry,
+                                    &tracked.rel_path,
+                                    entry.size.unwrap_or(0),
+                                    entry.sha1.clone(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if resolved_via_parent {
+                continue;
+            }
+
+            match await_cancellable_api(cancel, self.client.get_file_info(&tracked.box_id)).await {
+                Ok(entry) => {
+                    let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                    if is_active {
+                        let same_name = entry.name == tracked.name;
+                        let same_parent = match (
+                            entry.parent.as_ref().map(|p| p.id.as_str()),
+                            tracked.parent_box_id.as_deref(),
+                        ) {
+                            (Some(ep), Some(tp)) => ep == tp,
+                            _ => true,
+                        };
+                        if !same_name || !same_parent {
+                            return self
+                                .reconcile_and_sync_root_with_hooks(root, true, cancel, progress)
+                                .await;
+                        }
+                        remote_by_id.insert(
+                            entry.id.clone(),
+                            remote_snapshot_from_entry(
+                                &entry,
+                                &tracked.rel_path,
+                                entry.size.unwrap_or(0),
+                                entry.sha1.clone(),
+                            ),
+                        );
+                    }
+                }
+                Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        // 3c. Topmost newly added local items: check their tracked Box parent folder once.
+        added_local_rels.sort();
+        let topmost_added_rels: Vec<String> =
+            coalesce_rel_prefixes(&added_local_rels).unwrap_or_default();
+        for rel in &topmost_added_rels {
+            check_cancelled(cancel)?;
+            let (parent_rel, base_name) = match rel.rsplit_once('/') {
+                Some((p, n)) => (p, n),
+                None => ("", rel.as_str()),
+            };
+            let parent_box_id = if parent_rel.is_empty() {
+                root.box_folder_id.clone()
+            } else if let Some(parent_tracked) = baseline_by_rel.get(parent_rel).copied() {
+                parent_tracked.box_id.clone()
+            } else {
+                continue;
+            };
+
+            if !parent_listing_cache.contains_key(&parent_box_id) {
+                let entries = await_cancellable_api(
+                    cancel,
+                    self.client.list_all_folder_items(&parent_box_id),
+                )
+                .await?;
+                parent_listing_cache.insert(parent_box_id.clone(), entries);
+            }
+
+            if let Some(matched) = parent_listing_cache
+                .get(&parent_box_id)
+                .and_then(|list| {
+                    list.iter().find(|e| {
+                        e.name.eq_ignore_ascii_case(base_name)
+                            && e.item_status.as_deref().is_none_or(|s| s == "active")
+                    })
+                })
+                .cloned()
+            {
+                let pfx_ignore = ignore_for_rel_prefix(&root_dir, rel, &base_ignore);
+                let matched_rel = if parent_rel.is_empty() {
+                    matched.name.clone()
+                } else {
+                    format!("{parent_rel}/{}", matched.name)
+                };
+                if !pfx_ignore.should_ignore_remote(
+                    &matched.id,
+                    &matched.item_type,
+                    &matched_rel,
+                    &matched.name,
+                ) && !remote_by_id.contains_key(&matched.id)
+                {
+                    match matched.item_type.as_str() {
+                        "file" => {
+                            remote_by_id.insert(
+                                matched.id.clone(),
+                                remote_snapshot_from_entry(
+                                    &matched,
+                                    &matched_rel,
+                                    matched.size.unwrap_or(0),
+                                    matched.sha1.clone(),
+                                ),
+                            );
+                        }
+                        "folder" => {
+                            let matched_id = matched.id.clone();
+                            remote_by_id.insert(
+                                matched.id.clone(),
+                                RemoteSnapshotEntry {
+                                    box_id: matched.id,
+                                    parent_box_id: matched
+                                        .parent
+                                        .as_ref()
+                                        .map(|p| p.id.clone())
+                                        .or(Some(parent_box_id)),
+                                    rel_path: matched_rel.clone(),
+                                    name: matched.name,
+                                    item_type: ItemType::Folder,
+                                    size: 0,
+                                    sha1: None,
+                                    etag: matched.etag,
+                                    modified_at: matched.modified_at,
+                                    content_modified_at: matched.content_modified_at,
+                                },
+                            );
+                            let sub_entries = fetch_remote_subtrees_concurrent(
+                                &self.client,
+                                vec![(matched_id, matched_rel)],
+                                &pfx_ignore,
+                                DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                                cancel,
+                                |_| {},
+                            )
+                            .await?;
+                            for sub in sub_entries {
+                                remote_by_id.insert(sub.box_id.clone(), sub);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        check_cancelled(cancel)?;
+
+        let mut scoped_baseline: Vec<TrackedItem> = scoped_baseline_by_id.into_values().collect();
+        scoped_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let mut scoped_local: Vec<LocalSnapshotEntry> = scoped_local_by_rel.into_values().collect();
+        scoped_local.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
+        remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        // 4. Run 3-way reconcile on the exact changed set (preserving move matching & >50 breaker).
+        let outcome = reconcile_three_way_with_inode_policy(
+            root.id,
+            &scoped_baseline,
+            Some(&scoped_local),
+            &remote_entries,
+            &self.policy,
+            trust_inodes,
+            |rel_path| {
+                let path = root_dir.join(rel_path);
+                compute_sha1_hex_sync(&path).ok()
+            },
+        );
+
+        match outcome {
+            ReconcileOutcome::CircuitBreakerTripped {
+                sync_root_id: _,
+                detected_file_deletes,
+                total_bytes,
+                limit,
+                topmost_missing_prefixes,
+                folder_summaries,
+                sample_paths,
+            } => Ok(self.record_circuit_breaker(
+                root,
+                detected_file_deletes,
+                total_bytes,
+                limit,
+                topmost_missing_prefixes,
+                folder_summaries,
+                sample_paths,
+            )),
+            ReconcileOutcome::Planned { actions } => {
+                let rejected = self.store.list_rejected_uploads_for_root(root.id)?;
+                let filtered_actions = self.filter_unchanged_rejected_actions(
+                    root.id,
+                    &scoped_local,
+                    &rejected,
+                    actions,
+                )?;
+                let report = self
+                    .execute_plan_with_hooks(
+                        root,
+                        &root_dir,
+                        trust_inodes,
+                        case_collisions_skipped,
+                        filtered_actions,
+                        cancel,
+                        progress,
+                    )
+                    .await?;
+                self.store
+                    .update_sync_root_last_full_scan(root.id, Utc::now())?;
                 Ok(report)
             }
         }
@@ -1879,11 +2641,26 @@ impl SyncEngine {
         root: &SyncRoot,
         dirty_prefixes: &[String],
     ) -> Result<SyncRunReport, ReconcileError> {
+        self.reconcile_local_subtrees_with_hooks(root, dirty_prefixes, None, None)
+            .await
+    }
+
+    /// Scoped local subtree reconciliation with cooperative cancellation and live progress.
+    pub async fn reconcile_local_subtrees_with_hooks(
+        &self,
+        root: &SyncRoot,
+        dirty_prefixes: &[String],
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
         if root.sync_mode == SyncMode::OnlineOnly {
             return Ok(SyncRunReport::empty_completed());
         }
+        check_cancelled(cancel)?;
         let Some(prefixes) = coalesce_rel_prefixes(dirty_prefixes) else {
-            return self.reconcile_and_sync_root(root, true).await;
+            return self
+                .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                .await;
         };
 
         let root_dir = effective_sync_root_path(root).to_path_buf();
@@ -1892,6 +2669,13 @@ impl SyncEngine {
 
         let exclusions = self.store.list_exclusion_rules(root.id)?;
         let base_ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+
+        emit_progress(
+            progress,
+            format!("Checking local changes in '{}'", root.name),
+            None,
+            None,
+        );
 
         // 1. Query SQLite baseline ONLY for dirty prefixes (plus direct parent siblings for file prefixes
         //    so tracked-file preference in case-collision checks always knows existing tracked siblings).
@@ -1925,12 +2709,15 @@ impl SyncEngine {
         let mut scoped_collisions: HashMap<String, CaseCollisionWarning> = HashMap::new();
         let mut scoped_rejected_map: HashMap<String, RejectedUpload> = HashMap::new();
         for pfx in &prefixes {
-            let scan_out = scan_local_subtree_checked(
+            check_cancelled(cancel)?;
+            let scan_out = scan_local_subtree_checked_with_progress(
                 &root_dir,
                 pfx,
                 &base_ignore,
                 Some(&known_tracked_rels),
                 trust_inodes,
+                cancel,
+                |_| {},
             )?;
             for entry in scan_out.entries {
                 local_by_rel.insert(entry.rel_path.clone(), entry);
@@ -1947,8 +2734,8 @@ impl SyncEngine {
 
         // Cross-folder move guard (direction 1): if a new local item inside `dirty_prefixes` has
         // an inode (or, on non-POSIX-inode mounts, byte size) matching a tracked item outside our
-        // scanned prefixes whose old path is gone, fall back to full-root reconcile so it executes
-        // as a single server-side move.
+        // scanned prefixes whose old path is gone, fall back to local-first full-disk delta
+        // reconciliation so it executes as a single server-side move without crawling Box.
         let baseline_rels: HashSet<&str> = baseline_by_id
             .values()
             .map(|b| b.rel_path.as_str())
@@ -1965,7 +2752,9 @@ impl SyncEngine {
                         if !baseline_by_id.contains_key(&existing.box_id)
                             && fs::symlink_metadata(root_dir.join(&existing.rel_path)).is_err()
                         {
-                            return self.reconcile_and_sync_root(root, true).await;
+                            return self
+                                .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                                .await;
                         }
                     }
                 }
@@ -1977,7 +2766,9 @@ impl SyncEngine {
                     if !baseline_by_id.contains_key(&existing.box_id)
                         && fs::symlink_metadata(root_dir.join(&existing.rel_path)).is_err()
                     {
-                        return self.reconcile_and_sync_root(root, true).await;
+                        return self
+                            .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                            .await;
                     }
                 }
             }
@@ -1998,21 +2789,28 @@ impl SyncEngine {
         let mut parent_listing_cache: HashMap<String, Vec<BoxEntry>> = HashMap::new();
 
         for pfx in &prefixes {
+            check_cancelled(cancel)?;
             let pfx_ignore = ignore_for_rel_prefix(&root_dir, pfx, &base_ignore);
             if let Some(tracked) = self.store.get_tracked_item_by_rel_path(root.id, pfx)? {
                 match tracked.item_type {
                     ItemType::Folder => {
-                        let children = match fetch_remote_subtree(
+                        let children = match fetch_remote_subtrees_concurrent(
                             &self.client,
-                            &tracked.box_id,
-                            pfx,
+                            vec![(tracked.box_id.clone(), pfx.clone())],
                             &pfx_ignore,
+                            DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                            cancel,
+                            |_| {},
                         )
                         .await
                         {
                             Ok(c) => c,
                             Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
-                                return self.reconcile_and_sync_root(root, true).await;
+                                return self
+                                    .reconcile_and_sync_root_with_hooks(
+                                        root, true, cancel, progress,
+                                    )
+                                    .await;
                             }
                             Err(err) => return Err(err),
                         };
@@ -2035,36 +2833,47 @@ impl SyncEngine {
                             remote_by_id.insert(child.box_id.clone(), child);
                         }
                     }
-                    ItemType::File => match self.client.get_file_info(&tracked.box_id).await {
-                        Ok(entry) => {
-                            let is_active =
-                                entry.item_status.as_deref().is_none_or(|s| s == "active");
-                            if is_active {
-                                let same_name = entry.name == tracked.name;
-                                let same_parent = match (
-                                    entry.parent.as_ref().map(|p| p.id.as_str()),
-                                    tracked.parent_box_id.as_deref(),
-                                ) {
-                                    (Some(ep), Some(tp)) => ep == tp,
-                                    _ => true,
-                                };
-                                if !same_name || !same_parent {
-                                    return self.reconcile_and_sync_root(root, true).await;
+                    ItemType::File => {
+                        match await_cancellable_api(
+                            cancel,
+                            self.client.get_file_info(&tracked.box_id),
+                        )
+                        .await
+                        {
+                            Ok(entry) => {
+                                let is_active =
+                                    entry.item_status.as_deref().is_none_or(|s| s == "active");
+                                if is_active {
+                                    let same_name = entry.name == tracked.name;
+                                    let same_parent = match (
+                                        entry.parent.as_ref().map(|p| p.id.as_str()),
+                                        tracked.parent_box_id.as_deref(),
+                                    ) {
+                                        (Some(ep), Some(tp)) => ep == tp,
+                                        _ => true,
+                                    };
+                                    if !same_name || !same_parent {
+                                        return self
+                                            .reconcile_and_sync_root_with_hooks(
+                                                root, true, cancel, progress,
+                                            )
+                                            .await;
+                                    }
+                                    remote_by_id.insert(
+                                        entry.id.clone(),
+                                        remote_snapshot_from_entry(
+                                            &entry,
+                                            pfx,
+                                            entry.size.unwrap_or(0),
+                                            entry.sha1.clone(),
+                                        ),
+                                    );
                                 }
-                                remote_by_id.insert(
-                                    entry.id.clone(),
-                                    remote_snapshot_from_entry(
-                                        &entry,
-                                        pfx,
-                                        entry.size.unwrap_or(0),
-                                        entry.sha1.clone(),
-                                    ),
-                                );
                             }
+                            Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {}
+                            Err(err) => return Err(err),
                         }
-                        Err(BoxApiError::NotFound(_)) => {}
-                        Err(err) => return Err(ReconcileError::Api(err)),
-                    },
+                    }
                 }
             } else {
                 // Brand-new local file or folder at `pfx` (not yet tracked in SQLite).
@@ -2080,12 +2889,19 @@ impl SyncEngine {
                 {
                     parent_tracked.box_id
                 } else {
-                    // Ancestor folder itself is untracked locally; fall back so parents are created cleanly.
-                    return self.reconcile_and_sync_root(root, true).await;
+                    // Ancestor folder itself is untracked locally; fall back to local-first diff
+                    // so parents are created cleanly without crawling untouched Box folders.
+                    return self
+                        .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                        .await;
                 };
 
                 if !parent_listing_cache.contains_key(&parent_box_id) {
-                    let entries = self.client.list_all_folder_items(&parent_box_id).await?;
+                    let entries = await_cancellable_api(
+                        cancel,
+                        self.client.list_all_folder_items(&parent_box_id),
+                    )
+                    .await?;
                     parent_listing_cache.insert(parent_box_id.clone(), entries);
                 }
                 if let Some(matched) = parent_listing_cache
@@ -2137,11 +2953,13 @@ impl SyncEngine {
                                         content_modified_at: matched.content_modified_at,
                                     },
                                 );
-                                let sub_entries = fetch_remote_subtree(
+                                let sub_entries = fetch_remote_subtrees_concurrent(
                                     &self.client,
-                                    &matched_id,
-                                    pfx,
+                                    vec![(matched_id, pfx.clone())],
                                     &pfx_ignore,
+                                    DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                                    cancel,
+                                    |_| {},
                                 )
                                 .await?;
                                 for sub in sub_entries {
@@ -2154,6 +2972,7 @@ impl SyncEngine {
                 }
             }
         }
+        check_cancelled(cancel)?;
 
         let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
         remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -2174,20 +2993,27 @@ impl SyncEngine {
 
         match outcome {
             ReconcileOutcome::CircuitBreakerTripped {
-                sync_root_id,
+                sync_root_id: _,
                 detected_file_deletes,
+                total_bytes,
                 limit,
+                topmost_missing_prefixes,
+                folder_summaries,
                 sample_paths,
             } => Ok(self.record_circuit_breaker(
-                sync_root_id,
+                root,
                 detected_file_deletes,
+                total_bytes,
                 limit,
+                topmost_missing_prefixes,
+                folder_summaries,
                 sample_paths,
             )),
             ReconcileOutcome::Planned { actions } => {
                 // Cross-folder move guard (direction 2): before emitting any DeleteRemote in a
                 // scoped pass, check if the path still exists or its `(dev, ino)` moved anywhere
-                // else inside `root_dir` (e.g., `mv A/big.bin B/big.bin` when only `A` was scanned).
+                // else inside `root_dir` (or if on a non-POSIX-inode volume like `fuseblk`/exFAT).
+                // Fall back to local-first full-disk delta reconciliation instead of crawling Box!
                 if should_fallback_for_scoped_deletes(
                     &root_dir,
                     &base_ignore,
@@ -2195,7 +3021,9 @@ impl SyncEngine {
                     &actions,
                     trust_inodes,
                 ) {
-                    return self.reconcile_and_sync_root(root, true).await;
+                    return self
+                        .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                        .await;
                 }
                 let mut refreshed_rejected = Vec::new();
                 for pfx in &prefixes {
@@ -2208,6 +3036,290 @@ impl SyncEngine {
                     &refreshed_rejected,
                     actions,
                 )?;
+                self.execute_plan_with_hooks(
+                    root,
+                    &root_dir,
+                    trust_inodes,
+                    case_collisions_skipped,
+                    filtered_actions,
+                    cancel,
+                    progress,
+                )
+                .await
+            }
+        }
+    }
+
+    /// Reconciles ONLY a single relative file or folder subtree (`rel_path`) inside `root`
+    /// against Box without listing or scanning untouched sibling folders (used when re-including
+    /// an excluded file/subfolder or restoring a carved-out `OnlineOnly` subfolder locally).
+    pub async fn reconcile_subtree_from_box(
+        &self,
+        root: &SyncRoot,
+        rel_path: &str,
+        scan_local: bool,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        if root.sync_mode == SyncMode::OnlineOnly {
+            return Ok(SyncRunReport::empty_completed());
+        }
+        let trimmed = normalize_rel_path(rel_path);
+        if trimmed.is_empty() {
+            return self.reconcile_and_sync_root(root, scan_local).await;
+        }
+
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+        let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+
+        let exclusions = self.store.list_exclusion_rules(root.id)?;
+        let base_ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let pfx_ignore = ignore_for_rel_prefix(&root_dir, &trimmed, &base_ignore);
+
+        // 1. Load SQLite baseline strictly under `trimmed`.
+        let mut baseline_by_id: HashMap<String, TrackedItem> = HashMap::new();
+        let mut known_tracked_rels: HashSet<String> = HashSet::new();
+        for item in self.store.list_tracked_items_by_prefix(root.id, &trimmed)? {
+            known_tracked_rels.insert(item.rel_path.clone());
+            baseline_by_id.insert(item.box_id.clone(), item);
+        }
+
+        let (parent_rel, base_name) = match trimmed.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", trimmed.as_str()),
+        };
+        if let Some(pid) = if parent_rel.is_empty() {
+            Some(root.box_folder_id.clone())
+        } else {
+            self.store
+                .get_tracked_item_by_rel_path(root.id, parent_rel)?
+                .map(|t| t.box_id)
+        } {
+            for sib in self
+                .store
+                .list_direct_tracked_children(root.id, &pid, parent_rel)?
+            {
+                known_tracked_rels.insert(sib.rel_path);
+            }
+        }
+
+        // 2. Optionally scan local disk strictly under `trimmed`.
+        let (local_opt, case_collisions_skipped) = if scan_local {
+            let scan_out = scan_local_subtree_checked(
+                &root_dir,
+                &trimmed,
+                &base_ignore,
+                Some(&known_tracked_rels),
+                trust_inodes,
+            )?;
+            let existing_rejected = self
+                .store
+                .list_rejected_uploads_by_prefix(root.id, &trimmed)?;
+            let skipped =
+                self.sync_case_collisions(root.id, &existing_rejected, &scan_out.case_collisions)?;
+            let mut entries = scan_out.entries;
+            entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            (Some(entries), skipped)
+        } else {
+            (None, 0)
+        };
+
+        // 3. Resolve parent folder ID along `parent_rel` (listing only untracked ancestors, never siblings).
+        let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
+        let mut cur_parent_id = root.box_folder_id.clone();
+        let mut cur_rel = String::new();
+        let mut parent_found = true;
+
+        if !parent_rel.is_empty() {
+            for seg in parent_rel.split('/').filter(|s| !s.is_empty()) {
+                let next_rel = if cur_rel.is_empty() {
+                    seg.to_string()
+                } else {
+                    format!("{cur_rel}/{seg}")
+                };
+                if let Some(tracked_anc) = self
+                    .store
+                    .get_tracked_item_by_rel_path(root.id, &next_rel)?
+                {
+                    if tracked_anc.item_type != ItemType::Folder {
+                        parent_found = false;
+                        break;
+                    }
+                    cur_parent_id = tracked_anc.box_id;
+                    cur_rel = next_rel;
+                    continue;
+                }
+
+                let entries = match self.client.list_all_folder_items(&cur_parent_id).await {
+                    Ok(list) => list,
+                    Err(BoxApiError::NotFound(_)) => {
+                        parent_found = false;
+                        break;
+                    }
+                    Err(err) => return Err(ReconcileError::Api(err)),
+                };
+                let Some(anc_entry) = entries.into_iter().find(|e| {
+                    e.item_type == "folder"
+                        && e.name == seg
+                        && e.item_status.as_deref().is_none_or(|s| s == "active")
+                }) else {
+                    parent_found = false;
+                    break;
+                };
+                let anc_id = anc_entry.id.clone();
+                remote_by_id.insert(
+                    anc_id.clone(),
+                    RemoteSnapshotEntry {
+                        box_id: anc_entry.id,
+                        parent_box_id: anc_entry
+                            .parent
+                            .as_ref()
+                            .map(|p| p.id.clone())
+                            .or_else(|| Some(cur_parent_id.clone())),
+                        rel_path: next_rel.clone(),
+                        name: anc_entry.name,
+                        item_type: ItemType::Folder,
+                        size: 0,
+                        sha1: None,
+                        etag: anc_entry.etag,
+                        modified_at: anc_entry.modified_at,
+                        content_modified_at: anc_entry.content_modified_at,
+                    },
+                );
+                cur_parent_id = anc_id;
+                cur_rel = next_rel;
+            }
+        }
+
+        // 4. Fetch remote Box metadata strictly for `trimmed` (1 listing on parent + subtree if folder).
+        if parent_found {
+            let parent_items = match self.client.list_all_folder_items(&cur_parent_id).await {
+                Ok(list) => list,
+                Err(BoxApiError::NotFound(_)) => Vec::new(),
+                Err(err) => return Err(ReconcileError::Api(err)),
+            };
+            if let Some(matched) = parent_items.into_iter().find(|e| {
+                e.name == base_name && e.item_status.as_deref().is_none_or(|s| s == "active")
+            }) {
+                if !pfx_ignore.should_ignore_remote(
+                    &matched.id,
+                    &matched.item_type,
+                    &trimmed,
+                    &matched.name,
+                ) {
+                    match matched.item_type.as_str() {
+                        "file" => {
+                            remote_by_id.insert(
+                                matched.id.clone(),
+                                remote_snapshot_from_entry(
+                                    &matched,
+                                    &trimmed,
+                                    matched.size.unwrap_or(0),
+                                    matched.sha1.clone(),
+                                ),
+                            );
+                        }
+                        "folder" => {
+                            let matched_id = matched.id.clone();
+                            remote_by_id.insert(
+                                matched_id.clone(),
+                                RemoteSnapshotEntry {
+                                    box_id: matched.id,
+                                    parent_box_id: matched
+                                        .parent
+                                        .as_ref()
+                                        .map(|p| p.id.clone())
+                                        .or_else(|| Some(cur_parent_id.clone())),
+                                    rel_path: trimmed.clone(),
+                                    name: matched.name,
+                                    item_type: ItemType::Folder,
+                                    size: 0,
+                                    sha1: None,
+                                    etag: matched.etag,
+                                    modified_at: matched.modified_at,
+                                    content_modified_at: matched.content_modified_at,
+                                },
+                            );
+                            let sub_entries = fetch_remote_subtree(
+                                &self.client,
+                                &matched_id,
+                                &trimmed,
+                                &pfx_ignore,
+                            )
+                            .await?;
+                            for sub in sub_entries {
+                                remote_by_id.insert(sub.box_id.clone(), sub);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if !parent_found && local_opt.as_ref().is_some_and(|v| !v.is_empty()) {
+            // Local files exist under an untracked parent folder missing on Box; let full-root
+            // reconciliation create ancestor folders cleanly before uploading.
+            return self.reconcile_and_sync_root(root, scan_local).await;
+        }
+
+        let mut baseline: Vec<TrackedItem> = baseline_by_id.into_values().collect();
+        baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
+        remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        if baseline.is_empty()
+            && remote_entries.is_empty()
+            && local_opt.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Ok(SyncRunReport::empty_completed());
+        }
+
+        // 5. Reconcile & execute strictly for this subtree.
+        let outcome = reconcile_three_way_with_inode_policy(
+            root.id,
+            &baseline,
+            local_opt.as_deref(),
+            &remote_entries,
+            &self.policy,
+            trust_inodes,
+            |rel| {
+                let path = root_dir.join(rel);
+                compute_sha1_hex_sync(&path).ok()
+            },
+        );
+
+        match outcome {
+            ReconcileOutcome::CircuitBreakerTripped {
+                sync_root_id: _,
+                detected_file_deletes,
+                total_bytes,
+                limit,
+                topmost_missing_prefixes,
+                folder_summaries,
+                sample_paths,
+            } => Ok(self.record_circuit_breaker(
+                root,
+                detected_file_deletes,
+                total_bytes,
+                limit,
+                topmost_missing_prefixes,
+                folder_summaries,
+                sample_paths,
+            )),
+            ReconcileOutcome::Planned { actions } => {
+                let filtered_actions = if let Some(ref local_entries) = local_opt {
+                    let scoped_rej = self
+                        .store
+                        .list_rejected_uploads_by_prefix(root.id, &trimmed)?;
+                    self.filter_unchanged_rejected_actions(
+                        root.id,
+                        local_entries,
+                        &scoped_rej,
+                        actions,
+                    )?
+                } else {
+                    actions
+                };
                 self.execute_plan(
                     root,
                     &root_dir,
@@ -2220,26 +3332,43 @@ impl SyncEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_circuit_breaker(
         &self,
-        sync_root_id: i64,
+        root: &SyncRoot,
         detected_file_deletes: usize,
+        total_bytes: u64,
         limit: usize,
+        topmost_missing_prefixes: Vec<String>,
+        folder_summaries: Vec<CircuitBreakerFolderSummary>,
         sample_paths: Vec<String>,
     ) -> SyncRunReport {
+        let report = CircuitBreakerReport {
+            sync_root_id: root.id,
+            root_name: root.name.clone(),
+            local_root_path: effective_sync_root_path(root).display().to_string(),
+            detected_file_deletes,
+            total_bytes,
+            limit,
+            tripped_at: format_utc(Utc::now()),
+            topmost_missing_prefixes,
+            folder_summaries,
+            sample_paths: sample_paths.clone(),
+        };
+        let _ = save_circuit_breaker_report(&self.store, &report);
         let _ = self.store.log_activity(&NewActivityEntry {
             level: ActivityLevel::Error,
             category: "circuit_breaker".to_string(),
-            sync_root_id: Some(sync_root_id),
+            sync_root_id: Some(root.id),
             box_id: None,
             rel_path: sample_paths.first().cloned(),
             message: format!(
                 "Mass local deletion circuit breaker tripped: {detected_file_deletes} file deletes > limit {limit}"
             ),
-            details_json: serde_json::to_string(&sample_paths).ok(),
+            details_json: serde_json::to_string(&report).ok(),
         });
         SyncRunReport::CircuitBreakerTripped {
-            sync_root_id,
+            sync_root_id: root.id,
             detected_file_deletes,
             limit,
             sample_paths,
@@ -2287,8 +3416,19 @@ impl SyncEngine {
     /// callers (such as `openboxsync-daemon`) to safely unmount affected nested `OnlineOnly`
     /// carve-outs before local folder deletes or renames run.
     pub async fn fetch_remote_events_batch(&self) -> Result<RemoteEventsFetch, ReconcileError> {
+        self.fetch_remote_events_batch_cancellable(None).await
+    }
+
+    /// Cancellable variant of `fetch_remote_events_batch` so interactive operations or shutdown
+    /// can preempt event pagination immediately.
+    pub async fn fetch_remote_events_batch_cancellable(
+        &self,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<RemoteEventsFetch, ReconcileError> {
+        check_cancelled(cancel)?;
         let Some(initial_pos) = self.store.event_stream_position()? else {
-            let now_pos = self.client.get_current_stream_position().await?;
+            let now_pos =
+                await_cancellable_api(cancel, self.client.get_current_stream_position()).await?;
             return Ok(RemoteEventsFetch {
                 initial_pos: None,
                 next_cursor: now_pos,
@@ -2297,13 +3437,16 @@ impl SyncEngine {
             });
         };
 
-        const MAX_EVENT_PAGES: usize = 20;
+        const MAX_EVENT_PAGES: usize = 50;
+        const MAX_BATCH_EVENTS: usize = 2_000;
         let mut cursor = initial_pos.clone();
         let mut all_events: Vec<BoxEvent> = Vec::new();
         let mut hit_page_cap = false;
 
         for page_idx in 0..MAX_EVENT_PAGES {
-            let events = self.client.get_events(&cursor, 500).await?;
+            check_cancelled(cancel)?;
+            let events =
+                await_cancellable_api(cancel, self.client.get_events(&cursor, 500)).await?;
             let has_entries = !events.entries.is_empty();
             all_events.extend(events.entries);
             let next_pos = events.next_stream_position;
@@ -2312,8 +3455,9 @@ impl SyncEngine {
             if !has_entries || unchanged {
                 break;
             }
-            if page_idx + 1 == MAX_EVENT_PAGES {
+            if page_idx + 1 == MAX_EVENT_PAGES || all_events.len() >= MAX_BATCH_EVENTS {
                 hit_page_cap = true;
+                break;
             }
         }
 
@@ -2333,6 +3477,22 @@ impl SyncEngine {
         fetched: RemoteEventsFetch,
         advance_cursor: bool,
     ) -> Result<RemoteEventsCycleOutcome, ReconcileError> {
+        self.apply_fetched_remote_events_with_hooks(roots, fetched, advance_cursor, None, None)
+            .await
+    }
+
+    /// Applies a previously fetched Box event batch across `roots` with cooperative cancellation
+    /// and live progress reporting. When cancelled, `event_stream_position` is NOT advanced so
+    /// unapplied events replay cleanly on resume or after a daemon restart.
+    pub async fn apply_fetched_remote_events_with_hooks(
+        &self,
+        roots: &[SyncRoot],
+        fetched: RemoteEventsFetch,
+        advance_cursor: bool,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<RemoteEventsCycleOutcome, ReconcileError> {
+        check_cancelled(cancel)?;
         if roots.is_empty() {
             return Ok(RemoteEventsCycleOutcome::default());
         }
@@ -2345,8 +3505,11 @@ impl SyncEngine {
         if fetched.initial_pos.is_none() {
             let mut reports = Vec::with_capacity(disk_roots.len());
             for root in &disk_roots {
+                check_cancelled(cancel)?;
                 let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
-                let report = self.reconcile_and_sync_root(root, scan_local).await?;
+                let report = self
+                    .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
+                    .await?;
                 reports.push((root.id, report));
             }
             if advance_cursor
@@ -2360,21 +3523,31 @@ impl SyncEngine {
                 reports,
                 events: Vec::new(),
                 full_invalidation: true,
+                has_more_pages: false,
             });
         }
 
         let initial_pos = fetched.initial_pos.as_deref().unwrap_or_default();
         let mut reports = Vec::new();
         if !disk_roots.is_empty() {
+            if fetched.hit_page_cap {
+                tracing::info!(
+                    events_count = fetched.events.len(),
+                    "applying bounded remote Box event batch before continuing pagination"
+                );
+            }
+            // Box's `next_stream_position` cursor is lossless across pages, so even when we pause
+            // at the per-batch page/event cap we classify and apply the fetched batch incrementally
+            // (avoiding unnecessary 30K-folder full-root crawls) and continue draining the stream
+            // from `next_cursor` on the follow-up cycle.
             let scopes = if fetched.events.is_empty() {
                 vec![RootEventScope::Untouched; disk_roots.len()]
-            } else if fetched.hit_page_cap {
-                vec![RootEventScope::FullRoot; disk_roots.len()]
             } else {
                 self.classify_events_for_roots(&disk_roots, &fetched.events)?
             };
 
             for (root, scope) in disk_roots.iter().zip(scopes) {
+                check_cancelled(cancel)?;
                 let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
                 match scope {
                     RootEventScope::Untouched => {}
@@ -2386,7 +3559,9 @@ impl SyncEngine {
                             hit_page_cap = fetched.hit_page_cap,
                             "remote Box events triggered full-root reconciliation"
                         );
-                        let report = self.reconcile_and_sync_root(root, scan_local).await?;
+                        let report = self
+                            .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
+                            .await?;
                         reports.push((root.id, report));
                     }
                     RootEventScope::Folders(affected_folders) => {
@@ -2397,7 +3572,13 @@ impl SyncEngine {
                             "remote Box events triggered scoped folder reconciliation"
                         );
                         let report = self
-                            .reconcile_remote_folders(root, &affected_folders, scan_local)
+                            .reconcile_remote_folders_with_hooks(
+                                root,
+                                &affected_folders,
+                                scan_local,
+                                cancel,
+                                progress,
+                            )
                             .await?;
                         reports.push((root.id, report));
                     }
@@ -2405,6 +3586,7 @@ impl SyncEngine {
             }
         }
 
+        let mut cursor_advanced = false;
         if advance_cursor
             && !reports
                 .iter()
@@ -2412,12 +3594,14 @@ impl SyncEngine {
             && fetched.next_cursor != initial_pos
         {
             self.store.set_event_stream_position(&fetched.next_cursor)?;
+            cursor_advanced = true;
         }
 
         Ok(RemoteEventsCycleOutcome {
             reports,
             events: fetched.events,
-            full_invalidation: fetched.hit_page_cap,
+            full_invalidation: false,
+            has_more_pages: fetched.hit_page_cap && cursor_advanced,
         })
     }
 
@@ -2572,13 +3756,22 @@ impl SyncEngine {
                             &mut scopes,
                         )?;
                     } else if parent_id.is_none() {
+                        // Box strips `parent` and `path_collection` from `ITEM_TRASH`/`ITEM_DELETE`
+                        // events inside deleted folders. If `src.id` is neither a sync root nor
+                        // present in SQLite `tracked_items`, it is already absent locally and
+                        // deleting it is a no-op — never escalate to a full-root Box crawl!
+                        if is_remote_delete_event_type(&ev.event_type) {
+                            continue;
+                        }
                         for (r_idx, scope) in scopes.iter_mut().enumerate() {
-                            if !root_ignores[r_idx].should_ignore_remote(
-                                &src.id,
-                                &src.item_type,
-                                &src.name,
-                                &src.name,
-                            ) {
+                            if !matches!(*scope, RootEventScope::FullRoot)
+                                && !root_ignores[r_idx].should_ignore_remote(
+                                    &src.id,
+                                    &src.item_type,
+                                    &src.name,
+                                    &src.name,
+                                )
+                            {
                                 tracing::info!(
                                     root_id = roots[r_idx].id,
                                     event_type = %ev.event_type,
@@ -2644,13 +3837,18 @@ impl SyncEngine {
                         &mut scopes,
                     )?;
                 } else if parent_id.is_none() {
+                    if is_remote_delete_event_type(&ev.event_type) {
+                        continue;
+                    }
                     for (r_idx, scope) in scopes.iter_mut().enumerate() {
-                        if !root_ignores[r_idx].should_ignore_remote(
-                            &src.id,
-                            &src.item_type,
-                            &src.name,
-                            &src.name,
-                        ) {
+                        if !matches!(*scope, RootEventScope::FullRoot)
+                            && !root_ignores[r_idx].should_ignore_remote(
+                                &src.id,
+                                &src.item_type,
+                                &src.name,
+                                &src.name,
+                            )
+                        {
                             tracing::info!(
                                 root_id = roots[r_idx].id,
                                 event_type = %ev.event_type,
@@ -2773,12 +3971,15 @@ impl SyncEngine {
 
     /// Reconciles ONLY the specified affected parent folders inside `root` without listing
     /// untouched sibling or descendant folders.
-    async fn reconcile_remote_folders(
+    async fn reconcile_remote_folders_with_hooks(
         &self,
         root: &SyncRoot,
         affected_folders: &HashMap<String, String>,
         scan_local: bool,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
         if affected_folders.is_empty() {
             return Ok(SyncRunReport::empty_completed());
         }
@@ -2796,7 +3997,19 @@ impl SyncEngine {
         let mut direct_collisions: HashMap<String, CaseCollisionWarning> = HashMap::new();
         let mut direct_existing_rejected: HashMap<String, RejectedUpload> = HashMap::new();
 
-        for (folder_box_id, folder_rel) in affected_folders {
+        let total_folders = affected_folders.len();
+        for (idx, (folder_box_id, folder_rel)) in affected_folders.iter().enumerate() {
+            check_cancelled(cancel)?;
+            emit_progress(
+                progress,
+                format!(
+                    "Checking remote folder ({}/{total_folders}) in '{}'",
+                    idx + 1,
+                    root.name
+                ),
+                Some(idx + 1),
+                Some(total_folders),
+            );
             let norm_folder_rel = normalize_rel_path(folder_rel);
             let mut folder_ignore =
                 ignore_for_rel_prefix(&root_dir, &norm_folder_rel, &base_ignore);
@@ -2826,12 +4039,19 @@ impl SyncEngine {
             }
 
             // 2. Direct remote items of this affected folder (single GET /folders/{id}/items).
-            let items = match self.client.list_all_folder_items(folder_box_id).await {
+            let items = match await_cancellable_api(
+                cancel,
+                self.client.list_all_folder_items(folder_box_id),
+            )
+            .await
+            {
                 Ok(it) => it,
-                Err(BoxApiError::NotFound(_)) => {
-                    return self.reconcile_and_sync_root(root, scan_local).await;
+                Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                    return self
+                        .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
+                        .await;
                 }
-                Err(err) => return Err(ReconcileError::Api(err)),
+                Err(err) => return Err(err),
             };
 
             let mut seen_remote_folder_ids: HashSet<String> = HashSet::new();
@@ -2883,9 +4103,15 @@ impl SyncEngine {
                     // Only recurse into newly-discovered remote folders; leave already-tracked
                     // untouched child subfolders unqueried!
                     if !tracked_child_folders.contains(&box_id) {
-                        let sub_items =
-                            fetch_remote_subtree(&self.client, &box_id, &rel_path, &folder_ignore)
-                                .await?;
+                        let sub_items = fetch_remote_subtrees_concurrent(
+                            &self.client,
+                            vec![(box_id, rel_path)],
+                            &folder_ignore,
+                            DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                            cancel,
+                            |_| {},
+                        )
+                        .await?;
                         for sub in sub_items {
                             remote_by_id.insert(sub.box_id.clone(), sub);
                         }
@@ -2902,7 +4128,9 @@ impl SyncEngine {
                     .zip(baseline_by_id.get(old_folder_id))
                     .is_some_and(|(r, b)| r.rel_path != b.rel_path);
                 if vanished || renamed {
-                    return self.reconcile_and_sync_root(root, scan_local).await;
+                    return self
+                        .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
+                        .await;
                 }
             }
 
@@ -2965,14 +4193,20 @@ impl SyncEngine {
 
         match outcome {
             ReconcileOutcome::CircuitBreakerTripped {
-                sync_root_id,
+                sync_root_id: _,
                 detected_file_deletes,
+                total_bytes,
                 limit,
+                topmost_missing_prefixes,
+                folder_summaries,
                 sample_paths,
             } => Ok(self.record_circuit_breaker(
-                sync_root_id,
+                root,
                 detected_file_deletes,
+                total_bytes,
                 limit,
+                topmost_missing_prefixes,
+                folder_summaries,
                 sample_paths,
             )),
             ReconcileOutcome::Planned { actions } => {
@@ -2985,7 +4219,9 @@ impl SyncEngine {
                         trust_inodes,
                     )
                 {
-                    return self.reconcile_and_sync_root(root, true).await;
+                    return self
+                        .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                        .await;
                 }
                 let filtered_actions = if let Some(ref local_entries) = local_opt {
                     let affected_parent_rels: HashSet<String> = affected_folders
@@ -3007,12 +4243,14 @@ impl SyncEngine {
                 } else {
                     actions
                 };
-                self.execute_plan(
+                self.execute_plan_with_hooks(
                     root,
                     &root_dir,
                     trust_inodes,
                     case_collisions_skipped,
                     filtered_actions,
+                    cancel,
+                    progress,
                 )
                 .await
             }
@@ -3151,6 +4389,30 @@ impl SyncEngine {
         case_collisions_skipped: usize,
         actions: Vec<SyncAction>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        self.execute_plan_with_hooks(
+            root,
+            root_dir,
+            trust_inodes,
+            case_collisions_skipped,
+            actions,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_plan_with_hooks(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        case_collisions_skipped: usize,
+        actions: Vec<SyncAction>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
         let mut folder_id_map: HashMap<String, String> = HashMap::new();
         for item in self.store.list_tracked_folders_for_root(root.id)? {
             folder_id_map.insert(item.rel_path, item.box_id);
@@ -3167,20 +4429,79 @@ impl SyncEngine {
         let mut delete_locals = Vec::new();
         let mut delete_remotes = Vec::new();
 
+        let mut non_delete_rel_paths: Vec<String> = Vec::new();
         for action in actions {
             match action {
                 SyncAction::UntrackItem { box_id } => untracks.push(box_id),
-                SyncAction::CreateLocalFolder { remote } => create_local_folders.push(remote),
-                a @ SyncAction::LocalMoveRename { .. } => local_moves.push(a),
-                a @ SyncAction::CreateRemoteFolder { .. } => create_remote_folders.push(a),
-                a @ SyncAction::RemoteMoveRename { .. } => remote_moves.push(a),
-                a @ SyncAction::AdoptExisting { .. } => adopts.push(a),
-                a @ SyncAction::FlagLargeConflict { .. } => large_conflicts.push(a),
+                SyncAction::CreateLocalFolder { remote } => {
+                    non_delete_rel_paths.push(remote.rel_path.clone());
+                    create_local_folders.push(remote);
+                }
+                a @ SyncAction::LocalMoveRename { .. } => {
+                    if let SyncAction::LocalMoveRename {
+                        ref from_rel_path,
+                        ref to_rel_path,
+                        ..
+                    } = a
+                    {
+                        non_delete_rel_paths.push(from_rel_path.clone());
+                        non_delete_rel_paths.push(to_rel_path.clone());
+                    }
+                    local_moves.push(a);
+                }
+                a @ SyncAction::CreateRemoteFolder { .. } => {
+                    if let SyncAction::CreateRemoteFolder { ref rel_path, .. } = a {
+                        non_delete_rel_paths.push(rel_path.clone());
+                    }
+                    create_remote_folders.push(a);
+                }
+                a @ SyncAction::RemoteMoveRename { .. } => {
+                    if let SyncAction::RemoteMoveRename {
+                        ref from_rel_path,
+                        ref to_rel_path,
+                        ..
+                    } = a
+                    {
+                        non_delete_rel_paths.push(from_rel_path.clone());
+                        non_delete_rel_paths.push(to_rel_path.clone());
+                    }
+                    remote_moves.push(a);
+                }
+                a @ SyncAction::AdoptExisting { .. } => {
+                    if let SyncAction::AdoptExisting { ref local, .. } = a {
+                        non_delete_rel_paths.push(local.rel_path.clone());
+                    }
+                    adopts.push(a);
+                }
+                a @ SyncAction::FlagLargeConflict { .. } => {
+                    if let SyncAction::FlagLargeConflict { ref rel_path, .. } = a {
+                        non_delete_rel_paths.push(rel_path.clone());
+                    }
+                    large_conflicts.push(a);
+                }
                 a @ (SyncAction::UploadNewFile { .. }
                 | SyncAction::UploadFileVersion { .. }
                 | SyncAction::DownloadFile { .. }
-                | SyncAction::ResolveSmallConflict { .. }) => transfers.push(a),
-                a @ SyncAction::DeleteLocal { .. } => delete_locals.push(a),
+                | SyncAction::ResolveSmallConflict { .. }) => {
+                    match &a {
+                        SyncAction::UploadNewFile { rel_path, .. }
+                        | SyncAction::UploadFileVersion { rel_path, .. }
+                        | SyncAction::ResolveSmallConflict { rel_path, .. } => {
+                            non_delete_rel_paths.push(rel_path.clone());
+                        }
+                        SyncAction::DownloadFile { remote, .. } => {
+                            non_delete_rel_paths.push(remote.rel_path.clone());
+                        }
+                        _ => {}
+                    }
+                    transfers.push(a);
+                }
+                a @ SyncAction::DeleteLocal { .. } => {
+                    if let SyncAction::DeleteLocal { ref rel_path, .. } = a {
+                        non_delete_rel_paths.push(rel_path.clone());
+                    }
+                    delete_locals.push(a);
+                }
                 a @ SyncAction::DeleteRemote { .. } => delete_remotes.push(a),
             }
         }
@@ -3206,6 +4527,7 @@ impl SyncEngine {
 
         create_local_folders.sort_by_key(|r| path_depth(&r.rel_path));
         for remote in create_local_folders {
+            check_cancelled(cancel)?;
             let local_path = root_dir.join(&remote.rel_path);
             fs::create_dir_all(&local_path)?;
             folder_id_map.insert(remote.rel_path.clone(), remote.box_id.clone());
@@ -3224,6 +4546,7 @@ impl SyncEngine {
             _ => 0,
         });
         for mv in local_moves {
+            check_cancelled(cancel)?;
             if let SyncAction::LocalMoveRename {
                 box_id,
                 from_rel_path,
@@ -3293,14 +4616,27 @@ impl SyncEngine {
             SyncAction::CreateRemoteFolder { rel_path, .. } => path_depth(rel_path),
             _ => 0,
         });
+        let total_create_remote = create_remote_folders.len();
         let mut rejected_folder_prefixes: Vec<(String, UploadRejectionReason, String)> = Vec::new();
-        for action in create_remote_folders {
+        for (idx, action) in create_remote_folders.into_iter().enumerate() {
+            check_cancelled(cancel)?;
             if let SyncAction::CreateRemoteFolder {
                 rel_path,
                 name,
                 local,
             } = action
             {
+                if total_create_remote > 1 {
+                    emit_progress(
+                        progress,
+                        format!(
+                            "Creating folders on Box ({}/{total_create_remote}): {rel_path}",
+                            idx + 1
+                        ),
+                        Some(idx + 1),
+                        Some(total_create_remote),
+                    );
+                }
                 if let Some((anc_pfx, anc_reason, _)) = rejected_folder_prefixes
                     .iter()
                     .find(|(pfx, _, _)| is_strict_descendant_of(&rel_path, pfx))
@@ -3440,7 +4776,9 @@ impl SyncEngine {
         let mut reverted_403_folder_prefixes: Vec<(String, String)> = Vec::new();
         let mut recovered_403_box_ids: HashSet<String> = HashSet::new();
 
-        for action in remote_moves {
+        let total_remote_moves = remote_moves.len();
+        for (idx, action) in remote_moves.into_iter().enumerate() {
+            check_cancelled(cancel)?;
             if let SyncAction::RemoteMoveRename {
                 box_id,
                 from_rel_path,
@@ -3450,6 +4788,15 @@ impl SyncEngine {
                 etag,
             } = action
             {
+                emit_progress(
+                    progress,
+                    format!(
+                        "Moving on Box ({}/{total_remote_moves}): {to_rel_path}",
+                        idx + 1
+                    ),
+                    Some(idx + 1),
+                    Some(total_remote_moves),
+                );
                 let reverted_with_ancestor =
                     reverted_403_folder_prefixes
                         .iter()
@@ -3931,6 +5278,8 @@ impl SyncEngine {
         }
 
         // Execute file transfers via Two-Lane Executor!
+        let total_transfers = runnable_transfers.len();
+        let completed_transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut transfer_tasks = Vec::with_capacity(runnable_transfers.len());
         for action in runnable_transfers {
             let lane = match &action {
@@ -3944,6 +5293,17 @@ impl SyncEngine {
                 }
                 _ => TransferLane::Fast,
             };
+            let action_label = match &action {
+                SyncAction::UploadNewFile { rel_path, .. }
+                | SyncAction::UploadFileVersion { rel_path, .. } => {
+                    format!("Uploading {rel_path}")
+                }
+                SyncAction::DownloadFile { remote } => format!("Downloading {}", remote.rel_path),
+                SyncAction::ResolveSmallConflict { rel_path, .. } => {
+                    format!("Resolving {rel_path}")
+                }
+                _ => "Syncing file".to_string(),
+            };
 
             let client = self.client.clone();
             let store = Arc::clone(&self.store);
@@ -3953,9 +5313,15 @@ impl SyncEngine {
             let root_box_folder_id = root.box_folder_id.clone();
             let root_dir = root_dir.to_path_buf();
             let folder_map_snapshot = folder_id_map.clone();
+            let cancel_c = cancel.cloned();
+            let progress_c = progress.cloned();
+            let done_ctr = Arc::clone(&completed_transfers);
 
             transfer_tasks.push((lane, async move {
-                execute_single_transfer_action(
+                if cancel_c.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                    return Err(ReconcileError::Cancelled);
+                }
+                let out = execute_single_transfer_action(
                     &client,
                     &store,
                     &transfer_cfg,
@@ -3967,22 +5333,35 @@ impl SyncEngine {
                     trust_inodes,
                     action,
                 )
-                .await
+                .await;
+                let done_now = done_ctr.fetch_add(1, Ordering::Relaxed) + 1;
+                emit_progress(
+                    progress_c.as_ref(),
+                    format!("{action_label} ({done_now}/{total_transfers})"),
+                    Some(done_now),
+                    Some(total_transfers),
+                );
+                out
             }));
         }
 
         let transfer_results = self.executor.execute_all(transfer_tasks).await;
+        let mut saw_cancelled = false;
         for res in transfer_results {
-            match res? {
-                TransferOutcomeKind::Uploaded => {
+            match res {
+                Err(ReconcileError::Cancelled) => {
+                    saw_cancelled = true;
+                }
+                Err(err) => return Err(err),
+                Ok(TransferOutcomeKind::Uploaded) => {
                     uploads += 1;
                     actions_executed += 1;
                 }
-                TransferOutcomeKind::Downloaded => {
+                Ok(TransferOutcomeKind::Downloaded) => {
                     downloads += 1;
                     actions_executed += 1;
                 }
-                TransferOutcomeKind::SmallConflictResolved { uploaded_copy } => {
+                Ok(TransferOutcomeKind::SmallConflictResolved { uploaded_copy }) => {
                     small_conflicts_resolved += 1;
                     downloads += 1;
                     if uploaded_copy {
@@ -3992,22 +5371,25 @@ impl SyncEngine {
                     }
                     actions_executed += 1;
                 }
-                TransferOutcomeKind::LargeConflictFlagged => {
+                Ok(TransferOutcomeKind::LargeConflictFlagged) => {
                     large_conflicts_flagged += 1;
                     actions_executed += 1;
                 }
-                TransferOutcomeKind::ReadOnlyPreserved => {
+                Ok(TransferOutcomeKind::ReadOnlyPreserved) => {
                     read_only_preserved += 1;
                     downloads += 1;
                     actions_executed += 1;
                 }
-                TransferOutcomeKind::UploadRejected => {
+                Ok(TransferOutcomeKind::UploadRejected) => {
                     uploads_rejected += 1;
                 }
-                TransferOutcomeKind::AdoptedExisting => {
+                Ok(TransferOutcomeKind::AdoptedExisting) => {
                     actions_executed += 1;
                 }
             }
+        }
+        if saw_cancelled || cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(ReconcileError::Cancelled);
         }
 
         // Deletions: deepest paths first so child deletions precede parent folder deletions.
@@ -4018,11 +5400,24 @@ impl SyncEngine {
             ) => path_depth(pb).cmp(&path_depth(pa)).then_with(|| pb.cmp(pa)),
             _ => std::cmp::Ordering::Equal,
         });
-        for action in delete_locals {
+        let total_local_deletes = delete_locals.len();
+        for (idx, action) in delete_locals.into_iter().enumerate() {
+            check_cancelled(cancel)?;
             if let SyncAction::DeleteLocal {
                 box_id, rel_path, ..
             } = action
             {
+                if total_local_deletes > 1 {
+                    emit_progress(
+                        progress,
+                        format!(
+                            "Removing local item ({}/{total_local_deletes}): {rel_path}",
+                            idx + 1
+                        ),
+                        Some(idx + 1),
+                        Some(total_local_deletes),
+                    );
+                }
                 let target = root_dir.join(&rel_path);
                 unlink_local_path(&target)?;
                 self.store.delete_tracked_item(&box_id)?;
@@ -4032,8 +5427,137 @@ impl SyncEngine {
         }
 
         if !delete_remotes.is_empty() {
+            check_cancelled(cancel)?;
             // Re-verify .openboxsync-root (or legacy .boxsync-root) UUID marker immediately before propagating any deletions to Box.
             verify_root_marker(root_dir, &root.root_marker_uuid)?;
+
+            // Recursive folder-delete fast path: when an entire folder tree (`>= 2` descendant
+            // items in `delete_remotes`) has zero non-delete actions, zero exclusion rules, zero
+            // nested OnlineOnly carve-outs, and 100% of its tracked items are being deleted,
+            // send ONE `DELETE /2.0/folders/{id}?recursive=true` call (moving the whole folder
+            // cleanly to Box Trash in a single API request instead of N per-file deletes).
+            // If Box returns `403 Forbidden`, fall back cleanly to the per-item loop so read-only
+            // folder & file restoration runs unchanged.
+            let mut protected_prefixes: Vec<String> = Vec::new();
+            if let Ok(excls) = self.store.list_exclusion_rules(root.id) {
+                for ex in excls {
+                    if ex.rule_type == ExclusionRuleType::RelPath {
+                        let norm = normalize_rel_path(&ex.pattern);
+                        if !norm.is_empty() {
+                            protected_prefixes.push(norm);
+                        }
+                    }
+                }
+            }
+            if let Ok(nested) = self.collect_nested_online_only_rel_prefixes(root, root_dir) {
+                protected_prefixes.extend(nested);
+            }
+            let delete_remote_ids: HashSet<String> = delete_remotes
+                .iter()
+                .filter_map(|a| match a {
+                    SyncAction::DeleteRemote { box_id, .. } => Some(box_id.clone()),
+                    _ => None,
+                })
+                .collect();
+
+            // Collect candidate folder deletes shallowest-first.
+            let mut folder_candidates: Vec<(String, String, Option<String>)> = delete_remotes
+                .iter()
+                .filter_map(|a| match a {
+                    SyncAction::DeleteRemote {
+                        box_id,
+                        rel_path,
+                        item_type: ItemType::Folder,
+                        etag,
+                    } => Some((box_id.clone(), rel_path.clone(), etag.clone())),
+                    _ => None,
+                })
+                .collect();
+            folder_candidates.sort_by(|a, b| {
+                path_depth(&a.1)
+                    .cmp(&path_depth(&b.1))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+
+            let mut recursively_deleted_prefixes: Vec<String> = Vec::new();
+            for (folder_box_id, folder_rel, folder_etag) in folder_candidates {
+                check_cancelled(cancel)?;
+                if is_equal_or_under_any_prefix(&folder_rel, &recursively_deleted_prefixes) {
+                    continue;
+                }
+                let prefix_slash = format!("{folder_rel}/");
+                let descendant_count = delete_remotes
+                    .iter()
+                    .filter(|a| match a {
+                        SyncAction::DeleteRemote { rel_path, .. } => {
+                            rel_path.starts_with(&prefix_slash)
+                        }
+                        _ => false,
+                    })
+                    .count();
+                if descendant_count < 2 {
+                    continue;
+                }
+                let has_non_delete_under = non_delete_rel_paths
+                    .iter()
+                    .any(|p| p == &folder_rel || p.starts_with(&prefix_slash));
+                if has_non_delete_under {
+                    continue;
+                }
+                let has_protected_under = protected_prefixes
+                    .iter()
+                    .any(|p| p == &folder_rel || p.starts_with(&prefix_slash));
+                if has_protected_under {
+                    continue;
+                }
+                let tracked_under = self
+                    .store
+                    .list_tracked_items_under_prefix(root.id, &folder_rel)
+                    .unwrap_or_default();
+                let all_tracked_deleted = tracked_under
+                    .iter()
+                    .all(|t| delete_remote_ids.contains(&t.box_id));
+                if !all_tracked_deleted {
+                    continue;
+                }
+
+                emit_progress(
+                    progress,
+                    format!(
+                        "Deleting folder on Box ({} items): {folder_rel}",
+                        descendant_count + 1
+                    ),
+                    None,
+                    None,
+                );
+                match self
+                    .client
+                    .delete_folder(&folder_box_id, true, folder_etag.as_deref())
+                    .await
+                {
+                    Ok(()) | Err(BoxApiError::NotFound(_)) => {
+                        let _ = self.store.deselect_subtree(root.id, &folder_rel)?;
+                        let _ = self.store.delete_tracked_item(&folder_box_id)?;
+                        remote_delete_count += descendant_count + 1;
+                        actions_executed += descendant_count + 1;
+                        recursively_deleted_prefixes.push(folder_rel);
+                    }
+                    Err(BoxApiError::Forbidden { .. }) => {
+                        // Fall through to the per-item loop below so read-only restoration runs cleanly.
+                    }
+                    Err(err) => return Err(ReconcileError::Api(err)),
+                }
+            }
+
+            if !recursively_deleted_prefixes.is_empty() {
+                delete_remotes.retain(|a| match a {
+                    SyncAction::DeleteRemote { rel_path, .. } => {
+                        !is_equal_or_under_any_prefix(rel_path, &recursively_deleted_prefixes)
+                    }
+                    _ => true,
+                });
+            }
+
             delete_remotes.sort_by(|a, b| match (a, b) {
                 (
                     SyncAction::DeleteRemote { rel_path: pa, .. },
@@ -4041,7 +5565,9 @@ impl SyncEngine {
                 ) => path_depth(pb).cmp(&path_depth(pa)).then_with(|| pb.cmp(pa)),
                 _ => std::cmp::Ordering::Equal,
             });
-            for action in delete_remotes {
+            let total_remote_deletes = delete_remotes.len();
+            for (idx, action) in delete_remotes.into_iter().enumerate() {
+                check_cancelled(cancel)?;
                 if let SyncAction::DeleteRemote {
                     box_id,
                     rel_path,
@@ -4049,6 +5575,15 @@ impl SyncEngine {
                     etag,
                 } = action
                 {
+                    emit_progress(
+                        progress,
+                        format!(
+                            "Deleting on Box ({}/{total_remote_deletes}): {rel_path}",
+                            idx + 1
+                        ),
+                        Some(idx + 1),
+                        Some(total_remote_deletes),
+                    );
                     let res = match item_type {
                         ItemType::File => self.client.delete_file(&box_id, etag.as_deref()).await,
                         ItemType::Folder => {
@@ -4606,11 +6141,28 @@ impl SyncEngine {
             }
         }
 
-        // Unlink clean local copies directly (never Trash, never Box DELETE, never crossing FUSE mounts).
-        unlink_local_path(&target_path)?;
+        // Record exclusion rule BEFORE unlinking so any concurrent watcher event ignores the path
+        // immediately (rolling back only if a newly-added rule fails before unlink).
+        let already_had_rel_rule = self.store.list_exclusion_rules(root.id)?.iter().any(|r| {
+            r.rule_type == ExclusionRuleType::RelPath && normalize_rel_path(&r.pattern) == trimmed
+        });
+        if !already_had_rel_rule {
+            self.store
+                .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, &trimmed)?;
+        }
 
-        self.store
-            .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, &trimmed)?;
+        // Unlink clean local copies directly (never Trash, never Box DELETE, never crossing FUSE mounts).
+        if let Err(err) = unlink_local_path(&target_path) {
+            if !already_had_rel_rule {
+                let _ = self.store.remove_exclusion_rule_by_key(
+                    root.id,
+                    ExclusionRuleType::RelPath,
+                    &trimmed,
+                );
+            }
+            return Err(err.into());
+        }
+
         let report = self.store.deselect_subtree(root.id, &trimmed)?;
         Ok(report)
     }
@@ -5123,6 +6675,18 @@ impl SyncEngine {
             });
         }
 
+        self.dehydrate_verified_clean_subtree_for_online_only(root, &trimmed)
+    }
+
+    /// Dehydrates a subtree that the caller has ALREADY verified clean under `sync_lock`
+    /// (avoiding a redundant second full-subtree disk scan while still verifying the root marker
+    /// and mount-safe unlinking).
+    pub fn dehydrate_verified_clean_subtree_for_online_only(
+        &self,
+        root: &SyncRoot,
+        rel_path_prefix: &str,
+    ) -> Result<DeselectReport, ReconcileError> {
+        let trimmed = normalize_rel_path(rel_path_prefix);
         let root_dir = effective_sync_root_path(root).to_path_buf();
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
         let target_dir = root_dir.join(&trimmed);
@@ -6590,6 +8154,10 @@ fn is_sync_relevant_event_type(event_type: &str) -> bool {
             | "ITEM_SYNC"
             | "ITEM_UNSYNC"
     )
+}
+
+fn is_remote_delete_event_type(event_type: &str) -> bool {
+    matches!(event_type, "ITEM_TRASH" | "ITEM_DELETE" | "ITEM_PURGE")
 }
 
 fn is_folder_tree_structural_event(event_type: &str) -> bool {

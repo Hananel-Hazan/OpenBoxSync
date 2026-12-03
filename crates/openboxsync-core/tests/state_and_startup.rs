@@ -609,3 +609,60 @@ async fn test_legacy_boxsync_root_marker_passes_startup_validator_and_opt_in_des
     );
     assert!(!real_home.application_desktop_path().exists());
 }
+
+#[tokio::test]
+async fn test_unclean_previous_daemon_run_triggers_deep_integrity_check_and_logs_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state"));
+    paths.ensure_dirs().unwrap();
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    let sync_dir = tmp.path().join("Box");
+    fs::create_dir_all(&sync_dir).unwrap();
+
+    let mount_table = MountTable::from_mount_points([tmp.path().to_path_buf()]);
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("host-unclean").unwrap();
+    initialize_sync_root(
+        &store,
+        &mount_table,
+        "Box",
+        "0",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+
+    let env = make_env(paths, real_home, "host-unclean", mount_table, None);
+
+    // Simulate a previous daemon process that was killed before recording clean shutdown.
+    store.mark_daemon_started(42424).unwrap();
+    let r1 = StartupValidator::validate(&store, &env, None, None)
+        .await
+        .unwrap();
+    assert_eq!(r1.mode, StartupMode::Ready);
+    assert!(r1.db_integrity_ok);
+    assert!(r1.previous_run_unclean);
+    assert!(r1.deep_integrity_check_ran);
+
+    let activity = store.recent_activity(10).unwrap();
+    assert!(
+        activity
+            .iter()
+            .any(|a| a.category == "startup_recovery" && a.message.contains("PID 42424")),
+        "expected startup_recovery activity log mentioning previous PID, got: {activity:?}"
+    );
+
+    // After a clean shutdown, the next start skips the deep integrity check and uses fast quick_check.
+    store
+        .mark_daemon_clean_shutdown("graceful_shutdown")
+        .unwrap();
+    let r2 = StartupValidator::validate(&store, &env, None, None)
+        .await
+        .unwrap();
+    assert_eq!(r2.mode, StartupMode::Ready);
+    assert!(r2.db_integrity_ok);
+    assert!(!r2.previous_run_unclean);
+    assert!(!r2.deep_integrity_check_ran);
+}

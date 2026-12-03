@@ -2,6 +2,9 @@ use crate::fuse_mount::{FuseMountError, OnlineOnlyMountConfig, OnlineOnlyMountMa
 use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server, IpcServerError};
 use crate::mount_watch::MountTableMonitor;
 use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier};
+use crate::ops::{
+    DurableOpPayload, OperationCoordinator, PreemptReason, MAX_BACKGROUND_OP_ATTEMPTS,
+};
 use crate::tray::{spawn_tray, OpenBoxSyncTray, TrayCommand, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
 use chrono::Utc;
@@ -25,7 +28,8 @@ use openboxsync_core::box_api::{
 };
 use openboxsync_core::db::{
     format_utc, ActivityLevel, DirtyStagingState, ExclusionRule, ExclusionRuleType, ItemType,
-    NewActivityEntry, StateStore, SyncMode, SyncRoot, SyncState,
+    NewActivityEntry, PendingOperation, StateStore, SyncMode, SyncRoot, SyncState,
+    OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_INTERACTIVE,
 };
 use openboxsync_core::hydration::{
     validate_cache_path_not_in_sync_roots, HydrationCacheManager, HydrationConfig, HydrationError,
@@ -35,16 +39,17 @@ use openboxsync_core::ignore::{
     is_builtin_local_ignored_name, normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME,
 };
 use openboxsync_core::ipc::{
-    collect_active_and_recent_transfers, AdoptionJobState, BadgesStatusDto, BoxFolderItemDto,
-    BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, HydrationStatusDto, IpcPayload,
-    IpcRequest, IpcResponse, PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction,
-    RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
+    clear_circuit_breaker_report, collect_active_and_recent_transfers, load_circuit_breaker_report,
+    AdoptionJobState, BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary,
+    DaemonPhase, DaemonStatus, HydrationStatusDto, IpcPayload, IpcRequest, IpcResponse,
+    PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary,
+    SystemCheckInfo, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
 };
 use openboxsync_core::paths::{open_url_on_host, AppPaths};
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
     is_low_freq_scan_due, unlink_local_path, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
-    RemoteEventsCycleOutcome, SyncEngine, SyncRunReport,
+    RemoteEventsCycleOutcome, SyncEngine, SyncProgressCallback, SyncRunReport,
 };
 use openboxsync_core::startup::{
     capture_mount_and_device, detect_unmounted_roots, effective_sync_root_path,
@@ -65,8 +70,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
+
+const MAX_CONCURRENT_BADGE_QUERIES: usize = 4;
+const BADGE_QUERY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -250,6 +258,31 @@ impl ActiveAdoptionJob {
     }
 }
 
+enum SyncOpError {
+    Cancelled,
+    User(&'static str, String),
+}
+
+enum CoordinatedOutcome {
+    InteractiveAck(String),
+    InteractiveRootUpdated(RootStatusSummary),
+    InteractiveDirtyBlocked {
+        rel_path_prefix: String,
+        dirty_paths: Vec<String>,
+    },
+    InteractivePathPinUpdated {
+        entry: PathBadgeEntry,
+        message: String,
+    },
+    InteractiveError {
+        code: String,
+        message: String,
+    },
+    BackgroundCompleted,
+    PreemptedOrCancelled,
+    BackgroundTransientError(String),
+}
+
 pub struct DaemonController {
     paths: AppPaths,
     env: StartupEnvironment,
@@ -269,6 +302,7 @@ pub struct DaemonController {
     tray_handle: Arc<Mutex<Option<ksni::Handle<OpenBoxSyncTray>>>>,
     state: Arc<Mutex<RuntimeState>>,
     sync_lock: Arc<Mutex<()>>,
+    ops: Arc<OperationCoordinator>,
     shutdown_tx: watch::Sender<bool>,
     started_at: Instant,
     reconcile_policy: ReconcilePolicy,
@@ -276,6 +310,7 @@ pub struct DaemonController {
     last_adoption_preview: Arc<Mutex<Option<(Instant, AdoptionPreview)>>>,
     adoption_job: Arc<Mutex<Option<ActiveAdoptionJob>>>,
     adoption_job_seq: AtomicU64,
+    badge_query_sem: Arc<Semaphore>,
 }
 
 pub struct DaemonHandle {
@@ -319,6 +354,7 @@ impl DaemonHandle {
     }
 
     pub fn shutdown(&self) {
+        self.controller.ops.cancel_active_for_shutdown();
         let _ = self.shutdown_tx.send(true);
     }
 
@@ -350,6 +386,13 @@ impl DaemonHandle {
         };
         if let Some(handle) = tray {
             handle.shutdown().await;
+        }
+        if let Err(err) = self
+            .controller
+            .store
+            .mark_daemon_clean_shutdown("graceful_shutdown")
+        {
+            tracing::warn!(error = %err, "failed to record clean daemon shutdown state");
         }
     }
 }
@@ -424,6 +467,16 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     let report =
         StartupValidator::validate(&store, &config.startup_env, auth_ref, aborter_ref).await?;
+    if report.previous_run_unclean {
+        tracing::warn!(
+            deep_integrity_check = report.deep_integrity_check_ran,
+            db_integrity_ok = report.db_integrity_ok,
+            "previous OpenBoxSync daemon stopped unexpectedly; completed startup integrity reassessment"
+        );
+    }
+    if let Err(err) = store.mark_daemon_started(std::process::id()) {
+        tracing::warn!(error = %err, "failed to record daemon running state in SQLite");
+    }
 
     let notifier: Arc<dyn Notifier> = match config.notifier_override.clone() {
         Some(n) => n,
@@ -434,7 +487,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<WatchTrigger>();
     let mut watcher = ActiveFolderWatcher::start(config.settle_debounce, trigger_tx)?;
 
-    let (initial_phase, initial_paused, recovery_issues) = match report.mode {
+    let (mut initial_phase, mut initial_paused, recovery_issues) = match report.mode {
         StartupMode::NeedsFirstRunSetup => (DaemonPhase::NeedsFirstRunSetup, false, Vec::new()),
         StartupMode::PausedNeedsRecovery(issues) => {
             executor.pause();
@@ -450,6 +503,18 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             _ => (DaemonPhase::Idle, false, Vec::new()),
         },
     };
+    let mut initial_last_error: Option<String> = None;
+    if initial_phase == DaemonPhase::Idle {
+        if let Some(cb) = load_circuit_breaker_report(&store) {
+            executor.pause();
+            initial_phase = DaemonPhase::Error;
+            initial_paused = true;
+            initial_last_error = Some(format!(
+                "Mass deletion circuit breaker tripped ({} deletes > limit {})",
+                cb.detected_file_deletes, cb.limit
+            ));
+        }
+    }
 
     if !matches!(
         initial_phase,
@@ -473,6 +538,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let ops = Arc::new(OperationCoordinator::new(Arc::clone(&store)));
     let controller = Arc::new(DaemonController {
         paths: config.paths.clone(),
         env: config.startup_env.clone(),
@@ -498,9 +564,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             auth_health: report.auth_health.clone(),
             recovery_issues: recovery_issues.clone(),
             last_sync_at: None,
-            last_error: None,
+            last_error: initial_last_error,
         })),
         sync_lock: Arc::new(Mutex::new(())),
+        ops,
         shutdown_tx: shutdown_tx.clone(),
         started_at: Instant::now(),
         reconcile_policy: config.reconcile_policy.clone(),
@@ -508,6 +575,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         last_adoption_preview: Arc::new(Mutex::new(None)),
         adoption_job: Arc::new(Mutex::new(None)),
         adoption_job_seq: AtomicU64::new(0),
+        badge_query_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BADGE_QUERIES)),
     });
 
     if !matches!(
@@ -626,7 +694,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         },
     ));
 
-    // 3. Debounced inotify watcher consumer (ActiveTwoWay roots only)
+    // 3. Debounced inotify watcher consumer (persists & coalesces durable LocalWatchSync ops)
     let ctrl_for_watch = Arc::clone(&controller);
     let mut watch_shutdown = shutdown_rx.clone();
     tasks.push(tokio::spawn(async move {
@@ -641,7 +709,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                     let Some(trigger) = maybe_trig else {
                         break;
                     };
-                    ctrl_for_watch.handle_watch_trigger(trigger).await;
+                    ctrl_for_watch.enqueue_watch_trigger(trigger).await;
                 }
             }
         }
@@ -738,6 +806,23 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             .await;
     }));
 
+    // 8. Durable Operation Coordinator (recovers interrupted SQLite ops + dirty OnlineOnly uploads,
+    //    coordinates Priority 1 interactive ops vs Priority 2/3 sync with cooperative preemption).
+    controller.ops.recover_on_startup();
+    let ops_for_shutdown = Arc::clone(&controller.ops);
+    let mut cancel_on_shutdown = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        let _ = cancel_on_shutdown.wait_for(|v| *v).await;
+        ops_for_shutdown.cancel_active_for_shutdown();
+    }));
+    let ctrl_for_ops = Arc::clone(&controller);
+    let ops_shutdown = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        ctrl_for_ops
+            .run_operation_coordinator_loop(ops_shutdown)
+            .await;
+    }));
+
     tracing::info!(
         pid = std::process::id(),
         version = env!("CARGO_PKG_VERSION"),
@@ -822,12 +907,13 @@ impl DaemonController {
             tracing::warn!(error = %err, "hydration idle sweeper tick failed");
         }
         if self.ensure_sync_allowed().await.is_ok() {
-            if let Ok(results) = hyd.flush_all_dirty_files().await {
-                if !results.is_empty() {
-                    let roots = self.store.list_sync_roots().unwrap_or_default();
-                    for r in roots.iter().filter(|r| r.sync_mode == SyncMode::OnlineOnly) {
-                        self.mount_manager.invalidate_root(r.id).await;
-                    }
+            if let Ok(dirty_rows) = self.store.list_all_dirty_staging_files() {
+                let has_ready_dirty = dirty_rows.iter().any(|r| {
+                    r.dirty_state == DirtyStagingState::PendingUpload
+                        && hyd.writer_count_for_path(r.sync_root_id, &r.rel_path) == 0
+                });
+                if has_ready_dirty {
+                    let _ = self.ops.enqueue_flush_online_dirty();
                 }
             }
         }
@@ -892,16 +978,6 @@ impl DaemonController {
         }
     }
 
-    fn sync_watcher_from_store(&self) {
-        if let Ok(roots) = self.store.list_sync_roots() {
-            let exclusions_by_root = load_exclusions_by_root(&self.store, &roots);
-            let mut guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = guard.sync_roots_with_exclusions(&roots, &exclusions_by_root) {
-                tracing::warn!(error = %err, "failed to update inotify folder watches");
-            }
-        }
-    }
-
     async fn sync_watcher_from_store_async(&self) {
         let store = Arc::clone(&self.store);
         let watcher = Arc::clone(&self.watcher);
@@ -912,6 +988,38 @@ impl DaemonController {
                 if let Err(err) = guard.sync_roots_with_exclusions(&roots, &exclusions_by_root) {
                     tracing::warn!(error = %err, "failed to update inotify folder watches");
                 }
+            }
+        })
+        .await;
+    }
+
+    async fn sync_watcher_root_unwatch_async(&self, root_id: i64) {
+        let store = Arc::clone(&self.store);
+        let watcher = Arc::clone(&self.watcher);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(roots) = store.list_sync_roots() {
+                let exclusions = store.list_exclusion_rules(root_id).unwrap_or_default();
+                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.update_root_exclusions_and_unwatch(root_id, &roots, &exclusions);
+            }
+        })
+        .await;
+    }
+
+    async fn sync_watcher_root_watch_subtree_async(&self, root_id: i64, subtree_rel: &str) {
+        let store = Arc::clone(&self.store);
+        let watcher = Arc::clone(&self.watcher);
+        let subtree_owned = subtree_rel.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(roots) = store.list_sync_roots() {
+                let exclusions = store.list_exclusion_rules(root_id).unwrap_or_default();
+                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.update_root_exclusions_and_watch_subtree(
+                    root_id,
+                    &roots,
+                    &exclusions,
+                    &subtree_owned,
+                );
             }
         })
         .await;
@@ -976,6 +1084,42 @@ impl DaemonController {
         observed_mt: MountTable,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) {
+        let initial_mt = if self.use_live_mount_table {
+            self.current_mount_table()
+        } else {
+            observed_mt.clone()
+        };
+
+        let initial_phase = self.state.lock().await.phase;
+
+        // Fast non-preempting filter: `/proc/self/mountinfo` fires POLLPRI whenever ANY mount on
+        // the system changes — including our own `fuse.openboxsync` mounts/unmounts, AppImages,
+        // Flatpaks, or unrelated USB drives. Only preempt active sync and acquire `sync_lock`
+        // when we are actually `WaitingForDrive` OR a real sync root's underlying drive vanished!
+        match initial_phase {
+            DaemonPhase::WaitingForDrive => {}
+            DaemonPhase::Idle
+            | DaemonPhase::Syncing
+            | DaemonPhase::Paused
+            | DaemonPhase::AuthRequired => {
+                let unmounted_probe = match detect_unmounted_roots(&self.store, &initial_mt) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to inspect mount table for unmounted roots");
+                        return;
+                    }
+                };
+                if unmounted_probe.is_empty() {
+                    return;
+                }
+            }
+            _ => return,
+        }
+
+        self.ops.preempt_if_lower_priority_active(
+            OP_PRIORITY_INTERACTIVE,
+            PreemptReason::HigherPriority,
+        );
         let _sync_guard = self.sync_lock.lock().await;
         let current_mt = if self.use_live_mount_table {
             self.current_mount_table()
@@ -1043,6 +1187,7 @@ impl DaemonController {
                     };
                     if !user_paused {
                         self.executor.resume();
+                        self.ops.wake();
                     }
                     self.sync_watcher_from_store_async().await;
                     let _ = self.sync_online_only_mounts().await;
@@ -1282,6 +1427,8 @@ impl DaemonController {
 
         let (active_transfers, recent_transfers) =
             collect_active_and_recent_transfers(&self.store, &roots, Utc::now(), 15);
+        let (active_operation, queued_operations, queued_operations_total) =
+            self.ops.status_snapshot();
 
         DaemonStatus {
             pid: std::process::id(),
@@ -1300,10 +1447,14 @@ impl DaemonController {
             queue: QueueMetricsDto::from(self.executor.metrics()),
             active_transfers,
             recent_transfers,
+            active_operation,
+            queued_operations,
+            queued_operations_total,
             pending_conflicts,
             rejected_uploads_count,
             warnings,
             recovery_issues: st.recovery_issues.clone(),
+            circuit_breaker: load_circuit_breaker_report(&self.store),
             last_sync_at: st.last_sync_at.clone(),
             last_error: st.last_error.clone(),
         }
@@ -1399,145 +1550,110 @@ impl DaemonController {
                 sync_mode,
                 local_path,
                 local_override_path,
-            } => match self
-                .upsert_sync_root(
-                    &box_folder_id,
-                    &name,
-                    sync_mode,
-                    &local_path,
-                    local_override_path.as_deref(),
-                )
-                .await
-            {
-                Ok(root) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::RootUpdated { root, status })
-                }
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
+            } => {
+                self.ops
+                    .submit_and_wait(
+                        DurableOpPayload::UpsertSyncRoot {
+                            box_folder_id,
+                            name,
+                            sync_mode,
+                            local_path,
+                            local_override_path,
+                        },
+                        None,
+                    )
+                    .await
+            }
             IpcRequest::MoveSyncRoot {
                 root_id,
                 new_path,
                 as_override,
                 move_existing_files,
-            } => match self
-                .move_sync_root(root_id, &new_path, as_override, move_existing_files)
-                .await
-            {
-                Ok(root) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::RootUpdated { root, status })
-                }
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
+            } => {
+                let label = self
+                    .store
+                    .get_sync_root(root_id)
+                    .ok()
+                    .flatten()
+                    .map(|r| format!("Change location of '{}'", r.name));
+                self.ops
+                    .submit_and_wait(
+                        DurableOpPayload::MoveSyncRoot {
+                            root_id,
+                            new_path,
+                            as_override,
+                            move_existing_files,
+                        },
+                        label,
+                    )
+                    .await
+            }
             IpcRequest::DeselectSyncRoot {
                 root_id,
                 dirty_policy,
                 delete_local_files,
-            } => match self
-                .deselect_sync_root(root_id, dirty_policy.into(), delete_local_files)
-                .await
-            {
-                Ok(DeselectIpcOutcome::Done(msg)) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::Ack {
-                        message: msg,
-                        status,
-                    })
-                }
-                Ok(DeselectIpcOutcome::DirtyBlocked {
-                    rel_path_prefix,
-                    dirty_paths,
-                }) => IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
-                    rel_path_prefix,
-                    dirty_paths,
-                }),
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
+            } => {
+                let label = self
+                    .store
+                    .get_sync_root(root_id)
+                    .ok()
+                    .flatten()
+                    .map(|r| format!("Stop syncing '{}'", r.name));
+                self.ops
+                    .submit_and_wait(
+                        DurableOpPayload::DeselectSyncRoot {
+                            root_id,
+                            dirty_policy,
+                            delete_local_files,
+                        },
+                        label,
+                    )
+                    .await
+            }
             IpcRequest::DeselectSubtree {
                 root_id,
                 rel_path_prefix,
                 dirty_policy,
-            } => match self
-                .deselect_subtree(root_id, &rel_path_prefix, dirty_policy.into())
-                .await
-            {
-                Ok(DeselectIpcOutcome::Done(msg)) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::Ack {
-                        message: msg,
-                        status,
-                    })
-                }
-                Ok(DeselectIpcOutcome::DirtyBlocked {
-                    rel_path_prefix,
-                    dirty_paths,
-                }) => IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
-                    rel_path_prefix,
-                    dirty_paths,
-                }),
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
+            } => {
+                self.ops
+                    .submit_and_wait(
+                        DurableOpPayload::DeselectSubtree {
+                            root_id,
+                            rel_path_prefix,
+                            dirty_policy,
+                        },
+                        None,
+                    )
+                    .await
+            }
             IpcRequest::IncludeSubtree {
                 root_id,
                 rel_path_prefix,
                 box_item_id,
-            } => match self
-                .include_subtree(root_id, &rel_path_prefix, box_item_id.as_deref())
-                .await
-            {
-                Ok(msg) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::Ack {
-                        message: msg,
-                        status,
-                    })
-                }
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
-            IpcRequest::ResolveConflict { box_id, choice } => {
-                match self.resolve_conflict(&box_id, choice.into()).await {
-                    Ok(msg) => {
-                        let status = self.build_status().await;
-                        IpcResponse::Ok(IpcPayload::Ack {
-                            message: msg,
-                            status,
-                        })
-                    }
-                    Err((code, message)) => IpcResponse::Error {
-                        code: code.to_string(),
-                        message,
-                    },
-                }
+                hydrate,
+            } => {
+                self.ops
+                    .submit_and_wait(
+                        DurableOpPayload::IncludeSubtree {
+                            root_id,
+                            rel_path_prefix,
+                            box_item_id,
+                            hydrate,
+                        },
+                        None,
+                    )
+                    .await
             }
-            IpcRequest::ApplyRecovery { action } => match self.apply_recovery(action).await {
-                Ok(msg) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::Ack {
-                        message: msg,
-                        status,
-                    })
-                }
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
+            IpcRequest::ResolveConflict { box_id, choice } => {
+                self.ops
+                    .submit_and_wait(DurableOpPayload::ResolveConflict { box_id, choice }, None)
+                    .await
+            }
+            IpcRequest::ApplyRecovery { action } => {
+                self.ops
+                    .submit_and_wait(DurableOpPayload::ApplyRecovery { action }, None)
+                    .await
+            }
             IpcRequest::Pause => {
                 self.pause_sync().await;
                 let status = self.build_status().await;
@@ -1559,32 +1675,34 @@ impl DaemonController {
                     message,
                 },
             },
-            IpcRequest::SyncNow { root_id } => match self.sync_now(root_id).await {
-                Ok(msg) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::Ack {
-                        message: msg,
-                        status,
-                    })
+            IpcRequest::SyncNow { root_id } => {
+                if let Err((code, message)) = self.ensure_sync_allowed().await {
+                    return IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    };
                 }
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
-            IpcRequest::Scan { root_id } => match self.scan_local_now(root_id).await {
-                Ok(msg) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::Ack {
-                        message: msg,
-                        status,
-                    })
+                let label = root_id
+                    .and_then(|rid| self.store.get_sync_root(rid).ok().flatten())
+                    .map(|r| format!("Sync '{}'", r.name));
+                self.ops
+                    .submit_and_wait(DurableOpPayload::SyncNow { root_id }, label)
+                    .await
+            }
+            IpcRequest::Scan { root_id } => {
+                if let Err((code, message)) = self.ensure_sync_allowed().await {
+                    return IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    };
                 }
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
+                let label = root_id
+                    .and_then(|rid| self.store.get_sync_root(rid).ok().flatten())
+                    .map(|r| format!("Scan '{}'", r.name));
+                self.ops
+                    .submit_and_wait(DurableOpPayload::ScanLocalNow { root_id }, label)
+                    .await
+            }
             IpcRequest::SetAutostart { enabled } => match self.set_autostart(enabled).await {
                 Ok(msg) => {
                     let status = self.build_status().await;
@@ -1661,15 +1779,9 @@ impl DaemonController {
                 },
             },
             IpcRequest::SetPathPinned { path, pinned } => {
-                match self.set_path_pinned(&path, pinned).await {
-                    Ok((entry, message)) => {
-                        IpcResponse::Ok(IpcPayload::PathPinUpdated { entry, message })
-                    }
-                    Err((code, message)) => IpcResponse::Error {
-                        code: code.to_string(),
-                        message,
-                    },
-                }
+                self.ops
+                    .submit_and_wait(DurableOpPayload::SetPathPinned { path, pinned }, None)
+                    .await
             }
             IpcRequest::QueryPathBadges { paths } => match self.query_path_badges(&paths).await {
                 Ok(entries) => IpcResponse::Ok(IpcPayload::PathBadges(entries)),
@@ -1799,60 +1911,31 @@ impl DaemonController {
                 }
             }
             IpcRequest::MakeSubtreeOnlineOnly { path } => {
-                match self.make_subtree_online_only(&path).await {
-                    Ok(SubtreeRootOutcome::Updated(root)) => {
-                        let status = self.build_status().await;
-                        IpcResponse::Ok(IpcPayload::RootUpdated { root, status })
-                    }
-                    Ok(SubtreeRootOutcome::DirtyBlocked {
-                        rel_path_prefix,
-                        dirty_paths,
-                    }) => IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
-                        rel_path_prefix,
-                        dirty_paths,
-                    }),
-                    Err((code, message)) => IpcResponse::Error {
-                        code: code.to_string(),
-                        message,
-                    },
-                }
+                self.ops
+                    .submit_and_wait(DurableOpPayload::MakeSubtreeOnlineOnly { path }, None)
+                    .await
             }
             IpcRequest::RestoreSubtreeLocal { path } => {
-                match self.restore_subtree_local(&path).await {
-                    Ok(SubtreeRootOutcome::Updated(root)) => {
-                        let status = self.build_status().await;
-                        IpcResponse::Ok(IpcPayload::RootUpdated { root, status })
-                    }
-                    Ok(SubtreeRootOutcome::DirtyBlocked {
-                        rel_path_prefix,
-                        dirty_paths,
-                    }) => IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
-                        rel_path_prefix,
-                        dirty_paths,
-                    }),
-                    Err((code, message)) => IpcResponse::Error {
-                        code: code.to_string(),
-                        message,
-                    },
-                }
+                self.ops
+                    .submit_and_wait(DurableOpPayload::RestoreSubtreeLocal { path }, None)
+                    .await
             }
             IpcRequest::RenameOnlineOnlyRoot {
                 root_or_path,
                 new_name,
                 new_parent_path,
-            } => match self
-                .rename_online_only_root(&root_or_path, &new_name, new_parent_path.as_deref())
-                .await
-            {
-                Ok(root) => {
-                    let status = self.build_status().await;
-                    IpcResponse::Ok(IpcPayload::RootUpdated { root, status })
-                }
-                Err((code, message)) => IpcResponse::Error {
-                    code: code.to_string(),
-                    message,
-                },
-            },
+            } => {
+                self.ops
+                    .submit_and_wait(
+                        DurableOpPayload::RenameOnlineOnlyRoot {
+                            root_or_path,
+                            new_name,
+                            new_parent_path,
+                        },
+                        None,
+                    )
+                    .await
+            }
             IpcRequest::ListConflicts => {
                 match self
                     .store
@@ -1900,8 +1983,14 @@ impl DaemonController {
     async fn handle_tray_command(&self, cmd: TrayCommand) {
         match cmd {
             TrayCommand::SyncNow => {
-                if let Err((_code, msg)) = self.sync_now(None).await {
-                    tracing::warn!(error = %msg, "tray Sync Now skipped/failed");
+                if self.ensure_sync_allowed().await.is_ok() {
+                    if let IpcResponse::Error { message, .. } = self
+                        .ops
+                        .submit_and_wait(DurableOpPayload::SyncNow { root_id: None }, None)
+                        .await
+                    {
+                        tracing::warn!(error = %message, "tray Sync Now skipped/failed");
+                    }
                 }
             }
             TrayCommand::TogglePause => {
@@ -1940,8 +2029,17 @@ impl DaemonController {
                 }
             }
             TrayCommand::RevalidateMounts => {
-                if let Err((_code, msg)) = self.apply_recovery(RecoveryAction::Revalidate).await {
-                    tracing::warn!(error = %msg, "tray Check Drives Now failed");
+                if let IpcResponse::Error { message, .. } = self
+                    .ops
+                    .submit_and_wait(
+                        DurableOpPayload::ApplyRecovery {
+                            action: RecoveryAction::Revalidate,
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %message, "tray Check Drives Now failed");
                 }
             }
             TrayCommand::Quit => {
@@ -1951,6 +2049,8 @@ impl DaemonController {
     }
 
     async fn pause_sync(&self) {
+        self.ops
+            .preempt_if_lower_priority_active(OP_PRIORITY_INTERACTIVE, PreemptReason::Paused);
         self.executor.pause();
         {
             let mut st = self.state.lock().await;
@@ -1970,11 +2070,27 @@ impl DaemonController {
                 let mut st = self.state.lock().await;
                 st.user_paused = false;
             }
-            let msg = self.apply_recovery(RecoveryAction::Revalidate).await?;
+            let msg = match self
+                .ops
+                .submit_and_wait(
+                    DurableOpPayload::ApplyRecovery {
+                        action: RecoveryAction::Revalidate,
+                    },
+                    None,
+                )
+                .await
+            {
+                IpcResponse::Ok(IpcPayload::Ack { message, .. }) => message,
+                IpcResponse::Error { message, .. } => {
+                    return Err(("recovery_failed", message));
+                }
+                _ => "Recovery check completed".to_string(),
+            };
             let still_waiting = { self.state.lock().await.phase == DaemonPhase::WaitingForDrive };
             if still_waiting {
                 return Err(("waiting_for_drive", msg));
             }
+            self.ops.wake();
             return Ok(msg);
         }
         {
@@ -1999,6 +2115,7 @@ impl DaemonController {
         }
         self.executor.resume();
         self.sync_watcher_from_store_async().await;
+        self.ops.wake();
         self.refresh_tray().await;
         Ok("Sync resumed".to_string())
     }
@@ -2350,7 +2467,7 @@ impl DaemonController {
             st.last_error = None;
             st.phase = compute_active_phase(&st.auth_health, true, st.paused);
         }
-        self.sync_watcher_from_store();
+        self.sync_watcher_from_store_async().await;
         if let Err(err) = self.sync_online_only_mounts().await {
             tracing::warn!(error = %err, "failed syncing OnlineOnly mounts after setup");
         }
@@ -2405,23 +2522,6 @@ impl DaemonController {
         })
     }
 
-    /// Acquires `sync_lock` for an interactive IPC request with a bounded wait so users never hit
-    /// an opaque 30-second socket timeout if a background sync cycle or large transfer is active.
-    async fn acquire_sync_lock_for_ipc(
-        &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, ()>, (&'static str, String)> {
-        const IPC_SYNC_LOCK_TIMEOUT: Duration = Duration::from_secs(8);
-        tokio::time::timeout(IPC_SYNC_LOCK_TIMEOUT, self.sync_lock.lock())
-            .await
-            .map_err(|_| {
-                (
-                    "sync_busy",
-                    "A background sync is currently in progress. Wait a moment or pause syncing, then try again."
-                        .to_string(),
-                )
-            })
-    }
-
     async fn upsert_sync_root(
         &self,
         box_folder_id: &str,
@@ -2430,7 +2530,6 @@ impl DaemonController {
         local_path: &str,
         local_override_path: Option<&str>,
     ) -> Result<RootStatusSummary, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let local_p = Path::new(local_path.trim());
         if local_path.trim().is_empty() || is_path_inside(local_p, self.paths.root()) {
             return Err((
@@ -2823,7 +2922,7 @@ impl DaemonController {
             }
         }
 
-        self.sync_watcher_from_store();
+        self.sync_watcher_from_store_async().await;
         self.sync_online_only_mounts()
             .await
             .map_err(|e| ("fuse_mount_failed", e.to_string()))?;
@@ -2845,7 +2944,6 @@ impl DaemonController {
         as_override: bool,
         move_existing_files: bool,
     ) -> Result<RootStatusSummary, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let trimmed = new_path.trim();
         if trimmed.is_empty() {
             return Err((
@@ -2926,7 +3024,7 @@ impl DaemonController {
             }
         };
 
-        self.sync_watcher_from_store();
+        self.sync_watcher_from_store_async().await;
         if let Err(err) = self.sync_online_only_mounts().await {
             return Err(("fuse_mount_failed", err.to_string()));
         }
@@ -2941,7 +3039,6 @@ impl DaemonController {
         dirty_policy: DeselectDirtyPolicy,
         delete_local_files: bool,
     ) -> Result<DeselectIpcOutcome, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let root = self
             .store
             .get_sync_root(root_id)
@@ -2985,7 +3082,7 @@ impl DaemonController {
                 .store
                 .deselect_sync_root(root_id)
                 .map_err(|e| ("db_error", e.to_string()))?;
-            self.sync_watcher_from_store();
+            self.sync_watcher_from_store_async().await;
             self.refresh_tray().await;
             return Ok(DeselectIpcOutcome::Done(format!(
                 "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
@@ -3102,7 +3199,7 @@ impl DaemonController {
             let _ = self.store.deselect_sync_root(child.id);
         }
 
-        self.sync_watcher_from_store();
+        self.sync_watcher_from_store_async().await;
         let _ = self.sync_online_only_mounts().await;
         self.refresh_tray().await;
         Ok(DeselectIpcOutcome::Done(format!(
@@ -3117,7 +3214,6 @@ impl DaemonController {
         rel_path_prefix: &str,
         dirty_policy: DeselectDirtyPolicy,
     ) -> Result<DeselectIpcOutcome, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let engine = self.current_engine().await.ok_or((
             "auth_missing",
             "Box authentication is not configured yet".to_string(),
@@ -3151,10 +3247,22 @@ impl DaemonController {
                 .store
                 .deselect_subtree(root.id, trimmed)
                 .map_err(|e| ("db_error", e.to_string()))?;
+            let _ = self.store.log_activity(&NewActivityEntry {
+                level: ActivityLevel::Info,
+                category: "subtree_deselected".to_string(),
+                sync_root_id: Some(root.id),
+                box_id: None,
+                rel_path: Some(trimmed.to_string()),
+                message: format!(
+                    "Skipped '{}' inside '{}' ({} item(s) cleared, {} DB page(s) reclaimed)",
+                    trimmed, root.name, rep.deleted_items, rep.reclaimed_pages
+                ),
+                details_json: None,
+            });
             self.mount_manager.invalidate_root(root.id).await;
             self.refresh_tray().await;
             return Ok(DeselectIpcOutcome::Done(format!(
-                "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
+                "Skipped '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
                 trimmed, rep.deleted_items, rep.reclaimed_pages
             )));
         }
@@ -3224,6 +3332,12 @@ impl DaemonController {
         }
 
         let parent_eff = effective_sync_root_path(&root).to_path_buf();
+        // Suppress parent `inotify` briefly BEFORE unlinking so removing clean local copies never
+        // triggers a spurious debounced reconcile pass on the skipped file/folder.
+        {
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            guard.suppress_root(root.id, Duration::from_secs(3));
+        }
         match engine
             .deselect_subtree_strict(&root, rel_path_prefix, dirty_policy)
             .await
@@ -3252,10 +3366,22 @@ impl DaemonController {
                     );
                     let _ = self.store.deselect_sync_root(child.id);
                 }
-                self.sync_watcher_from_store();
+                self.sync_watcher_root_unwatch_async(root.id).await;
+                let _ = self.store.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "subtree_deselected".to_string(),
+                    sync_root_id: Some(root.id),
+                    box_id: None,
+                    rel_path: (!trimmed.is_empty()).then_some(trimmed.clone()),
+                    message: format!(
+                        "Skipped '{}' inside '{}' ({} item(s) cleared, {} DB page(s) reclaimed)",
+                        rel_path_prefix, root.name, rep.deleted_items, rep.reclaimed_pages
+                    ),
+                    details_json: None,
+                });
                 self.refresh_tray().await;
                 Ok(DeselectIpcOutcome::Done(format!(
-                    "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
+                    "Skipped '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
                     rel_path_prefix, rep.deleted_items, rep.reclaimed_pages
                 )))
             }
@@ -3281,8 +3407,8 @@ impl DaemonController {
         root_id: i64,
         rel_path_prefix: &str,
         box_item_id: Option<&str>,
+        hydrate: bool,
     ) -> Result<String, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let root = self
             .store
             .get_sync_root(root_id)
@@ -3401,7 +3527,8 @@ impl DaemonController {
             }
         }
 
-        self.sync_watcher_from_store();
+        self.sync_watcher_root_watch_subtree_async(root.id, &trimmed)
+            .await;
         if root.sync_mode == SyncMode::OnlineOnly {
             self.mount_manager.invalidate_root(root.id).await;
         }
@@ -3412,6 +3539,49 @@ impl DaemonController {
         } else {
             trimmed.clone()
         };
+
+        let mut hydrate_suffix = String::new();
+        if hydrate && root.sync_mode != SyncMode::OnlineOnly && !trimmed.is_empty() {
+            match self.ensure_sync_allowed().await {
+                Ok(engine) => {
+                    self.set_syncing_phase(true).await;
+                    {
+                        let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.suppress_root(root.id, Duration::from_secs(3));
+                    }
+                    let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
+                    let hydrate_res = engine
+                        .reconcile_subtree_from_box(&root, &trimmed, scan_local)
+                        .await;
+                    match hydrate_res {
+                        Ok(rep) => {
+                            let actions = self.process_sync_report(root.id, rep).await;
+                            self.sync_watcher_root_watch_subtree_async(root.id, &trimmed)
+                                .await;
+                            self.finish_sync_cycle().await;
+                            hydrate_suffix = if actions == 0 {
+                                " and verified up to date".to_string()
+                            } else {
+                                format!(
+                                    " and synced {actions} item{}",
+                                    if actions == 1 { "" } else { "s" }
+                                )
+                            };
+                        }
+                        Err(err) => {
+                            self.record_sync_error(err.to_string()).await;
+                            self.finish_sync_cycle().await;
+                            return Err(("hydrate_failed", err.to_string()));
+                        }
+                    }
+                }
+                Err(_) => {
+                    hydrate_suffix =
+                        " (sync paused — will download automatically when resumed)".to_string();
+                }
+            }
+        }
+
         let _ = self.store.log_activity(&NewActivityEntry {
             level: ActivityLevel::Info,
             category: "subtree_included".to_string(),
@@ -3419,14 +3589,14 @@ impl DaemonController {
             box_id: resolved_box_id,
             rel_path: (!trimmed.is_empty()).then_some(trimmed.clone()),
             message: format!(
-                "Re-included '{}' inside '{}' ({removed} exclusion rule(s) removed)",
+                "Re-included '{}' inside '{}' ({removed} exclusion rule(s) removed){hydrate_suffix}",
                 label, root.name
             ),
             details_json: None,
         });
         self.refresh_tray().await;
         Ok(format!(
-            "Re-included '{}' in '{}' ({removed} exclusion rule(s) removed)",
+            "Re-included '{}' in '{}' ({removed} exclusion rule(s) removed){hydrate_suffix}",
             label, root.name
         ))
     }
@@ -3518,7 +3688,6 @@ impl DaemonController {
         box_id: &str,
         choice: openboxsync_core::reconciler::ConflictResolutionChoice,
     ) -> Result<String, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let engine = self.current_engine().await.ok_or((
             "auth_missing",
             "Box authentication is not configured yet".to_string(),
@@ -3548,11 +3717,32 @@ impl DaemonController {
         ))
     }
 
+    async fn ensure_active_roots_watched_if_missing(&self) {
+        let needs_sync = {
+            let watched: std::collections::HashSet<i64> =
+                self.watched_root_ids().into_iter().collect();
+            self.store
+                .list_sync_roots()
+                .map(|roots| {
+                    roots.iter().any(|r| {
+                        r.enabled
+                            && r.sync_mode == SyncMode::ActiveTwoWay
+                            && !watched.contains(&r.id)
+                    })
+                })
+                .unwrap_or(true)
+        };
+        if needs_sync {
+            self.sync_watcher_from_store_async().await;
+        }
+    }
+
     async fn apply_recovery(
         &self,
         action: RecoveryAction,
+        cancel: &CancelSignal,
+        progress: &SyncProgressCallback,
     ) -> Result<String, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let mount_table = self.current_mount_table();
 
         match action {
@@ -3610,11 +3800,323 @@ impl DaemonController {
                         false,
                     );
                 }
+                let _ = clear_circuit_breaker_report(&self.store);
                 self.executor.resume();
-                self.sync_watcher_from_store();
+                self.ensure_active_roots_watched_if_missing().await;
                 let _ = self.sync_online_only_mounts().await;
+                self.ops.wake();
                 self.refresh_tray().await;
                 return Ok("Cleared circuit breaker and resumed syncing".to_string());
+            }
+            RecoveryAction::ApproveCircuitBreakerDeletes { sync_root_id } => {
+                {
+                    let st = self.state.lock().await;
+                    if !st.recovery_issues.is_empty() {
+                        return Err((
+                            "recovery_required",
+                            format!(
+                                "Cannot approve bulk delete while {} recovery issue(s) remain",
+                                st.recovery_issues.len()
+                            ),
+                        ));
+                    }
+                }
+                let root = self
+                    .store
+                    .get_sync_root(sync_root_id)
+                    .map_err(|e| ("db_error", e.to_string()))?
+                    .ok_or(("not_found", format!("Sync root {sync_root_id} not found")))?;
+                let engine = self.current_engine().await.ok_or((
+                    "auth_required",
+                    "Authentication is required before deleting files on Box".to_string(),
+                ))?;
+
+                let mut one_shot_policy = engine.policy().clone();
+                one_shot_policy.max_local_deletes_per_batch = usize::MAX;
+                let approved_engine = engine.with_policy_override(one_shot_policy);
+
+                {
+                    let mut st = self.state.lock().await;
+                    st.last_error = None;
+                    st.paused = false;
+                    st.phase = DaemonPhase::Syncing;
+                }
+                self.executor.resume();
+                self.refresh_tray().await;
+
+                let run_res = approved_engine
+                    .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
+                    .await;
+
+                match run_res {
+                    Ok(report) => {
+                        let _ = clear_circuit_breaker_report(&self.store);
+                        let deleted_count = match &report {
+                            SyncRunReport::Completed { remote_deletes, .. } => *remote_deletes,
+                            SyncRunReport::CircuitBreakerTripped { .. } => 0,
+                        };
+                        let _ = self.store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Info,
+                            category: "circuit_breaker_approved".to_string(),
+                            sync_root_id: Some(sync_root_id),
+                            box_id: None,
+                            rel_path: None,
+                            message: format!(
+                                "Confirmed bulk deletion on '{}': deleted {deleted_count} item(s) on Box (normal 50-file protection remains active)",
+                                root.name
+                            ),
+                            details_json: None,
+                        });
+                        self.process_sync_report(root.id, report).await;
+                        {
+                            let mut st = self.state.lock().await;
+                            st.last_sync_at = Some(format_utc(Utc::now()));
+                            if !st.paused {
+                                st.phase = compute_active_phase(&st.auth_health, true, false);
+                            }
+                        }
+                        self.ensure_active_roots_watched_if_missing().await;
+                        let _ = self.sync_online_only_mounts().await;
+                        self.ops.wake();
+                        self.refresh_tray().await;
+                        return Ok(format!(
+                            "Confirmed bulk deletion completed: moved {deleted_count} item(s) to Box Trash. Normal 50-file protection remains active."
+                        ));
+                    }
+                    Err(err) => {
+                        {
+                            let mut st = self.state.lock().await;
+                            st.phase = DaemonPhase::Error;
+                            st.paused = true;
+                            st.last_error = Some(format!("Confirmed bulk delete failed: {err}"));
+                        }
+                        self.executor.pause();
+                        self.refresh_tray().await;
+                        return Err(("bulk_delete_failed", err.to_string()));
+                    }
+                }
+            }
+            RecoveryAction::RestoreCircuitBreakerFiles { sync_root_id } => {
+                {
+                    let st = self.state.lock().await;
+                    if !st.recovery_issues.is_empty() {
+                        return Err((
+                            "recovery_required",
+                            format!(
+                                "Cannot restore missing files while {} recovery issue(s) remain",
+                                st.recovery_issues.len()
+                            ),
+                        ));
+                    }
+                }
+                let root = self
+                    .store
+                    .get_sync_root(sync_root_id)
+                    .map_err(|e| ("db_error", e.to_string()))?
+                    .ok_or(("not_found", format!("Sync root {sync_root_id} not found")))?;
+                let engine = self.current_engine().await.ok_or((
+                    "auth_required",
+                    "Authentication is required before restoring files from Box".to_string(),
+                ))?;
+                let root_dir = effective_sync_root_path(&root).to_path_buf();
+                let mut prefixes: Vec<String> = load_circuit_breaker_report(&self.store)
+                    .filter(|cb| cb.sync_root_id == sync_root_id)
+                    .map(|cb| cb.topmost_missing_prefixes)
+                    .unwrap_or_default();
+                if prefixes.is_empty() {
+                    // Fallback: discover currently missing tracked paths on disk for this root.
+                    let store_c = Arc::clone(&self.store);
+                    let rd_c = root_dir.clone();
+                    prefixes = tokio::task::spawn_blocking(move || {
+                        let items = store_c
+                            .list_tracked_items_for_root(sync_root_id)
+                            .unwrap_or_default();
+                        let missing: Vec<String> = items
+                            .into_iter()
+                            .filter(|t| std::fs::symlink_metadata(rd_c.join(&t.rel_path)).is_err())
+                            .map(|t| t.rel_path)
+                            .collect();
+                        missing
+                    })
+                    .await
+                    .unwrap_or_default();
+                }
+
+                {
+                    let mut st = self.state.lock().await;
+                    st.last_error = None;
+                    st.paused = false;
+                    st.phase = DaemonPhase::Syncing;
+                }
+                self.executor.resume();
+                self.refresh_tray().await;
+
+                // Remove baseline rows ONLY for items missing on disk under each affected prefix so
+                // `reconcile_subtree_from_box` treats them as remote-only items to re-download
+                // without deleting anything on Box or overwriting surviving local files.
+                let mut restored_total = 0usize;
+                for (idx, prefix) in prefixes.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    progress(openboxsync_core::reconciler::SyncProgressUpdate {
+                        detail: format!(
+                            "Restoring missing files from Box ({}/{}): {prefix}",
+                            idx + 1,
+                            prefixes.len()
+                        ),
+                        completed: Some(idx + 1),
+                        total: Some(prefixes.len()),
+                    });
+                    let target_disk = root_dir.join(prefix);
+                    if std::fs::symlink_metadata(&target_disk).is_err() {
+                        let _ = self.store.deselect_subtree(sync_root_id, prefix);
+                    } else {
+                        let tracked_under = self
+                            .store
+                            .list_tracked_items_under_prefix(sync_root_id, prefix)
+                            .unwrap_or_default();
+                        for t in tracked_under {
+                            if std::fs::symlink_metadata(root_dir.join(&t.rel_path)).is_err() {
+                                let _ = self.store.delete_tracked_item(&t.box_id);
+                            }
+                        }
+                    }
+                    match engine.reconcile_subtree_from_box(&root, prefix, true).await {
+                        Ok(SyncRunReport::Completed { downloads, .. }) => {
+                            restored_total += downloads;
+                        }
+                        Ok(SyncRunReport::CircuitBreakerTripped { .. }) => {}
+                        Err(err) => {
+                            {
+                                let mut st = self.state.lock().await;
+                                st.phase = DaemonPhase::Error;
+                                st.paused = true;
+                                st.last_error = Some(format!("Restore from Box failed: {err}"));
+                            }
+                            self.executor.pause();
+                            self.refresh_tray().await;
+                            return Err(("restore_failed", err.to_string()));
+                        }
+                    }
+                }
+
+                let _ = clear_circuit_breaker_report(&self.store);
+                let _ = self.store.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "circuit_breaker_restored".to_string(),
+                    sync_root_id: Some(sync_root_id),
+                    box_id: None,
+                    rel_path: prefixes.first().cloned(),
+                    message: format!(
+                        "Restored {restored_total} missing file(s) from Box into '{}'; nothing was deleted on Box",
+                        root.name
+                    ),
+                    details_json: None,
+                });
+                {
+                    let mut st = self.state.lock().await;
+                    st.last_sync_at = Some(format_utc(Utc::now()));
+                    st.phase = compute_active_phase(&st.auth_health, true, false);
+                }
+                for prefix in &prefixes {
+                    self.sync_watcher_root_watch_subtree_async(sync_root_id, prefix)
+                        .await;
+                }
+                let _ = self.sync_online_only_mounts().await;
+                self.ops.wake();
+                self.refresh_tray().await;
+                return Ok(format!(
+                    "Restored {restored_total} missing file(s) from Box; nothing was deleted on Box."
+                ));
+            }
+            RecoveryAction::SkipCircuitBreakerPaths { sync_root_id } => {
+                {
+                    let st = self.state.lock().await;
+                    if !st.recovery_issues.is_empty() {
+                        return Err((
+                            "recovery_required",
+                            format!(
+                                "Cannot skip missing folders while {} recovery issue(s) remain",
+                                st.recovery_issues.len()
+                            ),
+                        ));
+                    }
+                }
+                let root = self
+                    .store
+                    .get_sync_root(sync_root_id)
+                    .map_err(|e| ("db_error", e.to_string()))?
+                    .ok_or(("not_found", format!("Sync root {sync_root_id} not found")))?;
+                let prefixes: Vec<String> = load_circuit_breaker_report(&self.store)
+                    .filter(|cb| cb.sync_root_id == sync_root_id)
+                    .map(|cb| cb.topmost_missing_prefixes)
+                    .unwrap_or_default();
+                if prefixes.is_empty() {
+                    return Err((
+                        "no_circuit_breaker_paths",
+                        "No pending bulk-deletion paths found to skip".to_string(),
+                    ));
+                }
+
+                let mut skipped_items_total = 0usize;
+                for prefix in &prefixes {
+                    let norm = normalize_rel_path(prefix);
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    if let Ok(Some(tracked)) =
+                        self.store.get_tracked_item_by_rel_path(sync_root_id, &norm)
+                    {
+                        let _ = self.store.add_exclusion_rule(
+                            sync_root_id,
+                            ExclusionRuleType::BoxItemId,
+                            &tracked.box_id,
+                        );
+                    }
+                    let _ = self.store.add_exclusion_rule(
+                        sync_root_id,
+                        ExclusionRuleType::RelPath,
+                        &norm,
+                    );
+                    if let Ok(rep) = self.store.deselect_subtree(sync_root_id, &norm) {
+                        skipped_items_total += rep.deleted_items;
+                    }
+                }
+
+                let _ = clear_circuit_breaker_report(&self.store);
+                {
+                    let mut st = self.state.lock().await;
+                    st.last_error = None;
+                    st.paused = false;
+                    st.phase = compute_active_phase(
+                        &st.auth_health,
+                        self.store.is_initialized().unwrap_or(false),
+                        false,
+                    );
+                }
+                let _ = self.store.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "circuit_breaker_skipped".to_string(),
+                    sync_root_id: Some(sync_root_id),
+                    box_id: None,
+                    rel_path: prefixes.first().cloned(),
+                    message: format!(
+                        "Kept {} missing path(s) safe on Box and excluded them locally in '{}' ({skipped_items_total} tracked row(s) cleared)",
+                        prefixes.len(),
+                        root.name
+                    ),
+                    details_json: None,
+                });
+                self.executor.resume();
+                self.sync_watcher_root_unwatch_async(sync_root_id).await;
+                let _ = self.sync_online_only_mounts().await;
+                self.ops.wake();
+                self.refresh_tray().await;
+                return Ok(format!(
+                    "Kept {} folder(s)/file(s) safe on Box and skipped them on this PC.",
+                    prefixes.len()
+                ));
             }
         }
 
@@ -3647,6 +4149,7 @@ impl DaemonController {
                 self.executor.resume();
                 self.sync_watcher_from_store_async().await;
                 let _ = self.sync_online_only_mounts().await;
+                self.ops.wake();
                 "All recovery checks passed; syncing resumed".to_string()
             }
             StartupMode::PausedNeedsRecovery(issues) => {
@@ -3691,15 +4194,21 @@ impl DaemonController {
         Ok(msg)
     }
 
-    async fn sync_now(&self, root_id: Option<i64>) -> Result<String, (&'static str, String)> {
-        self.ensure_sync_allowed().await?;
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
-        let engine = self.ensure_sync_allowed().await?;
+    async fn sync_now(
+        &self,
+        root_id: Option<i64>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<String, SyncOpError> {
+        let engine = self
+            .ensure_sync_allowed()
+            .await
+            .map_err(|(c, m)| SyncOpError::User(c, m))?;
 
         let all_roots = self
             .store
             .list_sync_roots()
-            .map_err(|e| ("db_error", e.to_string()))?;
+            .map_err(|e| SyncOpError::User("db_error", e.to_string()))?;
         let targets: Vec<SyncRoot> = all_roots
             .into_iter()
             .filter(|r| r.enabled && root_id.is_none_or(|id| r.id == id))
@@ -3717,11 +4226,19 @@ impl DaemonController {
                 .iter()
                 .filter(|r| r.sync_mode == SyncMode::OnlineOnly)
             {
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    self.clear_syncing_phase_without_error().await;
+                    return Err(SyncOpError::Cancelled);
+                }
                 if let Ok(dirty_rows) = self.store.list_dirty_staging_for_root(root.id) {
                     for d in dirty_rows
                         .into_iter()
                         .filter(|d| d.dirty_state == DirtyStagingState::PendingUpload)
                     {
+                        if cancel.is_some_and(CancelSignal::is_cancelled) {
+                            self.clear_syncing_phase_without_error().await;
+                            return Err(SyncOpError::Cancelled);
+                        }
                         if hyd.flush_dirty_file(root.id, &d.rel_path).await.is_ok() {
                             total_actions += 1;
                         }
@@ -3733,45 +4250,69 @@ impl DaemonController {
 
         if root_id.is_none() {
             match self
-                .consume_remote_events_with_fuse_safety(&engine, &targets)
+                .consume_remote_events_with_fuse_safety(&engine, &targets, cancel, progress)
                 .await
             {
                 Ok((outcome, healed_count)) => {
                     total_actions += healed_count;
+                    let has_more_pages = outcome.has_more_pages;
                     if !outcome.reports.is_empty() {
                         for (rid, rep) in outcome.reports {
                             total_actions += self.process_sync_report(rid, rep).await;
                         }
+                        if has_more_pages {
+                            let _ = self.ops.enqueue_remote_events_sync();
+                        }
+                    } else if has_more_pages {
+                        let _ = self.ops.enqueue_remote_events_sync();
                     } else {
                         for root in targets
                             .iter()
                             .filter(|r| r.sync_mode == SyncMode::ActiveTwoWay)
                         {
-                            match engine.reconcile_and_sync_root(root, true).await {
+                            match engine
+                                .reconcile_and_sync_root_with_hooks(root, true, cancel, progress)
+                                .await
+                            {
                                 Ok(rep) => {
                                     total_actions += self.process_sync_report(root.id, rep).await
                                 }
+                                Err(ReconcileError::Cancelled) => {
+                                    self.clear_syncing_phase_without_error().await;
+                                    return Err(SyncOpError::Cancelled);
+                                }
                                 Err(err) => {
                                     self.record_sync_error(err.to_string()).await;
-                                    return Err(("sync_failed", err.to_string()));
+                                    return Err(SyncOpError::User("sync_failed", err.to_string()));
                                 }
                             }
                         }
                     }
                 }
+                Err(ReconcileError::Cancelled) => {
+                    self.clear_syncing_phase_without_error().await;
+                    return Err(SyncOpError::Cancelled);
+                }
                 Err(err) => {
                     self.record_sync_error(err.to_string()).await;
-                    return Err(("sync_failed", err.to_string()));
+                    return Err(SyncOpError::User("sync_failed", err.to_string()));
                 }
             }
         } else {
             for root in &targets {
                 let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
-                match engine.reconcile_and_sync_root(root, scan_local).await {
+                match engine
+                    .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
+                    .await
+                {
                     Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
+                    Err(ReconcileError::Cancelled) => {
+                        self.clear_syncing_phase_without_error().await;
+                        return Err(SyncOpError::Cancelled);
+                    }
                     Err(err) => {
                         self.record_sync_error(err.to_string()).await;
-                        return Err(("sync_failed", err.to_string()));
+                        return Err(SyncOpError::User("sync_failed", err.to_string()));
                     }
                 }
             }
@@ -3781,15 +4322,21 @@ impl DaemonController {
         Ok(format!("Sync completed ({total_actions} action(s))"))
     }
 
-    async fn scan_local_now(&self, root_id: Option<i64>) -> Result<String, (&'static str, String)> {
-        self.ensure_sync_allowed().await?;
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
-        let engine = self.ensure_sync_allowed().await?;
+    async fn scan_local_now(
+        &self,
+        root_id: Option<i64>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<String, SyncOpError> {
+        let engine = self
+            .ensure_sync_allowed()
+            .await
+            .map_err(|(c, m)| SyncOpError::User(c, m))?;
 
         let all_roots = self
             .store
             .list_sync_roots()
-            .map_err(|e| ("db_error", e.to_string()))?;
+            .map_err(|e| SyncOpError::User("db_error", e.to_string()))?;
         let targets: Vec<SyncRoot> = all_roots
             .into_iter()
             .filter(|r| r.enabled && root_id.is_none_or(|id| r.id == id))
@@ -3801,11 +4348,18 @@ impl DaemonController {
         self.set_syncing_phase(true).await;
         let mut total_actions = 0usize;
         for root in &targets {
-            match engine.reconcile_and_sync_root(root, true).await {
+            match engine
+                .reconcile_and_sync_root_with_hooks(root, true, cancel, progress)
+                .await
+            {
                 Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
+                Err(ReconcileError::Cancelled) => {
+                    self.clear_syncing_phase_without_error().await;
+                    return Err(SyncOpError::Cancelled);
+                }
                 Err(err) => {
                     self.record_sync_error(err.to_string()).await;
-                    return Err(("scan_failed", err.to_string()));
+                    return Err(SyncOpError::User("scan_failed", err.to_string()));
                 }
             }
         }
@@ -3817,46 +4371,82 @@ impl DaemonController {
         ))
     }
 
-    async fn handle_watch_trigger(&self, trigger: WatchTrigger) {
+    async fn enqueue_watch_trigger(&self, trigger: WatchTrigger) {
         if self.ensure_sync_allowed().await.is_err() {
             return;
         }
-        let _sync_guard = self.sync_lock.lock().await;
-        let Ok(engine) = self.ensure_sync_allowed().await else {
-            return;
-        };
-
         let Ok(Some(root)) = self.store.get_sync_root(trigger.root_id) else {
             return;
         };
         if !root.enabled || root.sync_mode != SyncMode::ActiveTwoWay {
             return;
         }
-
         tracing::info!(
             root_id = root.id,
             sample_count = trigger.sample_paths.len(),
             dirty_prefixes = ?trigger.dirty_prefixes,
             full_root_scan = trigger.full_root_scan,
-            "debounced inotify change detected; reconciling ActiveTwoWay root"
+            "debounced inotify change detected; queuing durable LocalWatchSync"
         );
+        if let Err(err) = self.ops.enqueue_local_watch_sync(
+            root.id,
+            trigger.dirty_prefixes,
+            trigger.full_root_scan,
+            Some(&root.name),
+        ) {
+            tracing::warn!(root_id = root.id, error = %err, "failed to enqueue LocalWatchSync");
+        }
+    }
+
+    async fn execute_local_watch_sync(
+        &self,
+        root_id: i64,
+        dirty_prefixes: &[String],
+        full_root_scan: bool,
+        cancel: &CancelSignal,
+        progress: &SyncProgressCallback,
+    ) -> CoordinatedOutcome {
+        let Ok(engine) = self.ensure_sync_allowed().await else {
+            return CoordinatedOutcome::PreemptedOrCancelled;
+        };
+        let Ok(Some(root)) = self.store.get_sync_root(root_id) else {
+            return CoordinatedOutcome::BackgroundCompleted;
+        };
+        if !root.enabled || root.sync_mode != SyncMode::ActiveTwoWay {
+            return CoordinatedOutcome::BackgroundCompleted;
+        }
 
         self.set_syncing_phase(true).await;
-        let reconcile_res = if trigger.full_root_scan || trigger.dirty_prefixes.is_empty() {
-            engine.reconcile_and_sync_root(&root, true).await
+        // Local inotify changes NEVER trigger a full remote Box folder crawl; when
+        // `full_root_scan` is set (e.g., top-level Trash/rename or `.boxignore`), run our
+        // local-first full-disk delta diff which only queries Box for actually-changed items.
+        let reconcile_res = if full_root_scan || dirty_prefixes.is_empty() {
+            engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
+                .await
         } else {
             engine
-                .reconcile_local_subtrees(&root, &trigger.dirty_prefixes)
+                .reconcile_local_subtrees_with_hooks(
+                    &root,
+                    dirty_prefixes,
+                    Some(cancel),
+                    Some(progress),
+                )
                 .await
         };
         match reconcile_res {
             Ok(rep) => {
                 self.process_sync_report(root.id, rep).await;
                 self.finish_sync_cycle().await;
+                CoordinatedOutcome::BackgroundCompleted
+            }
+            Err(ReconcileError::Cancelled) => {
+                self.clear_syncing_phase_without_error().await;
+                CoordinatedOutcome::PreemptedOrCancelled
             }
             Err(err) => {
                 tracing::error!(root_id = root.id, error = %err, "watched root sync failed");
-                self.record_sync_error(err.to_string()).await;
+                CoordinatedOutcome::BackgroundTransientError(err.to_string())
             }
         }
     }
@@ -3865,43 +4455,93 @@ impl DaemonController {
         if self.ensure_sync_allowed().await.is_err() {
             return;
         }
-        let _sync_guard = self.sync_lock.lock().await;
-        let Ok(engine) = self.ensure_sync_allowed().await else {
-            return;
-        };
-
         let Ok(roots) = self.store.list_sync_roots() else {
             return;
         };
         let now = Utc::now();
-        let due_roots: Vec<SyncRoot> = roots
-            .into_iter()
-            .filter(|r| {
-                r.enabled
-                    && r.sync_mode == SyncMode::LowFreqClone
-                    && is_low_freq_scan_due(r, now, &self.reconcile_policy)
-            })
-            .collect();
-
-        if due_roots.is_empty() {
-            return;
+        for root in roots.into_iter().filter(|r| {
+            r.enabled
+                && r.sync_mode == SyncMode::LowFreqClone
+                && is_low_freq_scan_due(r, now, &self.reconcile_policy)
+        }) {
+            let _ = self.ops.enqueue_low_freq_scan(root.id, &root.name);
         }
+    }
 
+    async fn execute_low_freq_scan(
+        &self,
+        root_id: i64,
+        cancel: &CancelSignal,
+        progress: &SyncProgressCallback,
+    ) -> CoordinatedOutcome {
+        let Ok(engine) = self.ensure_sync_allowed().await else {
+            return CoordinatedOutcome::PreemptedOrCancelled;
+        };
+        let Ok(Some(root)) = self.store.get_sync_root(root_id) else {
+            return CoordinatedOutcome::BackgroundCompleted;
+        };
+        if !root.enabled || root.sync_mode != SyncMode::LowFreqClone {
+            return CoordinatedOutcome::BackgroundCompleted;
+        }
         self.set_syncing_phase(true).await;
-        for root in &due_roots {
-            tracing::info!(root_id = root.id, name = %root.name, "running scheduled LowFreqClone local scan");
-            match engine.reconcile_and_sync_root(root, true).await {
-                Ok(rep) => {
-                    self.process_sync_report(root.id, rep).await;
-                }
-                Err(err) => {
-                    tracing::error!(root_id = root.id, error = %err, "scheduled LowFreqClone scan failed");
-                    self.record_sync_error(err.to_string()).await;
-                    return;
-                }
+        tracing::info!(root_id = root.id, name = %root.name, "running scheduled LowFreqClone local scan");
+        match engine
+            .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
+            .await
+        {
+            Ok(rep) => {
+                self.process_sync_report(root.id, rep).await;
+                self.finish_sync_cycle().await;
+                CoordinatedOutcome::BackgroundCompleted
+            }
+            Err(ReconcileError::Cancelled) => {
+                self.clear_syncing_phase_without_error().await;
+                CoordinatedOutcome::PreemptedOrCancelled
+            }
+            Err(err) => {
+                tracing::error!(root_id = root.id, error = %err, "scheduled LowFreqClone scan failed");
+                CoordinatedOutcome::BackgroundTransientError(err.to_string())
             }
         }
-        self.finish_sync_cycle().await;
+    }
+
+    async fn execute_flush_online_dirty(
+        &self,
+        cancel: &CancelSignal,
+        progress: &SyncProgressCallback,
+    ) -> CoordinatedOutcome {
+        if self.ensure_sync_allowed().await.is_err() {
+            return CoordinatedOutcome::PreemptedOrCancelled;
+        }
+        let Some(hyd) = self.current_hydration().await else {
+            return CoordinatedOutcome::BackgroundCompleted;
+        };
+        self.set_syncing_phase(true).await;
+        match hyd
+            .flush_all_dirty_files_with_hooks(Some(cancel), Some(progress))
+            .await
+        {
+            Ok((results, was_preempted)) => {
+                if !results.is_empty() {
+                    let roots = self.store.list_sync_roots().unwrap_or_default();
+                    for r in roots.iter().filter(|r| r.sync_mode == SyncMode::OnlineOnly) {
+                        self.mount_manager.invalidate_root(r.id).await;
+                    }
+                }
+                if was_preempted {
+                    self.clear_syncing_phase_without_error().await;
+                    return CoordinatedOutcome::PreemptedOrCancelled;
+                }
+                let first_err = results.iter().find_map(|(_, r)| r.as_ref().err());
+                if let Some(err) = first_err {
+                    CoordinatedOutcome::BackgroundTransientError(err.to_string())
+                } else {
+                    self.finish_sync_cycle().await;
+                    CoordinatedOutcome::BackgroundCompleted
+                }
+            }
+            Err(err) => CoordinatedOutcome::BackgroundTransientError(err.to_string()),
+        }
     }
 
     async fn run_remote_event_loop(
@@ -3982,34 +4622,584 @@ impl DaemonController {
         if self.ensure_sync_allowed().await.is_err() {
             return;
         }
-        let _sync_guard = self.sync_lock.lock().await;
-        let Ok(engine) = self.ensure_sync_allowed().await else {
-            return;
-        };
         let Ok(roots) = self.store.list_sync_roots() else {
             return;
         };
+        if !roots.iter().any(|r| r.enabled) {
+            return;
+        }
+        let _ = self.ops.enqueue_remote_events_sync();
+    }
+
+    async fn execute_remote_events_sync(
+        &self,
+        cancel: &CancelSignal,
+        progress: &SyncProgressCallback,
+    ) -> CoordinatedOutcome {
+        let Ok(engine) = self.ensure_sync_allowed().await else {
+            return CoordinatedOutcome::PreemptedOrCancelled;
+        };
+        let Ok(roots) = self.store.list_sync_roots() else {
+            return CoordinatedOutcome::BackgroundCompleted;
+        };
         let enabled: Vec<SyncRoot> = roots.into_iter().filter(|r| r.enabled).collect();
         if enabled.is_empty() {
-            return;
+            return CoordinatedOutcome::BackgroundCompleted;
         }
 
         self.set_syncing_phase(true).await;
         match self
-            .consume_remote_events_with_fuse_safety(&engine, &enabled)
+            .consume_remote_events_with_fuse_safety(&engine, &enabled, Some(cancel), Some(progress))
             .await
         {
             Ok((outcome, _healed)) => {
+                let has_more_pages = outcome.has_more_pages;
                 for (rid, rep) in outcome.reports {
                     self.process_sync_report(rid, rep).await;
                 }
                 self.finish_sync_cycle().await;
+                if has_more_pages && self.ensure_sync_allowed().await.is_ok() {
+                    let _ = self.ops.enqueue_remote_events_sync();
+                }
+                CoordinatedOutcome::BackgroundCompleted
+            }
+            Err(ReconcileError::Cancelled) => {
+                self.clear_syncing_phase_without_error().await;
+                CoordinatedOutcome::PreemptedOrCancelled
             }
             Err(err) => {
                 tracing::warn!(error = %err, "event stream sync failed");
-                self.record_sync_error(err.to_string()).await;
+                CoordinatedOutcome::BackgroundTransientError(err.to_string())
             }
         }
+    }
+
+    async fn run_operation_coordinator_loop(
+        self: Arc<Self>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let max_priority = {
+                let st = self.state.lock().await;
+                if st.paused
+                    || matches!(
+                        st.phase,
+                        DaemonPhase::WaitingForDrive
+                            | DaemonPhase::PausedNeedsRecovery
+                            | DaemonPhase::NeedsFirstRunSetup
+                            | DaemonPhase::AuthRequired
+                    )
+                {
+                    OP_PRIORITY_INTERACTIVE
+                } else {
+                    OP_PRIORITY_HEAVY_BACKGROUND
+                }
+            };
+
+            let claimed = match self
+                .store
+                .claim_next_pending_operation(max_priority, Utc::now())
+            {
+                Ok(opt) => opt,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to claim pending operation from SQLite");
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+            };
+
+            let Some(op) = claimed else {
+                let next_nb = self
+                    .store
+                    .next_pending_operation_not_before(max_priority)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+
+                if let Some(nb) = next_nb {
+                    let wait_dur = (nb - Utc::now())
+                        .to_std()
+                        .unwrap_or_else(|_| Duration::from_millis(200))
+                        .min(Duration::from_secs(60));
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = self.ops.wait_for_wake() => {}
+                        _ = tokio::time::sleep(wait_dur) => {}
+                    }
+                } else {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = self.ops.wait_for_wake() => {}
+                    }
+                }
+                continue;
+            };
+
+            // Acquire `sync_lock` cleanly (respecting shutdown if an adoption is holding it).
+            let sync_guard = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        let _ = self.store.mark_pending_operation_preempted(op.id);
+                        break;
+                    }
+                    self.sync_lock.lock().await
+                }
+                guard = self.sync_lock.lock() => guard,
+            };
+
+            if *shutdown_rx.borrow() {
+                drop(sync_guard);
+                let _ = self.store.mark_pending_operation_preempted(op.id);
+                break;
+            }
+
+            let (cancel, progress) = self.ops.begin_active(&op);
+            let outcome = self
+                .execute_coordinated_operation(&op, &cancel, &progress)
+                .await;
+            drop(sync_guard);
+
+            match outcome {
+                CoordinatedOutcome::InteractiveAck(message) => {
+                    let _ = self.store.complete_pending_operation(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                    if self.ops.has_live_waiter(op.id) {
+                        let status = self.build_status().await;
+                        self.ops.resolve_waiter(
+                            op.id,
+                            IpcResponse::Ok(IpcPayload::Ack { message, status }),
+                        );
+                    }
+                }
+                CoordinatedOutcome::InteractiveRootUpdated(root) => {
+                    let _ = self.store.complete_pending_operation(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                    if self.ops.has_live_waiter(op.id) {
+                        let status = self.build_status().await;
+                        self.ops.resolve_waiter(
+                            op.id,
+                            IpcResponse::Ok(IpcPayload::RootUpdated { root, status }),
+                        );
+                    }
+                }
+                CoordinatedOutcome::InteractiveDirtyBlocked {
+                    rel_path_prefix,
+                    dirty_paths,
+                } => {
+                    let _ = self.store.complete_pending_operation(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                    if self.ops.has_live_waiter(op.id) {
+                        self.ops.resolve_waiter(
+                            op.id,
+                            IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+                                rel_path_prefix,
+                                dirty_paths,
+                            }),
+                        );
+                    } else {
+                        let _ = self.store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Warn,
+                            category: "operation_blocked".to_string(),
+                            sync_root_id: op.sync_root_id,
+                            box_id: None,
+                            rel_path: Some(rel_path_prefix),
+                            message: format!(
+                                "Skipped resumed operation '{}' due to {} unsynced local file(s)",
+                                op.label,
+                                dirty_paths.len()
+                            ),
+                            details_json: None,
+                        });
+                    }
+                }
+                CoordinatedOutcome::InteractivePathPinUpdated { entry, message } => {
+                    let _ = self.store.complete_pending_operation(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                    if self.ops.has_live_waiter(op.id) {
+                        self.ops.resolve_waiter(
+                            op.id,
+                            IpcResponse::Ok(IpcPayload::PathPinUpdated { entry, message }),
+                        );
+                    }
+                }
+                CoordinatedOutcome::InteractiveError { code, message } => {
+                    let _ = self.store.complete_pending_operation(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                    if self.ops.has_live_waiter(op.id) {
+                        self.ops
+                            .resolve_waiter(op.id, IpcResponse::Error { code, message });
+                    } else {
+                        tracing::warn!(
+                            op_id = op.id,
+                            op_kind = %op.op_kind,
+                            code = %code,
+                            error = %message,
+                            "resumed durable operation failed"
+                        );
+                    }
+                }
+                CoordinatedOutcome::BackgroundCompleted => {
+                    let _ = self.store.complete_pending_operation(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                }
+                CoordinatedOutcome::PreemptedOrCancelled => {
+                    let reason = self.ops.finish_active(op.id);
+                    if *shutdown_rx.borrow() || reason == Some(PreemptReason::Shutdown) {
+                        let _ = self.store.mark_pending_operation_preempted(op.id);
+                        break;
+                    } else if reason == Some(PreemptReason::Paused) {
+                        if self.ops.has_live_waiter(op.id) {
+                            let _ = self.store.complete_pending_operation(op.id);
+                            self.ops.resolve_waiter(
+                                op.id,
+                                IpcResponse::Error {
+                                    code: "sync_paused".to_string(),
+                                    message: "Sync was paused before completion".to_string(),
+                                },
+                            );
+                        } else {
+                            let _ = self.store.mark_pending_operation_preempted(op.id);
+                        }
+                    } else {
+                        // Cooperatively preempted by a higher-priority interactive op: preserve
+                        // row + any live waiter so this op automatically resumes right afterward!
+                        let _ = self.store.mark_pending_operation_preempted(op.id);
+                    }
+                }
+                CoordinatedOutcome::BackgroundTransientError(err_msg) => {
+                    let _ = self.ops.finish_active(op.id);
+                    self.record_sync_error(err_msg.clone()).await;
+                    if op.attempts < MAX_BACKGROUND_OP_ATTEMPTS {
+                        let nb = OperationCoordinator::compute_retry_not_before(op.attempts);
+                        let _ = self
+                            .store
+                            .requeue_pending_operation_with_backoff(op.id, &err_msg, nb);
+                    } else {
+                        let _ = self.store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Error,
+                            category: "operation_failed".to_string(),
+                            sync_root_id: op.sync_root_id,
+                            box_id: None,
+                            rel_path: None,
+                            message: format!(
+                                "Operation '{}' failed after {} attempts: {err_msg}",
+                                op.label, op.attempts
+                            ),
+                            details_json: None,
+                        });
+                        let _ = self.store.complete_pending_operation(op.id);
+                    }
+                }
+            }
+        }
+
+        self.ops.drop_all_waiters_on_shutdown();
+    }
+
+    async fn execute_coordinated_operation(
+        &self,
+        op: &PendingOperation,
+        cancel: &CancelSignal,
+        progress: &SyncProgressCallback,
+    ) -> CoordinatedOutcome {
+        let payload = match DurableOpPayload::from_json(&op.payload_json) {
+            Ok(p) => p,
+            Err(err) => {
+                return CoordinatedOutcome::InteractiveError {
+                    code: "invalid_operation".to_string(),
+                    message: format!("Corrupt durable operation payload: {err}"),
+                };
+            }
+        };
+
+        match payload {
+            DurableOpPayload::LocalWatchSync {
+                root_id,
+                dirty_prefixes,
+                full_root_scan,
+            } => {
+                self.execute_local_watch_sync(
+                    root_id,
+                    &dirty_prefixes,
+                    full_root_scan,
+                    cancel,
+                    progress,
+                )
+                .await
+            }
+            DurableOpPayload::RemoteEventsSync => {
+                self.execute_remote_events_sync(cancel, progress).await
+            }
+            DurableOpPayload::FlushOnlineDirty => {
+                self.execute_flush_online_dirty(cancel, progress).await
+            }
+            DurableOpPayload::LowFreqScan { root_id } => {
+                self.execute_low_freq_scan(root_id, cancel, progress).await
+            }
+            DurableOpPayload::SyncNow { root_id } => {
+                match self.sync_now(root_id, Some(cancel), Some(progress)).await {
+                    Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
+                    Err(SyncOpError::Cancelled) => CoordinatedOutcome::PreemptedOrCancelled,
+                    Err(SyncOpError::User(code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::ScanLocalNow { root_id } => {
+                match self
+                    .scan_local_now(root_id, Some(cancel), Some(progress))
+                    .await
+                {
+                    Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
+                    Err(SyncOpError::Cancelled) => CoordinatedOutcome::PreemptedOrCancelled,
+                    Err(SyncOpError::User(code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::MakeSubtreeOnlineOnly { path } => {
+                self.ops
+                    .update_active_detail(op.id, format!("Switching '{path}' to Online-Only..."));
+                match self.make_subtree_online_only(&path).await {
+                    Ok(SubtreeRootOutcome::Updated(root)) => {
+                        CoordinatedOutcome::InteractiveRootUpdated(root)
+                    }
+                    Ok(SubtreeRootOutcome::DirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    }) => CoordinatedOutcome::InteractiveDirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    },
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::RestoreSubtreeLocal { path } => {
+                self.ops
+                    .update_active_detail(op.id, format!("Restoring '{path}' to local sync..."));
+                match self.restore_subtree_local(&path).await {
+                    Ok(SubtreeRootOutcome::Updated(root)) => {
+                        CoordinatedOutcome::InteractiveRootUpdated(root)
+                    }
+                    Ok(SubtreeRootOutcome::DirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    }) => CoordinatedOutcome::InteractiveDirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    },
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::DeselectSubtree {
+                root_id,
+                rel_path_prefix,
+                dirty_policy,
+            } => {
+                self.ops
+                    .update_active_detail(op.id, format!("Skipping '{rel_path_prefix}'..."));
+                match self
+                    .deselect_subtree(root_id, &rel_path_prefix, dirty_policy.into())
+                    .await
+                {
+                    Ok(DeselectIpcOutcome::Done(msg)) => CoordinatedOutcome::InteractiveAck(msg),
+                    Ok(DeselectIpcOutcome::DirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    }) => CoordinatedOutcome::InteractiveDirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    },
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::IncludeSubtree {
+                root_id,
+                rel_path_prefix,
+                box_item_id,
+                hydrate,
+            } => {
+                self.ops
+                    .update_active_detail(op.id, format!("Syncing '{rel_path_prefix}' locally..."));
+                match self
+                    .include_subtree(root_id, &rel_path_prefix, box_item_id.as_deref(), hydrate)
+                    .await
+                {
+                    Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::UpsertSyncRoot {
+                box_folder_id,
+                name,
+                sync_mode,
+                local_path,
+                local_override_path,
+            } => {
+                self.ops
+                    .update_active_detail(op.id, format!("Updating '{name}'..."));
+                match self
+                    .upsert_sync_root(
+                        &box_folder_id,
+                        &name,
+                        sync_mode,
+                        &local_path,
+                        local_override_path.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(root) => CoordinatedOutcome::InteractiveRootUpdated(root),
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::MoveSyncRoot {
+                root_id,
+                new_path,
+                as_override,
+                move_existing_files,
+            } => {
+                self.ops
+                    .update_active_detail(op.id, format!("Moving folder to '{new_path}'..."));
+                match self
+                    .move_sync_root(root_id, &new_path, as_override, move_existing_files)
+                    .await
+                {
+                    Ok(root) => CoordinatedOutcome::InteractiveRootUpdated(root),
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::DeselectSyncRoot {
+                root_id,
+                dirty_policy,
+                delete_local_files,
+            } => {
+                self.ops
+                    .update_active_detail(op.id, "Stopping sync and cleaning up...");
+                match self
+                    .deselect_sync_root(root_id, dirty_policy.into(), delete_local_files)
+                    .await
+                {
+                    Ok(DeselectIpcOutcome::Done(msg)) => {
+                        let _ = self
+                            .store
+                            .delete_pending_background_operations_for_root(root_id);
+                        CoordinatedOutcome::InteractiveAck(msg)
+                    }
+                    Ok(DeselectIpcOutcome::DirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    }) => CoordinatedOutcome::InteractiveDirtyBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    },
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::RenameOnlineOnlyRoot {
+                root_or_path,
+                new_name,
+                new_parent_path,
+            } => {
+                self.ops
+                    .update_active_detail(op.id, format!("Renaming to '{new_name}'..."));
+                match self
+                    .rename_online_only_root(&root_or_path, &new_name, new_parent_path.as_deref())
+                    .await
+                {
+                    Ok(root) => CoordinatedOutcome::InteractiveRootUpdated(root),
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::SetPathPinned { path, pinned } => {
+                self.ops.update_active_detail(
+                    op.id,
+                    if pinned {
+                        format!("Keeping '{path}' offline...")
+                    } else {
+                        format!("Unpinning '{path}'...")
+                    },
+                );
+                match self.set_path_pinned(&path, pinned).await {
+                    Ok((entry, message)) => {
+                        CoordinatedOutcome::InteractivePathPinUpdated { entry, message }
+                    }
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::ResolveConflict { box_id, choice } => {
+                match self.resolve_conflict(&box_id, choice.into()).await {
+                    Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::ApplyRecovery { action } => {
+                match self.apply_recovery(action, cancel, progress).await {
+                    Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+        }
+    }
+
+    async fn clear_syncing_phase_without_error(&self) {
+        {
+            let mut st = self.state.lock().await;
+            if !st.paused && st.recovery_issues.is_empty() && st.phase == DaemonPhase::Syncing {
+                st.phase = DaemonPhase::Idle;
+            }
+        }
+        self.refresh_tray().await;
     }
 
     /// Consumes `/2.0/events` safely in the presence of carved-out nested `OnlineOnly` FUSE
@@ -4025,10 +5215,14 @@ impl DaemonController {
         &self,
         engine: &SyncEngine,
         targets: &[SyncRoot],
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
     ) -> Result<(RemoteEventsCycleOutcome, usize), ReconcileError> {
-        let fetched = engine.fetch_remote_events_batch().await?;
-        let has_folder_tree_mutation = fetched.hit_page_cap
-            || fetched.events.iter().any(|ev| {
+        let fetched = engine.fetch_remote_events_batch_cancellable(cancel).await?;
+        let folder_mutation_events: Vec<&BoxEvent> = fetched
+            .events
+            .iter()
+            .filter(|ev| {
                 matches!(
                     ev.event_type.as_str(),
                     "ITEM_RENAME"
@@ -4040,13 +5234,23 @@ impl DaemonController {
                     .source
                     .as_ref()
                     .is_none_or(|src| src.item_type == "folder")
-            });
+            })
+            .collect();
+        let conservative_unmount_all = fetched.initial_pos.is_none()
+            || folder_mutation_events
+                .iter()
+                .any(|ev| ev.source.as_ref().is_none_or(|src| src.id.is_empty()));
+        let mutated_folder_ids: std::collections::HashSet<&str> = folder_mutation_events
+            .iter()
+            .filter_map(|ev| ev.source.as_ref().map(|s| s.id.as_str()))
+            .filter(|id| !id.is_empty())
+            .collect();
 
         let mut safe_targets = targets.to_vec();
         let mut deferred_any_disk_root = false;
         let mut pre_unmounted_any = false;
 
-        if has_folder_tree_mutation {
+        if conservative_unmount_all || !mutated_folder_ids.is_empty() {
             let all_roots = self.store.list_sync_roots().unwrap_or_default();
             let hyd_opt = self.current_hydration().await;
             let mut deferred_disk_root_ids = std::collections::HashSet::new();
@@ -4059,9 +5263,55 @@ impl DaemonController {
                 if nested.is_empty() {
                     continue;
                 }
-                let any_open_writer = hyd_opt
-                    .as_ref()
-                    .is_some_and(|h| nested.iter().any(|c| h.has_open_writers_for_root(c.id)));
+                let disk_root_dir = effective_sync_root_path(disk_root);
+
+                // Scope pre-unmounts strictly to nested Online-Only mounts whose own
+                // `box_folder_id`, enclosing `disk_root.box_folder_id`, or tracked ancestor folder
+                // was actually targeted by a structural folder event (avoiding unmounting all
+                // healthy FUSE mounts on unrelated or already-deleted folder events).
+                let affected_nested: Vec<&SyncRoot> = if conservative_unmount_all
+                    || mutated_folder_ids.contains(disk_root.box_folder_id.as_str())
+                {
+                    nested.iter().collect()
+                } else {
+                    nested
+                        .iter()
+                        .filter(|child| {
+                            if mutated_folder_ids.contains(child.box_folder_id.as_str()) {
+                                return true;
+                            }
+                            let child_dir = effective_sync_root_path(child);
+                            let Some(rel) = relative_subpath_str(disk_root_dir, child_dir) else {
+                                return false;
+                            };
+                            let mut cur = String::new();
+                            for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                                if !cur.is_empty() {
+                                    cur.push('/');
+                                }
+                                cur.push_str(seg);
+                                if let Ok(Some(anc)) =
+                                    self.store.get_tracked_item_by_rel_path(disk_root.id, &cur)
+                                {
+                                    if mutated_folder_ids.contains(anc.box_id.as_str()) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        })
+                        .collect()
+                };
+
+                if affected_nested.is_empty() {
+                    continue;
+                }
+
+                let any_open_writer = hyd_opt.as_ref().is_some_and(|h| {
+                    affected_nested
+                        .iter()
+                        .any(|c| h.has_open_writers_for_root(c.id))
+                });
                 if any_open_writer {
                     tracing::warn!(
                         parent_root_id = disk_root.id,
@@ -4071,7 +5321,7 @@ impl DaemonController {
                     deferred_any_disk_root = true;
                     continue;
                 }
-                for child in &nested {
+                for child in &affected_nested {
                     if self
                         .ensure_unmounted_root(child.id, effective_sync_root_path(child))
                         .await
@@ -4092,7 +5342,13 @@ impl DaemonController {
         }
 
         let outcome = engine
-            .apply_fetched_remote_events(&safe_targets, fetched, !deferred_any_disk_root)
+            .apply_fetched_remote_events_with_hooks(
+                &safe_targets,
+                fetched,
+                !deferred_any_disk_root,
+                cancel,
+                progress,
+            )
             .await;
 
         match outcome {
@@ -4690,6 +5946,19 @@ impl DaemonController {
             ));
         }
 
+        let _permit = tokio::time::timeout(
+            BADGE_QUERY_ACQUIRE_TIMEOUT,
+            Arc::clone(&self.badge_query_sem).acquire_owned(),
+        )
+        .await
+        .map_err(|_| {
+            (
+                "daemon_busy",
+                "Badge query queue is busy; retry shortly".to_string(),
+            )
+        })?
+        .map_err(|_| ("daemon_busy", "Badge query semaphore closed".to_string()))?;
+
         let roots = self
             .store
             .list_sync_roots()
@@ -4697,11 +5966,52 @@ impl DaemonController {
         let engine = self.current_engine().await;
         let hyd = self.current_hydration().await;
 
+        // Preload `IgnoreFilter` at most once per referenced root off Tokio async worker threads
+        // (avoids reading `.boxignore` and SQLite exclusions 256x per batch).
+        let mut needed_root_ids = std::collections::HashSet::new();
+        for raw in paths {
+            if let Some((root, _)) = match_path_to_sync_root(Path::new(raw.trim()), &roots) {
+                needed_root_ids.insert(root.id);
+            }
+        }
+        let roots_to_load: Vec<SyncRoot> = roots
+            .iter()
+            .filter(|r| needed_root_ids.contains(&r.id))
+            .cloned()
+            .collect();
+        let store_for_ignore = Arc::clone(&self.store);
+        let ignore_cache: HashMap<i64, IgnoreFilter> = tokio::task::spawn_blocking(move || {
+            let mut map = HashMap::with_capacity(roots_to_load.len());
+            for r in &roots_to_load {
+                let exclusions = store_for_ignore
+                    .list_exclusion_rules(r.id)
+                    .unwrap_or_default();
+                let filter = if r.sync_mode == SyncMode::OnlineOnly {
+                    IgnoreFilter::from_exclusion_rules(&exclusions)
+                } else {
+                    IgnoreFilter::load_from_root(effective_sync_root_path(r), &exclusions)
+                };
+                map.insert(r.id, filter);
+            }
+            map
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut nested_online_cache: HashMap<i64, (PathBadgeStatus, Option<String>)> =
+            HashMap::new();
         let mut out = Vec::with_capacity(paths.len());
         for raw in paths {
             out.push(
-                self.query_single_path_badge_opt(raw, &roots, engine.as_deref(), hyd.as_deref())
-                    .await,
+                self.query_single_path_badge_cached(
+                    raw,
+                    &roots,
+                    engine.as_deref(),
+                    hyd.as_deref(),
+                    &ignore_cache,
+                    &mut nested_online_cache,
+                )
+                .await,
             );
         }
         Ok(out)
@@ -4714,23 +6024,39 @@ impl DaemonController {
         engine: &SyncEngine,
         hyd: &HydrationCacheManager,
     ) -> PathBadgeEntry {
-        self.query_single_path_badge_opt(raw_path, roots, Some(engine), Some(hyd))
-            .await
+        let ignore_cache = HashMap::new();
+        let mut nested_online_cache = HashMap::new();
+        self.query_single_path_badge_cached(
+            raw_path,
+            roots,
+            Some(engine),
+            Some(hyd),
+            &ignore_cache,
+            &mut nested_online_cache,
+        )
+        .await
     }
 
-    async fn query_single_path_badge_opt(
+    async fn query_single_path_badge_cached(
         &self,
         raw_path: &str,
         roots: &[SyncRoot],
         engine: Option<&SyncEngine>,
         hyd: Option<&HydrationCacheManager>,
+        ignore_cache: &HashMap<i64, IgnoreFilter>,
+        nested_online_cache: &mut HashMap<i64, (PathBadgeStatus, Option<String>)>,
     ) -> PathBadgeEntry {
         let trimmed = raw_path.trim();
         let target_path = Path::new(trimmed);
         let Some((root, rel_path)) = match_path_to_sync_root(target_path, roots) else {
-            let is_dir = std::fs::symlink_metadata(target_path)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
+            let owned = target_path.to_path_buf();
+            let is_dir = tokio::task::spawn_blocking(move || {
+                std::fs::symlink_metadata(&owned)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
             return PathBadgeEntry {
                 path: raw_path.to_string(),
                 status: PathBadgeStatus::Untracked,
@@ -4759,7 +6085,14 @@ impl DaemonController {
             };
         }
 
-        let ignore = self.load_root_ignore_filter(&root);
+        let owned_ignore;
+        let ignore = match ignore_cache.get(&root.id) {
+            Some(cached) => cached,
+            None => {
+                owned_ignore = self.load_root_ignore_filter(&root);
+                &owned_ignore
+            }
+        };
 
         if root.sync_mode == SyncMode::OnlineOnly {
             if let Some(mount_res) = self
@@ -4790,13 +6123,22 @@ impl DaemonController {
             }
 
             return self
-                .query_online_only_badge_headless(raw_path, &root, &rel_path, &ignore, engine, hyd)
+                .query_online_only_badge_headless(raw_path, &root, &rel_path, ignore, engine, hyd)
                 .await;
         }
 
         // `ActiveTwoWay` or `LowFreqClone` disk sync root:
-        self.query_disk_root_badge(raw_path, &root, &rel_path, &ignore, roots, engine, hyd)
-            .await
+        self.query_disk_root_badge(
+            raw_path,
+            &root,
+            &rel_path,
+            ignore,
+            roots,
+            engine,
+            hyd,
+            nested_online_cache,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5100,263 +6442,386 @@ impl DaemonController {
         all_roots: &[SyncRoot],
         engine: Option<&SyncEngine>,
         hyd: Option<&HydrationCacheManager>,
+        nested_online_cache: &mut HashMap<i64, (PathBadgeStatus, Option<String>)>,
     ) -> PathBadgeEntry {
-        let norm_rel = rel_path.trim_matches('/');
-        let root_dir = effective_sync_root_path(root);
-        let full_path = if norm_rel.is_empty() {
-            root_dir.to_path_buf()
-        } else {
-            root_dir.join(norm_rel)
-        };
-
-        let disk_meta = std::fs::symlink_metadata(&full_path).ok();
-        let tracked_exact = if norm_rel.is_empty() {
-            None
-        } else {
-            self.store
-                .get_tracked_item_by_rel_path(root.id, norm_rel)
-                .ok()
-                .flatten()
-        };
-
-        let is_dir = if norm_rel.is_empty() {
-            true
-        } else if let Some(ref m) = disk_meta {
-            m.is_dir()
-        } else {
-            tracked_exact
-                .as_ref()
-                .is_some_and(|t| t.item_type == ItemType::Folder)
-        };
-
-        if !norm_rel.is_empty() && ignore.should_ignore_local(norm_rel, is_dir) {
-            return PathBadgeEntry {
-                path: raw_path.to_string(),
-                status: PathBadgeStatus::Ignored,
-                pinned: false,
-                sync_mode: Some(root.sync_mode),
-                sync_root_id: Some(root.id),
-                is_dir,
-                detail: None,
-            };
+        enum DiskProbeOutcome {
+            Final(PathBadgeEntry),
+            ContinueAfterNested {
+                has_local_error: bool,
+                first_rej_message: Option<String>,
+                has_untracked_direct_child: bool,
+                has_local_offline_files: bool,
+                nested_online_ids: Vec<i64>,
+            },
         }
 
-        if !is_dir {
-            if disk_meta.is_none() && tracked_exact.is_none() {
-                return PathBadgeEntry {
-                    path: raw_path.to_string(),
-                    status: PathBadgeStatus::Untracked,
+        let store = Arc::clone(&self.store);
+        let raw_owned = raw_path.to_string();
+        let root_owned = root.clone();
+        let norm_rel_owned = rel_path.trim_matches('/').to_string();
+        let ignore_owned = ignore.clone();
+        let all_roots_owned: Vec<SyncRoot> = all_roots.to_vec();
+
+        let probe = tokio::task::spawn_blocking(move || {
+            let norm_rel = norm_rel_owned.as_str();
+            let root_dir = effective_sync_root_path(&root_owned);
+            let full_path = if norm_rel.is_empty() {
+                root_dir.to_path_buf()
+            } else {
+                root_dir.join(norm_rel)
+            };
+
+            let disk_meta = std::fs::symlink_metadata(&full_path).ok();
+            let tracked_exact = if norm_rel.is_empty() {
+                None
+            } else {
+                store
+                    .get_tracked_item_by_rel_path(root_owned.id, norm_rel)
+                    .ok()
+                    .flatten()
+            };
+
+            let is_dir = if norm_rel.is_empty() {
+                true
+            } else if let Some(ref m) = disk_meta {
+                m.is_dir()
+            } else {
+                tracked_exact
+                    .as_ref()
+                    .is_some_and(|t| t.item_type == ItemType::Folder)
+            };
+
+            if !norm_rel.is_empty() && ignore_owned.should_ignore_local(norm_rel, is_dir) {
+                return DiskProbeOutcome::Final(PathBadgeEntry {
+                    path: raw_owned,
+                    status: PathBadgeStatus::Ignored,
                     pinned: false,
-                    sync_mode: Some(root.sync_mode),
-                    sync_root_id: Some(root.id),
-                    is_dir: false,
+                    sync_mode: Some(root_owned.sync_mode),
+                    sync_root_id: Some(root_owned.id),
+                    is_dir,
                     detail: None,
-                };
+                });
             }
-            if self
-                .store
-                .has_active_transfer_sessions_by_prefix(root.id, norm_rel, Utc::now())
-                .unwrap_or(false)
-            {
-                return PathBadgeEntry {
-                    path: raw_path.to_string(),
+
+            if !is_dir {
+                if disk_meta.is_none() && tracked_exact.is_none() {
+                    return DiskProbeOutcome::Final(PathBadgeEntry {
+                        path: raw_owned,
+                        status: PathBadgeStatus::Untracked,
+                        pinned: false,
+                        sync_mode: Some(root_owned.sync_mode),
+                        sync_root_id: Some(root_owned.id),
+                        is_dir: false,
+                        detail: None,
+                    });
+                }
+                if store
+                    .has_active_transfer_sessions_by_prefix(root_owned.id, norm_rel, Utc::now())
+                    .unwrap_or(false)
+                {
+                    return DiskProbeOutcome::Final(PathBadgeEntry {
+                        path: raw_owned,
+                        status: PathBadgeStatus::Syncing,
+                        pinned: true,
+                        sync_mode: Some(root_owned.sync_mode),
+                        sync_root_id: Some(root_owned.id),
+                        is_dir: false,
+                        detail: None,
+                    });
+                }
+                if let Ok(Some(rej)) = store.get_rejected_upload(root_owned.id, norm_rel) {
+                    return DiskProbeOutcome::Final(PathBadgeEntry {
+                        path: raw_owned,
+                        status: PathBadgeStatus::Error,
+                        pinned: true,
+                        sync_mode: Some(root_owned.sync_mode),
+                        sync_root_id: Some(root_owned.id),
+                        is_dir: false,
+                        detail: Some(rej.message),
+                    });
+                }
+                if let Some(tracked) = tracked_exact {
+                    let status = match tracked.sync_state {
+                        SyncState::PendingUpload | SyncState::PendingDownload => {
+                            PathBadgeStatus::Syncing
+                        }
+                        SyncState::ConflictPendingUser | SyncState::Error => PathBadgeStatus::Error,
+                        SyncState::Synced => match disk_meta {
+                            None => PathBadgeStatus::Syncing,
+                            Some(ref m) => {
+                                let size_diff = m.len() as i64 != tracked.size;
+                                let mtime_diff =
+                                    match (metadata_mtime_ns(m), tracked.local_mtime_ns) {
+                                        (Some(cur), Some(saved)) => cur != saved,
+                                        _ => false,
+                                    };
+                                if size_diff || mtime_diff {
+                                    PathBadgeStatus::Syncing
+                                } else {
+                                    PathBadgeStatus::Offline
+                                }
+                            }
+                        },
+                    };
+                    return DiskProbeOutcome::Final(PathBadgeEntry {
+                        path: raw_owned,
+                        status,
+                        pinned: true,
+                        sync_mode: Some(root_owned.sync_mode),
+                        sync_root_id: Some(root_owned.id),
+                        is_dir: false,
+                        detail: None,
+                    });
+                }
+                return DiskProbeOutcome::Final(PathBadgeEntry {
+                    path: raw_owned,
                     status: PathBadgeStatus::Syncing,
                     pinned: true,
-                    sync_mode: Some(root.sync_mode),
-                    sync_root_id: Some(root.id),
+                    sync_mode: Some(root_owned.sync_mode),
+                    sync_root_id: Some(root_owned.id),
                     is_dir: false,
                     detail: None,
-                };
+                });
             }
-            if let Ok(Some(rej)) = self.store.get_rejected_upload(root.id, norm_rel) {
-                return PathBadgeEntry {
-                    path: raw_path.to_string(),
-                    status: PathBadgeStatus::Error,
+
+            // Directory recursive roll-up on `ActiveTwoWay` / `LowFreqClone`:
+            if !norm_rel.is_empty() && disk_meta.is_none() && tracked_exact.is_none() {
+                return DiskProbeOutcome::Final(PathBadgeEntry {
+                    path: raw_owned,
+                    status: PathBadgeStatus::Untracked,
+                    pinned: false,
+                    sync_mode: Some(root_owned.sync_mode),
+                    sync_root_id: Some(root_owned.id),
+                    is_dir: true,
+                    detail: None,
+                });
+            }
+
+            if store
+                .has_active_transfer_sessions_by_prefix(root_owned.id, norm_rel, Utc::now())
+                .unwrap_or(false)
+            {
+                return DiskProbeOutcome::Final(PathBadgeEntry {
+                    path: raw_owned,
+                    status: PathBadgeStatus::Syncing,
                     pinned: true,
-                    sync_mode: Some(root.sync_mode),
-                    sync_root_id: Some(root.id),
-                    is_dir: false,
-                    detail: Some(rej.message),
-                };
+                    sync_mode: Some(root_owned.sync_mode),
+                    sync_root_id: Some(root_owned.id),
+                    is_dir: true,
+                    detail: None,
+                });
             }
-            if let Some(tracked) = tracked_exact {
-                let status = match tracked.sync_state {
-                    SyncState::PendingUpload | SyncState::PendingDownload => {
-                        PathBadgeStatus::Syncing
-                    }
-                    SyncState::ConflictPendingUser | SyncState::Error => PathBadgeStatus::Error,
-                    SyncState::Synced => match disk_meta {
-                        None => PathBadgeStatus::Syncing,
-                        Some(ref m) => {
-                            let size_diff = m.len() as i64 != tracked.size;
-                            let mtime_diff = match (metadata_mtime_ns(m), tracked.local_mtime_ns) {
+
+            const SMALL_SUBTREE_BADGE_LIMIT: usize = 256;
+
+            if store
+                .has_tracked_states_under_prefix(
+                    root_owned.id,
+                    norm_rel,
+                    &[SyncState::PendingUpload, SyncState::PendingDownload],
+                )
+                .unwrap_or(false)
+            {
+                return DiskProbeOutcome::Final(PathBadgeEntry {
+                    path: raw_owned,
+                    status: PathBadgeStatus::Syncing,
+                    pinned: true,
+                    sync_mode: Some(root_owned.sync_mode),
+                    sync_root_id: Some(root_owned.id),
+                    is_dir: true,
+                    detail: None,
+                });
+            }
+
+            let small_subtree = match store.list_tracked_items_by_prefix_bounded(
+                root_owned.id,
+                norm_rel,
+                SMALL_SUBTREE_BADGE_LIMIT + 1,
+            ) {
+                Ok(rows) if rows.len() <= SMALL_SUBTREE_BADGE_LIMIT => Some(rows),
+                _ => None,
+            };
+
+            if let Some(ref tracked_under) = small_subtree {
+                for t in tracked_under
+                    .iter()
+                    .filter(|t| t.item_type == ItemType::File && t.sync_state == SyncState::Synced)
+                {
+                    let tp = root_dir.join(&t.rel_path);
+                    match std::fs::symlink_metadata(&tp) {
+                        Ok(m) => {
+                            let mtime_changed = match (metadata_mtime_ns(&m), t.local_mtime_ns) {
                                 (Some(cur), Some(saved)) => cur != saved,
                                 _ => false,
                             };
-                            if size_diff || mtime_diff {
-                                PathBadgeStatus::Syncing
-                            } else {
-                                PathBadgeStatus::Offline
+                            if m.len() as i64 != t.size || mtime_changed {
+                                return DiskProbeOutcome::Final(PathBadgeEntry {
+                                    path: raw_owned,
+                                    status: PathBadgeStatus::Syncing,
+                                    pinned: true,
+                                    sync_mode: Some(root_owned.sync_mode),
+                                    sync_root_id: Some(root_owned.id),
+                                    is_dir: true,
+                                    detail: None,
+                                });
                             }
                         }
-                    },
-                };
-                return PathBadgeEntry {
-                    path: raw_path.to_string(),
-                    status,
-                    pinned: true,
-                    sync_mode: Some(root.sync_mode),
-                    sync_root_id: Some(root.id),
-                    is_dir: false,
-                    detail: None,
-                };
-            }
-            // Untracked non-ignored local file inside synced root -> pending next scan/upload!
-            return PathBadgeEntry {
-                path: raw_path.to_string(),
-                status: PathBadgeStatus::Syncing,
-                pinned: true,
-                sync_mode: Some(root.sync_mode),
-                sync_root_id: Some(root.id),
-                is_dir: false,
-                detail: None,
-            };
-        }
-
-        // Directory recursive roll-up on `ActiveTwoWay` / `LowFreqClone`:
-        if !norm_rel.is_empty() && disk_meta.is_none() && tracked_exact.is_none() {
-            return PathBadgeEntry {
-                path: raw_path.to_string(),
-                status: PathBadgeStatus::Untracked,
-                pinned: false,
-                sync_mode: Some(root.sync_mode),
-                sync_root_id: Some(root.id),
-                is_dir: true,
-                detail: None,
-            };
-        }
-
-        if self
-            .store
-            .has_active_transfer_sessions_by_prefix(root.id, norm_rel, Utc::now())
-            .unwrap_or(false)
-        {
-            return PathBadgeEntry {
-                path: raw_path.to_string(),
-                status: PathBadgeStatus::Syncing,
-                pinned: true,
-                sync_mode: Some(root.sync_mode),
-                sync_root_id: Some(root.id),
-                is_dir: true,
-                detail: None,
-            };
-        }
-
-        const SMALL_SUBTREE_BADGE_LIMIT: usize = 256;
-
-        if self
-            .store
-            .has_tracked_states_under_prefix(
-                root.id,
-                norm_rel,
-                &[SyncState::PendingUpload, SyncState::PendingDownload],
-            )
-            .unwrap_or(false)
-        {
-            return PathBadgeEntry {
-                path: raw_path.to_string(),
-                status: PathBadgeStatus::Syncing,
-                pinned: true,
-                sync_mode: Some(root.sync_mode),
-                sync_root_id: Some(root.id),
-                is_dir: true,
-                detail: None,
-            };
-        }
-
-        // Only materialize tracked rows for small directories (`<= 256` items); large roots/trees
-        // (100K+ rows) use constant-memory SQLite index probes so badge queries never inflate RSS.
-        let small_subtree = match self.store.list_tracked_items_by_prefix_bounded(
-            root.id,
-            norm_rel,
-            SMALL_SUBTREE_BADGE_LIMIT + 1,
-        ) {
-            Ok(rows) if rows.len() <= SMALL_SUBTREE_BADGE_LIMIT => Some(rows),
-            _ => None,
-        };
-
-        if let Some(ref tracked_under) = small_subtree {
-            for t in tracked_under
-                .iter()
-                .filter(|t| t.item_type == ItemType::File && t.sync_state == SyncState::Synced)
-            {
-                let tp = root_dir.join(&t.rel_path);
-                match std::fs::symlink_metadata(&tp) {
-                    Ok(m) => {
-                        let mtime_changed = match (metadata_mtime_ns(&m), t.local_mtime_ns) {
-                            (Some(cur), Some(saved)) => cur != saved,
-                            _ => false,
-                        };
-                        if m.len() as i64 != t.size || mtime_changed {
-                            return PathBadgeEntry {
-                                path: raw_path.to_string(),
+                        Err(_) => {
+                            return DiskProbeOutcome::Final(PathBadgeEntry {
+                                path: raw_owned,
                                 status: PathBadgeStatus::Syncing,
                                 pinned: true,
-                                sync_mode: Some(root.sync_mode),
-                                sync_root_id: Some(root.id),
+                                sync_mode: Some(root_owned.sync_mode),
+                                sync_root_id: Some(root_owned.id),
                                 is_dir: true,
                                 detail: None,
-                            };
+                            });
                         }
-                    }
-                    Err(_) => {
-                        return PathBadgeEntry {
-                            path: raw_path.to_string(),
-                            status: PathBadgeStatus::Syncing,
-                            pinned: true,
-                            sync_mode: Some(root.sync_mode),
-                            sync_root_id: Some(root.id),
-                            is_dir: true,
-                            detail: None,
-                        };
                     }
                 }
             }
-        }
 
-        // Inspect nested carved-out `OnlineOnly` child roots strictly inside `full_path` BEFORE
-        // returning `Error` so `Syncing > Error` precedence is preserved across mixed parent/child trees.
-        let nested_online: Vec<&SyncRoot> = all_roots
-            .iter()
-            .filter(|r| {
-                r.enabled
-                    && r.id != root.id
-                    && r.sync_mode == SyncMode::OnlineOnly
-                    && is_strict_subpath(effective_sync_root_path(r), &full_path)
-            })
-            .collect();
-        let mut nested_statuses: Vec<(PathBadgeStatus, Option<String>)> =
-            Vec::with_capacity(nested_online.len());
-        for child in &nested_online {
-            let (child_status, child_detail) = if let Some(Ok((st, _, _, det))) =
-                self.mount_manager.query_rel_path_badge(child.id, "").await
-            {
-                (st, det)
+            let nested_online_ids: Vec<i64> = all_roots_owned
+                .iter()
+                .filter(|r| {
+                    r.enabled
+                        && r.id != root_owned.id
+                        && r.sync_mode == SyncMode::OnlineOnly
+                        && is_strict_subpath(effective_sync_root_path(r), &full_path)
+                })
+                .map(|r| r.id)
+                .collect();
+
+            let has_local_error = store
+                .has_tracked_states_under_prefix(
+                    root_owned.id,
+                    norm_rel,
+                    &[SyncState::ConflictPendingUser, SyncState::Error],
+                )
+                .unwrap_or(false);
+            let first_rej_message = if has_local_error {
+                None
             } else {
-                let child_ignore = self.load_root_ignore_filter(child);
-                let child_path_str = effective_sync_root_path(child).to_string_lossy();
-                let headless = self
-                    .query_online_only_badge_headless(
-                        &child_path_str,
-                        child,
-                        "",
-                        &child_ignore,
-                        engine,
-                        hyd,
-                    )
-                    .await;
-                (headless.status, headless.detail)
+                store
+                    .list_rejected_uploads_by_prefix(root_owned.id, norm_rel)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .next()
+                    .map(|r| r.message)
             };
+
+            let mut has_untracked_direct_child = false;
+            if !has_local_error && first_rej_message.is_none() {
+                if let Some(ref tracked_under) = small_subtree {
+                    if full_path.is_dir() {
+                        if let Ok(rd) = std::fs::read_dir(&full_path) {
+                            for entry in rd.take(128).flatten() {
+                                let name = entry.file_name();
+                                let Some(name_str) = name.to_str() else {
+                                    continue;
+                                };
+                                let child_rel = if norm_rel.is_empty() {
+                                    name_str.to_string()
+                                } else {
+                                    format!("{norm_rel}/{name_str}")
+                                };
+                                if ignore_owned.matches_builtin_or_db_exclusion_local(&child_rel) {
+                                    continue;
+                                }
+                                let child_is_dir =
+                                    entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                                if ignore_owned.should_ignore_local(&child_rel, child_is_dir) {
+                                    continue;
+                                }
+                                if !tracked_under.iter().any(|t| t.rel_path == child_rel) {
+                                    has_untracked_direct_child = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let has_local_offline_files = if nested_online_ids.is_empty() {
+                true
+            } else {
+                match small_subtree {
+                    Some(ref tracked_under) => {
+                        tracked_under.iter().any(|t| t.item_type == ItemType::File)
+                    }
+                    None => store
+                        .has_tracked_file_under_prefix(root_owned.id, norm_rel)
+                        .unwrap_or(false),
+                }
+            };
+
+            DiskProbeOutcome::ContinueAfterNested {
+                has_local_error,
+                first_rej_message,
+                has_untracked_direct_child,
+                has_local_offline_files,
+                nested_online_ids,
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            DiskProbeOutcome::Final(PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Offline,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            })
+        });
+
+        let DiskProbeOutcome::ContinueAfterNested {
+            has_local_error,
+            first_rej_message,
+            has_untracked_direct_child,
+            has_local_offline_files,
+            nested_online_ids,
+        } = probe
+        else {
+            if let DiskProbeOutcome::Final(entry) = probe {
+                return entry;
+            }
+            unreachable!();
+        };
+
+        let mut nested_statuses: Vec<(PathBadgeStatus, Option<String>)> =
+            Vec::with_capacity(nested_online_ids.len());
+        for child_id in nested_online_ids {
+            let (child_status, child_detail) =
+                if let Some(cached) = nested_online_cache.get(&child_id) {
+                    cached.clone()
+                } else {
+                    let res = if let Some(Ok((st, _, _, det))) =
+                        self.mount_manager.query_rel_path_badge(child_id, "").await
+                    {
+                        (st, det)
+                    } else if let Some(child) = all_roots.iter().find(|r| r.id == child_id) {
+                        let child_ignore = self.load_root_ignore_filter(child);
+                        let child_path_str = effective_sync_root_path(child).to_string_lossy();
+                        let headless = self
+                            .query_online_only_badge_headless(
+                                &child_path_str,
+                                child,
+                                "",
+                                &child_ignore,
+                                engine,
+                                hyd,
+                            )
+                            .await;
+                        (headless.status, headless.detail)
+                    } else {
+                        (PathBadgeStatus::OnlineOnly, None)
+                    };
+                    nested_online_cache.insert(child_id, res.clone());
+                    res
+                };
             if child_status == PathBadgeStatus::Syncing {
                 return PathBadgeEntry {
                     path: raw_path.to_string(),
@@ -5371,15 +6836,7 @@ impl DaemonController {
             nested_statuses.push((child_status, child_detail));
         }
 
-        if self
-            .store
-            .has_tracked_states_under_prefix(
-                root.id,
-                norm_rel,
-                &[SyncState::ConflictPendingUser, SyncState::Error],
-            )
-            .unwrap_or(false)
-        {
+        if has_local_error {
             return PathBadgeEntry {
                 path: raw_path.to_string(),
                 status: PathBadgeStatus::Error,
@@ -5391,13 +6848,7 @@ impl DaemonController {
             };
         }
 
-        if let Some(first_rej) = self
-            .store
-            .list_rejected_uploads_by_prefix(root.id, norm_rel)
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-        {
+        if let Some(rej_msg) = first_rej_message {
             return PathBadgeEntry {
                 path: raw_path.to_string(),
                 status: PathBadgeStatus::Error,
@@ -5405,7 +6856,7 @@ impl DaemonController {
                 sync_mode: Some(root.sync_mode),
                 sync_root_id: Some(root.id),
                 is_dir: true,
-                detail: Some(first_rej.message),
+                detail: Some(rej_msg),
             };
         }
 
@@ -5424,56 +6875,20 @@ impl DaemonController {
             };
         }
 
-        // Quick direct-child check for brand-new untracked non-ignored files in small folders
-        if let Some(ref tracked_under) = small_subtree {
-            if full_path.is_dir() {
-                if let Ok(rd) = std::fs::read_dir(&full_path) {
-                    for entry in rd.take(128).flatten() {
-                        let name = entry.file_name();
-                        let Some(name_str) = name.to_str() else {
-                            continue;
-                        };
-                        let child_rel = if norm_rel.is_empty() {
-                            name_str.to_string()
-                        } else {
-                            format!("{norm_rel}/{name_str}")
-                        };
-                        if ignore.matches_builtin_or_db_exclusion_local(&child_rel) {
-                            continue;
-                        }
-                        let child_is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                        if ignore.should_ignore_local(&child_rel, child_is_dir) {
-                            continue;
-                        }
-                        if !tracked_under.iter().any(|t| t.rel_path == child_rel) {
-                            return PathBadgeEntry {
-                                path: raw_path.to_string(),
-                                status: PathBadgeStatus::Syncing,
-                                pinned: true,
-                                sync_mode: Some(root.sync_mode),
-                                sync_root_id: Some(root.id),
-                                is_dir: true,
-                                detail: None,
-                            };
-                        }
-                    }
-                }
-            }
+        if has_untracked_direct_child {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Syncing,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
         }
 
         if !nested_statuses.is_empty() {
             let mut statuses = Vec::with_capacity(nested_statuses.len() + 1);
-            // Count local offline content ONLY when tracked files (or non-ancestor child items)
-            // exist locally — not merely the queried ancestor folder's own tracked row!
-            let has_local_offline_files = match small_subtree {
-                Some(ref tracked_under) => {
-                    tracked_under.iter().any(|t| t.item_type == ItemType::File)
-                }
-                None => self
-                    .store
-                    .has_tracked_file_under_prefix(root.id, norm_rel)
-                    .unwrap_or(false),
-            };
             if has_local_offline_files {
                 statuses.push(PathBadgeStatus::Offline);
             }
@@ -6212,6 +7627,10 @@ impl DaemonController {
             ..AdoptionJobProgress::default()
         });
 
+        self.ops.preempt_if_lower_priority_active(
+            OP_PRIORITY_INTERACTIVE,
+            PreemptReason::HigherPriority,
+        );
         let _sync_guard = if let Some(ref sig) = cancel {
             tokio::select! {
                 biased;
@@ -6435,7 +7854,7 @@ impl DaemonController {
             }
         }
 
-        self.sync_watcher_from_store();
+        self.sync_watcher_from_store_async().await;
         {
             let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             guard.suppress_root(report.sync_root.id, Duration::from_secs(2));
@@ -6449,7 +7868,6 @@ impl DaemonController {
         &self,
         raw_path: &str,
     ) -> Result<SubtreeRootOutcome, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return Err((
@@ -6627,10 +8045,17 @@ impl DaemonController {
             ));
         }
 
-        // 1. Pre-check zero dirty local edits BEFORE modifying exclusions, watcher, or disk.
-        let dirty_paths = engine
-            .find_dirty_local_paths_for_subtree(&parent_root, &rel_path)
-            .map_err(|e| ("make_online_only_failed", e.to_string()))?;
+        // 1. Pre-check zero dirty local edits BEFORE modifying exclusions, watcher, or disk
+        //    (offloaded onto `spawn_blocking` so Tokio worker threads stay responsive to IPC polls).
+        let engine_for_dirty = Arc::clone(&engine);
+        let parent_for_dirty = parent_root.clone();
+        let rel_for_dirty = rel_path.clone();
+        let dirty_paths = tokio::task::spawn_blocking(move || {
+            engine_for_dirty.find_dirty_local_paths_for_subtree(&parent_for_dirty, &rel_for_dirty)
+        })
+        .await
+        .map_err(|e| ("make_online_only_failed", e.to_string()))?
+        .map_err(|e| ("make_online_only_failed", e.to_string()))?;
         if !dirty_paths.is_empty() {
             return Ok(SubtreeRootOutcome::DirtyBlocked {
                 rel_path_prefix: rel_path,
@@ -6670,19 +8095,30 @@ impl DaemonController {
             }
         }
 
-        // 3. Immediately detach parent `inotify` watches from the subtree & suppress parent briefly.
-        self.sync_watcher_from_store();
+        // 3. Incrementally detach parent `inotify` watches from the subtree & suppress parent briefly
+        //    (O(in-memory watched dirs), zero full-root disk walk).
+        self.sync_watcher_root_unwatch_async(parent_root.id).await;
         {
             let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             guard.suppress_root(parent_root.id, Duration::from_secs(2));
         }
 
-        // 4. Unlink clean local copies directly + remove SQLite rows + `PRAGMA incremental_vacuum`.
+        // 4. Unlink clean local copies directly + remove SQLite rows + `PRAGMA incremental_vacuum`
+        //    (offloaded onto `spawn_blocking`, reusing Step 1's verified clean scan under `sync_lock`).
         //    Note: if this fails mid-way, keep parent exclusions intact so partial unlinks can never
         //    propagate accidental deletions to Box.
-        let dehydrate_report = engine
-            .dehydrate_clean_subtree_for_online_only(&parent_root, &rel_path)
-            .map_err(|e| ("make_online_only_failed", e.to_string()))?;
+        let engine_for_dehydrate = Arc::clone(&engine);
+        let parent_for_dehydrate = parent_root.clone();
+        let rel_for_dehydrate = rel_path.clone();
+        let dehydrate_report = tokio::task::spawn_blocking(move || {
+            engine_for_dehydrate.dehydrate_verified_clean_subtree_for_online_only(
+                &parent_for_dehydrate,
+                &rel_for_dehydrate,
+            )
+        })
+        .await
+        .map_err(|e| ("make_online_only_failed", e.to_string()))?
+        .map_err(|e| ("make_online_only_failed", e.to_string()))?;
 
         // 5. Register carved-out nested `OnlineOnly` `SyncRoot` and mount `fuse.openboxsync`.
         //    Step 4 already removed SQLite tracked rows for the subtree, so rolling back newly added
@@ -6713,12 +8149,14 @@ impl DaemonController {
                         &box_folder_id,
                     );
                 }
-                self.sync_watcher_from_store();
+                self.sync_watcher_root_watch_subtree_async(parent_root.id, &rel_path)
+                    .await;
                 return Err(("root_init_failed", e.to_string()));
             }
         };
 
-        self.sync_watcher_from_store();
+        // Record the new carved-out OnlineOnly path in parent's lexical `skip_paths` (zero disk walk).
+        self.sync_watcher_root_unwatch_async(parent_root.id).await;
         if let Err(e) = self.sync_online_only_mounts().await {
             let _ = self.mount_manager.unmount_root(child_root.id).await;
             let _ = self.store.deselect_sync_root(child_root.id);
@@ -6738,7 +8176,8 @@ impl DaemonController {
                     &box_folder_id,
                 );
             }
-            self.sync_watcher_from_store();
+            self.sync_watcher_root_watch_subtree_async(parent_root.id, &rel_path)
+                .await;
             return Err(("fuse_mount_failed", e.to_string()));
         }
 
@@ -6768,7 +8207,6 @@ impl DaemonController {
         &self,
         raw_path: &str,
     ) -> Result<SubtreeRootOutcome, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {
             return Err((
@@ -6892,20 +8330,27 @@ impl DaemonController {
             }
         }
 
-        // Sync watcher immediately so even if hydration below fails transiently, the parent watch
-        // state already reflects the removed child root and exclusions.
-        self.sync_watcher_from_store();
+        // Sync watcher incrementally so even if hydration below fails transiently, the parent watch
+        // state already reflects the removed child root and exclusions (zero sibling disk walk).
+        self.sync_watcher_root_watch_subtree_async(parent_root.id, &rel_in_parent)
+            .await;
 
-        // 5. Hydrate restored subfolder back into the enclosing parent root.
+        // 5. Hydrate ONLY the restored subfolder back into the enclosing parent root (never
+        //    crawling untouched sibling folders across the parent root).
+        {
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            guard.suppress_root(parent_root.id, Duration::from_secs(3));
+        }
         let scan_local = parent_root.sync_mode == SyncMode::ActiveTwoWay;
         let rep = engine
-            .reconcile_and_sync_root(&parent_root, scan_local)
+            .reconcile_subtree_from_box(&parent_root, &rel_in_parent, scan_local)
             .await
             .map_err(|e| ("hydrate_failed", e.to_string()))?;
         self.process_sync_report(parent_root.id, rep).await;
 
-        // 6. Re-sync `inotify` watches so the restored folder & its newly hydrated subdirectories are watched.
-        self.sync_watcher_from_store();
+        // 6. Incrementally attach `inotify` watches to the restored folder & its newly hydrated subdirectories.
+        self.sync_watcher_root_watch_subtree_async(parent_root.id, &rel_in_parent)
+            .await;
         let _ = self.store.log_activity(&NewActivityEntry {
             level: ActivityLevel::Info,
             category: "restore_local".to_string(),
@@ -6939,7 +8384,6 @@ impl DaemonController {
         new_name: &str,
         new_parent_path: Option<&str>,
     ) -> Result<RootStatusSummary, (&'static str, String)> {
-        let _sync_guard = self.acquire_sync_lock_for_ipc().await?;
         let clean_name = validate_folder_basename(new_name)?;
         let engine = self.ensure_sync_allowed().await?;
 
@@ -7241,32 +8685,10 @@ impl DaemonController {
                     added_new_parent_rel = true;
                 }
             }
-            self.sync_watcher_from_store();
+            self.sync_watcher_root_unwatch_async(new_p.id).await;
             let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             guard.suppress_root(new_p.id, Duration::from_secs(3));
         }
-
-        let rollback_new_parent_rules = || {
-            if let Some(new_p) = new_parent_root {
-                if added_new_parent_rel {
-                    if let Some(ref new_rel) = new_rel_in_parent {
-                        let _ = self.store.remove_exclusion_rule_by_key(
-                            new_p.id,
-                            ExclusionRuleType::RelPath,
-                            &normalize_rel_path(new_rel),
-                        );
-                    }
-                }
-                if added_new_parent_box_id {
-                    let _ = self.store.remove_exclusion_rule_by_key(
-                        new_p.id,
-                        ExclusionRuleType::BoxItemId,
-                        &root.box_folder_id,
-                    );
-                }
-                self.sync_watcher_from_store();
-            }
-        };
 
         // 2. Rename/move local mountpoint directory (2-step safe on case-only renames).
         let rename_res: Result<(), (&'static str, String)> = (|| {
@@ -7322,7 +8744,30 @@ impl DaemonController {
             Ok(())
         })();
         if let Err(err) = rename_res {
-            rollback_new_parent_rules();
+            if let Some(new_p) = new_parent_root {
+                if added_new_parent_rel {
+                    if let Some(ref new_rel) = new_rel_in_parent {
+                        let _ = self.store.remove_exclusion_rule_by_key(
+                            new_p.id,
+                            ExclusionRuleType::RelPath,
+                            &normalize_rel_path(new_rel),
+                        );
+                    }
+                }
+                if added_new_parent_box_id {
+                    let _ = self.store.remove_exclusion_rule_by_key(
+                        new_p.id,
+                        ExclusionRuleType::BoxItemId,
+                        &root.box_folder_id,
+                    );
+                }
+                if let Some(ref new_rel) = new_rel_in_parent {
+                    self.sync_watcher_root_watch_subtree_async(new_p.id, new_rel)
+                        .await;
+                } else {
+                    self.sync_watcher_root_unwatch_async(new_p.id).await;
+                }
+            }
             return Err(err);
         }
 
@@ -7381,8 +8826,15 @@ impl DaemonController {
                 .map_err(|e| ("db_error", e.to_string()))?
         };
 
-        // 5. Re-sync watcher & remount FUSE at `new_dir`.
-        self.sync_watcher_from_store();
+        // 5. Incrementally update enclosing parent watchers & remount FUSE at `new_dir`.
+        if let Some(old_p) = old_parent_root {
+            self.sync_watcher_root_unwatch_async(old_p.id).await;
+        }
+        if let Some(new_p) = new_parent_root {
+            if old_parent_root.is_none_or(|op| op.id != new_p.id) {
+                self.sync_watcher_root_unwatch_async(new_p.id).await;
+            }
+        }
         self.sync_online_only_mounts()
             .await
             .map_err(|e| ("fuse_mount_failed", e.to_string()))?;
@@ -7468,7 +8920,9 @@ impl DaemonController {
             ),
             details_json: None,
         });
-        self.sync_watcher_from_store();
+        if let Some(parent) = old_parent_root {
+            self.sync_watcher_root_unwatch_async(parent.id).await;
+        }
         true
     }
 

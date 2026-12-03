@@ -84,6 +84,8 @@ pub struct TraySnapshot {
     pub recovery_issues_count: usize,
     pub waiting_mounts: Vec<String>,
     pub last_error: Option<String>,
+    pub active_operation_label: Option<String>,
+    pub queued_operations_total: usize,
     pub active_transfers: Vec<ActiveTransferSummary>,
     pub recent_transfers: Vec<RecentTransferSummary>,
 }
@@ -104,6 +106,8 @@ impl Default for TraySnapshot {
             recovery_issues_count: 0,
             waiting_mounts: Vec::new(),
             last_error: None,
+            active_operation_label: None,
+            queued_operations_total: 0,
             active_transfers: Vec::new(),
             recent_transfers: Vec::new(),
         }
@@ -117,6 +121,13 @@ impl From<&DaemonStatus> for TraySnapshot {
         } else {
             Vec::new()
         };
+        let active_operation_label = s.active_operation.as_ref().map(|op| {
+            op.detail
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .unwrap_or(&op.label)
+                .to_string()
+        });
         Self {
             phase: s.phase,
             paused: s.paused,
@@ -131,6 +142,8 @@ impl From<&DaemonStatus> for TraySnapshot {
             recovery_issues_count: s.recovery_issues.len(),
             waiting_mounts,
             last_error: s.last_error.clone(),
+            active_operation_label,
+            queued_operations_total: s.queued_operations_total,
             active_transfers: s.active_transfers.clone(),
             recent_transfers: s.recent_transfers.clone(),
         }
@@ -205,6 +218,13 @@ impl TraySnapshot {
                         format!("Syncing: {arrow} {name} ({pct}%)")
                     } else {
                         format!("Syncing: {arrow} {name}")
+                    }
+                } else if let Some(ref op_label) = self.active_operation_label {
+                    let short = truncate_label(op_label, 48);
+                    if self.queued_operations_total > 0 {
+                        format!("{short} (+{} queued)", self.queued_operations_total)
+                    } else {
+                        short
                     }
                 } else {
                     let total = self.fast_in_flight + self.heavy_in_flight;

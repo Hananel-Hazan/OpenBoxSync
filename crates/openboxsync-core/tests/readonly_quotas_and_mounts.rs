@@ -1157,18 +1157,14 @@ async fn test_exfat_mount_disables_synthetic_inode_moves_and_falls_back_safely_o
     let dst_file = sub_b.join("slide_deck.pptx");
     fs::rename(&src_file, &dst_file).unwrap();
 
+    // Local-first delta fallback MUST NOT crawl untouched Box root "0"!
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "entries": [
-                { "id": "fld-a", "type": "folder", "name": "sub_a", "etag": "efa" },
-                { "id": "fld-b", "type": "folder", "name": "sub_b", "etag": "efb" }
-            ]
-        })))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
-    // 2 calls expected: 1 during initial scoped `sub_a` scan + 1 during full-root fallback!
+    // 1 call during initial scoped `sub_a` scan; local-first delta fallback verifies `f-deck` directly.
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-a/items"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1182,7 +1178,22 @@ async fn test_exfat_mount_disables_synthetic_inode_moves_and_falls_back_safely_o
                 "parent": { "id": "fld-a", "type": "folder" }
             }]
         })))
-        .expect(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-deck"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "f-deck",
+            "type": "file",
+            "name": "slide_deck.pptx",
+            "size": payload.len(),
+            "sha1": payload_sha1,
+            "etag": "edeck1",
+            "item_status": "active",
+            "parent": { "id": "fld-a", "type": "folder" }
+        })))
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -1542,15 +1553,11 @@ async fn test_move_sync_root_refreshes_stale_inodes_preventing_scoped_delete_rem
     )
     .unwrap();
 
+    // Local-first delta fallback MUST NOT crawl untouched Box root "0"!
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "entries": [
-                { "id": "fld-a", "type": "folder", "name": "sub_a", "etag": "ef1", "parent": { "id": "0", "type": "folder" } },
-                { "id": "fld-b", "type": "folder", "name": "sub_b", "etag": "ef1", "parent": { "id": "0", "type": "folder" } }
-            ]
-        })))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -1566,7 +1573,22 @@ async fn test_move_sync_root_refreshes_stale_inodes_preventing_scoped_delete_rem
                 "parent": { "id": "fld-a", "type": "folder" }
             }]
         })))
-        .expect(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-imp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "f-imp",
+            "type": "file",
+            "name": "important.bin",
+            "size": payload.len(),
+            "sha1": payload_sha1,
+            "etag": "eimp1",
+            "item_status": "active",
+            "parent": { "id": "fld-a", "type": "folder" }
+        })))
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))

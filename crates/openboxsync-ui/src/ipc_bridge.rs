@@ -20,14 +20,16 @@ use openboxsync_core::ipc::{
     IpcResponse, PathBadgeEntry, RecoveryAction, RootStatusSummary, SystemCheckInfo,
 };
 use openboxsync_core::paths::{
-    open_url_on_host, sanitize_host_command_env, AppPaths, RealUserHome,
+    open_url_on_host, sanitize_host_command_env, spawn_detached_daemon, AppPaths,
+    DetachedDaemonLaunch, RealUserHome,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc as tokio_mpsc, watch};
 
 #[derive(Debug, Clone)]
 pub struct AuthReloadInfo {
@@ -35,21 +37,6 @@ pub struct AuthReloadInfo {
     pub user_login: Option<String>,
     pub enterprise: Option<String>,
     pub status: Option<DaemonStatus>,
-}
-
-#[derive(Debug, Clone)]
-pub enum DeselectUiOutcome {
-    Done(String, Box<DaemonStatus>),
-    DirtyBlocked { dirty_paths: Vec<String> },
-}
-
-#[derive(Debug, Clone)]
-pub enum SubtreeUiOutcome {
-    Updated(Box<RootStatusSummary>, Box<DaemonStatus>),
-    DirtyBlocked {
-        rel_path_prefix: String,
-        dirty_paths: Vec<String>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +63,101 @@ pub enum NativeDirPickOutcome {
     Unavailable,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusActionSpec {
+    MakeSubtreeOnlineOnly {
+        path: String,
+    },
+    RestoreSubtreeLocal {
+        path: String,
+    },
+    DeselectSubtree {
+        root_id: i64,
+        root_name: String,
+        rel_path_prefix: String,
+        dirty_policy: DeselectDirtyPolicyDto,
+    },
+    IncludeSubtree {
+        root_id: i64,
+        rel_path_prefix: String,
+        box_item_id: Option<String>,
+        hydrate: bool,
+    },
+    SetPathPinned {
+        path: String,
+        pinned: bool,
+    },
+    UpsertSyncRoot {
+        box_folder_id: String,
+        name: String,
+        sync_mode: SyncMode,
+        local_path: String,
+        local_override_path: Option<String>,
+    },
+    DeselectSyncRoot {
+        root_id: i64,
+        root_name: String,
+        dirty_policy: DeselectDirtyPolicyDto,
+        delete_local_files: bool,
+    },
+    MoveSyncRoot {
+        root_id: i64,
+        new_path: String,
+        as_override: bool,
+        move_existing_files: bool,
+    },
+}
+
+#[derive(Debug)]
+pub enum ActionJobOutcome {
+    RootUpdated {
+        root: Box<RootStatusSummary>,
+        status: Box<DaemonStatus>,
+    },
+    SubtreeConverted {
+        path: String,
+        is_restore: bool,
+        root: Box<RootStatusSummary>,
+        status: Box<DaemonStatus>,
+        summary: String,
+    },
+    SubtreeDirtyBlocked {
+        path: String,
+        is_restore: bool,
+        rel_path_prefix: String,
+        dirty_paths: Vec<String>,
+    },
+    DeselectDone {
+        summary: String,
+        status: Box<DaemonStatus>,
+    },
+    DeselectDirtyBlocked {
+        root_id: i64,
+        root_name: String,
+        rel_path_prefix: Option<String>,
+        dirty_paths: Vec<String>,
+    },
+    Ack {
+        summary: String,
+        status: Box<DaemonStatus>,
+    },
+    PinUpdated {
+        entry: PathBadgeEntry,
+        summary: String,
+    },
+    Cancelled,
+    Failed {
+        code: Option<String>,
+        raw_error: String,
+    },
+}
+
+#[derive(Debug)]
+struct QueuedMutationJob {
+    id: u64,
+    spec: StatusActionSpec,
+}
+
 #[derive(Debug)]
 pub enum UiEvent {
     DaemonStatusUpdated(Result<DaemonStatus, String>),
@@ -91,18 +173,21 @@ pub enum UiEvent {
         append: bool,
         result: Result<BoxFolderListing, String>,
     },
-    RootUpdated(Result<(RootStatusSummary, DaemonStatus), String>),
-    DeselectResult {
-        root_id: i64,
-        root_name: String,
-        rel_path_prefix: Option<String>,
-        result: Result<DeselectUiOutcome, String>,
+    ActionJobStarted {
+        id: u64,
+    },
+    ActionJobProgress {
+        id: u64,
+        detail: String,
+    },
+    ActionJobFinished {
+        id: u64,
+        outcome: Box<ActionJobOutcome>,
     },
     ActionFeedback(Result<(String, Option<DaemonStatus>), String>),
     SetupCompleted(Result<(String, DaemonStatus), String>),
     HydrationStatusUpdated(Result<HydrationStatusDto, String>),
     HydrationCacheEmptied(Result<(usize, u64, HydrationStatusDto), String>),
-    PathPinUpdated(Result<(PathBadgeEntry, String), String>),
     PathBadgesUpdated(Result<Vec<PathBadgeEntry>, String>),
     BadgesStatusUpdated(Result<BadgesStatusDto, String>),
     BadgesToggled(Result<(bool, BadgesStatusDto), String>),
@@ -116,21 +201,20 @@ pub enum UiEvent {
     },
     AdoptionPreviewLoaded(Result<Box<AdoptionPreview>, String>),
     AdoptionCompleted(Result<(Box<AdoptionReport>, Box<DaemonStatus>), String>),
-    SubtreeOnlineOnlyResult {
-        path: String,
-        is_restore: bool,
-        result: Result<SubtreeUiOutcome, String>,
-    },
     OnlineOnlyRootRenamed(Result<(RootStatusSummary, DaemonStatus), String>),
     DirectoryPicked {
         target: DirPickTarget,
         outcome: NativeDirPickOutcome,
         initial_dir: PathBuf,
     },
+    DaemonStartRequested(Result<u32, String>),
+    DaemonStopped(Result<String, String>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
 const ADOPTION_POLL_INTERVAL: Duration = Duration::from_millis(400);
+const MAX_SYNC_BUSY_RETRIES: usize = 3;
+const DEFAULT_SYNC_BUSY_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 type AuthCancelSlot = Arc<StdMutex<Option<(u64, watch::Sender<bool>)>>>;
 
@@ -138,6 +222,7 @@ pub struct IpcBridge {
     rt: tokio::runtime::Runtime,
     paths: AppPaths,
     api_base_url: String,
+    upload_base_url: String,
     tx: mpsc::Sender<UiEvent>,
     rx: mpsc::Receiver<UiEvent>,
     egui_ctx: Arc<OnceLock<egui::Context>>,
@@ -146,6 +231,13 @@ pub struct IpcBridge {
     adoption_poll_cancel_tx: AuthCancelSlot,
     adoption_gen: AtomicU64,
     active_scan_job_id: Arc<StdMutex<Option<String>>>,
+    mutation_tx: tokio_mpsc::UnboundedSender<QueuedMutationJob>,
+    cancelled_mutation_ids: Arc<StdMutex<HashSet<u64>>>,
+    status_poll_in_flight: Arc<AtomicBool>,
+    hydration_poll_in_flight: Arc<AtomicBool>,
+    conflicts_poll_in_flight: Arc<AtomicBool>,
+    badges_poll_in_flight: Arc<AtomicBool>,
+    pending_badge_paths: Arc<StdMutex<Option<Vec<String>>>>,
 }
 
 impl Drop for IpcBridge {
@@ -172,25 +264,98 @@ impl Drop for IpcBridge {
 }
 
 impl IpcBridge {
+    #[cfg(test)]
     pub fn new(paths: AppPaths, api_base_url: String) -> anyhow::Result<Self> {
+        Self::new_with_urls(paths, api_base_url, DEFAULT_BOX_UPLOAD_BASE_URL.to_string())
+    }
+
+    pub fn new_with_urls(
+        paths: AppPaths,
+        api_base_url: String,
+        upload_base_url: String,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_retry_delay_and_urls(
+            paths,
+            api_base_url,
+            upload_base_url,
+            DEFAULT_SYNC_BUSY_RETRY_DELAY,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_retry_delay(
+        paths: AppPaths,
+        api_base_url: String,
+        sync_busy_retry_delay: Duration,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_retry_delay_and_urls(
+            paths,
+            api_base_url,
+            DEFAULT_BOX_UPLOAD_BASE_URL.to_string(),
+            sync_busy_retry_delay,
+        )
+    }
+
+    fn new_with_retry_delay_and_urls(
+        paths: AppPaths,
+        api_base_url: String,
+        upload_base_url: String,
+        sync_busy_retry_delay: Duration,
+    ) -> anyhow::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?;
         let (tx, rx) = mpsc::channel();
+        let egui_ctx = Arc::new(OnceLock::new());
+        let (mutation_tx, mutation_rx) = tokio_mpsc::unbounded_channel();
+        let cancelled_mutation_ids = Arc::new(StdMutex::new(HashSet::new()));
+
+        rt.spawn(run_mutation_queue_worker(
+            paths.socket_path(),
+            mutation_rx,
+            tx.clone(),
+            Arc::clone(&egui_ctx),
+            Arc::clone(&cancelled_mutation_ids),
+            sync_busy_retry_delay,
+        ));
+
         Ok(Self {
             rt,
             paths,
             api_base_url,
+            upload_base_url,
             tx,
             rx,
-            egui_ctx: Arc::new(OnceLock::new()),
+            egui_ctx,
             auth_cancel_tx: Arc::new(StdMutex::new(None)),
             auth_gen: AtomicU64::new(0),
             adoption_poll_cancel_tx: Arc::new(StdMutex::new(None)),
             adoption_gen: AtomicU64::new(0),
             active_scan_job_id: Arc::new(StdMutex::new(None)),
+            mutation_tx,
+            cancelled_mutation_ids,
+            status_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            hydration_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            conflicts_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            badges_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_badge_paths: Arc::new(StdMutex::new(None)),
         })
+    }
+
+    /// Enqueues a status/folder mutation to run strictly in FIFO order on the background queue
+    /// worker so rapid multi-item clicks never collide on the daemon's sync lock.
+    pub fn enqueue_status_action(&self, id: u64, spec: StatusActionSpec) {
+        let _ = self.mutation_tx.send(QueuedMutationJob { id, spec });
+    }
+
+    /// Marks a queued status action ID as cancelled so the FIFO worker skips it before sending
+    /// (or stops waiting between `sync_busy` retries).
+    pub fn cancel_queued_action(&self, id: u64) {
+        self.cancelled_mutation_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id);
     }
 
     fn stop_adoption_poller(&self) {
@@ -270,6 +435,33 @@ impl IpcBridge {
         });
     }
 
+    fn spawn_single_flight_ipc(
+        &self,
+        flag: &Arc<AtomicBool>,
+        req: IpcRequest,
+        map: impl FnOnce(Result<IpcPayload, String>) -> UiEvent + Send + 'static,
+    ) {
+        if flag.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let flag = Arc::clone(flag);
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(&sock, &req).await {
+                Ok(IpcResponse::Ok(payload)) => Ok(payload),
+                Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                Err(err) => Err(err.to_string()),
+            };
+            flag.store(false, Ordering::Release);
+            let _ = tx.send(map(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub fn refresh_all(&self) {
         self.refresh_status();
         self.refresh_system_info();
@@ -280,7 +472,7 @@ impl IpcBridge {
     }
 
     pub fn refresh_status(&self) {
-        self.spawn_ipc(IpcRequest::Status, |res| {
+        self.spawn_single_flight_ipc(&self.status_poll_in_flight, IpcRequest::Status, |res| {
             UiEvent::DaemonStatusUpdated(res.and_then(|p| match p {
                 IpcPayload::Status(s) => Ok(s),
                 other => Err(format!("unexpected status payload: {other:?}")),
@@ -298,12 +490,16 @@ impl IpcBridge {
     }
 
     pub fn refresh_conflicts(&self) {
-        self.spawn_ipc(IpcRequest::ListConflicts, |res| {
-            UiEvent::ConflictsUpdated(res.and_then(|p| match p {
-                IpcPayload::Conflicts(c) => Ok(c),
-                other => Err(format!("unexpected conflicts payload: {other:?}")),
-            }))
-        });
+        self.spawn_single_flight_ipc(
+            &self.conflicts_poll_in_flight,
+            IpcRequest::ListConflicts,
+            |res| {
+                UiEvent::ConflictsUpdated(res.and_then(|p| match p {
+                    IpcPayload::Conflicts(c) => Ok(c),
+                    other => Err(format!("unexpected conflicts payload: {other:?}")),
+                }))
+            },
+        );
     }
 
     pub fn refresh_activity(&self) {
@@ -599,153 +795,6 @@ impl IpcBridge {
         );
     }
 
-    pub fn upsert_sync_root(
-        &self,
-        box_folder_id: String,
-        name: String,
-        sync_mode: SyncMode,
-        local_path: String,
-        local_override_path: Option<String>,
-    ) {
-        self.spawn_ipc(
-            IpcRequest::UpsertSyncRoot {
-                box_folder_id,
-                name,
-                sync_mode,
-                local_path,
-                local_override_path,
-            },
-            |res| {
-                UiEvent::RootUpdated(res.and_then(|p| match p {
-                    IpcPayload::RootUpdated { root, status } => Ok((root, status)),
-                    other => Err(format!("unexpected root_updated payload: {other:?}")),
-                }))
-            },
-        );
-    }
-
-    pub fn move_sync_root(
-        &self,
-        root_id: i64,
-        new_path: String,
-        as_override: bool,
-        move_existing_files: bool,
-    ) {
-        self.spawn_ipc(
-            IpcRequest::MoveSyncRoot {
-                root_id,
-                new_path,
-                as_override,
-                move_existing_files,
-            },
-            |res| {
-                UiEvent::RootUpdated(res.and_then(|p| match p {
-                    IpcPayload::RootUpdated { root, status } => Ok((root, status)),
-                    other => Err(format!("unexpected root_updated payload: {other:?}")),
-                }))
-            },
-        );
-    }
-
-    pub fn deselect_sync_root(
-        &self,
-        root_id: i64,
-        root_name: String,
-        dirty_policy: DeselectDirtyPolicyDto,
-        delete_local_files: bool,
-    ) {
-        self.spawn_ipc(
-            IpcRequest::DeselectSyncRoot {
-                root_id,
-                dirty_policy,
-                delete_local_files,
-            },
-            move |res| UiEvent::DeselectResult {
-                root_id,
-                root_name,
-                rel_path_prefix: None,
-                result: map_deselect_payload(res),
-            },
-        );
-    }
-
-    pub fn deselect_subtree(
-        &self,
-        root_id: i64,
-        root_name: String,
-        rel_path_prefix: String,
-        dirty_policy: DeselectDirtyPolicyDto,
-    ) {
-        let pfx_for_event = rel_path_prefix.clone();
-        self.spawn_ipc(
-            IpcRequest::DeselectSubtree {
-                root_id,
-                rel_path_prefix,
-                dirty_policy,
-            },
-            move |res| UiEvent::DeselectResult {
-                root_id,
-                root_name,
-                rel_path_prefix: Some(pfx_for_event),
-                result: map_deselect_payload(res),
-            },
-        );
-    }
-
-    pub fn include_subtree(
-        &self,
-        root_id: i64,
-        rel_path_prefix: String,
-        box_item_id: Option<String>,
-        trigger_sync: bool,
-    ) {
-        let sock = self.paths.socket_path();
-        let tx = self.tx.clone();
-        let ctx_cell = Arc::clone(&self.egui_ctx);
-        let notify = |ctx_cell: &Arc<OnceLock<egui::Context>>| {
-            if let Some(ctx) = ctx_cell.get() {
-                ctx.request_repaint();
-            }
-        };
-        self.rt.spawn(async move {
-            let res = match IpcClient::send(
-                &sock,
-                &IpcRequest::IncludeSubtree {
-                    root_id,
-                    rel_path_prefix,
-                    box_item_id,
-                },
-            )
-            .await
-            {
-                Ok(IpcResponse::Ok(p)) => Ok(p),
-                Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
-                Err(err) => Err(err.to_string()),
-            };
-            let ok = res.is_ok();
-            let _ = tx.send(map_ack_feedback(res));
-            notify(&ctx_cell);
-
-            if ok && trigger_sync {
-                let sync_res = match IpcClient::send_with_timeout(
-                    &sock,
-                    &IpcRequest::SyncNow {
-                        root_id: Some(root_id),
-                    },
-                    Duration::from_secs(600),
-                )
-                .await
-                {
-                    Ok(IpcResponse::Ok(p)) => Ok(p),
-                    Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
-                    Err(err) => Err(err.to_string()),
-                };
-                let _ = tx.send(map_ack_feedback(sync_res));
-                notify(&ctx_cell);
-            }
-        });
-    }
-
     pub fn complete_setup_and_sync(
         &self,
         default_root_path: String,
@@ -822,7 +871,34 @@ impl IpcBridge {
     }
 
     pub fn quit_daemon(&self) {
-        self.spawn_ipc(IpcRequest::Quit, map_ack_feedback);
+        self.spawn_ipc(IpcRequest::Quit, |res| {
+            UiEvent::DaemonStopped(res.map(|p| match p {
+                IpcPayload::Ack { message, .. } => message,
+                _ => "Background sync service stopped.".to_string(),
+            }))
+        });
+    }
+
+    pub fn start_background_daemon(&self) {
+        let launch = DetachedDaemonLaunch {
+            state_root: self.paths.root().to_path_buf(),
+            api_base_url: self.api_base_url.clone(),
+            upload_base_url: self.upload_base_url.clone(),
+            no_tray: false,
+            no_notifications: false,
+        };
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || spawn_detached_daemon(&launch))
+                .await
+                .map_err(|e| format!("daemon launch task failed: {e}"))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tx.send(UiEvent::DaemonStartRequested(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub fn resolve_conflict(&self, box_id: String, choice: ConflictResolutionDto) {
@@ -833,16 +909,34 @@ impl IpcBridge {
     }
 
     pub fn apply_recovery(&self, action: RecoveryAction) {
-        self.spawn_ipc(IpcRequest::ApplyRecovery { action }, map_ack_feedback);
+        let is_long = matches!(
+            action,
+            RecoveryAction::ApproveCircuitBreakerDeletes { .. }
+                | RecoveryAction::RestoreCircuitBreakerFiles { .. }
+                | RecoveryAction::SkipCircuitBreakerPaths { .. }
+        );
+        if is_long {
+            self.spawn_ipc_with_timeout(
+                IpcRequest::ApplyRecovery { action },
+                LONG_IPC_TIMEOUT,
+                map_ack_feedback,
+            );
+        } else {
+            self.spawn_ipc(IpcRequest::ApplyRecovery { action }, map_ack_feedback);
+        }
     }
 
     pub fn refresh_hydration_status(&self) {
-        self.spawn_ipc(IpcRequest::GetHydrationStatus, |res| {
-            UiEvent::HydrationStatusUpdated(res.and_then(|p| match p {
-                IpcPayload::HydrationStatus(dto) => Ok(dto),
-                other => Err(format!("unexpected hydration_status payload: {other:?}")),
-            }))
-        });
+        self.spawn_single_flight_ipc(
+            &self.hydration_poll_in_flight,
+            IpcRequest::GetHydrationStatus,
+            |res| {
+                UiEvent::HydrationStatusUpdated(res.and_then(|p| match p {
+                    IpcPayload::HydrationStatus(dto) => Ok(dto),
+                    other => Err(format!("unexpected hydration_status payload: {other:?}")),
+                }))
+            },
+        );
     }
 
     pub fn update_hydration_settings(
@@ -890,24 +984,61 @@ impl IpcBridge {
         });
     }
 
-    pub fn set_path_pinned(&self, path: String, pinned: bool) {
-        self.spawn_ipc(IpcRequest::SetPathPinned { path, pinned }, |res| {
-            UiEvent::PathPinUpdated(res.and_then(|p| match p {
-                IpcPayload::PathPinUpdated { entry, message } => Ok((entry, message)),
-                other => Err(format!("unexpected path_pin_updated payload: {other:?}")),
-            }))
-        });
-    }
-
+    /// Single-flight `QueryPathBadges` with latest-paths coalescing so periodic UI polling and
+    /// folder expansions never pile up concurrent badge sockets on the daemon.
     pub fn query_path_badges(&self, paths: Vec<String>) {
         if paths.is_empty() {
             return;
         }
-        self.spawn_ipc(IpcRequest::QueryPathBadges { paths }, |res| {
-            UiEvent::PathBadgesUpdated(res.and_then(|p| match p {
-                IpcPayload::PathBadges(entries) => Ok(entries),
-                other => Err(format!("unexpected path_badges payload: {other:?}")),
-            }))
+        {
+            let mut slot = self
+                .pending_badge_paths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(paths);
+        }
+        if self.badges_poll_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let flag = Arc::clone(&self.badges_poll_in_flight);
+        let pending = Arc::clone(&self.pending_badge_paths);
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            loop {
+                let next_paths = {
+                    let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.take()
+                };
+                let Some(batch) = next_paths else {
+                    flag.store(false, Ordering::Release);
+                    // Re-check once after clearing the flag to avoid a lost wakeup race.
+                    let has_more = pending.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                    if has_more && !flag.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
+                    break;
+                };
+                let res = match IpcClient::send_with_timeout(
+                    &sock,
+                    &IpcRequest::QueryPathBadges { paths: batch },
+                    Duration::from_secs(10),
+                )
+                .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::PathBadges(entries))) => Ok(entries),
+                    Ok(IpcResponse::Ok(other)) => {
+                        Err(format!("unexpected path_badges payload: {other:?}"))
+                    }
+                    Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = tx.send(UiEvent::PathBadgesUpdated(res));
+                if let Some(ctx) = ctx_cell.get() {
+                    ctx.request_repaint();
+                }
+            }
         });
     }
 
@@ -1225,32 +1356,6 @@ impl IpcBridge {
         });
     }
 
-    pub fn make_subtree_online_only(&self, path: String) {
-        let p_ev = path.clone();
-        self.spawn_ipc_with_timeout(
-            IpcRequest::MakeSubtreeOnlineOnly { path },
-            LONG_IPC_TIMEOUT,
-            move |res| UiEvent::SubtreeOnlineOnlyResult {
-                path: p_ev,
-                is_restore: false,
-                result: map_subtree_payload(res),
-            },
-        );
-    }
-
-    pub fn restore_subtree_local(&self, path: String) {
-        let p_ev = path.clone();
-        self.spawn_ipc_with_timeout(
-            IpcRequest::RestoreSubtreeLocal { path },
-            LONG_IPC_TIMEOUT,
-            move |res| UiEvent::SubtreeOnlineOnlyResult {
-                path: p_ev,
-                is_restore: true,
-                result: map_subtree_payload(res),
-            },
-        );
-    }
-
     pub fn rename_online_only_root(
         &self,
         root_or_path: String,
@@ -1291,32 +1396,286 @@ impl IpcBridge {
     }
 }
 
-fn map_deselect_payload(res: Result<IpcPayload, String>) -> Result<DeselectUiOutcome, String> {
-    res.and_then(|p| match p {
-        IpcPayload::Ack { message, status } => {
-            Ok(DeselectUiOutcome::Done(message, Box::new(status)))
+async fn run_mutation_queue_worker(
+    sock: PathBuf,
+    mut rx: tokio_mpsc::UnboundedReceiver<QueuedMutationJob>,
+    tx: mpsc::Sender<UiEvent>,
+    ctx_cell: Arc<OnceLock<egui::Context>>,
+    cancelled_ids: Arc<StdMutex<HashSet<u64>>>,
+    sync_busy_retry_delay: Duration,
+) {
+    let notify = |ctx_cell: &Arc<OnceLock<egui::Context>>| {
+        if let Some(ctx) = ctx_cell.get() {
+            ctx.request_repaint();
         }
-        IpcPayload::DirtyFilesBlocked { dirty_paths, .. } => {
-            Ok(DeselectUiOutcome::DirtyBlocked { dirty_paths })
+    };
+
+    while let Some(job) = rx.recv().await {
+        let is_cancelled = {
+            let mut guard = cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&job.id)
+        };
+        if is_cancelled {
+            let _ = tx.send(UiEvent::ActionJobFinished {
+                id: job.id,
+                outcome: Box::new(ActionJobOutcome::Cancelled),
+            });
+            notify(&ctx_cell);
+            continue;
         }
-        other => Err(format!("unexpected deselect payload: {other:?}")),
-    })
+
+        let _ = tx.send(UiEvent::ActionJobStarted { id: job.id });
+        notify(&ctx_cell);
+
+        let mut attempt = 0usize;
+        let outcome = loop {
+            let res = send_status_action_once(&sock, &job.spec).await;
+            match res {
+                ActionJobOutcome::Failed {
+                    code: Some(ref code),
+                    ..
+                } if code == "sync_busy" && attempt < MAX_SYNC_BUSY_RETRIES => {
+                    attempt += 1;
+                    let cancelled_now = {
+                        let mut guard = cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&job.id)
+                    };
+                    if cancelled_now {
+                        break ActionJobOutcome::Cancelled;
+                    }
+                    let _ = tx.send(UiEvent::ActionJobProgress {
+                        id: job.id,
+                        detail: format!(
+                            "Waiting for background sync (retry {attempt}/{MAX_SYNC_BUSY_RETRIES})..."
+                        ),
+                    });
+                    notify(&ctx_cell);
+                    tokio::time::sleep(sync_busy_retry_delay).await;
+                    let cancelled_after_sleep = {
+                        let mut guard = cancelled_ids.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&job.id)
+                    };
+                    if cancelled_after_sleep {
+                        break ActionJobOutcome::Cancelled;
+                    }
+                    continue;
+                }
+                other => break other,
+            }
+        };
+
+        // Ensure stale cancel token (if user clicked cancel right as the job finished) is cleared.
+        cancelled_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job.id);
+
+        let _ = tx.send(UiEvent::ActionJobFinished {
+            id: job.id,
+            outcome: Box::new(outcome),
+        });
+        notify(&ctx_cell);
+    }
 }
 
-fn map_subtree_payload(res: Result<IpcPayload, String>) -> Result<SubtreeUiOutcome, String> {
-    res.and_then(|p| match p {
-        IpcPayload::RootUpdated { root, status } => {
-            Ok(SubtreeUiOutcome::Updated(Box::new(root), Box::new(status)))
+async fn send_status_action_once(sock: &Path, spec: &StatusActionSpec) -> ActionJobOutcome {
+    let req = match spec {
+        StatusActionSpec::MakeSubtreeOnlineOnly { path } => {
+            IpcRequest::MakeSubtreeOnlineOnly { path: path.clone() }
         }
-        IpcPayload::DirtyFilesBlocked {
+        StatusActionSpec::RestoreSubtreeLocal { path } => {
+            IpcRequest::RestoreSubtreeLocal { path: path.clone() }
+        }
+        StatusActionSpec::DeselectSubtree {
+            root_id,
+            rel_path_prefix,
+            dirty_policy,
+            ..
+        } => IpcRequest::DeselectSubtree {
+            root_id: *root_id,
+            rel_path_prefix: rel_path_prefix.clone(),
+            dirty_policy: *dirty_policy,
+        },
+        StatusActionSpec::IncludeSubtree {
+            root_id,
+            rel_path_prefix,
+            box_item_id,
+            hydrate,
+        } => IpcRequest::IncludeSubtree {
+            root_id: *root_id,
+            rel_path_prefix: rel_path_prefix.clone(),
+            box_item_id: box_item_id.clone(),
+            hydrate: *hydrate,
+        },
+        StatusActionSpec::SetPathPinned { path, pinned } => IpcRequest::SetPathPinned {
+            path: path.clone(),
+            pinned: *pinned,
+        },
+        StatusActionSpec::UpsertSyncRoot {
+            box_folder_id,
+            name,
+            sync_mode,
+            local_path,
+            local_override_path,
+        } => IpcRequest::UpsertSyncRoot {
+            box_folder_id: box_folder_id.clone(),
+            name: name.clone(),
+            sync_mode: *sync_mode,
+            local_path: local_path.clone(),
+            local_override_path: local_override_path.clone(),
+        },
+        StatusActionSpec::DeselectSyncRoot {
+            root_id,
+            dirty_policy,
+            delete_local_files,
+            ..
+        } => IpcRequest::DeselectSyncRoot {
+            root_id: *root_id,
+            dirty_policy: *dirty_policy,
+            delete_local_files: *delete_local_files,
+        },
+        StatusActionSpec::MoveSyncRoot {
+            root_id,
+            new_path,
+            as_override,
+            move_existing_files,
+        } => IpcRequest::MoveSyncRoot {
+            root_id: *root_id,
+            new_path: new_path.clone(),
+            as_override: *as_override,
+            move_existing_files: *move_existing_files,
+        },
+    };
+
+    let resp = match IpcClient::send_with_timeout(sock, &req, LONG_IPC_TIMEOUT).await {
+        Ok(IpcResponse::Ok(payload)) => payload,
+        Ok(IpcResponse::Error { code, message }) => {
+            return ActionJobOutcome::Failed {
+                raw_error: format!("[{code}] {message}"),
+                code: Some(code),
+            };
+        }
+        Err(err) => {
+            return ActionJobOutcome::Failed {
+                code: None,
+                raw_error: err.to_string(),
+            };
+        }
+    };
+
+    match (spec, resp) {
+        (
+            StatusActionSpec::MakeSubtreeOnlineOnly { path },
+            IpcPayload::RootUpdated { root, status },
+        ) => ActionJobOutcome::SubtreeConverted {
+            path: path.clone(),
+            is_restore: false,
+            summary: "Online-Only (0 B)".to_string(),
+            root: Box::new(root),
+            status: Box::new(status),
+        },
+        (
+            StatusActionSpec::MakeSubtreeOnlineOnly { path },
+            IpcPayload::DirtyFilesBlocked {
+                rel_path_prefix,
+                dirty_paths,
+            },
+        ) => ActionJobOutcome::SubtreeDirtyBlocked {
+            path: path.clone(),
+            is_restore: false,
             rel_path_prefix,
             dirty_paths,
-        } => Ok(SubtreeUiOutcome::DirtyBlocked {
+        },
+        (
+            StatusActionSpec::RestoreSubtreeLocal { path },
+            IpcPayload::RootUpdated { root, status },
+        ) => ActionJobOutcome::SubtreeConverted {
+            path: path.clone(),
+            is_restore: true,
+            summary: format!("Restored locally in \"{}\"", root.name),
+            root: Box::new(root),
+            status: Box::new(status),
+        },
+        (
+            StatusActionSpec::RestoreSubtreeLocal { path },
+            IpcPayload::DirtyFilesBlocked {
+                rel_path_prefix,
+                dirty_paths,
+            },
+        ) => ActionJobOutcome::SubtreeDirtyBlocked {
+            path: path.clone(),
+            is_restore: true,
             rel_path_prefix,
             dirty_paths,
-        }),
-        other => Err(format!("unexpected subtree payload: {other:?}")),
-    })
+        },
+        (StatusActionSpec::DeselectSubtree { .. }, IpcPayload::Ack { message, status }) => {
+            ActionJobOutcome::DeselectDone {
+                summary: message,
+                status: Box::new(status),
+            }
+        }
+        (
+            StatusActionSpec::DeselectSubtree {
+                root_id,
+                root_name,
+                rel_path_prefix,
+                ..
+            },
+            IpcPayload::DirtyFilesBlocked { dirty_paths, .. },
+        ) => ActionJobOutcome::DeselectDirtyBlocked {
+            root_id: *root_id,
+            root_name: root_name.clone(),
+            rel_path_prefix: Some(rel_path_prefix.clone()),
+            dirty_paths,
+        },
+        (StatusActionSpec::DeselectSyncRoot { .. }, IpcPayload::Ack { message, status }) => {
+            ActionJobOutcome::DeselectDone {
+                summary: message,
+                status: Box::new(status),
+            }
+        }
+        (
+            StatusActionSpec::DeselectSyncRoot {
+                root_id, root_name, ..
+            },
+            IpcPayload::DirtyFilesBlocked { dirty_paths, .. },
+        ) => ActionJobOutcome::DeselectDirtyBlocked {
+            root_id: *root_id,
+            root_name: root_name.clone(),
+            rel_path_prefix: None,
+            dirty_paths,
+        },
+        (StatusActionSpec::IncludeSubtree { .. }, IpcPayload::Ack { message, status }) => {
+            ActionJobOutcome::Ack {
+                summary: message,
+                status: Box::new(status),
+            }
+        }
+        (
+            StatusActionSpec::SetPathPinned { pinned, .. },
+            IpcPayload::PathPinUpdated { entry, message },
+        ) => {
+            let summary = if *pinned {
+                "Kept offline".to_string()
+            } else if message.trim().is_empty() {
+                "Set to Online-Only".to_string()
+            } else {
+                "Set to Online-Only (0 B)".to_string()
+            };
+            ActionJobOutcome::PinUpdated { entry, summary }
+        }
+        (
+            StatusActionSpec::UpsertSyncRoot { .. } | StatusActionSpec::MoveSyncRoot { .. },
+            IpcPayload::RootUpdated { root, status },
+        ) => ActionJobOutcome::RootUpdated {
+            root: Box::new(root),
+            status: Box::new(status),
+        },
+        (_, other) => ActionJobOutcome::Failed {
+            code: Some("unexpected_payload".to_string()),
+            raw_error: format!("unexpected daemon payload: {other:?}"),
+        },
+    }
 }
 
 fn map_ack_feedback(res: Result<IpcPayload, String>) -> UiEvent {
@@ -1768,5 +2127,198 @@ sleep 60
         assert_eq!(saved_oauth.api_base_url, "https://api.box-gov.com");
 
         assert!(bridge.cancel_auth_login());
+    }
+
+    #[test]
+    fn test_ipc_bridge_serializes_status_actions_fifo_retries_sync_busy_and_honors_cancel() {
+        use openboxsync_core::ipc::{DaemonPhase, QueueMetricsDto};
+        use openboxsync_core::startup::AuthHealth;
+        use std::sync::atomic::AtomicUsize;
+        use tempfile::TempDir;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let tmp = TempDir::new().unwrap();
+        let state_root = tmp.path().join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let paths = AppPaths::from_root(&state_root);
+        let sock_path = paths.socket_path();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let seen_prefixes = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+        let seen_prefixes_srv = Arc::clone(&seen_prefixes);
+        let sock_for_srv = sock_path.clone();
+        let state_root_str = state_root.display().to_string();
+
+        let srv_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let srv_handle = srv_rt.spawn(async move {
+            let listener = UnixListener::bind(&sock_for_srv).unwrap();
+            let _ = ready_tx.send(());
+            let mut item3_attempts = 0usize;
+
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let active_now = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight_srv.fetch_max(active_now, Ordering::SeqCst);
+
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: IpcRequest = serde_json::from_str(&line).unwrap();
+
+                let resp = match req {
+                    IpcRequest::DeselectSubtree {
+                        rel_path_prefix, ..
+                    } => {
+                        seen_prefixes_srv
+                            .lock()
+                            .unwrap()
+                            .push(rel_path_prefix.clone());
+                        if rel_path_prefix == "Item1" {
+                            // Hold briefly so Item2 cancel is already recorded before Item1 ends.
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        if rel_path_prefix == "Item3" && item3_attempts == 0 {
+                            item3_attempts += 1;
+                            IpcResponse::Error {
+                                code: "sync_busy".to_string(),
+                                message: "background sync busy".to_string(),
+                            }
+                        } else {
+                            IpcResponse::Ok(IpcPayload::Ack {
+                                message: format!("Skipped '{rel_path_prefix}'"),
+                                status: DaemonStatus {
+                                    pid: 1,
+                                    version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                                    uptime_secs: 1,
+                                    state_root: state_root_str.clone(),
+                                    phase: DaemonPhase::Idle,
+                                    paused: false,
+                                    autostart_enabled: false,
+                                    desktop_shortcut_enabled: false,
+                                    badges_enabled: false,
+                                    auth_configured: true,
+                                    auth_health: AuthHealth::Healthy,
+                                    watched_roots_count: 1,
+                                    roots: Vec::new(),
+                                    queue: QueueMetricsDto::default(),
+                                    active_transfers: Vec::new(),
+                                    recent_transfers: Vec::new(),
+                                    active_operation: None,
+                                    queued_operations: Vec::new(),
+                                    queued_operations_total: 0,
+                                    pending_conflicts: 0,
+                                    rejected_uploads_count: 0,
+                                    warnings: Vec::new(),
+                                    recovery_issues: Vec::new(),
+                                    circuit_breaker: None,
+                                    last_sync_at: None,
+                                    last_error: None,
+                                },
+                            })
+                        }
+                    }
+                    other => panic!("unexpected mock request: {other:?}"),
+                };
+
+                let mut bytes = serde_json::to_vec(&resp).unwrap();
+                bytes.push(b'\n');
+                w.write_all(&bytes).await.unwrap();
+                w.flush().await.unwrap();
+                in_flight_srv.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let bridge = IpcBridge::new_with_retry_delay(
+            paths,
+            "http://127.0.0.1:1".to_string(),
+            Duration::from_millis(25),
+        )
+        .unwrap();
+
+        for (id, rel) in [(1, "Item1"), (2, "Item2"), (3, "Item3")] {
+            bridge.enqueue_status_action(
+                id,
+                StatusActionSpec::DeselectSubtree {
+                    root_id: 1,
+                    root_name: "Box".to_string(),
+                    rel_path_prefix: rel.to_string(),
+                    dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                },
+            );
+        }
+        // Cancel Item2 before Item1 finishes -> Item2 must never hit the socket!
+        bridge.cancel_queued_action(2);
+
+        let mut events_log: Vec<(u64, &'static str)> = Vec::new();
+        let mut saw_retry_progress = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && events_log.len() < 5 {
+            if let Some(ev) = bridge.try_recv() {
+                match ev {
+                    UiEvent::ActionJobStarted { id } => events_log.push((id, "started")),
+                    UiEvent::ActionJobProgress { id, detail } => {
+                        if id == 3 && detail.contains("Waiting for background sync") {
+                            saw_retry_progress = true;
+                        }
+                    }
+                    UiEvent::ActionJobFinished { id, outcome } => {
+                        let tag = match *outcome {
+                            ActionJobOutcome::DeselectDone { .. } => "done",
+                            ActionJobOutcome::Cancelled => "cancelled",
+                            other => panic!("unexpected outcome for id={id}: {other:?}"),
+                        };
+                        events_log.push((id, tag));
+                    }
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        srv_rt.block_on(srv_handle).unwrap();
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "queued mutations must execute strictly one at a time (never concurrently)"
+        );
+        assert!(
+            saw_retry_progress,
+            "expected cooperative sync_busy retry progress event for Item3"
+        );
+        assert_eq!(
+            events_log,
+            vec![
+                (1, "started"),
+                (1, "done"),
+                (2, "cancelled"),
+                (3, "started"),
+                (3, "done"),
+            ]
+        );
+        assert_eq!(
+            *seen_prefixes.lock().unwrap(),
+            vec![
+                "Item1".to_string(),
+                "Item3".to_string(),
+                "Item3".to_string(),
+            ],
+            "Item2 must be skipped without hitting daemon, and Item3 must retry once after sync_busy"
+        );
     }
 }

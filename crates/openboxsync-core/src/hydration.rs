@@ -5,7 +5,10 @@ use crate::db::{
     StateStore, UploadRejectionReason, DEFAULT_HYDRATION_BLOCK_BYTES,
 };
 use crate::paths::{apply_file_permissions_with, ensure_dir_0700_with_policy, AppPaths};
-use crate::reconciler::{format_conflict_filename, format_readonly_copy_filename, ReconcilePolicy};
+use crate::reconciler::{
+    format_conflict_filename, format_readonly_copy_filename, CancelSignal, ReconcilePolicy,
+    SyncProgressCallback, SyncProgressUpdate,
+};
 pub use crate::startup::validate_cache_path_not_in_sync_roots;
 use crate::startup::{is_path_inside, paths_overlap};
 use crate::transfers::{
@@ -1753,20 +1756,55 @@ impl HydrationCacheManager {
     pub async fn flush_all_dirty_files(
         &self,
     ) -> Result<Vec<(String, Result<DirtyFlushOutcome, HydrationError>)>, HydrationError> {
-        let rows = self.store.list_all_dirty_staging_files()?;
+        let (results, _) = self.flush_all_dirty_files_with_hooks(None, None).await?;
+        Ok(results)
+    }
+
+    /// Cooperative cancellable variant of `flush_all_dirty_files` used by the daemon operation
+    /// coordinator so interactive user commands or shutdown can preempt multi-file FUSE uploads
+    /// between files without losing progress. Returns `(completed_results, was_preempted)`.
+    pub async fn flush_all_dirty_files_with_hooks(
+        &self,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<
+        (
+            Vec<(String, Result<DirtyFlushOutcome, HydrationError>)>,
+            bool,
+        ),
+        HydrationError,
+    > {
+        let rows: Vec<DirtyStagingFile> = self
+            .store
+            .list_all_dirty_staging_files()?
+            .into_iter()
+            .filter(|r| {
+                r.dirty_state == DirtyStagingState::PendingUpload
+                    && self.writer_count(r.sync_root_id, &r.rel_path) == 0
+            })
+            .collect();
+        let total = rows.len();
         let mut results = Vec::new();
-        for row in rows {
-            if row.dirty_state != DirtyStagingState::PendingUpload {
-                continue;
+        for (idx, row) in rows.into_iter().enumerate() {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Ok((results, true));
             }
-            if self.writer_count(row.sync_root_id, &row.rel_path) > 0 {
-                continue;
+            if let Some(cb) = progress {
+                cb(SyncProgressUpdate {
+                    detail: format!(
+                        "Uploading Online-Only edit ({}/{total}): {}",
+                        idx + 1,
+                        row.rel_path
+                    ),
+                    completed: Some(idx + 1),
+                    total: Some(total),
+                });
             }
             let key = format!("{}:{}", row.sync_root_id, row.rel_path);
             let res = self.flush_dirty_file(row.sync_root_id, &row.rel_path).await;
             results.push((key, res));
         }
-        Ok(results)
+        Ok((results, false))
     }
 
     async fn handle_forbidden_dirty_upload(

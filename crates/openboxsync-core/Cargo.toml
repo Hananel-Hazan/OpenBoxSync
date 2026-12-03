@@ -3,7 +3,10 @@ name = "openboxsync-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Core Box REST v2.0 client, delta transfer engine, 3-way reconciler, SQLite state store, and hydration cache for OpenBoxSync."
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 async-trait.workspace = true

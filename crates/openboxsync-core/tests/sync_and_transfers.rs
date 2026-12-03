@@ -1911,22 +1911,17 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
     let path_c = dir_c.join("big.bin");
     fs::rename(&path_b, &path_c).unwrap();
 
+    // Local-first delta fallback MUST NOT crawl untouched Box root "0" or untouched sibling "sub_a"!
     Mock::given(method("GET"))
         .and(path("/2.0/folders/0/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "entries": [
-                { "id": "fld-a", "type": "folder", "name": "sub_a", "etag": "ef1" },
-                { "id": "fld-b", "type": "folder", "name": "sub_b", "etag": "ef1" },
-                { "id": "fld-c", "type": "folder", "name": "sub_c", "etag": "ef1" }
-            ]
-        })))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-a/items"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
-        )
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -1942,6 +1937,22 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
                 "parent": { "id": "fld-b", "type": "folder" }
             }]
         })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-big"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "f-big",
+            "type": "file",
+            "name": "big.bin",
+            "size": payload.len(),
+            "sha1": base_big.sha1,
+            "etag": "e2",
+            "item_status": "active",
+            "parent": { "id": "fld-b", "type": "folder" }
+        })))
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -1949,6 +1960,7 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
         .respond_with(
             ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
         )
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("PUT"))
@@ -3252,5 +3264,788 @@ async fn test_remote_events_in_excluded_subfolders_skip_full_crawl_and_nested_ne
     assert_eq!(
         store.event_stream_position().unwrap().as_deref(),
         Some("903")
+    );
+}
+
+#[tokio::test]
+async fn test_reconcile_subtree_from_box_hydrates_only_target_without_crawling_siblings() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (store, root, root_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+    fs::create_dir_all(root_dir.join("UntouchedSibling")).unwrap();
+
+    // Seed an already-tracked sibling folder that MUST NOT be listed during subtree hydration.
+    store
+        .upsert_tracked_item(&TrackedItem {
+            box_id: "fld-untouched".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            rel_path: "UntouchedSibling".to_string(),
+            name: "UntouchedSibling".to_string(),
+            item_type: ItemType::Folder,
+            size: 0,
+            sha1: None,
+            etag: Some("e-u".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: format_utc(Utc::now()),
+        })
+        .unwrap();
+
+    // UntouchedSibling must receive ZERO Box API calls!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-untouched/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let doc_bytes = b"scoped-folder-doc";
+    let doc_sha1 = hex::encode(Sha1::digest(doc_bytes));
+    let single_bytes = b"scoped-single-file";
+    let single_sha1 = hex::encode(Sha1::digest(single_bytes));
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                {
+                    "id": "fld-untouched",
+                    "type": "folder",
+                    "name": "UntouchedSibling",
+                    "etag": "e-u",
+                    "parent": { "id": "0", "type": "folder" }
+                },
+                {
+                    "id": "fld-wanted",
+                    "type": "folder",
+                    "name": "Wanted",
+                    "etag": "e-w",
+                    "parent": { "id": "0", "type": "folder" }
+                },
+                {
+                    "id": "file-single",
+                    "type": "file",
+                    "name": "Single.txt",
+                    "size": single_bytes.len(),
+                    "sha1": single_sha1,
+                    "etag": "e-s",
+                    "parent": { "id": "0", "type": "folder" }
+                }
+            ]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-wanted/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-wanted-doc",
+                "type": "file",
+                "name": "doc.txt",
+                "size": doc_bytes.len(),
+                "sha1": doc_sha1,
+                "etag": "e-wd",
+                "parent": { "id": "fld-wanted", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file-wanted-doc/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(doc_bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file-single/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(single_bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+
+    // 1. Hydrate strictly the `Wanted` subfolder -> downloads `Wanted/doc.txt`, does not download
+    //    `Single.txt` or list `UntouchedSibling`!
+    let rep_dir = engine
+        .reconcile_subtree_from_box(&root, "Wanted", true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_dir,
+        SyncRunReport::Completed { downloads: 1, .. }
+    ));
+    assert_eq!(
+        fs::read(root_dir.join("Wanted/doc.txt")).unwrap(),
+        doc_bytes
+    );
+    assert!(!root_dir.join("Single.txt").exists());
+
+    // 2. Hydrate strictly the single top-level file `Single.txt` -> downloads ONLY `Single.txt`!
+    let rep_file = engine
+        .reconcile_subtree_from_box(&root, "Single.txt", true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_file,
+        SyncRunReport::Completed { downloads: 1, .. }
+    ));
+    assert_eq!(fs::read(root_dir.join("Single.txt")).unwrap(), single_bytes);
+}
+
+#[tokio::test]
+async fn test_local_first_delete_and_move_on_non_posix_fuseblk_never_crawls_untouched_folders() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root_dir = tmp.path().join("BoxSync");
+    fs::create_dir_all(root_dir.join("UntouchedA")).unwrap();
+    fs::create_dir_all(root_dir.join("UntouchedB")).unwrap();
+    fs::create_dir_all(root_dir.join("Active")).unwrap();
+    fs::create_dir_all(root_dir.join("Dest")).unwrap();
+
+    let untouched_file = root_dir.join("UntouchedA/keep.txt");
+    let remove_file = root_dir.join("remove_me.txt");
+    let move_src = root_dir.join("Active/big_move.bin");
+    let move_payload = b"unique payload for non-posix fuseblk size+sha1 move detection!";
+    let move_sha1 = hex::encode(Sha1::digest(move_payload));
+    fs::write(&untouched_file, b"untouched").unwrap();
+    fs::write(&remove_file, b"delete me").unwrap();
+    fs::write(&move_src, move_payload).unwrap();
+
+    // Simulate a VeraCrypt / NTFS `fuseblk` mount where `supports_reliable_posix_inodes() == false`.
+    let mount_table = MountTable::from_entries([(tmp.path().to_path_buf(), Some("fuseblk"))]);
+    assert!(!mount_table.supports_reliable_posix_inodes(&root_dir));
+
+    let root = initialize_sync_root(
+        &store,
+        &mount_table,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    let now = format_utc(Utc::now());
+    let mtime_of = |p: &std::path::Path| {
+        openboxsync_core::transfers::metadata_mtime_ns(&fs::symlink_metadata(p).unwrap())
+    };
+    store
+        .bulk_upsert_tracked_items(&[
+            TrackedItem {
+                box_id: "fld-ua".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "UntouchedA".to_string(),
+                name: "UntouchedA".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("e-ua".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "file-ua-keep".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld-ua".to_string()),
+                item_type: ItemType::File,
+                rel_path: "UntouchedA/keep.txt".to_string(),
+                name: "keep.txt".to_string(),
+                size: 9,
+                sha1: Some(hex::encode(Sha1::digest(b"untouched"))),
+                etag: Some("e-keep".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: mtime_of(&untouched_file),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "fld-ub".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "UntouchedB".to_string(),
+                name: "UntouchedB".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("e-ub".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "fld-active".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "Active".to_string(),
+                name: "Active".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("e-act".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "fld-dest".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "Dest".to_string(),
+                name: "Dest".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("e-dest".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "file-del".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::File,
+                rel_path: "remove_me.txt".to_string(),
+                name: "remove_me.txt".to_string(),
+                size: 9,
+                sha1: Some(hex::encode(Sha1::digest(b"delete me"))),
+                etag: Some("e-del".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: mtime_of(&remove_file),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "file-move".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld-active".to_string()),
+                item_type: ItemType::File,
+                rel_path: "Active/big_move.bin".to_string(),
+                name: "big_move.bin".to_string(),
+                size: move_payload.len() as i64,
+                sha1: Some(move_sha1.clone()),
+                etag: Some("e-mv".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: mtime_of(&move_src),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now,
+            },
+        ])
+        .unwrap();
+
+    // Perform local delete + cross-folder move on the `fuseblk` volume!
+    fs::remove_file(&remove_file).unwrap();
+    fs::rename(&move_src, root_dir.join("Dest/big_move.bin")).unwrap();
+
+    let server = MockServer::start().await;
+
+    // Untouched remote folders and root "0" MUST NEVER be crawled!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-ua/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-ub/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Only the 2 changed items + destination parent `fld-dest` are queried!
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file-del"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "file-del",
+            "type": "file",
+            "name": "remove_me.txt",
+            "size": 9,
+            "sha1": hex::encode(Sha1::digest(b"delete me")),
+            "etag": "e-del",
+            "item_status": "active",
+            "parent": { "id": "0", "type": "folder" }
+        })))
+        .expect(1..)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file-move"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "file-move",
+            "type": "file",
+            "name": "big_move.bin",
+            "size": move_payload.len(),
+            "sha1": move_sha1,
+            "etag": "e-mv",
+            "item_status": "active",
+            "parent": { "id": "fld-active", "type": "folder" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-dest/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/files/file-del"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/file-move"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "file-move",
+            "type": "file",
+            "name": "big_move.bin",
+            "size": move_payload.len(),
+            "sha1": move_sha1,
+            "etag": "e-mv-2",
+            "item_status": "active",
+            "parent": { "id": "fld-dest", "type": "folder" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy()).with_mount_table(mount_table);
+
+    // Calling scoped `reconcile_local_subtrees` for ONLY `remove_me.txt` triggers the `!trust_inodes`
+    // fallback -> MUST run `reconcile_local_full_disk_diff` (0 untouched remote folders crawled!),
+    // delete `file-del`, and server-side move `file-move` to `Dest/big_move.bin` with 0 re-uploads!
+    let report = engine
+        .reconcile_local_subtrees(&root, &["remove_me.txt".to_string()])
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            report,
+            SyncRunReport::Completed {
+                remote_deletes: 1,
+                remote_moves: 1,
+                uploads: 0,
+                ..
+            }
+        ),
+        "unexpected report: {report:?}"
+    );
+    assert!(store
+        .get_tracked_item_by_box_id("file-del")
+        .unwrap()
+        .is_none());
+    let moved_item = store
+        .get_tracked_item_by_box_id("file-move")
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved_item.rel_path, "Dest/big_move.bin");
+}
+
+#[tokio::test]
+async fn test_clean_folder_delete_collapses_to_single_recursive_box_delete_and_circuit_breaker_report(
+) {
+    use openboxsync_core::ipc::load_circuit_breaker_report;
+
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let exp_dir = sync_dir.join("Exp-Results");
+    let run_dir = exp_dir.join("RunA");
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let now = format_utc(Utc::now());
+    let mut tracked = vec![
+        TrackedItem {
+            box_id: "fld-exp".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "Exp-Results".to_string(),
+            name: "Exp-Results".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("e-exp".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        },
+        TrackedItem {
+            box_id: "fld-run".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("fld-exp".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "Exp-Results/RunA".to_string(),
+            name: "RunA".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("e-run".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        },
+    ];
+
+    let mut run_entries = Vec::new();
+    let mut expected_bytes = 0u64;
+    for i in 0..55usize {
+        let name = format!("sample_{i:02}.csv");
+        let payload = format!("row-{i:02}-payload-data").into_bytes();
+        expected_bytes += payload.len() as u64;
+        let sha1_hex = hex::encode(Sha1::digest(&payload));
+        let fpath = run_dir.join(&name);
+        fs::write(&fpath, &payload).unwrap();
+        let meta = fs::symlink_metadata(&fpath).unwrap();
+        let mtime = openboxsync_core::transfers::metadata_mtime_ns(&meta);
+        tracked.push(TrackedItem {
+            box_id: format!("file-exp-{i}"),
+            sync_root_id: root.id,
+            parent_box_id: Some("fld-run".to_string()),
+            item_type: ItemType::File,
+            rel_path: format!("Exp-Results/RunA/{name}"),
+            name: name.clone(),
+            size: payload.len() as i64,
+            sha1: Some(sha1_hex.clone()),
+            etag: Some(format!("ef-{i}")),
+            remote_modified_at: None,
+            local_mtime_ns: mtime,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        });
+        run_entries.push(serde_json::json!({
+            "id": format!("file-exp-{i}"),
+            "type": "file",
+            "name": name,
+            "size": payload.len(),
+            "sha1": sha1_hex,
+            "etag": format!("ef-{i}"),
+            "item_status": "active",
+            "parent": { "id": "fld-run", "type": "folder" }
+        }));
+    }
+    store.bulk_upsert_tracked_items(&tracked).unwrap();
+
+    // Remove the entire local folder `Exp-Results/` (> 50 files).
+    fs::remove_dir_all(&exp_dir).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-exp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "fld-exp",
+            "type": "folder",
+            "name": "Exp-Results",
+            "etag": "e-exp",
+            "item_status": "active",
+            "parent": { "id": "0", "type": "folder" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-exp/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "fld-run",
+                "type": "folder",
+                "name": "RunA",
+                "etag": "e-run",
+                "item_status": "active",
+                "parent": { "id": "fld-exp", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-run/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": run_entries
+        })))
+        .mount(&server)
+        .await;
+    // Per-file DELETE must NEVER be called once recursive folder delete runs (nor when tripped)!
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/files/file-exp-0"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+
+    // 1. Default 50-file circuit breaker trips and persists rich CircuitBreakerReport in SQLite!
+    let rep1 = engine.reconcile_local_full_disk_diff(&root).await.unwrap();
+    assert!(matches!(
+        rep1,
+        SyncRunReport::CircuitBreakerTripped {
+            detected_file_deletes: 55,
+            limit: 50,
+            ..
+        }
+    ));
+    let cb = load_circuit_breaker_report(&store).expect("persisted circuit breaker report");
+    assert_eq!(cb.sync_root_id, root.id);
+    assert_eq!(cb.detected_file_deletes, 55);
+    assert_eq!(cb.total_bytes, expected_bytes);
+    assert_eq!(cb.topmost_missing_prefixes, vec!["Exp-Results".to_string()]);
+    assert_eq!(cb.folder_summaries.len(), 1);
+    assert_eq!(cb.folder_summaries[0].folder_path, "Exp-Results/RunA");
+    assert_eq!(cb.folder_summaries[0].file_count, 55);
+    assert_eq!(cb.folder_summaries[0].total_bytes, expected_bytes);
+    assert_eq!(cb.sample_paths.len(), 50);
+
+    // 2. One-shot approved delete collapses all 57 items (2 folders + 55 files) into ONE recursive
+    //    `DELETE /2.0/folders/fld-exp?recursive=true` Box API call and clears SQLite cleanly!
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/folders/fld-exp"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut approved_policy = engine.policy().clone();
+    approved_policy.max_local_deletes_per_batch = usize::MAX;
+    let approved_engine = engine.with_policy_override(approved_policy);
+    let rep2 = approved_engine
+        .reconcile_local_full_disk_diff(&root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep2,
+            SyncRunReport::Completed {
+                remote_deletes: 57,
+                ..
+            }
+        ),
+        "expected 57 collapsed remote deletes, got {rep2:?}"
+    );
+    assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn test_untracked_remote_item_trash_without_parent_skips_full_crawl_and_advances_cursor() {
+    let tmp = TempDir::new().unwrap();
+    let (store, root, _sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+    store.set_event_stream_position("pos-100").unwrap();
+
+    // Box strips `parent` and `path_collection` from `ITEM_TRASH` events inside a deleted folder.
+    // Because none of these `box_id`s are tracked locally, `apply_remote_events` MUST treat them
+    // as no-ops (0 folder listings) and advance `event_stream_position` cleanly to `pos-200`.
+    let mut entries = Vec::new();
+    for i in 0..25 {
+        entries.push(serde_json::json!({
+            "event_id": format!("ev-folder-{i}"),
+            "event_type": "ITEM_TRASH",
+            "source": {
+                "id": format!("trashed-fld-{i}"),
+                "type": "folder",
+                "name": format!("DeletedSub_{i}")
+            }
+        }));
+        entries.push(serde_json::json!({
+            "event_id": format!("ev-file-{i}"),
+            "event_type": "ITEM_TRASH",
+            "source": {
+                "id": format!("trashed-file-{i}"),
+                "type": "file",
+                "name": format!("deleted_{i}.csv")
+            }
+        }));
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "pos-100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "pos-200",
+            "entries": entries
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "pos-200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "pos-200",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    // Full-root Box crawl MUST NOT be triggered!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep = engine.apply_remote_events(&root).await.unwrap();
+    assert_eq!(rep, SyncRunReport::empty_completed());
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("pos-200")
+    );
+}
+
+#[tokio::test]
+async fn test_event_stream_page_cap_classifies_incrementally_without_full_root_crawl_and_signals_more_pages(
+) {
+    let tmp = TempDir::new().unwrap();
+    let (store, root, _sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    // Exclude the noisy shared folder generating 55 small pages of Box events.
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::BoxItemId, "noisy-excl-folder")
+        .unwrap();
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, "NoisyShared")
+        .unwrap();
+    store.set_event_stream_position("p0").unwrap();
+
+    let server = MockServer::start().await;
+    for p in 0..55 {
+        let cur = format!("p{p}");
+        let next = format!("p{}", p + 1);
+        Mock::given(method("GET"))
+            .and(path("/2.0/events"))
+            .and(query_param("stream_position", cur.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_stream_position": next,
+                "entries": [{
+                    "event_id": format!("ev-p{p}"),
+                    "event_type": "ITEM_UPLOAD",
+                    "source": {
+                        "id": format!("f-excl-{p}"),
+                        "type": "file",
+                        "name": format!("batch_{p}.txt"),
+                        "parent": { "id": "noisy-excl-folder", "type": "folder", "name": "NoisyShared" },
+                        "path_collection": {
+                            "entries": [
+                                { "id": "0", "type": "folder", "name": "All Files" },
+                                { "id": "noisy-excl-folder", "type": "folder", "name": "NoisyShared" }
+                            ]
+                        }
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .and(query_param("stream_position", "p55"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "p55",
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Must NEVER escalate to a full-root Box folder crawl when hitting MAX_EVENT_PAGES!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+
+    // Batch 1 drains pages 0..50, skips excluded events with 0 folder API calls, advances cursor to p50,
+    // and sets `has_more_pages = true` without triggering `full_invalidation`.
+    let out1 = engine
+        .consume_remote_events(std::slice::from_ref(&root))
+        .await
+        .unwrap();
+    assert!(out1.reports.is_empty());
+    assert_eq!(out1.events.len(), 50);
+    assert!(!out1.full_invalidation);
+    assert!(out1.has_more_pages);
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("p50")
+    );
+
+    // Batch 2 drains remaining pages 50..55, advances cursor to p55, and settles with `has_more_pages = false`.
+    let out2 = engine
+        .consume_remote_events(std::slice::from_ref(&root))
+        .await
+        .unwrap();
+    assert!(out2.reports.is_empty());
+    assert_eq!(out2.events.len(), 5);
+    assert!(!out2.full_invalidation);
+    assert!(!out2.has_more_pages);
+    assert_eq!(
+        store.event_stream_position().unwrap().as_deref(),
+        Some("p55")
     );
 }

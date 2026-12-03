@@ -1,15 +1,15 @@
 use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 use crate::state::{
-    describe_recovery_issue, validate_sync_path_not_in_state_root, ActiveTab, ActivityFilter,
-    UiAppState,
+    describe_recovery_issue, format_bytes, validate_sync_path_not_in_state_root, ActiveTab,
+    ActivityFilter, UiAppState,
 };
 use crate::theme::{
     callout_frame, card_frame, format_friendly_timestamp, muted_text, primary_button,
     section_title, status_pill, Tone,
 };
 use openboxsync_core::db::{ActivityEntry, ActivityLevel};
-use openboxsync_core::ipc::{DaemonPhase, RecoveryAction};
+use openboxsync_core::ipc::{CircuitBreakerReport, DaemonPhase, RecoveryAction};
 use openboxsync_core::startup::RecoveryIssue;
 use std::path::PathBuf;
 
@@ -24,7 +24,7 @@ pub fn render_safety_and_log(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
     let recovery_count = state
         .daemon_status
         .as_ref()
-        .map(|s| s.recovery_issues.len())
+        .map(|s| s.recovery_issues.len() + usize::from(s.circuit_breaker.is_some()))
         .unwrap_or(0);
 
     // Clean segmented sub-tab switcher
@@ -104,7 +104,10 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
             return;
         };
 
-        if status.phase == DaemonPhase::Error && status.paused {
+        if let Some(ref cb) = status.circuit_breaker {
+            render_circuit_breaker_panel(ui, state, bridge, cb);
+            ui.add_space(density.row_gap());
+        } else if status.phase == DaemonPhase::Error && status.paused {
             callout_frame(palette, density, Tone::Danger).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
@@ -126,7 +129,7 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
             ui.add_space(density.row_gap());
         }
 
-        if status.recovery_issues.is_empty() {
+        if status.recovery_issues.is_empty() && status.circuit_breaker.is_none() {
             ui.horizontal_wrapped(|ui| {
                 status_pill(ui, palette, Tone::Success, "✔ Healthy");
                 ui.label("All drives, folders, and safety checks look good.");
@@ -333,9 +336,284 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
                                 },
                             );
                         });
+                        if let Some(ref details) = entry.details_json {
+                            if entry.category == "circuit_breaker" || show_tech {
+                                if let Ok(cb) =
+                                    serde_json::from_str::<CircuitBreakerReport>(details)
+                                {
+                                    egui::CollapsingHeader::new(format!(
+                                        "View affected folders ({}) & sample files ({})",
+                                        cb.folder_summaries.len(),
+                                        cb.sample_paths.len()
+                                    ))
+                                    .id_salt(("cb_activity_details", entry.id))
+                                    .show(ui, |ui| {
+                                        for grp in cb.folder_summaries.iter().take(15) {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "• {} — {} files ({})",
+                                                    bidi_display(&grp.folder_path),
+                                                    grp.file_count,
+                                                    format_bytes(grp.total_bytes as i64)
+                                                ))
+                                                .small(),
+                                            );
+                                        }
+                                        if !cb.sample_paths.is_empty() {
+                                            ui.add_space(4.0);
+                                            for p in cb.sample_paths.iter().take(15) {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "  - {}",
+                                                        bidi_display(p)
+                                                    ))
+                                                    .color(palette.text_muted)
+                                                    .small(),
+                                                );
+                                            }
+                                        }
+                                    });
+                                } else if let Ok(paths) =
+                                    serde_json::from_str::<Vec<String>>(details)
+                                {
+                                    if !paths.is_empty() {
+                                        egui::CollapsingHeader::new(format!(
+                                            "View sample files ({})",
+                                            paths.len()
+                                        ))
+                                        .id_salt(("cb_activity_samples", entry.id))
+                                        .show(ui, |ui| {
+                                            for p in &paths {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "• {}",
+                                                        bidi_display(p)
+                                                    ))
+                                                    .color(palette.text_muted)
+                                                    .small(),
+                                                );
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 });
         }
+    });
+}
+
+fn render_circuit_breaker_panel(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    cb: &CircuitBreakerReport,
+) {
+    let palette = state.palette();
+    let density = state.density();
+
+    callout_frame(palette, density, Tone::Danger).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            status_pill(ui, palette, Tone::Danger, "⚠ Safety Pause");
+            ui.label(
+                egui::RichText::new(format!(
+                    "Bulk Local Deletion Detected — {} files ({})",
+                    cb.detected_file_deletes,
+                    format_bytes(cb.total_bytes as i64)
+                ))
+                .color(palette.danger)
+                .strong(),
+            );
+        });
+        ui.add_space(4.0);
+
+        // Plain-English explanation of what this protection means
+        ui.label(
+            egui::RichText::new("What this means:")
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.label(format!(
+            "OpenBoxSync detected {} files ({}) missing from '{}' ({}), which exceeds the safety limit of {} files per sync. Syncing paused automatically to protect your cloud data — nothing has been deleted on Box yet.",
+            cb.detected_file_deletes,
+            format_bytes(cb.total_bytes as i64),
+            bidi_display(&cb.root_name),
+            bidi_display(&cb.local_root_path),
+            cb.limit
+        ));
+
+        ui.add_space(density.row_gap());
+
+        // Affected folders breakdown
+        if !cb.folder_summaries.is_empty() {
+            ui.label(
+                egui::RichText::new("Affected folders:")
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("cb_folder_summaries_scroll")
+                .max_height(150.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for grp in &cb.folder_summaries {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("• {}", bidi_display(&grp.folder_path)))
+                                    .strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "— {} file{} ({})",
+                                    grp.file_count,
+                                    if grp.file_count == 1 { "" } else { "s" },
+                                    format_bytes(grp.total_bytes as i64)
+                                ))
+                                .color(palette.text_muted),
+                            );
+                        });
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
+        // Collapsible sample missing file paths
+        if !cb.sample_paths.is_empty() {
+            let header = if cb.detected_file_deletes > cb.sample_paths.len() {
+                format!(
+                    "Sample missing files (showing {} of {})",
+                    cb.sample_paths.len(),
+                    cb.detected_file_deletes
+                )
+            } else {
+                format!("Missing files ({})", cb.sample_paths.len())
+            };
+            egui::CollapsingHeader::new(header)
+                .id_salt("cb_sample_files_header")
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("cb_sample_files_scroll")
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for path in &cb.sample_paths {
+                                ui.label(
+                                    egui::RichText::new(format!("• {}", bidi_display(path)))
+                                        .color(palette.text_muted)
+                                        .small(),
+                                );
+                            }
+                        });
+                });
+            ui.add_space(4.0);
+        }
+
+        ui.separator();
+        ui.add_space(4.0);
+
+        ui.label(
+            egui::RichText::new("Choose how to proceed:")
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.add_space(4.0);
+
+        if state.cb_action_in_flight {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new("Applying your choice (check Overview for live progress)...")
+                        .color(palette.accent)
+                        .strong(),
+                );
+            });
+            return;
+        }
+
+        // Option 1: Confirm & Delete from Box Too (2-step confirmation)
+        ui.horizontal_wrapped(|ui| {
+            if state.cb_confirm_delete_armed {
+                let confirm_btn = egui::Button::new(
+                    egui::RichText::new(format!(
+                        "Yes, Delete All {} Files on Box",
+                        cb.detected_file_deletes
+                    ))
+                    .color(egui::Color32::WHITE)
+                    .strong(),
+                )
+                .fill(palette.danger);
+                if ui.add(confirm_btn).clicked() {
+                    state.cb_confirm_delete_armed = false;
+                    state.cb_action_in_flight = true;
+                    bridge.apply_recovery(RecoveryAction::ApproveCircuitBreakerDeletes {
+                        sync_root_id: cb.sync_root_id,
+                    });
+                }
+                if ui.button("Cancel").clicked() {
+                    state.cb_confirm_delete_armed = false;
+                }
+            } else {
+                let arm_btn = egui::Button::new(
+                    egui::RichText::new("Confirm & Delete from Box Too")
+                        .color(palette.danger)
+                        .strong(),
+                );
+                if ui.add(arm_btn).clicked() {
+                    state.cb_confirm_delete_armed = true;
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Moves these missing files to Box Trash too (your normal 50-file protection stays active afterward).",
+                )
+                .color(palette.text_muted)
+                .small(),
+            );
+        });
+        ui.add_space(4.0);
+
+        // Option 2: Restore Missing Files from Box
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(primary_button(palette, "⬇ Restore Missing Files from Box"))
+                .clicked()
+            {
+                state.cb_confirm_delete_armed = false;
+                state.cb_action_in_flight = true;
+                bridge.apply_recovery(RecoveryAction::RestoreCircuitBreakerFiles {
+                    sync_root_id: cb.sync_root_id,
+                });
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Re-downloads the missing files back onto this computer. Nothing is deleted on Box.",
+                )
+                .color(palette.text_muted)
+                .small(),
+            );
+        });
+        ui.add_space(4.0);
+
+        // Option 3: Keep on Box (Skip Locally)
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("⊘ Keep on Box (Skip on This PC)").clicked() {
+                state.cb_confirm_delete_armed = false;
+                state.cb_action_in_flight = true;
+                bridge.apply_recovery(RecoveryAction::SkipCircuitBreakerPaths {
+                    sync_root_id: cb.sync_root_id,
+                });
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Leaves all files safe on Box and excludes the missing folder(s) from this computer.",
+                )
+                .color(palette.text_muted)
+                .small(),
+            );
+        });
     });
 }
 

@@ -1,4 +1,4 @@
-use crate::ipc_bridge::DirPickTarget;
+use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::theme::{ThemePalette, UiDensity, UiPreferences, UiTheme};
 use crate::views::dir_picker::DirPickerModalState;
 use openboxsync_core::adopt::{
@@ -27,7 +27,7 @@ use openboxsync_core::startup::{
     is_path_inside, is_strict_subpath, paths_overlap, sync_root_paths_conflict, RecoveryIssue,
     LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -35,7 +35,6 @@ use url::Url;
 pub enum ActiveTab {
     Overview,
     Folders,
-    BrowseBox,
     Settings,
     Conflicts,
     Recovery,
@@ -47,7 +46,6 @@ impl ActiveTab {
         match self {
             Self::Overview => "Overview",
             Self::Folders => "My Folders",
-            Self::BrowseBox => "Browse Box",
             Self::Settings => "Settings",
             Self::Conflicts | Self::Recovery => "Safety & Log",
             Self::Setup => "Setup Wizard",
@@ -57,6 +55,15 @@ impl ActiveTab {
     pub fn is_safety_section(self) -> bool {
         matches!(self, Self::Conflicts | Self::Recovery)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MountTreeFilter {
+    #[default]
+    All,
+    LocalOnly,
+    OnlineOnly,
+    Skipped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1093,6 +1100,364 @@ impl HydrationUiForm {
     }
 }
 
+const MAX_ACTION_QUEUE_HISTORY: usize = 100;
+
+/// Canonical queue deduplication & row-lookup key for a local filesystem path.
+pub fn path_action_key(path: &str) -> String {
+    let trimmed = path.trim();
+    let norm = if trimmed == "/" {
+        "/"
+    } else {
+        trimmed.trim_end_matches('/')
+    };
+    format!("path:{norm}")
+}
+
+/// Canonical queue deduplication & row-lookup key for an unselected Box cloud folder ID.
+pub fn box_action_key(box_folder_id: &str) -> String {
+    format!("box:{}", box_folder_id.trim())
+}
+
+/// Converts raw daemon IPC error codes into plain-English guidance while preserving technical
+/// codes when `show_technical` is enabled.
+pub fn friendly_action_error(code: Option<&str>, raw_error: &str, show_technical: bool) -> String {
+    let plain = match code {
+        Some("sync_busy") => "Background sync was busy — click Retry once syncing settles.",
+        Some("already_exists") | Some("already_online_only") => {
+            "This folder is already in that sync state."
+        }
+        Some("not_on_box") => "Not uploaded to Box yet — wait for syncing to finish, then retry.",
+        Some("fuse_unavailable") => "Online-Only requires Linux fuse3 (/dev/fuse and fusermount3).",
+        Some("use_restore_local") => {
+            "This subfolder is Online-Only — use Restore to Local Sync instead."
+        }
+        Some("already_separate_root") => "Already synced as its own folder in My Folders.",
+        Some("busy") | Some("dirty_local_edits") => {
+            "A file inside this folder is open for writing — close it and retry."
+        }
+        Some("waiting_for_drive") => {
+            "The sync drive is currently unmounted — mount it first, then retry."
+        }
+        Some("auth_missing") => "Sign in to your Box account first.",
+        _ => {
+            let stripped = raw_error
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once("] "))
+                .map(|(_, msg)| msg)
+                .unwrap_or(raw_error);
+            if show_technical {
+                return raw_error.to_string();
+            }
+            return stripped.to_string();
+        }
+    };
+    if show_technical {
+        format!("{plain} ({raw_error})")
+    } else {
+        plain.to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusActionState {
+    Queued,
+    Running { detail: Option<String> },
+    Succeeded { summary: String },
+    NeedsDecision { reason: String },
+    Cancelled,
+    Failed { summary: String, raw_error: String },
+}
+
+impl StatusActionState {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Queued | Self::Running { .. })
+    }
+
+    pub fn is_finished(&self) -> bool {
+        !self.is_active()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusActionRecord {
+    pub id: u64,
+    pub target_key: String,
+    pub item_label: String,
+    pub action_label: String,
+    pub short_working_label: String,
+    pub spec: StatusActionSpec,
+    pub state: StatusActionState,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActionQueueCounts {
+    pub running: usize,
+    pub queued: usize,
+    pub succeeded: usize,
+    pub needs_decision: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+}
+
+impl ActionQueueCounts {
+    pub fn total(&self) -> usize {
+        self.running
+            + self.queued
+            + self.succeeded
+            + self.needs_decision
+            + self.failed
+            + self.cancelled
+    }
+
+    pub fn active(&self) -> usize {
+        self.running + self.queued
+    }
+
+    pub fn completed(&self) -> usize {
+        self.succeeded + self.needs_decision + self.failed + self.cancelled
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusActionQueue {
+    next_id: u64,
+    pub items: Vec<StatusActionRecord>,
+    pub expanded: bool,
+}
+
+impl Default for StatusActionQueue {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            items: Vec::new(),
+            expanded: false,
+        }
+    }
+}
+
+impl StatusActionQueue {
+    /// Enqueues a status action unless an active (`Queued` or `Running`) job already targets the
+    /// same `target_key`. Returns `Some(id)` when accepted, `None` when deduplicated.
+    pub fn enqueue(
+        &mut self,
+        target_key: String,
+        item_label: String,
+        action_label: impl Into<String>,
+        short_working_label: impl Into<String>,
+        spec: StatusActionSpec,
+    ) -> Option<u64> {
+        if self.active_for_target(&target_key).is_some() {
+            return None;
+        }
+        // Supersede any previous unfinished-resolution/failed/cancelled record for the same target
+        // so resolving a dirty prompt or retrying clears stale warning/error counts immediately.
+        self.items.retain(|r| {
+            !(r.target_key == target_key
+                && matches!(
+                    r.state,
+                    StatusActionState::NeedsDecision { .. }
+                        | StatusActionState::Failed { .. }
+                        | StatusActionState::Cancelled
+                ))
+        });
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(StatusActionRecord {
+            id,
+            target_key,
+            item_label,
+            action_label: action_label.into(),
+            short_working_label: short_working_label.into(),
+            spec,
+            state: StatusActionState::Queued,
+        });
+        self.trim_history();
+        Some(id)
+    }
+
+    fn trim_history(&mut self) {
+        while self.items.len() > MAX_ACTION_QUEUE_HISTORY {
+            if let Some(pos) = self.items.iter().position(|r| r.state.is_finished()) {
+                self.items.remove(pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn active_for_target(&self, target_key: &str) -> Option<&StatusActionRecord> {
+        self.items
+            .iter()
+            .rev()
+            .find(|r| r.target_key == target_key && r.state.is_active())
+    }
+
+    /// Returns the most recent record for `target_key` if (and only if) that latest record ended
+    /// in `NeedsDecision` or `Failed` (cleared automatically once a newer attempt runs/succeeds).
+    pub fn latest_issue_for_target(&self, target_key: &str) -> Option<&StatusActionRecord> {
+        let latest = self
+            .items
+            .iter()
+            .rev()
+            .find(|r| r.target_key == target_key)?;
+        match latest.state {
+            StatusActionState::NeedsDecision { .. } | StatusActionState::Failed { .. } => {
+                Some(latest)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn current_running(&self) -> Option<&StatusActionRecord> {
+        self.items
+            .iter()
+            .find(|r| matches!(r.state, StatusActionState::Running { .. }))
+    }
+
+    pub fn has_active(&self) -> bool {
+        self.items.iter().any(|r| r.state.is_active())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn counts(&self) -> ActionQueueCounts {
+        let mut c = ActionQueueCounts::default();
+        for item in &self.items {
+            match item.state {
+                StatusActionState::Queued => c.queued += 1,
+                StatusActionState::Running { .. } => c.running += 1,
+                StatusActionState::Succeeded { .. } => c.succeeded += 1,
+                StatusActionState::NeedsDecision { .. } => c.needs_decision += 1,
+                StatusActionState::Failed { .. } => c.failed += 1,
+                StatusActionState::Cancelled => c.cancelled += 1,
+            }
+        }
+        c
+    }
+
+    pub fn mark_started(&mut self, id: u64) {
+        if let Some(rec) = self.items.iter_mut().find(|r| r.id == id) {
+            if matches!(rec.state, StatusActionState::Queued) {
+                rec.state = StatusActionState::Running { detail: None };
+            }
+        }
+    }
+
+    pub fn mark_progress(&mut self, id: u64, detail: String) {
+        if let Some(rec) = self.items.iter_mut().find(|r| r.id == id) {
+            if rec.state.is_active() {
+                rec.state = StatusActionState::Running {
+                    detail: Some(detail),
+                };
+            }
+        }
+    }
+
+    pub fn mark_succeeded(&mut self, id: u64, summary: String) {
+        if let Some(rec) = self.items.iter_mut().find(|r| r.id == id) {
+            rec.state = StatusActionState::Succeeded { summary };
+        }
+    }
+
+    pub fn mark_needs_decision(&mut self, id: u64, reason: String) {
+        if let Some(rec) = self.items.iter_mut().find(|r| r.id == id) {
+            rec.state = StatusActionState::NeedsDecision { reason };
+            self.expanded = true;
+        }
+    }
+
+    pub fn mark_failed(&mut self, id: u64, summary: String, raw_error: String) {
+        if let Some(rec) = self.items.iter_mut().find(|r| r.id == id) {
+            rec.state = StatusActionState::Failed { summary, raw_error };
+            self.expanded = true;
+        }
+    }
+
+    pub fn mark_cancelled(&mut self, id: u64) {
+        if let Some(rec) = self.items.iter_mut().find(|r| r.id == id) {
+            if rec.state.is_active() {
+                rec.state = StatusActionState::Cancelled;
+            }
+        }
+    }
+
+    /// Cancels a single still-`Queued` record immediately. Returns `true` if cancelled.
+    pub fn cancel_queued(&mut self, id: u64) -> bool {
+        if let Some(rec) = self.items.iter_mut().find(|r| r.id == id) {
+            if matches!(rec.state, StatusActionState::Queued) {
+                rec.state = StatusActionState::Cancelled;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cancels all still-`Queued` items and returns their IDs so the caller notifies `IpcBridge`.
+    pub fn cancel_all_queued(&mut self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for rec in &mut self.items {
+            if matches!(rec.state, StatusActionState::Queued) {
+                rec.state = StatusActionState::Cancelled;
+                ids.push(rec.id);
+            }
+        }
+        ids
+    }
+
+    /// Re-enqueues a single `Failed` or `Cancelled` item, removing the superseded entry.
+    pub fn retry_item(&mut self, id: u64) -> Option<(u64, StatusActionSpec)> {
+        let idx = self.items.iter().position(|r| {
+            r.id == id
+                && matches!(
+                    r.state,
+                    StatusActionState::Failed { .. } | StatusActionState::Cancelled
+                )
+        })?;
+        let target_key = self.items[idx].target_key.clone();
+        if self.active_for_target(&target_key).is_some() {
+            return None;
+        }
+        let old = self.items.remove(idx);
+        let spec_for_bridge = old.spec.clone();
+        let new_id = self.enqueue(
+            old.target_key,
+            old.item_label,
+            old.action_label,
+            old.short_working_label,
+            old.spec,
+        )?;
+        Some((new_id, spec_for_bridge))
+    }
+
+    /// Re-enqueues all `Failed` items in original order.
+    pub fn retry_all_failed(&mut self) -> Vec<(u64, StatusActionSpec)> {
+        let failed_ids: Vec<u64> = self
+            .items
+            .iter()
+            .filter(|r| matches!(r.state, StatusActionState::Failed { .. }))
+            .map(|r| r.id)
+            .collect();
+        let mut scheduled = Vec::new();
+        for fid in failed_ids {
+            if let Some(pair) = self.retry_item(fid) {
+                scheduled.push(pair);
+            }
+        }
+        scheduled
+    }
+
+    /// Clears all completed (`Succeeded`, `NeedsDecision`, `Failed`, `Cancelled`) entries while
+    /// keeping any currently `Queued` or `Running` operations intact.
+    pub fn clear_finished(&mut self) {
+        self.items.retain(|r| r.state.is_active());
+        if self.items.is_empty() {
+            self.expanded = false;
+        }
+    }
+}
+
 pub struct UiAppState {
     pub paths: AppPaths,
     pub active_tab: ActiveTab,
@@ -1108,22 +1473,43 @@ pub struct UiAppState {
     pub activity: Vec<ActivityEntry>,
     pub folder_cache: FolderNodeCache,
     pub expanded_folders: HashSet<String>,
-    pub browse_scope_root_id: Option<i64>,
-    pub browse_search: String,
-    pub excluded_search: HashMap<i64, String>,
+    pub expanded_mount_points: HashSet<i64>,
+    pub mount_points_auto_expanded: bool,
+    pub mount_tree_filters: HashMap<i64, MountTreeFilter>,
+    pub mount_tree_searches: HashMap<i64, String>,
+    pub add_mount_modal_open: bool,
+    pub add_mount_search: String,
     pub activity_filter: ActivityFilter,
     pub activity_search: String,
     pub relink_inputs: HashMap<i64, String>,
     pub dirty_modal: Option<DirtyDeselectModal>,
+    pub dirty_modal_queue: VecDeque<DirtyDeselectModal>,
     pub move_modal: Option<MoveRootModal>,
     pub custom_select_modal: Option<CustomSelectModal>,
     pub adoption_modal: Option<AdoptionModalState>,
     pub rename_online_only_modal: Option<RenameOnlineOnlyModal>,
     pub subtree_dirty_modal: Option<SubtreeDirtyModal>,
+    pub subtree_dirty_modal_queue: VecDeque<SubtreeDirtyModal>,
     pub dir_picker_modal: Option<DirPickerModalState>,
+    pub action_queue: StatusActionQueue,
+    pub cb_confirm_delete_armed: bool,
+    pub cb_action_in_flight: bool,
     pub banner: Option<(bool, String)>,
     pub last_ipc_error: Option<String>,
+    pub daemon_starting_until: Option<std::time::Instant>,
+    pub daemon_stopped_by_user: bool,
     pub setup: SetupWizardState,
+}
+
+/// Returns `true` when `err` indicates that the local OpenBoxSync daemon IPC socket is
+/// unreachable or still starting up (rather than an application-level daemon error).
+pub fn is_daemon_unreachable_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("daemon socket not available")
+        || lower.contains("no such file or directory")
+        || lower.contains("connection refused")
+        || lower.contains("ipc request timed out")
+        || lower.contains("daemon closed ipc connection")
 }
 
 impl UiAppState {
@@ -1148,23 +1534,130 @@ impl UiAppState {
             activity: Vec::new(),
             folder_cache: FolderNodeCache::default(),
             expanded_folders: expanded,
-            browse_scope_root_id: None,
-            browse_search: String::new(),
-            excluded_search: HashMap::new(),
+            expanded_mount_points: HashSet::new(),
+            mount_points_auto_expanded: false,
+            mount_tree_filters: HashMap::new(),
+            mount_tree_searches: HashMap::new(),
+            add_mount_modal_open: false,
+            add_mount_search: String::new(),
             activity_filter: ActivityFilter::All,
             activity_search: String::new(),
             relink_inputs: HashMap::new(),
             dirty_modal: None,
+            dirty_modal_queue: VecDeque::new(),
             move_modal: None,
             custom_select_modal: None,
             adoption_modal: None,
             rename_online_only_modal: None,
             subtree_dirty_modal: None,
+            subtree_dirty_modal_queue: VecDeque::new(),
             dir_picker_modal: None,
+            action_queue: StatusActionQueue::default(),
+            cb_confirm_delete_armed: false,
+            cb_action_in_flight: false,
             banner: None,
             last_ipc_error: None,
+            daemon_starting_until: None,
+            daemon_stopped_by_user: false,
             setup,
         }
+    }
+
+    /// Marks the background daemon as starting up for `grace` so the UI displays a calm
+    /// connecting indicator while the daemon validates folders and mounts.
+    pub fn mark_daemon_starting(&mut self, grace: std::time::Duration) {
+        self.daemon_starting_until = Some(std::time::Instant::now() + grace);
+        self.daemon_stopped_by_user = false;
+        self.last_ipc_error = None;
+    }
+
+    /// Returns `true` while we are waiting for a freshly launched background daemon to connect.
+    pub fn is_daemon_starting(&self) -> bool {
+        self.daemon_status.is_none()
+            && self
+                .daemon_starting_until
+                .is_some_and(|deadline| std::time::Instant::now() < deadline)
+    }
+
+    /// Suppresses redundant `"Hydration cache update failed: daemon socket not available..."`
+    /// error banners while the background service is offline or still starting up.
+    pub fn should_suppress_hydration_error_banner(&self, err: &str) -> bool {
+        self.daemon_status.is_none()
+            || self.is_daemon_starting()
+            || is_daemon_unreachable_error(err)
+    }
+
+    /// Enqueues a status/folder mutation into the serialized FIFO queue and dispatches it to
+    /// `bridge`. Deduplicates rapid repeat clicks on the same `target_key`.
+    pub fn enqueue_status_action(
+        &mut self,
+        bridge: &IpcBridge,
+        target_key: String,
+        item_label: String,
+        action_label: impl Into<String>,
+        short_working_label: impl Into<String>,
+        spec: StatusActionSpec,
+    ) -> bool {
+        if let Some(id) = self.action_queue.enqueue(
+            target_key,
+            item_label,
+            action_label,
+            short_working_label,
+            spec.clone(),
+        ) {
+            bridge.enqueue_status_action(id, spec);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_queued_status_action(&mut self, bridge: &IpcBridge, id: u64) {
+        if self.action_queue.cancel_queued(id) {
+            bridge.cancel_queued_action(id);
+        }
+    }
+
+    pub fn cancel_all_queued_status_actions(&mut self, bridge: &IpcBridge) {
+        for id in self.action_queue.cancel_all_queued() {
+            bridge.cancel_queued_action(id);
+        }
+    }
+
+    pub fn retry_status_action(&mut self, bridge: &IpcBridge, id: u64) {
+        if let Some((new_id, spec)) = self.action_queue.retry_item(id) {
+            bridge.enqueue_status_action(new_id, spec);
+        }
+    }
+
+    pub fn retry_all_failed_status_actions(&mut self, bridge: &IpcBridge) {
+        for (new_id, spec) in self.action_queue.retry_all_failed() {
+            bridge.enqueue_status_action(new_id, spec);
+        }
+    }
+
+    pub fn push_dirty_modal(&mut self, modal: DirtyDeselectModal) {
+        if self.dirty_modal.is_none() {
+            self.dirty_modal = Some(modal);
+        } else {
+            self.dirty_modal_queue.push_back(modal);
+        }
+    }
+
+    pub fn close_dirty_modal(&mut self) {
+        self.dirty_modal = self.dirty_modal_queue.pop_front();
+    }
+
+    pub fn push_subtree_dirty_modal(&mut self, modal: SubtreeDirtyModal) {
+        if self.subtree_dirty_modal.is_none() {
+            self.subtree_dirty_modal = Some(modal);
+        } else {
+            self.subtree_dirty_modal_queue.push_back(modal);
+        }
+    }
+
+    pub fn close_subtree_dirty_modal(&mut self) {
+        self.subtree_dirty_modal = self.subtree_dirty_modal_queue.pop_front();
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -1202,13 +1695,49 @@ impl UiAppState {
         }
     }
 
-    /// Switches to the Browse Box view focused either on all Box files (`None`) or directly on
-    /// a specific configured mount point (`Some(root_id)`), ensuring its root folder is expanded.
-    pub fn open_browse_for_root(&mut self, root_id: Option<i64>, box_folder_id: &str) {
-        self.browse_scope_root_id = root_id;
-        self.browse_search.clear();
+    /// Auto-expands the first top-level mount point once roots load so My Folders opens straight
+    /// into the mount point's live folder tree, and prunes state for removed roots.
+    pub fn sync_mount_point_tree_state(&mut self, roots: &[RootStatusSummary]) {
+        let valid_ids: HashSet<i64> = roots.iter().map(|r| r.id).collect();
+        self.expanded_mount_points
+            .retain(|id| valid_ids.contains(id));
+        self.mount_tree_filters
+            .retain(|id, _| valid_ids.contains(id));
+        self.mount_tree_searches
+            .retain(|id, _| valid_ids.contains(id));
+
+        if !self.mount_points_auto_expanded {
+            if let Some(first_top) = top_level_sync_roots(roots).into_iter().next() {
+                self.expanded_mount_points.insert(first_top.id);
+                self.expanded_folders
+                    .insert(first_top.box_folder_id.clone());
+                self.mount_points_auto_expanded = true;
+            }
+        }
+    }
+
+    /// Switches to My Folders with the specified top-level mount point expanded and focused on
+    /// `filter`.
+    pub fn open_mount_tree(&mut self, root_id: i64, box_folder_id: &str, filter: MountTreeFilter) {
+        self.expanded_mount_points.insert(root_id);
         self.expanded_folders.insert(box_folder_id.to_string());
-        self.active_tab = ActiveTab::BrowseBox;
+        self.mount_tree_filters.insert(root_id, filter);
+        self.active_tab = ActiveTab::Folders;
+    }
+
+    /// Opens the "+ Add Mount Point from Box" cloud picker modal inside My Folders.
+    pub fn open_add_mount_modal(&mut self) {
+        self.add_mount_modal_open = true;
+        self.add_mount_search.clear();
+        self.expanded_folders.insert("0".to_string());
+        self.active_tab = ActiveTab::Folders;
+    }
+
+    pub fn mount_filter_for(&self, root_id: i64) -> MountTreeFilter {
+        self.mount_tree_filters
+            .get(&root_id)
+            .copied()
+            .unwrap_or(MountTreeFilter::All)
     }
 
     pub fn apply_picked_directory(&mut self, target: DirPickTarget, picked: PathBuf) {
@@ -1279,7 +1808,7 @@ impl UiAppState {
             push_unique(root.effective_path.clone());
         }
 
-        // Walk expanded tree nodes starting from Box root `"0"`.
+        // Walk expanded tree nodes starting from Box root `"0"` (for Add Mount Point / Setup / root "0").
         let root_zero = status.roots.iter().find(|r| r.box_folder_id == "0");
         self.collect_visible_under_folder(
             "0",
@@ -1288,16 +1817,12 @@ impl UiAppState {
             &mut push_unique,
         );
 
-        // Also walk a mount-point-scoped Browse Box tree when focused on a non-root synced folder.
-        if let Some(scoped_id) = self.browse_scope_root_id {
-            if let Some(scoped) = status
-                .roots
-                .iter()
-                .find(|r| r.id == scoped_id && r.box_folder_id != "0")
-            {
+        // Also walk every expanded top-level mount point whose Box folder ID is not `"0"`.
+        for root in top_level_sync_roots(&status.roots) {
+            if root.box_folder_id != "0" && self.expanded_mount_points.contains(&root.id) {
                 self.collect_visible_under_folder(
-                    &scoped.box_folder_id,
-                    Some(scoped.effective_path.as_str()),
+                    &root.box_folder_id,
+                    Some(root.effective_path.as_str()),
                     &status.roots,
                     &mut push_unique,
                 );
@@ -1567,6 +2092,45 @@ pub fn find_enclosing_disk_root_summary<'a>(
                 && is_strict_subpath(child_path, Path::new(&r.effective_path))
         })
         .max_by_key(|r| Path::new(&r.effective_path).components().count())
+}
+
+/// Returns only top-level mount points (excluding nested `OnlineOnly` subfolders carved out inside
+/// an enclosing local disk mount point).
+pub fn top_level_sync_roots(roots: &[RootStatusSummary]) -> Vec<&RootStatusSummary> {
+    roots
+        .iter()
+        .filter(|r| find_enclosing_disk_root_summary(roots, r).is_none())
+        .collect()
+}
+
+/// Returns all nested carved-out `OnlineOnly` subfolders whose immediate enclosing local disk root
+/// is `parent`, sorted cleanly by their relative path inside `parent`.
+pub fn child_online_only_roots<'a>(
+    roots: &'a [RootStatusSummary],
+    parent: &RootStatusSummary,
+) -> Vec<&'a RootStatusSummary> {
+    if parent.sync_mode == SyncMode::OnlineOnly {
+        return Vec::new();
+    }
+    let mut children: Vec<&RootStatusSummary> = roots
+        .iter()
+        .filter(|r| {
+            r.id != parent.id
+                && find_enclosing_disk_root_summary(roots, r).is_some_and(|p| p.id == parent.id)
+        })
+        .collect();
+    children.sort_by(|a, b| a.effective_path.cmp(&b.effective_path));
+    children
+}
+
+/// Formats `child`'s path relative to `parent`'s effective path (falling back to `child.name`).
+pub fn relative_display_in_parent(parent: &RootStatusSummary, child: &RootStatusSummary) -> String {
+    Path::new(&child.effective_path)
+        .strip_prefix(Path::new(&parent.effective_path))
+        .ok()
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| child.name.clone())
 }
 
 /// Validates that `candidate` does not illegally overlap other configured roots for `sync_mode`,
@@ -2132,10 +2696,14 @@ mod tests {
             queue: openboxsync_core::ipc::QueueMetricsDto::default(),
             active_transfers: Vec::new(),
             recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
             pending_conflicts: 0,
             rejected_uploads_count: 0,
             warnings: Vec::new(),
             recovery_issues: Vec::new(),
+            circuit_breaker: None,
             last_sync_at: None,
             last_error: None,
         });
@@ -2809,7 +3377,7 @@ mod tests {
         assert_eq!(reloaded.prefs.density, UiDensity::Comfortable);
         assert!(reloaded.show_technical());
 
-        // Browse Box recursive search filter matches both direct names and nested loaded children
+        // Folder tree recursive search filter matches both direct names and nested loaded children
         let mut search_app = reloaded;
         let parent_dir = BoxFolderItemDto {
             id: "10".to_string(),
@@ -2940,19 +3508,336 @@ mod tests {
             queue: openboxsync_core::ipc::QueueMetricsDto::default(),
             active_transfers: Vec::new(),
             recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
             pending_conflicts: 0,
             rejected_uploads_count: 0,
             warnings: Vec::new(),
             recovery_issues: Vec::new(),
+            circuit_breaker: None,
             last_sync_at: None,
             last_error: None,
         });
-        search_app.open_browse_for_root(Some(7), "10");
-        assert_eq!(search_app.active_tab, ActiveTab::BrowseBox);
-        assert_eq!(search_app.browse_scope_root_id, Some(7));
+        search_app.open_mount_tree(7, "10", MountTreeFilter::All);
+        assert_eq!(search_app.active_tab, ActiveTab::Folders);
+        assert!(search_app.expanded_mount_points.contains(&7));
+        assert_eq!(search_app.mount_filter_for(7), MountTreeFilter::All);
         assert!(search_app.expanded_folders.contains("10"));
         let scoped_badges = search_app.collect_visible_badge_query_paths();
         assert!(scoped_badges.contains(&"/home/alice/Projects".to_string()));
         assert!(scoped_badges.contains(&"/home/alice/Projects/Quarterly_Report.pdf".to_string()));
+    }
+
+    #[test]
+    fn test_status_action_queue_fifo_dedup_cancel_retry_and_dirty_modal_queue() {
+        let mut q = StatusActionQueue::default();
+        let k1 = path_action_key("/data/Box/FolderA/");
+        let k2 = path_action_key("/data/Box/FolderB");
+        let k3 = path_action_key("/data/Box/file.xlsx");
+
+        // Enqueue 3 distinct actions; duplicate click on FolderA while queued is ignored.
+        let id1 = q
+            .enqueue(
+                k1.clone(),
+                "FolderA".to_string(),
+                "Make Online-Only",
+                "Online-Only",
+                StatusActionSpec::MakeSubtreeOnlineOnly {
+                    path: "/data/Box/FolderA".to_string(),
+                },
+            )
+            .expect("first enqueue");
+        assert!(
+            q.enqueue(
+                path_action_key("/data/Box/FolderA"),
+                "FolderA".to_string(),
+                "Make Online-Only",
+                "Online-Only",
+                StatusActionSpec::MakeSubtreeOnlineOnly {
+                    path: "/data/Box/FolderA".to_string(),
+                },
+            )
+            .is_none(),
+            "duplicate click for active target_key must be deduplicated"
+        );
+        let id2 = q
+            .enqueue(
+                k2.clone(),
+                "FolderB".to_string(),
+                "Make Online-Only",
+                "Online-Only",
+                StatusActionSpec::MakeSubtreeOnlineOnly {
+                    path: "/data/Box/FolderB".to_string(),
+                },
+            )
+            .expect("second enqueue");
+        let id3 = q
+            .enqueue(
+                k3.clone(),
+                "file.xlsx".to_string(),
+                "Skip on This PC",
+                "Skipping",
+                StatusActionSpec::DeselectSubtree {
+                    root_id: 1,
+                    root_name: "Box".to_string(),
+                    rel_path_prefix: "file.xlsx".to_string(),
+                    dirty_policy: openboxsync_core::ipc::DeselectDirtyPolicyDto::AbortIfDirty,
+                },
+            )
+            .expect("third enqueue");
+
+        assert_eq!(q.counts().queued, 3);
+        assert!(!q.expanded);
+
+        // Start id1, cancel id2 while queued, fail id3 -> auto-expands details panel.
+        q.mark_started(id1);
+        assert_eq!(q.current_running().map(|r| r.id), Some(id1));
+        assert!(q.cancel_queued(id2));
+        assert!(
+            !q.cancel_queued(id1),
+            "running item cannot be queue-cancelled"
+        );
+
+        q.mark_succeeded(id1, "Online-Only (0 B)".to_string());
+        q.mark_started(id3);
+        q.mark_failed(
+            id3,
+            friendly_action_error(Some("sync_busy"), "[sync_busy] busy", false),
+            "[sync_busy] busy".to_string(),
+        );
+        assert!(q.expanded, "failures must auto-expand details checklist");
+        assert!(q.latest_issue_for_target(&k3).is_some());
+        assert!(q.latest_issue_for_target(&k1).is_none());
+
+        // Retrying all failed re-enqueues id3 as a fresh queued job and supersedes the old error.
+        let retried = q.retry_all_failed();
+        assert_eq!(retried.len(), 1);
+        let new_id3 = retried[0].0;
+        assert_ne!(new_id3, id3);
+        assert_eq!(q.counts().failed, 0);
+        assert_eq!(q.counts().queued, 1);
+        assert!(q.active_for_target(&k3).is_some());
+
+        // Mark as NeedsDecision, then supersede via follow-up enqueue (simulating dirty modal choice).
+        q.mark_started(new_id3);
+        q.mark_needs_decision(new_id3, "1 unsynced file".to_string());
+        assert_eq!(q.counts().needs_decision, 1);
+        let follow_id = q
+            .enqueue(
+                k3.clone(),
+                "file.xlsx".to_string(),
+                "Upload & Skip",
+                "Uploading & skipping",
+                StatusActionSpec::DeselectSubtree {
+                    root_id: 1,
+                    root_name: "Box".to_string(),
+                    rel_path_prefix: "file.xlsx".to_string(),
+                    dirty_policy:
+                        openboxsync_core::ipc::DeselectDirtyPolicyDto::UploadDirtyThenRemove,
+                },
+            )
+            .expect("follow-up enqueue must supersede NeedsDecision");
+        assert_eq!(q.counts().needs_decision, 0);
+        q.mark_started(follow_id);
+        q.mark_succeeded(follow_id, "Skipped".to_string());
+        assert!(q.latest_issue_for_target(&k3).is_none());
+
+        q.clear_finished();
+        assert!(q.is_empty());
+
+        // FIFO dirty modal queue never overwrites earlier dirty choices.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = UiAppState::new(
+            AppPaths::from_root(tmp.path().join("st")),
+            ActiveTab::Folders,
+        );
+        app.push_dirty_modal(DirtyDeselectModal {
+            root_id: 1,
+            root_name: "Box".to_string(),
+            rel_path_prefix: Some("Dir1".to_string()),
+            dirty_paths: vec!["Dir1/a.txt".to_string()],
+        });
+        app.push_dirty_modal(DirtyDeselectModal {
+            root_id: 1,
+            root_name: "Box".to_string(),
+            rel_path_prefix: Some("Dir2".to_string()),
+            dirty_paths: vec!["Dir2/b.txt".to_string()],
+        });
+        assert_eq!(
+            app.dirty_modal
+                .as_ref()
+                .and_then(|m| m.rel_path_prefix.as_deref()),
+            Some("Dir1")
+        );
+        assert_eq!(app.dirty_modal_queue.len(), 1);
+        app.close_dirty_modal();
+        assert_eq!(
+            app.dirty_modal
+                .as_ref()
+                .and_then(|m| m.rel_path_prefix.as_deref()),
+            Some("Dir2")
+        );
+        app.close_dirty_modal();
+        assert!(app.dirty_modal.is_none());
+    }
+
+    #[test]
+    fn test_unified_mount_point_hierarchy_and_auto_expand() {
+        let mk_root =
+            |id: i64, box_id: &str, name: &str, mode: SyncMode, path: &str| RootStatusSummary {
+                id,
+                box_folder_id: box_id.to_string(),
+                name: name.to_string(),
+                sync_mode: mode,
+                effective_path: path.to_string(),
+                enabled: true,
+                watched_by_inotify: mode != SyncMode::OnlineOnly,
+                tracked_items: if mode == SyncMode::OnlineOnly { 0 } else { 100 },
+                last_full_scan_at: None,
+                excluded_rel_paths: Vec::new(),
+                excluded_box_ids: Vec::new(),
+            };
+
+        let box_root = mk_root(1, "0", "Box", SyncMode::ActiveTwoWay, "/data/Box");
+        let child_z = mk_root(2, "20", "Papers", SyncMode::OnlineOnly, "/data/Box/Papers");
+        let child_a = mk_root(
+            3,
+            "30",
+            "Archive",
+            SyncMode::OnlineOnly,
+            "/data/Box/Archive",
+        );
+        let child_nested = mk_root(4, "40", "2025", SyncMode::OnlineOnly, "/data/Box/Work/2025");
+        let standalone_online = mk_root(
+            5,
+            "50",
+            "SharedMedia",
+            SyncMode::OnlineOnly,
+            "/mnt/ext/SharedMedia",
+        );
+        let all_roots = vec![
+            box_root.clone(),
+            child_z.clone(),
+            child_a.clone(),
+            child_nested.clone(),
+            standalone_online.clone(),
+        ];
+
+        // Top-level mount points exclude carved-out child OnlineOnly mounts, but keep standalone OnlineOnly mounts.
+        let top_ids: Vec<i64> = top_level_sync_roots(&all_roots)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(top_ids, vec![1, 5]);
+
+        // Carved-out children are grouped under their parent disk mount and sorted by path.
+        let children = child_online_only_roots(&all_roots, &box_root);
+        let child_rels: Vec<String> = children
+            .iter()
+            .map(|c| relative_display_in_parent(&box_root, c))
+            .collect();
+        assert_eq!(child_rels, vec!["Archive", "Papers", "Work/2025"]);
+        assert!(child_online_only_roots(&all_roots, &standalone_online).is_empty());
+
+        // Auto-expand expands first top-level mount once, preserves manual collapse, and prunes removed roots.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = UiAppState::new(
+            AppPaths::from_root(tmp.path().join("st")),
+            ActiveTab::Overview,
+        );
+        app.sync_mount_point_tree_state(&all_roots);
+        assert!(app.expanded_mount_points.contains(&1));
+        assert!(!app.expanded_mount_points.contains(&5));
+        assert!(app.expanded_folders.contains("0"));
+
+        // Manual collapse stays collapsed on subsequent daemon status polls.
+        app.expanded_mount_points.remove(&1);
+        app.sync_mount_point_tree_state(&all_roots);
+        assert!(!app.expanded_mount_points.contains(&1));
+
+        // Opening a specific mount filter expands it and activates Folders tab.
+        app.open_mount_tree(1, "0", MountTreeFilter::OnlineOnly);
+        assert_eq!(app.active_tab, ActiveTab::Folders);
+        assert!(app.expanded_mount_points.contains(&1));
+        assert_eq!(app.mount_filter_for(1), MountTreeFilter::OnlineOnly);
+
+        // Removing root 1 prunes its filter/expansion state.
+        app.sync_mount_point_tree_state(&[standalone_online]);
+        assert!(!app.expanded_mount_points.contains(&1));
+        assert_eq!(app.mount_filter_for(1), MountTreeFilter::All);
+
+        // Add Mount Point modal resets search, expands root "0", and navigates to Folders.
+        app.active_tab = ActiveTab::Overview;
+        app.add_mount_search = "stale".to_string();
+        app.open_add_mount_modal();
+        assert!(app.add_mount_modal_open);
+        assert!(app.add_mount_search.is_empty());
+        assert_eq!(app.active_tab, ActiveTab::Folders);
+        assert!(app.expanded_folders.contains("0"));
+    }
+
+    #[test]
+    fn test_daemon_starting_state_and_unreachable_error_suppression() {
+        assert!(is_daemon_unreachable_error(
+            "daemon socket not available at /tmp/run.sock: No such file or directory (os error 2)"
+        ));
+        assert!(is_daemon_unreachable_error("IPC request timed out"));
+        assert!(!is_daemon_unreachable_error(
+            "[invalid_cache_dir] cache directory cannot be inside a sync root"
+        ));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = UiAppState::new(
+            AppPaths::from_root(tmp.path().join("st")),
+            ActiveTab::Folders,
+        );
+        // Before connecting, socket errors should not spam the hydration banner.
+        assert!(!app.is_daemon_starting());
+        assert!(app.should_suppress_hydration_error_banner(
+            "daemon socket not available at /tmp/run.sock: No such file or directory (os error 2)"
+        ));
+
+        app.last_ipc_error = Some("daemon socket not available".to_string());
+        app.mark_daemon_starting(std::time::Duration::from_secs(30));
+        assert!(app.is_daemon_starting());
+        assert!(app.last_ipc_error.is_none());
+
+        // Once connected, genuine hydration errors are surfaced while socket errors are suppressed.
+        app.daemon_status = Some(DaemonStatus {
+            version: Some("0.4.3".to_string()),
+            pid: 1,
+            uptime_secs: 5,
+            state_root: tmp.path().display().to_string(),
+            phase: openboxsync_core::ipc::DaemonPhase::Idle,
+            paused: false,
+            auth_configured: true,
+            auth_health: openboxsync_core::startup::AuthHealth::Healthy,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: true,
+            badges_enabled: false,
+            watched_roots_count: 0,
+            queue: openboxsync_core::ipc::QueueMetricsDto::default(),
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            circuit_breaker: None,
+            last_sync_at: None,
+            last_error: None,
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
+            roots: Vec::new(),
+        });
+        assert!(!app.is_daemon_starting());
+        assert!(!app.should_suppress_hydration_error_banner(
+            "[invalid_cache_dir] cache directory cannot be inside a sync root"
+        ));
+        assert!(app.should_suppress_hydration_error_banner(
+            "daemon socket not available at /tmp/run.sock: Connection refused"
+        ));
     }
 }
