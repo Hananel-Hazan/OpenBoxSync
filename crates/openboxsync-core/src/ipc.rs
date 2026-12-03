@@ -8,6 +8,7 @@ use crate::transfers::{
     summarize_persisted_upload_parts, ACTIVITY_CATEGORY_FILE_DOWNLOADED,
     ACTIVITY_CATEGORY_FILE_UPLOADED,
 };
+pub use crate::updater::{ReleaseInfo, UpdateStatusDto};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -338,6 +339,166 @@ pub fn clear_circuit_breaker_report(store: &StateStore) -> Result<(), crate::db:
     Ok(())
 }
 
+pub const META_DISMISSED_MOVE_REJECTION_IDS: &str = "dismissed_move_rejection_ids";
+pub const META_DISMISSED_MOVE_REJECTION_WATERMARK: &str = "dismissed_move_rejection_watermark_id";
+
+/// Structured notice surfaced when Box rejects moving/renaming a collaborated or read-only item
+/// (`HTTP 403 Forbidden`) and OpenBoxSync safely keeps it at its original location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveRejectionNotice {
+    pub activity_id: i64,
+    pub created_at: String,
+    pub sync_root_id: i64,
+    pub root_name: String,
+    pub box_id: String,
+    pub item_type: String,
+    pub from_rel_path: String,
+    pub to_rel_path: String,
+    pub box_message: String,
+}
+
+fn parse_move_rejection_entry(
+    entry: &ActivityEntry,
+    roots_by_id: &HashMap<i64, &SyncRoot>,
+) -> Option<MoveRejectionNotice> {
+    let raw = entry.details_json.as_deref()?;
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if val.get("kind").and_then(|v| v.as_str()) != Some("move_rejected_403") {
+        return None;
+    }
+    let sync_root_id = val
+        .get("sync_root_id")
+        .and_then(|v| v.as_i64())
+        .or(entry.sync_root_id)?;
+    let root_name = roots_by_id
+        .get(&sync_root_id)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| format!("Root #{sync_root_id}"));
+    let box_id = val
+        .get("box_id")
+        .and_then(|v| v.as_str())
+        .or(entry.box_id.as_deref())
+        .unwrap_or_default()
+        .to_string();
+    let item_type = val
+        .get("item_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("file")
+        .to_string();
+    let from_rel_path = val
+        .get("from_rel_path")
+        .and_then(|v| v.as_str())
+        .or(entry.rel_path.as_deref())?
+        .to_string();
+    let to_rel_path = val.get("to_rel_path").and_then(|v| v.as_str())?.to_string();
+    let box_message = val
+        .get("box_message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Insufficient permissions")
+        .to_string();
+
+    Some(MoveRejectionNotice {
+        activity_id: entry.id,
+        created_at: entry.created_at.clone(),
+        sync_root_id,
+        root_name,
+        box_id,
+        item_type,
+        from_rel_path,
+        to_rel_path,
+        box_message,
+    })
+}
+
+/// Collects recent undismissed `403` collaborated/read-only move rejections from `activity_log`.
+pub fn collect_undismissed_move_rejections(
+    store: &StateStore,
+    roots: &[SyncRoot],
+    max_items: usize,
+) -> Vec<MoveRejectionNotice> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let watermark: i64 = store
+        .get_meta(META_DISMISSED_MOVE_REJECTION_WATERMARK)
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let dismissed_ids: std::collections::HashSet<i64> = store
+        .get_meta(META_DISMISSED_MOVE_REJECTION_IDS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let roots_by_id: HashMap<i64, &SyncRoot> = roots.iter().map(|r| (r.id, r)).collect();
+    let Ok(entries) = store.recent_activity_by_categories(&["read_only_restored"], 64) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.id <= watermark || dismissed_ids.contains(&entry.id) {
+            continue;
+        }
+        if let Some(notice) = parse_move_rejection_entry(&entry, &roots_by_id) {
+            out.push(notice);
+            if out.len() >= max_items {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Finds a specific `MoveRejectionNotice` by its `activity_log` row ID.
+pub fn find_move_rejection_by_activity_id(
+    store: &StateStore,
+    roots: &[SyncRoot],
+    activity_id: i64,
+) -> Option<MoveRejectionNotice> {
+    let roots_by_id: HashMap<i64, &SyncRoot> = roots.iter().map(|r| (r.id, r)).collect();
+    let entries = store
+        .recent_activity_by_categories(&["read_only_restored"], 200)
+        .ok()?;
+    let matched = entries.into_iter().find(|e| e.id == activity_id)?;
+    parse_move_rejection_entry(&matched, &roots_by_id)
+}
+
+/// Dismisses either a single `MoveRejectionNotice` (`Some(id)`) or all current move rejections (`None`).
+pub fn dismiss_move_rejection(
+    store: &StateStore,
+    activity_id: Option<i64>,
+) -> Result<(), crate::db::DbError> {
+    match activity_id {
+        Some(id) => {
+            let mut ids: Vec<i64> = store
+                .get_meta(META_DISMISSED_MOVE_REJECTION_IDS)?
+                .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok())
+                .unwrap_or_default();
+            if !ids.contains(&id) {
+                ids.push(id);
+                if ids.len() > 200 {
+                    let drop_n = ids.len() - 200;
+                    ids.drain(0..drop_n);
+                }
+                if let Ok(json) = serde_json::to_string(&ids) {
+                    store.set_meta(META_DISMISSED_MOVE_REJECTION_IDS, &json)?;
+                }
+            }
+        }
+        None => {
+            let max_id = store.recent_activity(1)?.first().map(|e| e.id).unwrap_or(0);
+            store.set_meta(META_DISMISSED_MOVE_REJECTION_WATERMARK, &max_id.to_string())?;
+            let _ = store.delete_meta(META_DISMISSED_MOVE_REJECTION_IDS)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
@@ -375,6 +536,10 @@ pub struct DaemonStatus {
     pub recovery_issues: Vec<RecoveryIssue>,
     #[serde(default)]
     pub circuit_breaker: Option<CircuitBreakerReport>,
+    #[serde(default)]
+    pub move_rejections: Vec<MoveRejectionNotice>,
+    #[serde(default)]
+    pub update_status: Option<UpdateStatusDto>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
 }
@@ -786,6 +951,30 @@ pub enum IpcRequest {
     RecentActivity {
         limit: usize,
     },
+    DismissMoveRejection {
+        #[serde(default)]
+        activity_id: Option<i64>,
+    },
+    CopyRejectedMoveTarget {
+        activity_id: i64,
+    },
+    CheckForUpdates {
+        #[serde(default)]
+        ignore_skipped: bool,
+    },
+    SetUpdatePreferences {
+        #[serde(default)]
+        auto_check_enabled: Option<bool>,
+        /// `None` = unchanged, `Some(None)` = clear skipped version, `Some(Some(v))` = skip `v`.
+        #[serde(default)]
+        skip_version: Option<Option<String>>,
+    },
+    ApplySelfUpdate {
+        #[serde(default)]
+        relaunch_ui: bool,
+        #[serde(default)]
+        appimage_path: Option<String>,
+    },
     Quit,
 }
 
@@ -891,6 +1080,13 @@ pub enum IpcPayload {
     AdoptionJob(Box<AdoptionJobState>),
     Conflicts(Vec<ConflictSummary>),
     Activity(Vec<ActivityEntry>),
+    UpdateStatus(UpdateStatusDto),
+    SelfUpdateApplied {
+        old_version: String,
+        new_version: String,
+        appimage_path: String,
+        restarting_daemon: bool,
+    },
 }
 
 /// Async client talking over `.AppImage.home/run.sock` using newline-delimited JSON.
@@ -1113,6 +1309,21 @@ mod tests {
             },
             IpcRequest::ListConflicts,
             IpcRequest::RecentActivity { limit: 25 },
+            IpcRequest::DismissMoveRejection {
+                activity_id: Some(7),
+            },
+            IpcRequest::CopyRejectedMoveTarget { activity_id: 7 },
+            IpcRequest::CheckForUpdates {
+                ignore_skipped: true,
+            },
+            IpcRequest::SetUpdatePreferences {
+                auto_check_enabled: Some(true),
+                skip_version: Some(Some("0.5.0".to_string())),
+            },
+            IpcRequest::ApplySelfUpdate {
+                relaunch_ui: true,
+                appimage_path: None,
+            },
             IpcRequest::Quit,
         ];
 
@@ -1159,6 +1370,8 @@ mod tests {
             warnings: vec!["[413 File Size Limit] video.mp4: exceeds account limit".to_string()],
             recovery_issues: Vec::new(),
             circuit_breaker: None,
+            move_rejections: Vec::new(),
+            update_status: None,
             last_sync_at: None,
             last_error: None,
         };

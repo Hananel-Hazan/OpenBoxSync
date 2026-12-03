@@ -26,10 +26,14 @@ pub struct WatchTrigger {
     pub root_id: i64,
     pub sample_paths: Vec<PathBuf>,
     /// Coalesced relative dirty prefixes inside the sync root (e.g. `["docs/sub"]`).
-    /// Empty when `full_root_scan` is `true`.
+    /// Empty when `full_root_scan` is `true` (or when only `shallow_root_scan` is needed).
     pub dirty_prefixes: Vec<String>,
-    /// True when the daemon must fall back to a full-root scan (path-cap overflow,
-    /// root-level rename, `.boxignore` edit, or rescan flag).
+    /// True when top-level `<sync_root>/` direct children should be diffed non-recursively
+    /// (e.g. root-level moves/renames or root directory events) without walking untouched
+    /// sibling subdirectories.
+    pub shallow_root_scan: bool,
+    /// True when the daemon must fall back to a full-root scan (subdirectory path-cap overflow,
+    /// `.boxignore` edit, non-UTF8 path, or kernel rescan flag).
     pub full_root_scan: bool,
 }
 
@@ -38,6 +42,7 @@ struct RawWatchChange {
     root_id: i64,
     path: PathBuf,
     dirty_prefix: Option<String>,
+    shallow_root: bool,
     force_full: bool,
 }
 
@@ -160,6 +165,7 @@ impl ActiveFolderWatcher {
                             root_id: *root_id,
                             path: root_dir.clone(),
                             dirty_prefix: None,
+                            shallow_root: false,
                             force_full: true,
                         });
                     }
@@ -233,12 +239,13 @@ impl ActiveFolderWatcher {
                     continue;
                 }
 
-                let (dirty_prefix, force_full) =
+                let (dirty_prefix, shallow_root, force_full) =
                     classify_watch_path(&root_dir, &path, &event.kind, need_rescan);
                 let _ = raw_tx_for_cb.send(RawWatchChange {
                     root_id,
                     path,
                     dirty_prefix,
+                    shallow_root,
                     force_full,
                 });
             }
@@ -976,6 +983,7 @@ fn process_dynamic_watch_cmd(
                             root_id,
                             path,
                             dirty_prefix,
+                            shallow_root: false,
                             force_full,
                         });
                     }
@@ -1104,59 +1112,60 @@ fn is_relevant_event_kind(kind: &EventKind) -> bool {
     !matches!(kind, EventKind::Access(_) | EventKind::Other)
 }
 
-/// Classifies an `inotify` path into either a dirty relative parent prefix or a full-root fallback.
-/// Falls back to full-root scan on root-level renames, `.boxignore` edits, root-dir events,
-/// non-UTF8 paths, or `need_rescan` overflow flags.
+/// Classifies an `inotify` path into `(dirty_prefix, shallow_root, force_full)`.
+/// Root-directory events and top-level renames set `shallow_root = true` (avoiding deep walks of
+/// untouched subdirectories), while `.boxignore` edits, non-UTF8 paths, and `need_rescan` overflow
+/// flags set `force_full = true`.
 fn classify_watch_path(
     root_dir: &Path,
     path: &Path,
     kind: &EventKind,
     need_rescan: bool,
-) -> (Option<String>, bool) {
+) -> (Option<String>, bool, bool) {
     if need_rescan || matches!(kind, EventKind::Any) {
-        return (None, true);
+        return (None, false, true);
     }
 
     let Ok(rel_path) = path.strip_prefix(root_dir) else {
-        return (None, true);
+        return (None, false, true);
     };
     if rel_path.as_os_str().is_empty() {
-        return (None, true);
+        return (None, true, false);
     }
 
     let mut segments = Vec::new();
     for comp in rel_path.components() {
         let Some(s) = comp.as_os_str().to_str() else {
-            return (None, true);
+            return (None, false, true);
         };
         if s == BOXIGNORE_FILENAME {
-            return (None, true);
+            return (None, false, true);
         }
         segments.push(s);
     }
     if segments.is_empty() {
-        return (None, true);
+        return (None, true, false);
     }
 
     let is_rename = matches!(kind, EventKind::Modify(ModifyKind::Name(_)));
+    let rel_norm = segments.join("/");
     if is_rename && segments.len() == 1 {
-        return (None, true);
+        return (Some(rel_norm), true, false);
     }
 
-    let rel_norm = segments.join("/");
     let is_dir_now = fs::symlink_metadata(path)
         .map(|m| m.is_dir())
         .unwrap_or(false);
 
     if segments.len() == 1 {
         // Direct child of root (non-rename): scope to this exact top-level item or directory.
-        (Some(rel_norm), false)
+        (Some(rel_norm), false, false)
     } else if is_dir_now {
-        (Some(rel_norm), false)
+        (Some(rel_norm), false, false)
     } else {
         // File (or removed/moved child) inside a subdirectory: mark its parent directory dirty.
         let parent_prefix = segments[..segments.len() - 1].join("/");
-        (Some(parent_prefix), false)
+        (Some(parent_prefix), false, false)
     }
 }
 
@@ -1194,6 +1203,7 @@ async fn run_debouncer_loop(
         deadline: Instant,
         paths: HashSet<PathBuf>,
         prefixes: HashSet<String>,
+        shallow_root_scan: bool,
         full_root_scan: bool,
     }
 
@@ -1204,21 +1214,37 @@ async fn run_debouncer_loop(
         }
         if entry.full_root_scan || change.force_full {
             entry.full_root_scan = true;
+            entry.shallow_root_scan = false;
             entry.prefixes.clear();
             return;
+        }
+        if change.shallow_root {
+            entry.shallow_root_scan = true;
         }
         if let Some(pfx) = change.dirty_prefix {
             entry.prefixes.insert(pfx);
             if entry.prefixes.len() > MAX_DIRTY_PREFIXES_PER_TRIGGER {
-                let coalesced = coalesce_dirty_prefixes(entry.prefixes.drain());
+                let mut coalesced = coalesce_dirty_prefixes(entry.prefixes.drain());
+                if coalesced.len() > MAX_DIRTY_PREFIXES_PER_TRIGGER {
+                    // Fold depth-1 top-level file/folder entries into `shallow_root_scan` so
+                    // dragging 40+ top-level files into a subfolder never escalates to a deep
+                    // full-root crawl of unrelated subdirectories.
+                    let before_len = coalesced.len();
+                    coalesced.retain(|p| p.contains('/'));
+                    if coalesced.len() < before_len {
+                        entry.shallow_root_scan = true;
+                    }
+                }
                 if coalesced.len() > MAX_DIRTY_PREFIXES_PER_TRIGGER {
                     entry.full_root_scan = true;
+                    entry.shallow_root_scan = false;
                 } else {
                     entry.prefixes.extend(coalesced);
                 }
             }
-        } else {
+        } else if !change.shallow_root {
             entry.full_root_scan = true;
+            entry.shallow_root_scan = false;
             entry.prefixes.clear();
         }
     }
@@ -1238,6 +1264,7 @@ async fn run_debouncer_loop(
                     deadline: Instant::now() + settle_debounce,
                     paths: HashSet::new(),
                     prefixes: HashSet::new(),
+                    shallow_root_scan: false,
                     full_root_scan: false,
                 };
                 record_change(&mut entry, change, settle_debounce);
@@ -1253,6 +1280,7 @@ async fn run_debouncer_loop(
                             deadline: Instant::now() + settle_debounce,
                             paths: HashSet::new(),
                             prefixes: HashSet::new(),
+                            shallow_root_scan: false,
                             full_root_scan: false,
                         });
                         record_change(entry, change, settle_debounce);
@@ -1269,17 +1297,22 @@ async fn run_debouncer_loop(
                             if let Some(item) = pending.remove(&root_id) {
                                 let mut sample_paths: Vec<PathBuf> = item.paths.into_iter().collect();
                                 sample_paths.sort();
-                                let (dirty_prefixes, full_root_scan) = if item.full_root_scan {
-                                    (Vec::new(), true)
-                                } else {
-                                    let coalesced = coalesce_dirty_prefixes(item.prefixes);
-                                    let fallback = coalesced.is_empty();
-                                    (coalesced, fallback)
-                                };
+                                let (dirty_prefixes, shallow_root_scan, full_root_scan) =
+                                    if item.full_root_scan {
+                                        (Vec::new(), false, true)
+                                    } else {
+                                        let coalesced = coalesce_dirty_prefixes(item.prefixes);
+                                        if coalesced.is_empty() && !item.shallow_root_scan {
+                                            (Vec::new(), false, true)
+                                        } else {
+                                            (coalesced, item.shallow_root_scan, false)
+                                        }
+                                    };
                                 let _ = trigger_tx.send(WatchTrigger {
                                     root_id,
                                     sample_paths,
                                     dirty_prefixes,
+                                    shallow_root_scan,
                                     full_root_scan,
                                 });
                             }
@@ -1383,7 +1416,7 @@ mod tests {
         assert!(boxignore_trigger.full_root_scan);
         assert!(boxignore_trigger.dirty_prefixes.is_empty());
 
-        // Root-level rename must also trigger full_root_scan fallback.
+        // Root-level rename must set `shallow_root_scan` without forcing a deep `full_root_scan`.
         let top_a = active_dir.join("top_a.txt");
         let top_b = active_dir.join("top_b.txt");
         fs::write(&top_a, b"move me").unwrap();
@@ -1395,7 +1428,8 @@ mod tests {
             .await
             .expect("expected root rename trigger")
             .expect("channel open");
-        assert!(rename_trigger.full_root_scan);
+        assert!(rename_trigger.shallow_root_scan);
+        assert!(!rename_trigger.full_root_scan);
 
         watcher.shutdown();
     }

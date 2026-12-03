@@ -6,7 +6,9 @@ use crate::theme::{
     section_title, status_pill, Tone,
 };
 use openboxsync_core::db::{SyncMode, TransferDirection};
-use openboxsync_core::ipc::{ActiveTransferSummary, DaemonPhase, RecentTransferSummary};
+use openboxsync_core::ipc::{
+    ActiveTransferSummary, DaemonPhase, MoveRejectionNotice, RecentTransferSummary, UpdateStatusDto,
+};
 use openboxsync_core::paths::open_url_on_host;
 
 pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
@@ -203,6 +205,20 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                         });
                     });
                 });
+            }
+
+            // Optional update-available prompt card (never auto-downloads without user confirmation)
+            if let Some(ref upd) = status.update_status {
+                if upd.update_available {
+                    ui.add_space(density.section_gap());
+                    render_update_available_callout(ui, state, bridge, upd);
+                }
+            }
+
+            // Shared / read-only move rejection callout with 1-click Keep Copy & Dismiss actions
+            if !status.move_rejections.is_empty() {
+                ui.add_space(density.section_gap());
+                render_move_rejections_callout(ui, state, bridge, &status.move_rejections);
             }
 
             // Optional warnings callout
@@ -701,6 +717,215 @@ fn render_recent_transfer_row(
                 }
             }
         });
+    });
+}
+
+pub fn render_update_available_callout(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    upd: &UpdateStatusDto,
+) {
+    let Some(ref rel) = upd.available_release else {
+        return;
+    };
+    let palette = state.palette();
+    let density = state.density();
+
+    callout_frame(palette, density, Tone::Info).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                status_pill(
+                    ui,
+                    palette,
+                    Tone::Info,
+                    format!("⬆ Update Available: v{}", rel.version),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "OpenBoxSync v{} is ready (currently running v{}, {}).",
+                        rel.version,
+                        upd.current_version,
+                        format_bytes(rel.appimage_size as i64)
+                    ))
+                    .strong(),
+                );
+                if !rel.body_highlights.trim().is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(bidi_display(&rel.body_highlights).as_ref())
+                            .color(palette.text_muted)
+                            .small(),
+                    );
+                }
+                if !upd.can_self_update_in_place {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "In-place upgrade is available when running from a writable `.AppImage` file (or via `openboxsync update --appimage-path <FILE>`).",
+                        )
+                        .color(palette.text_muted)
+                        .small(),
+                    );
+                }
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Skip This Version")
+                    .on_hover_text("Hide notifications for this release until a newer version is published.")
+                    .clicked()
+                {
+                    bridge.set_update_preferences(None, Some(Some(rel.version.clone())));
+                }
+                if !rel.html_url.trim().is_empty()
+                    && ui
+                        .button("Release Notes")
+                        .on_hover_text(&rel.html_url)
+                        .clicked()
+                {
+                    if let Err(err) = open_url_on_host(&rel.html_url, Some(state.paths.root())) {
+                        state.banner =
+                            Some((true, format!("Could not open release notes: {err}")));
+                    }
+                }
+                let upgrade_lbl = if state.self_update_in_flight {
+                    "Upgrading & Verifying..."
+                } else {
+                    "Upgrade & Restart"
+                };
+                if ui
+                    .add_enabled(
+                        upd.can_self_update_in_place && !state.self_update_in_flight,
+                        primary_button(palette, upgrade_lbl),
+                    )
+                    .on_hover_text(
+                        "Downloads the matching AppImage, verifies its SHA-256 checksum and ELF/AppImage header, swaps it atomically, and restarts OpenBoxSync.",
+                    )
+                    .clicked()
+                {
+                    state.self_update_in_flight = true;
+                    bridge.apply_self_update();
+                }
+            });
+        });
+    });
+}
+
+pub fn render_move_rejections_callout(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    notices: &[MoveRejectionNotice],
+) {
+    if notices.is_empty() {
+        return;
+    }
+    let palette = state.palette();
+    let density = state.density();
+
+    callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "⚠ Box Kept {} Shared Item{} at Original Location",
+                    notices.len(),
+                    if notices.len() == 1 { "" } else { "s" }
+                ))
+                .color(palette.warning)
+                .strong(),
+            );
+            if notices.len() > 1 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss All").clicked() {
+                        bridge.dismiss_move_rejection(None);
+                    }
+                });
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            "Box restricts moving collaborated or read-only items unless you have owner/co-owner permission on both folders. OpenBoxSync kept the shared item safely in place so collaborators do not lose access.",
+        );
+
+        for notice in notices.iter().take(6) {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  →  {}",
+                            bidi_display(&notice.from_rel_path),
+                            bidi_display(&notice.to_rel_path)
+                        ))
+                        .strong(),
+                    );
+                    let kind_label = if notice.item_type == "folder" {
+                        "Shared folder"
+                    } else {
+                        "Shared file"
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{kind_label} in '{}' • {}",
+                            bidi_display(&notice.root_name),
+                            format_friendly_timestamp(&notice.created_at)
+                        ))
+                        .color(palette.text_muted)
+                        .small(),
+                    );
+                    if state.show_technical() && !notice.box_message.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("Box HTTP 403: {}", notice.box_message))
+                                .color(palette.text_muted)
+                                .small(),
+                        );
+                    }
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Dismiss").clicked() {
+                        bridge.dismiss_move_rejection(Some(notice.activity_id));
+                    }
+                    if notice.item_type == "file" {
+                        let copying = state
+                            .move_copy_in_flight_ids
+                            .contains(&notice.activity_id);
+                        let copy_lbl = if copying {
+                            "Creating Copy..."
+                        } else {
+                            "Keep a Separate Copy in Target Folder"
+                        };
+                        if ui
+                            .add_enabled(!copying, primary_button(palette, copy_lbl))
+                            .on_hover_text(
+                                "Leaves the shared original untouched for collaborators and saves an independent personal copy in the destination folder.",
+                            )
+                            .clicked()
+                        {
+                            state.move_copy_in_flight_ids.insert(notice.activity_id);
+                            bridge.copy_rejected_move_target(notice.activity_id);
+                        }
+                    }
+                });
+            });
+        }
+        if notices.len() > 6 {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "+ {} more shared-item move notice(s) in Activity History",
+                    notices.len() - 6
+                ))
+                .color(palette.text_muted)
+                .small(),
+            );
+        }
     });
 }
 

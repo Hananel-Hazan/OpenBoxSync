@@ -597,6 +597,23 @@ pub struct NewPendingOperation {
     pub payload_json: String,
 }
 
+/// Parameters for atomically relocating a moved/renamed tracked folder and rewriting all
+/// descendant `rel_path` prefixes in a single SQLite transaction.
+#[derive(Debug, Clone)]
+pub struct FolderSubtreeRelocation<'a> {
+    pub sync_root_id: i64,
+    pub folder_box_id: &'a str,
+    pub from_rel_path: &'a str,
+    pub to_rel_path: &'a str,
+    pub new_name: &'a str,
+    pub new_parent_box_id: &'a str,
+    pub etag: Option<&'a str>,
+    pub remote_modified_at: Option<&'a str>,
+    pub local_mtime_ns: Option<i64>,
+    pub local_dev: Option<i64>,
+    pub local_ino: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeselectReport {
     pub deleted_items: usize,
@@ -1548,6 +1565,157 @@ impl StateStore {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM tracked_items WHERE box_id = ?1;", [box_id])?;
         Ok(changed > 0)
+    }
+
+    /// Atomically updates a moved/renamed folder row and rewrites the `rel_path` prefix of all
+    /// tracked descendants, `rejected_uploads`, and `RelPath` `exclusion_rules` inside a single
+    /// indexed SQLite transaction (`O(descendants)` in SQLite C engine, `0` per-row roundtrips).
+    ///
+    /// Uses 1-based Unicode character count (`chars().count() + 2`) for SQLite's UTF-8-aware
+    /// `substr()` alongside byte-exact `[from/, from0)` range bounds on `(sync_root_id, rel_path)`.
+    pub fn relocate_tracked_folder_subtree(
+        &self,
+        reloc: &FolderSubtreeRelocation<'_>,
+    ) -> Result<usize, DbError> {
+        let to_trimmed = reloc.to_rel_path.trim_matches('/');
+        if to_trimmed.is_empty() {
+            return Err(DbError::InvalidEnum(
+                "relocate_tracked_folder_subtree target rel_path cannot be empty".to_string(),
+            ));
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = format_utc(Utc::now());
+
+        let existing_rel: Option<String> = tx
+            .query_row(
+                "SELECT rel_path FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                params![reloc.folder_box_id, reloc.sync_root_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let effective_from = existing_rel
+            .as_deref()
+            .unwrap_or(reloc.from_rel_path)
+            .trim_matches('/')
+            .to_string();
+
+        // Update or insert the moved folder row itself.
+        let folder_item = TrackedItem {
+            box_id: reloc.folder_box_id.to_string(),
+            sync_root_id: reloc.sync_root_id,
+            parent_box_id: Some(reloc.new_parent_box_id.to_string()),
+            item_type: ItemType::Folder,
+            rel_path: to_trimmed.to_string(),
+            name: reloc.new_name.to_string(),
+            size: 0,
+            sha1: None,
+            etag: reloc.etag.map(str::to_string),
+            remote_modified_at: reloc.remote_modified_at.map(str::to_string),
+            local_mtime_ns: reloc.local_mtime_ns,
+            local_dev: reloc.local_dev,
+            local_ino: reloc.local_ino,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        };
+        upsert_tracked_item_conn(&tx, &folder_item)?;
+
+        let mut total_updated = 1usize;
+        if effective_from != to_trimmed {
+            if let Some((from_trimmed, from_lower, from_upper)) =
+                rel_path_prefix_bounds(&effective_from)
+            {
+                let to_slash = format!("{to_trimmed}/");
+                // SQLite `substr(s, start)` uses 1-based Unicode character indexing (NOT UTF-8 bytes).
+                let cut_char_idx = (from_trimmed.chars().count() + 2) as i64;
+
+                let descendants_updated = tx.execute(
+                    "UPDATE tracked_items
+                     SET rel_path = ?1 || substr(rel_path, ?2),
+                         updated_at = ?3
+                     WHERE sync_root_id = ?4
+                       AND rel_path >= ?5
+                       AND rel_path < ?6
+                       AND box_id != ?7;",
+                    params![
+                        to_slash,
+                        cut_char_idx,
+                        now,
+                        reloc.sync_root_id,
+                        from_lower,
+                        from_upper,
+                        reloc.folder_box_id,
+                    ],
+                )?;
+                total_updated += descendants_updated;
+
+                // Keep any `rejected_uploads` rows under the moved folder aligned with the new prefix.
+                tx.execute(
+                    "UPDATE OR REPLACE rejected_uploads
+                     SET rel_path = CASE
+                         WHEN rel_path = ?1 THEN ?2
+                         ELSE ?3 || substr(rel_path, ?4)
+                     END,
+                         updated_at = ?5
+                     WHERE sync_root_id = ?6
+                       AND (rel_path = ?1 OR (rel_path >= ?7 AND rel_path < ?8));",
+                    params![
+                        from_trimmed,
+                        to_trimmed,
+                        to_slash,
+                        cut_char_idx,
+                        now,
+                        reloc.sync_root_id,
+                        from_lower,
+                        from_upper,
+                    ],
+                )?;
+
+                // Keep any `RelPath` exclusion rules under the moved folder aligned as well.
+                if let Some((_, to_lower, to_upper)) = rel_path_prefix_bounds(to_trimmed) {
+                    tx.execute(
+                        "DELETE FROM exclusion_rules
+                         WHERE sync_root_id = ?1
+                           AND rule_type = 'rel_path'
+                           AND (pattern = ?2 OR (pattern >= ?3 AND pattern < ?4))
+                           AND NOT (pattern = ?5 OR (pattern >= ?6 AND pattern < ?7));",
+                        params![
+                            reloc.sync_root_id,
+                            to_trimmed,
+                            to_lower,
+                            to_upper,
+                            from_trimmed,
+                            from_lower,
+                            from_upper,
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE OR IGNORE exclusion_rules
+                     SET pattern = CASE
+                         WHEN pattern = ?1 THEN ?2
+                         ELSE ?3 || substr(pattern, ?4)
+                     END
+                     WHERE sync_root_id = ?5
+                       AND rule_type = 'rel_path'
+                       AND (pattern = ?1 OR (pattern >= ?6 AND pattern < ?7));",
+                    params![
+                        from_trimmed,
+                        to_trimmed,
+                        to_slash,
+                        cut_char_idx,
+                        reloc.sync_root_id,
+                        from_lower,
+                        from_upper,
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(total_updated)
     }
 
     pub fn update_tracked_item_state(&self, box_id: &str, state: SyncState) -> Result<(), DbError> {
@@ -5215,5 +5383,191 @@ mod tests {
         store.complete_pending_operation(op_bg2.id).unwrap();
         assert_eq!(store.count_queued_pending_operations().unwrap(), 0);
         assert!(store.list_pending_operations(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_relocate_tracked_folder_subtree_rewrites_unicode_descendants_exclusions_and_rejections()
+    {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Box").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "u-reloc".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let now = format_utc(Utc::now());
+        store
+            .bulk_upsert_tracked_items(&[
+                TrackedItem {
+                    box_id: "fld-he".to_string(),
+                    sync_root_id: root.id,
+                    parent_box_id: Some("fld-parent".to_string()),
+                    item_type: ItemType::Folder,
+                    rel_path: "תיקייה/פרויקט".to_string(),
+                    name: "פרויקט".to_string(),
+                    size: 0,
+                    sha1: None,
+                    etag: Some("e1".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: Some(1),
+                    local_ino: Some(10),
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now.clone()),
+                    updated_at: now.clone(),
+                },
+                TrackedItem {
+                    box_id: "fld-sub".to_string(),
+                    sync_root_id: root.id,
+                    parent_box_id: Some("fld-he".to_string()),
+                    item_type: ItemType::Folder,
+                    rel_path: "תיקייה/פרויקט/תת".to_string(),
+                    name: "תת".to_string(),
+                    size: 0,
+                    sha1: None,
+                    etag: Some("e-sub".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: Some(1),
+                    local_ino: Some(11),
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now.clone()),
+                    updated_at: now.clone(),
+                },
+                TrackedItem {
+                    box_id: "f-he".to_string(),
+                    sync_root_id: root.id,
+                    parent_box_id: Some("fld-sub".to_string()),
+                    item_type: ItemType::File,
+                    rel_path: "תיקייה/פרויקט/תת/מסמך.pdf".to_string(),
+                    name: "מסמך.pdf".to_string(),
+                    size: 4096,
+                    sha1: Some("abcd".to_string()),
+                    etag: Some("e-file".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: Some(99),
+                    local_dev: Some(1),
+                    local_ino: Some(12),
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now.clone()),
+                    updated_at: now.clone(),
+                },
+                TrackedItem {
+                    box_id: "fld-sibling".to_string(),
+                    sync_root_id: root.id,
+                    parent_box_id: Some("fld-parent".to_string()),
+                    item_type: ItemType::Folder,
+                    rel_path: "תיקייה/פרויקט_אחר".to_string(),
+                    name: "פרויקט_אחר".to_string(),
+                    size: 0,
+                    sha1: None,
+                    etag: Some("e-sib".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: Some(1),
+                    local_ino: Some(20),
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now.clone()),
+                    updated_at: now,
+                },
+            ])
+            .unwrap();
+
+        store
+            .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, "תיקייה/פרויקט/ארכיון")
+            .unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: "תיקייה/פרויקט/תת/חסום.txt".to_string(),
+                item_type: ItemType::File,
+                size: 100,
+                mtime_ns: 50,
+                reason: UploadRejectionReason::FileSizeLimitExceeded,
+                message: "too large".to_string(),
+            })
+            .unwrap();
+
+        let rewritten = store
+            .relocate_tracked_folder_subtree(&FolderSubtreeRelocation {
+                sync_root_id: root.id,
+                folder_box_id: "fld-he",
+                new_parent_box_id: "fld-dest",
+                new_name: "פרויקט_2026",
+                from_rel_path: "תיקייה/פרויקט",
+                to_rel_path: "ארכיון_חדש/פרויקט_2026",
+                etag: Some("e2"),
+                remote_modified_at: Some("2026-12-03T12:00:00Z"),
+                local_mtime_ns: Some(12345),
+                local_dev: Some(2),
+                local_ino: Some(99),
+            })
+            .unwrap();
+        assert_eq!(rewritten, 3);
+
+        let moved_fld = store.get_tracked_item_by_box_id("fld-he").unwrap().unwrap();
+        assert_eq!(moved_fld.rel_path, "ארכיון_חדש/פרויקט_2026");
+        assert_eq!(moved_fld.name, "פרויקט_2026");
+        assert_eq!(moved_fld.parent_box_id.as_deref(), Some("fld-dest"));
+        assert_eq!(moved_fld.etag.as_deref(), Some("e2"));
+        assert_eq!(moved_fld.local_dev, Some(2));
+        assert_eq!(moved_fld.local_ino, Some(99));
+
+        let moved_sub = store
+            .get_tracked_item_by_box_id("fld-sub")
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved_sub.rel_path, "ארכיון_חדש/פרויקט_2026/תת");
+        let moved_file = store.get_tracked_item_by_box_id("f-he").unwrap().unwrap();
+        assert_eq!(moved_file.rel_path, "ארכיון_חדש/פרויקט_2026/תת/מסמך.pdf");
+
+        // Prefix-adjacent sibling `תיקייה/פרויקט_אחר` must remain completely untouched.
+        let sibling = store
+            .get_tracked_item_by_box_id("fld-sibling")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sibling.rel_path, "תיקייה/פרויקט_אחר");
+
+        let rules = store.list_exclusion_rules(root.id).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].pattern, "ארכיון_חדש/פרויקט_2026/ארכיון");
+
+        let rejections = store.list_rejected_uploads_for_root(root.id).unwrap();
+        assert_eq!(rejections.len(), 1);
+        assert_eq!(rejections[0].rel_path, "ארכיון_חדש/פרויקט_2026/תת/חסום.txt");
+
+        // Self-nested move (`X` -> `X/פנימי`, e.g. `mkdir Temp && mv X Temp/פנימי && mv Temp X`)
+        // must NOT double-rewrite `fld-he` itself!
+        store
+            .relocate_tracked_folder_subtree(&FolderSubtreeRelocation {
+                sync_root_id: root.id,
+                folder_box_id: "fld-he",
+                new_parent_box_id: "fld-wrap",
+                new_name: "פנימי",
+                from_rel_path: "ארכיון_חדש/פרויקט_2026",
+                to_rel_path: "ארכיון_חדש/פרויקט_2026/פנימי",
+                etag: Some("e3"),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+            })
+            .unwrap();
+        let nested_fld = store.get_tracked_item_by_box_id("fld-he").unwrap().unwrap();
+        assert_eq!(nested_fld.rel_path, "ארכיון_חדש/פרויקט_2026/פנימי");
+        let nested_file = store.get_tracked_item_by_box_id("f-he").unwrap().unwrap();
+        assert_eq!(
+            nested_file.rel_path,
+            "ארכיון_חדש/פרויקט_2026/פנימי/תת/מסמך.pdf"
+        );
     }
 }

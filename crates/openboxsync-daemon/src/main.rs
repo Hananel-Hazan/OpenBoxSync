@@ -29,6 +29,11 @@ use openboxsync_core::startup::{
     validate_cache_path_not_in_sync_roots, StartupEnvironment, StartupMode, StartupValidator,
 };
 use openboxsync_core::transfers::format_human_bytes;
+use openboxsync_core::updater::{
+    check_for_updates, download_verify_and_swap_appimage, load_cached_update_status,
+    resolve_installed_appimage_path, set_auto_update_check_enabled, set_skipped_update_version,
+    UpdateStatusDto, UpdaterConfig,
+};
 use openboxsync_core::UNOFFICIAL_NOTICE;
 use openboxsync_daemon::daemon::{resolve_ui_binary_path, start_daemon, DaemonConfig};
 use std::path::PathBuf;
@@ -144,8 +149,45 @@ enum Commands {
     RenameRoot(RenameRootArgs),
     /// Review or resolve a tripped mass-deletion circuit breaker (`approve`, `restore`, or `skip`)
     CircuitBreaker(CircuitBreakerArgs),
+    /// Check GitHub Releases for a newer OpenBoxSync AppImage or perform a SHA-256-verified in-place self-upgrade
+    Update(UpdateCommandArgs),
     /// Stop the running daemon cleanly over Unix socket IPC
     Quit(OutputArgs),
+}
+
+#[derive(Args, Debug)]
+struct UpdateCommandArgs {
+    /// Only check for a newer release without downloading or replacing the AppImage
+    #[arg(long)]
+    check: bool,
+
+    /// Confirm downloading, verifying SHA-256, and replacing the installed AppImage without interactive prompt
+    #[arg(short = 'y', long)]
+    yes: bool,
+
+    /// Explicit path to the installed `.AppImage` file to update (defaults to `$APPIMAGE`)
+    #[arg(long)]
+    appimage_path: Option<PathBuf>,
+
+    /// Enable periodic background GitHub Release checks (every 48h)
+    #[arg(long, conflicts_with = "disable_auto_check")]
+    enable_auto_check: bool,
+
+    /// Disable periodic background GitHub Release checks
+    #[arg(long, conflicts_with = "enable_auto_check")]
+    disable_auto_check: bool,
+
+    /// Skip notifications for a specific release version (e.g. `0.5.0`)
+    #[arg(long, conflicts_with = "clear_skip_version")]
+    skip_version: Option<String>,
+
+    /// Clear any previously skipped release version
+    #[arg(long, conflicts_with = "skip_version")]
+    clear_skip_version: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,6 +632,7 @@ async fn main() -> Result<()> {
         Some(Commands::IncludeSubtree(args)) => run_include_subtree_command(&paths, args).await,
         Some(Commands::RenameRoot(args)) => run_rename_root_command(&paths, args).await,
         Some(Commands::CircuitBreaker(args)) => run_circuit_breaker_command(&paths, args).await,
+        Some(Commands::Update(args)) => run_update_command(&paths, args).await,
         Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
         None => run_daemon_entrypoint(paths, &cli).await,
     }
@@ -645,6 +688,7 @@ async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
     cfg.enable_tray = !cli.no_tray;
     cfg.enable_notifications = !cli.no_notifications;
     cfg.use_live_mount_table = true;
+    cfg.enable_background_update_checks = true;
     cfg.spawn_ui_on_startup = !cli.no_ui_on_startup && !cli.no_tray && has_graphical_display;
     cfg.settle_debounce = Duration::from_millis(cli.debounce_ms.max(50));
     cfg.api_base_url = cli.api_base_url.clone();
@@ -2020,6 +2064,274 @@ async fn run_circuit_breaker_command(paths: &AppPaths, args: CircuitBreakerArgs)
     }
 }
 
+fn print_update_status(dto: &UpdateStatusDto) {
+    println!("Current Version:   v{}", dto.current_version);
+    println!(
+        "Auto Check (48h):  {}",
+        if dto.auto_check_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    if let Some(ref last) = dto.last_checked_at {
+        println!("Last Checked At:   {last}");
+    }
+    if let Some(ref skipped) = dto.skipped_version {
+        println!("Skipped Version:   v{skipped}");
+    }
+    if let Some(ref appimage) = dto.appimage_path {
+        println!("AppImage Target:   {appimage}");
+    }
+    if let Some(ref rel) = dto.available_release {
+        println!(
+            "Latest Release:    v{} ({}, {})",
+            rel.version,
+            rel.asset_name,
+            format_human_bytes(rel.appimage_size)
+        );
+        if !rel.html_url.is_empty() {
+            println!("Release Page:      {}", rel.html_url);
+        }
+        if dto.update_available {
+            println!("Status:            Update available");
+        } else {
+            println!("Status:            Skipped by user preference");
+        }
+        if !rel.body_highlights.is_empty() {
+            println!("\nRelease Highlights:\n{}", rel.body_highlights);
+        }
+    } else {
+        println!("Status:            Up to date");
+    }
+}
+
+async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+
+    let sock = paths.socket_path();
+    let daemon_running = is_socket_alive(&sock).await;
+    let pref_only = args.enable_auto_check
+        || args.disable_auto_check
+        || args.skip_version.is_some()
+        || args.clear_skip_version;
+
+    if pref_only {
+        let auto_opt = if args.enable_auto_check {
+            Some(true)
+        } else if args.disable_auto_check {
+            Some(false)
+        } else {
+            None
+        };
+        let skip_opt = if args.clear_skip_version {
+            Some(None)
+        } else {
+            args.skip_version.clone().map(Some)
+        };
+
+        let dto = if daemon_running {
+            let resp = IpcClient::send(
+                &sock,
+                &IpcRequest::SetUpdatePreferences {
+                    auto_check_enabled: auto_opt,
+                    skip_version: skip_opt,
+                },
+            )
+            .await?;
+            match resp {
+                IpcResponse::Ok(IpcPayload::UpdateStatus(dto)) => dto,
+                IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+                IpcResponse::Ok(other) => bail!("unexpected payload: {other:?}"),
+            }
+        } else {
+            paths.ensure_dirs()?;
+            let store = StateStore::open_in_app_paths(paths)?;
+            if let Some(en) = auto_opt {
+                set_auto_update_check_enabled(&store, en)?;
+            }
+            if let Some(sk) = skip_opt {
+                set_skipped_update_version(&store, sk.as_deref())?;
+            }
+            load_cached_update_status(
+                &store,
+                env!("CARGO_PKG_VERSION"),
+                args.appimage_path.as_deref(),
+            )
+        };
+
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&dto)?);
+        } else {
+            print_update_status(&dto);
+        }
+        if !args.check {
+            return Ok(());
+        }
+    }
+
+    let status_dto = if daemon_running {
+        let resp = IpcClient::send(
+            &sock,
+            &IpcRequest::CheckForUpdates {
+                ignore_skipped: true,
+            },
+        )
+        .await?;
+        match resp {
+            IpcResponse::Ok(IpcPayload::UpdateStatus(mut dto)) => {
+                if let Some(ref explicit_p) = args.appimage_path {
+                    if explicit_p.is_file() {
+                        dto.appimage_path = Some(explicit_p.display().to_string());
+                        dto.can_self_update_in_place = true;
+                    }
+                }
+                dto
+            }
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            IpcResponse::Ok(other) => bail!("unexpected payload: {other:?}"),
+        }
+    } else {
+        paths.ensure_dirs()?;
+        let store = StateStore::open_in_app_paths(paths)?;
+        let cfg = UpdaterConfig::default();
+        check_for_updates(
+            &store,
+            &cfg,
+            env!("CARGO_PKG_VERSION"),
+            args.appimage_path.as_deref(),
+            true,
+        )
+        .await?
+    };
+
+    if args.check {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&status_dto)?);
+        } else {
+            print_update_status(&status_dto);
+        }
+        return Ok(());
+    }
+
+    if !status_dto.update_available {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&status_dto)?);
+        } else {
+            println!(
+                "OpenBoxSync v{} is already up to date.",
+                status_dto.current_version
+            );
+        }
+        return Ok(());
+    }
+
+    let Some(ref release) = status_dto.available_release else {
+        bail!("update reported available without release metadata");
+    };
+    let target_appimage = resolve_installed_appimage_path(args.appimage_path.as_deref())
+        .or_else(|| status_dto.appimage_path.as_deref().map(PathBuf::from))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not locate an installed .AppImage binary to update in place. \
+                 Run from an AppImage or pass --appimage-path <FILE>."
+            )
+        })?;
+
+    if !args.yes {
+        if !std::io::stdin().is_terminal() {
+            bail!(
+                "Refusing unattended binary replacement without confirmation: re-run with `--yes` \
+                 to confirm upgrading '{}' to v{}.",
+                target_appimage.display(),
+                release.version
+            );
+        }
+        print_update_status(&status_dto);
+        println!();
+        print!(
+            "Download, verify SHA-256, and upgrade '{}' to v{}? [y/N]: ",
+            target_appimage.display(),
+            release.version
+        );
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        let trimmed = answer.trim();
+        if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
+            println!("Upgrade cancelled.");
+            return Ok(());
+        }
+    }
+
+    if daemon_running {
+        let resp = IpcClient::send_with_timeout(
+            &sock,
+            &IpcRequest::ApplySelfUpdate {
+                relaunch_ui: false,
+                appimage_path: Some(target_appimage.display().to_string()),
+            },
+            Duration::from_secs(360),
+        )
+        .await?;
+        match resp {
+            IpcResponse::Ok(
+                ref payload @ IpcPayload::SelfUpdateApplied {
+                    ref old_version,
+                    ref new_version,
+                    ref appimage_path,
+                    restarting_daemon,
+                },
+            ) => {
+                if restarting_daemon {
+                    // Wait briefly for the old daemon to release `run.sock` and the upgraded daemon to bind.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    for _ in 0..35 {
+                        if is_socket_alive(&sock).await {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                if args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&IpcResponse::Ok(payload.clone()))?
+                    );
+                } else {
+                    println!(
+                        "Verified SHA-256 and upgraded OpenBoxSync v{old_version} -> v{new_version} at '{appimage_path}'."
+                    );
+                }
+                Ok(())
+            }
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            IpcResponse::Ok(other) => bail!("unexpected payload: {other:?}"),
+        }
+    } else {
+        let cfg = UpdaterConfig::default();
+        let outcome = download_verify_and_swap_appimage(
+            &cfg,
+            release,
+            env!("CARGO_PKG_VERSION"),
+            &target_appimage,
+        )
+        .await?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        } else {
+            println!(
+                "Verified SHA-256 ({}) and upgraded OpenBoxSync v{} -> v{} at '{}'.",
+                &outcome.sha256_hex[..12],
+                outcome.old_version,
+                outcome.new_version,
+                outcome.appimage_path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2127,6 +2439,20 @@ mod tests {
             assert_eq!(cb_args.action, expected);
             assert_eq!(cb_args.root_id, Some(3));
         }
+
+        let p_upd = Cli::try_parse_from([
+            "openboxsync",
+            "update",
+            "--check",
+            "--skip-version",
+            "0.5.0",
+        ])
+        .unwrap();
+        let Some(Commands::Update(upd_args)) = p_upd.command else {
+            panic!("expected Update subcommand");
+        };
+        assert!(upd_args.check);
+        assert_eq!(upd_args.skip_version.as_deref(), Some("0.5.0"));
     }
 
     #[test]

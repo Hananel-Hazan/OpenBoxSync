@@ -1065,3 +1065,815 @@ async fn test_live_mount_monitor_stays_alive_while_daemon_wait_is_running() {
     let _ = shutdown_tx.send(true);
     wait_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_top_level_cross_folder_moves_use_shallow_scan_and_pair_without_crawling_siblings() {
+    use openboxsync_core::db::{format_utc, ItemType, SyncState, TrackedItem};
+    use sha1::{Digest as _, Sha1};
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-shallow-moves").unwrap();
+
+    let sync_dir = tmp.path().join("BoxRoot");
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+
+    let dest_dir = sync_dir.join("Subfolder");
+    let sibling_dir = sync_dir.join("HugeUntouchedSibling");
+    fs::create_dir_all(&dest_dir).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::write(sibling_dir.join("keep.txt"), b"untouched sibling file").unwrap();
+
+    let now = format_utc(Utc::now());
+    let mtime_of = |p: &std::path::Path| {
+        openboxsync_core::transfers::metadata_mtime_ns(&fs::symlink_metadata(p).unwrap())
+    };
+    let dev_ino = |p: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(p).unwrap();
+        (Some(m.dev() as i64), Some(m.ino() as i64))
+    };
+
+    let (dest_dev, dest_ino) = dev_ino(&dest_dir);
+    let (sib_dev, sib_ino) = dev_ino(&sibling_dir);
+    let (keep_dev, keep_ino) = dev_ino(&sibling_dir.join("keep.txt"));
+    let mut tracked = vec![
+        TrackedItem {
+            box_id: "fld-dest".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "Subfolder".to_string(),
+            name: "Subfolder".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("e-dest".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: dest_dev,
+            local_ino: dest_ino,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        },
+        TrackedItem {
+            box_id: "fld-sibling".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "HugeUntouchedSibling".to_string(),
+            name: "HugeUntouchedSibling".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("e-sib".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: sib_dev,
+            local_ino: sib_ino,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        },
+        TrackedItem {
+            box_id: "f-sib-keep".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("fld-sibling".to_string()),
+            item_type: ItemType::File,
+            rel_path: "HugeUntouchedSibling/keep.txt".to_string(),
+            name: "keep.txt".to_string(),
+            size: 22,
+            sha1: Some(hex::encode(Sha1::digest(b"untouched sibling file"))),
+            etag: Some("e-keep".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: mtime_of(&sibling_dir.join("keep.txt")),
+            local_dev: keep_dev,
+            local_ino: keep_ino,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        },
+    ];
+
+    for i in 0..5usize {
+        let name = format!("top_{i}.txt");
+        let p = sync_dir.join(&name);
+        let bytes = format!("top-level-move-payload-{i}");
+        fs::write(&p, bytes.as_bytes()).unwrap();
+        let (d, ino) = dev_ino(&p);
+        tracked.push(TrackedItem {
+            box_id: format!("f-top-{i}"),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::File,
+            rel_path: name.clone(),
+            name,
+            size: bytes.len() as i64,
+            sha1: Some(hex::encode(Sha1::digest(bytes.as_bytes()))),
+            etag: Some(format!("et-{i}")),
+            remote_modified_at: None,
+            local_mtime_ns: mtime_of(&p),
+            local_dev: d,
+            local_ino: ino,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        });
+    }
+    store.bulk_upsert_tracked_items(&tracked).unwrap();
+    drop(store);
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "10",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    // Root "0" and untouched sibling folder must NEVER be listed during shallow cross-folder move!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sibling/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    // Destination `Subfolder` may be queried once to check remote collisions (currently empty on Box).
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-dest/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [],
+            "total_count": 0
+        })))
+        .mount(&server)
+        .await;
+    // ZERO uploads and ZERO deletes!
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    for i in 0..5usize {
+        let box_id = format!("f-top-{i}");
+        let expected_name = format!("top_{i}.txt");
+        let payload_bytes = format!("top-level-move-payload-{i}");
+        let sha1_hex = hex::encode(Sha1::digest(payload_bytes.as_bytes()));
+        let size_len = payload_bytes.len();
+        let get_id = box_id.clone();
+        let get_name = expected_name.clone();
+        let get_etag = format!("et-{i}");
+        Mock::given(method("GET"))
+            .and(path(format!("/2.0/files/{box_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": get_id,
+                "type": "file",
+                "name": get_name,
+                "size": size_len,
+                "sha1": sha1_hex,
+                "etag": get_etag,
+                "item_status": "active",
+                "parent": { "id": "0", "type": "folder" }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path(format!("/2.0/files/{box_id}")))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["parent"]["id"], "fld-dest");
+                assert_eq!(body["name"], expected_name);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": box_id,
+                    "type": "file",
+                    "name": expected_name,
+                    "size": size_len,
+                    "etag": "et-moved",
+                    "parent": { "id": "fld-dest", "type": "folder" }
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let env = make_test_env(paths.clone(), real_home, "machine-shallow-moves");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.settle_debounce = Duration::from_millis(120);
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Move all 5 top-level files from `<sync_root>/` into `<sync_root>/Subfolder/`.
+    for i in 0..5usize {
+        let name = format!("top_{i}.txt");
+        fs::rename(sync_dir.join(&name), dest_dir.join(&name)).unwrap();
+    }
+
+    let check_store = StateStore::open_in_app_paths(&paths).unwrap();
+    let mut all_moved = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let rows = check_store.list_tracked_items_for_root(root.id).unwrap();
+        let moved_count = rows
+            .iter()
+            .filter(|r| r.rel_path.starts_with("Subfolder/top_"))
+            .count();
+        if moved_count == 5 {
+            all_moved = true;
+            break;
+        }
+    }
+    assert!(
+        all_moved,
+        "all 5 cross-folder moves from root into Subfolder must pair cleanly via PUT /2.0/files/*"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[tokio::test]
+async fn test_collaborated_403_move_rollback_notifies_suppresses_echo_and_copies_target() {
+    use openboxsync_core::db::{format_utc, ItemType, SyncState, TrackedItem};
+    use sha1::{Digest as _, Sha1};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-403-move").unwrap();
+
+    let sync_dir = tmp.path().join("BoxRoot");
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+
+    let shared_dir = sync_dir.join("SharedTeam");
+    let archive_dir = sync_dir.join("Archive");
+    fs::create_dir_all(&shared_dir).unwrap();
+    fs::create_dir_all(&archive_dir).unwrap();
+    let shared_file = shared_dir.join("roadmap.pdf");
+    let file_bytes = b"shared-collaborated-roadmap-v1";
+    fs::write(&shared_file, file_bytes).unwrap();
+
+    let now = format_utc(Utc::now());
+    let dev_ino = |p: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(p).unwrap();
+        (Some(m.dev() as i64), Some(m.ino() as i64))
+    };
+    let mtime_ns = openboxsync_core::transfers::metadata_mtime_ns(
+        &fs::symlink_metadata(&shared_file).unwrap(),
+    );
+    let (sh_d, sh_i) = dev_ino(&shared_dir);
+    let (ar_d, ar_i) = dev_ino(&archive_dir);
+    let (fl_d, fl_i) = dev_ino(&shared_file);
+
+    store
+        .bulk_upsert_tracked_items(&[
+            TrackedItem {
+                box_id: "fld-shared".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "SharedTeam".to_string(),
+                name: "SharedTeam".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("e-sh".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: sh_d,
+                local_ino: sh_i,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "fld-archive".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "Archive".to_string(),
+                name: "Archive".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("e-ar".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: ar_d,
+                local_ino: ar_i,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "f-shared-doc".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld-shared".to_string()),
+                item_type: ItemType::File,
+                rel_path: "SharedTeam/roadmap.pdf".to_string(),
+                name: "roadmap.pdf".to_string(),
+                size: file_bytes.len() as i64,
+                sha1: Some(hex::encode(Sha1::digest(file_bytes))),
+                etag: Some("e-doc".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: mtime_ns,
+                local_dev: fl_d,
+                local_ino: fl_i,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now,
+            },
+        ])
+        .unwrap();
+    drop(store);
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "10",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+
+    let doc_sha1 = hex::encode(Sha1::digest(file_bytes));
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-shared/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [{
+                "id": "f-shared-doc",
+                "type": "file",
+                "name": "roadmap.pdf",
+                "size": file_bytes.len(),
+                "sha1": doc_sha1,
+                "etag": "e-doc",
+                "item_status": "active",
+                "parent": { "id": "fld-shared", "type": "folder" }
+            }],
+            "total_count": 1
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-shared-doc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "f-shared-doc",
+            "type": "file",
+            "name": "roadmap.pdf",
+            "size": file_bytes.len(),
+            "sha1": hex::encode(Sha1::digest(file_bytes)),
+            "etag": "e-doc",
+            "item_status": "active",
+            "parent": { "id": "fld-shared", "type": "folder" }
+        })))
+        .mount(&server)
+        .await;
+
+    let archive_list_calls = Arc::new(AtomicUsize::new(0));
+    let archive_list_calls_srv = Arc::clone(&archive_list_calls);
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-archive/items"))
+        .respond_with(move |_: &wiremock::Request| {
+            archive_list_calls_srv.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "entries": [],
+                "total_count": 0
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let put_move_calls = Arc::new(AtomicUsize::new(0));
+    let put_move_calls_srv = Arc::clone(&put_move_calls);
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/f-shared-doc"))
+        .respond_with(move |_: &wiremock::Request| {
+            put_move_calls_srv.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(403).set_body_json(json!({
+                "type": "error",
+                "status": 403,
+                "code": "access_denied_insufficient_permissions",
+                "message": "Collaborators cannot move items out of this shared folder"
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let notifier = RecordingNotifier::default();
+    let env = make_test_env(paths.clone(), real_home, "machine-403-move");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = true;
+    cfg.notifier_override = Some(Arc::new(notifier.clone()));
+    cfg.settle_debounce = Duration::from_millis(120);
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // User moves collaborated file `SharedTeam/roadmap.pdf` -> `Archive/roadmap.pdf`.
+    fs::rename(
+        shared_dir.join("roadmap.pdf"),
+        archive_dir.join("roadmap.pdf"),
+    )
+    .unwrap();
+
+    // Wait for rollback + desktop notification + IPC `move_rejections` notice.
+    let mut rejection_activity_id = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+            IpcClient::send(&sock, &IpcRequest::Status).await
+        {
+            if let Some(first) = st.move_rejections.first() {
+                rejection_activity_id = Some(first.activity_id);
+                assert_eq!(first.from_rel_path, "SharedTeam/roadmap.pdf");
+                assert_eq!(first.to_rel_path, "Archive/roadmap.pdf");
+                assert_eq!(first.item_type, "file");
+                break;
+            }
+        }
+    }
+    let activity_id = rejection_activity_id.expect("move_rejections must surface on DaemonStatus");
+    assert!(
+        shared_dir.join("roadmap.pdf").exists(),
+        "403 move must roll back shared file to SharedTeam/roadmap.pdf"
+    );
+    assert!(!archive_dir.join("roadmap.pdf").exists());
+
+    let notes = notifier.snapshot();
+    assert!(
+        notes
+            .iter()
+            .any(|(title, body, _)| title.contains("Shared") && body.contains("roadmap.pdf")),
+        "daemon must emit an immediate desktop notification explaining the 403 rollback; got {notes:?}"
+    );
+
+    // Wait across 2x settle debounce to verify pre-write suppression prevented any self-echo rescan!
+    let calls_after_rollback = archive_list_calls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert_eq!(
+        archive_list_calls.load(Ordering::SeqCst),
+        calls_after_rollback,
+        "403 local rollback must trigger ZERO follow-up inotify self-echo rescans"
+    );
+    assert_eq!(put_move_calls.load(Ordering::SeqCst), 1);
+
+    // Now exercise 1-click `CopyRejectedMoveTarget` over IPC -> creates `Archive/roadmap.pdf` locally
+    //, uploads it to Box as a separate owned copy, and auto-dismisses the notice!
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "entries": [{
+                "id": "f-personal-copy",
+                "type": "file",
+                "name": "roadmap.pdf",
+                "size": file_bytes.len(),
+                "sha1": hex::encode(Sha1::digest(file_bytes)),
+                "etag": "e-copy-1",
+                "parent": { "id": "fld-archive", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let copy_resp = IpcClient::send(&sock, &IpcRequest::CopyRejectedMoveTarget { activity_id })
+        .await
+        .unwrap();
+    match copy_resp {
+        IpcResponse::Ok(IpcPayload::Ack { status, .. }) => {
+            assert!(
+                status.move_rejections.is_empty(),
+                "CopyRejectedMoveTarget must dismiss the handled notice"
+            );
+        }
+        other => panic!("expected Ack from CopyRejectedMoveTarget, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(shared_dir.join("roadmap.pdf")).unwrap(),
+        file_bytes
+    );
+    assert_eq!(
+        fs::read(archive_dir.join("roadmap.pdf")).unwrap(),
+        file_bytes
+    );
+
+    // Wait for the enqueued scoped upload of `Archive/roadmap.pdf` (`f-personal-copy`) to complete.
+    let copy_check_store = StateStore::open_in_app_paths(&paths).unwrap();
+    let mut uploaded_copy = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(item) = copy_check_store
+            .get_tracked_item_by_box_id("f-personal-copy")
+            .unwrap()
+        {
+            assert_eq!(item.rel_path, "Archive/roadmap.pdf");
+            uploaded_copy = true;
+            break;
+        }
+    }
+    assert!(
+        uploaded_copy,
+        "CopyRejectedMoveTarget must upload the personal copy to the target Box folder"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[tokio::test]
+async fn test_self_update_ipc_rejects_tampered_checksum_and_atomically_swaps_verified_appimage() {
+    use openboxsync_core::updater::{sha256_hex, TargetArch, UpdaterConfig};
+
+    fn synthetic_appimage_bytes(arch: TargetArch, payload_tag: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[8..11].copy_from_slice(b"AI\x02"); // AppImage Type 2 magic
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&arch.elf_e_machine().to_le_bytes());
+        buf.extend_from_slice(payload_tag);
+        buf
+    }
+
+    let arch = TargetArch::current().unwrap();
+    let asset_name = arch.expected_asset_name();
+    let old_bytes = synthetic_appimage_bytes(arch, b"old-v0.4.4-binary");
+    let new_bytes = synthetic_appimage_bytes(arch, b"new-v0.5.0-verified-binary");
+    let valid_sha256 = sha256_hex(&new_bytes);
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let installed_appimage = tmp.path().join(asset_name);
+    fs::write(&installed_appimage, &old_bytes).unwrap();
+    fs::set_permissions(&installed_appimage, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-self-update").unwrap();
+    drop(store);
+
+    // Phase A: Tampered payload (`SHA256SUMS.txt` does NOT match served binary) -> MUST fail,
+    // delete temp file, and leave installed `.AppImage` byte-for-byte identical!
+    let base_uri = server.uri();
+    Mock::given(method("GET"))
+        .and(path("/repos/OpenBoxSync/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tag_name": "v0.5.0",
+            "html_url": format!("{base_uri}/releases/tag/v0.5.0"),
+            "body": "- O(1) folder moves\n- Verified self-updater",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-03T15:00:00Z",
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": format!("{base_uri}/download/{asset_name}"),
+                    "size": new_bytes.len()
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("{base_uri}/download/SHA256SUMS.txt"),
+                    "size": 96
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/download/SHA256SUMS.txt"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(format!("{valid_sha256}  {asset_name}\n")),
+        )
+        .mount(&server)
+        .await;
+    let mut tampered = new_bytes.clone();
+    *tampered.last_mut().unwrap() ^= 0xFF;
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{asset_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(tampered))
+        .mount(&server)
+        .await;
+
+    let env = make_test_env(paths.clone(), real_home, "machine-self-update");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.current_version_override = Some("0.4.4".to_string());
+    cfg.appimage_path_override = Some(installed_appimage.clone());
+    cfg.spawn_relaunch_after_shutdown = false;
+    cfg.updater_config = UpdaterConfig {
+        release_api_url: format!("{base_uri}/repos/OpenBoxSync/releases/latest"),
+        check_interval: Duration::from_secs(48 * 3600),
+        request_timeout: Duration::from_secs(10),
+        download_timeout: Duration::from_secs(10),
+        arch: Some(arch),
+        require_appimage_magic: true,
+    };
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    let check_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::CheckForUpdates {
+            ignore_skipped: true,
+        },
+    )
+    .await
+    .unwrap();
+    match check_resp {
+        IpcResponse::Ok(IpcPayload::UpdateStatus(dto)) => {
+            assert!(dto.update_available);
+            assert!(dto.can_self_update_in_place);
+            assert_eq!(dto.available_release.unwrap().version, "0.5.0");
+        }
+        other => panic!("expected UpdateStatus, got {other:?}"),
+    }
+
+    let tampered_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::ApplySelfUpdate {
+            relaunch_ui: true,
+            appimage_path: None,
+        },
+    )
+    .await
+    .unwrap();
+    match tampered_resp {
+        IpcResponse::Error { code, message } => {
+            assert_eq!(code, "update_failed");
+            assert!(
+                message.contains("SHA-256") || message.contains("mismatch"),
+                "expected SHA-256 mismatch error, got: {message}"
+            );
+        }
+        other => panic!("tampered AppImage MUST be rejected, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(&installed_appimage).unwrap(),
+        old_bytes,
+        "installed AppImage must remain byte-for-byte untouched on checksum mismatch"
+    );
+    assert!(daemon.pending_self_update_relaunch().is_none());
+    let leftover_temps: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("upgrade-"))
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "temporary download file must be unlinked on checksum failure"
+    );
+
+    // Phase B: Serve authentic payload matching `SHA256SUMS.txt` -> atomically swaps `.AppImage`,
+    // preserves `0755`, records `pending_self_update_relaunch`, and triggers clean daemon shutdown!
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/OpenBoxSync/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tag_name": "v0.5.0",
+            "html_url": format!("{base_uri}/releases/tag/v0.5.0"),
+            "body": "- O(1) folder moves\n- Verified self-updater",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-03T15:00:00Z",
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": format!("{base_uri}/download/{asset_name}"),
+                    "size": new_bytes.len()
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("{base_uri}/download/SHA256SUMS.txt"),
+                    "size": 96
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/download/SHA256SUMS.txt"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(format!("{valid_sha256}  {asset_name}\n")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/download/{asset_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(new_bytes.clone()))
+        .mount(&server)
+        .await;
+
+    let ok_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::ApplySelfUpdate {
+            relaunch_ui: true,
+            appimage_path: None,
+        },
+    )
+    .await
+    .unwrap();
+    match ok_resp {
+        IpcResponse::Ok(IpcPayload::SelfUpdateApplied {
+            old_version,
+            new_version,
+            restarting_daemon,
+            ..
+        }) => {
+            assert_eq!(old_version, "0.4.4");
+            assert_eq!(new_version, "0.5.0");
+            assert!(restarting_daemon);
+        }
+        other => panic!("expected SelfUpdateApplied, got {other:?}"),
+    }
+
+    assert_eq!(fs::read(&installed_appimage).unwrap(), new_bytes);
+    let mode = fs::metadata(&installed_appimage)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755);
+    assert_eq!(
+        daemon.pending_self_update_relaunch(),
+        Some((installed_appimage.clone(), true))
+    );
+
+    // `ApplySelfUpdate` schedules clean daemon shutdown automatically; `wait()` completes cleanly!
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+        .await
+        .expect("daemon must shut down cleanly after self-update");
+    assert!(
+        !sock.exists(),
+        "run.sock must be unlinked cleanly before relaunching upgraded AppImage"
+    );
+}

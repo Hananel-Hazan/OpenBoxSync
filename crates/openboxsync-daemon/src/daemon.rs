@@ -39,13 +39,18 @@ use openboxsync_core::ignore::{
     is_builtin_local_ignored_name, normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME,
 };
 use openboxsync_core::ipc::{
-    clear_circuit_breaker_report, collect_active_and_recent_transfers, load_circuit_breaker_report,
-    AdoptionJobState, BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary,
-    DaemonPhase, DaemonStatus, HydrationStatusDto, IpcPayload, IpcRequest, IpcResponse,
-    PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary,
-    SystemCheckInfo, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
+    clear_circuit_breaker_report, collect_active_and_recent_transfers,
+    collect_undismissed_move_rejections, dismiss_move_rejection,
+    find_move_rejection_by_activity_id, load_circuit_breaker_report, AdoptionJobState,
+    BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase,
+    DaemonStatus, HydrationStatusDto, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry,
+    PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary, SystemCheckInfo,
+    MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
 };
-use openboxsync_core::paths::{open_url_on_host, AppPaths};
+use openboxsync_core::paths::{
+    open_url_on_host, spawn_detached_daemon_with_target, AppPaths, DaemonLaunchExecutable,
+    DetachedDaemonLaunch,
+};
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
     is_low_freq_scan_due, unlink_local_path, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
@@ -63,10 +68,16 @@ use openboxsync_core::startup::{
     StartupValidator, LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
 };
 use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
+use openboxsync_core::updater::{
+    check_for_updates, download_verify_and_swap_appimage, is_periodic_update_check_due,
+    load_cached_update_status, resolve_installed_appimage_path, set_auto_update_check_enabled,
+    set_skipped_update_version, skipped_update_version, UpdaterConfig,
+    META_UPDATE_LAST_NOTIFIED_VERSION,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -122,6 +133,12 @@ pub struct DaemonConfig {
     pub hydration_config: HydrationConfig,
     pub mount_config: OnlineOnlyMountConfig,
     pub use_live_mount_table: bool,
+    pub updater_config: UpdaterConfig,
+    pub enable_background_update_checks: bool,
+    pub initial_update_check_delay: Duration,
+    pub current_version_override: Option<String>,
+    pub appimage_path_override: Option<PathBuf>,
+    pub spawn_relaunch_after_shutdown: bool,
 }
 
 impl DaemonConfig {
@@ -144,6 +161,12 @@ impl DaemonConfig {
             hydration_config: HydrationConfig::default(),
             mount_config: OnlineOnlyMountConfig::default(),
             use_live_mount_table: false,
+            updater_config: UpdaterConfig::default(),
+            enable_background_update_checks: false,
+            initial_update_check_delay: Duration::from_secs(45),
+            current_version_override: None,
+            appimage_path_override: None,
+            spawn_relaunch_after_shutdown: true,
         }
     }
 }
@@ -283,6 +306,12 @@ enum CoordinatedOutcome {
     BackgroundTransientError(String),
 }
 
+#[derive(Debug, Clone)]
+struct PendingSelfUpdateRelaunch {
+    appimage_path: PathBuf,
+    relaunch_ui: bool,
+}
+
 pub struct DaemonController {
     paths: AppPaths,
     env: StartupEnvironment,
@@ -307,6 +336,14 @@ pub struct DaemonController {
     started_at: Instant,
     reconcile_policy: ReconcilePolicy,
     hydration_config: HydrationConfig,
+    updater_config: UpdaterConfig,
+    current_version: String,
+    appimage_path_override: Option<PathBuf>,
+    enable_tray: bool,
+    enable_notifications: bool,
+    spawn_relaunch_after_shutdown: bool,
+    last_notified_move_rejection_id: AtomicI64,
+    pending_self_update_relaunch: StdMutex<Option<PendingSelfUpdateRelaunch>>,
     last_adoption_preview: Arc<Mutex<Option<(Instant, AdoptionPreview)>>>,
     adoption_job: Arc<Mutex<Option<ActiveAdoptionJob>>>,
     adoption_job_seq: AtomicU64,
@@ -362,6 +399,17 @@ impl DaemonHandle {
         self.shutdown_tx.clone()
     }
 
+    /// Returns `(appimage_path, relaunch_ui)` if an in-place self-upgrade is scheduled to relaunch
+    /// upon daemon shutdown.
+    pub fn pending_self_update_relaunch(&self) -> Option<(PathBuf, bool)> {
+        self.controller
+            .pending_self_update_relaunch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| (r.appimage_path.clone(), r.relaunch_ui))
+    }
+
     pub async fn wait(mut self) {
         for task in self.tasks {
             let _ = task.await;
@@ -393,6 +441,45 @@ impl DaemonHandle {
             .mark_daemon_clean_shutdown("graceful_shutdown")
         {
             tracing::warn!(error = %err, "failed to record clean daemon shutdown state");
+        }
+
+        let pending_relaunch = self
+            .controller
+            .pending_self_update_relaunch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if self.controller.spawn_relaunch_after_shutdown {
+            if let Some(relaunch) = pending_relaunch {
+                let target = DaemonLaunchExecutable {
+                    program: relaunch.appimage_path.clone(),
+                    is_appimage: true,
+                };
+                let launch = DetachedDaemonLaunch {
+                    state_root: self.controller.paths.root().to_path_buf(),
+                    api_base_url: self.controller.api_base_url.clone(),
+                    upload_base_url: self.controller.upload_base_url.clone(),
+                    no_tray: !self.controller.enable_tray,
+                    no_notifications: !self.controller.enable_notifications,
+                };
+                match spawn_detached_daemon_with_target(&target, &launch, relaunch.relaunch_ui) {
+                    Ok(new_pid) => {
+                        tracing::info!(
+                            new_pid,
+                            appimage = %relaunch.appimage_path.display(),
+                            relaunch_ui = relaunch.relaunch_ui,
+                            "relaunched upgraded OpenBoxSync daemon after clean shutdown"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            appimage = %relaunch.appimage_path.display(),
+                            "failed to relaunch upgraded OpenBoxSync AppImage after shutdown"
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -431,7 +518,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     let executor = TwoLaneExecutor::new(QueueConfig::default());
     let (effective_api_url, effective_upload_url) =
         resolve_configured_api_urls(&config.paths, &config.api_base_url, &config.upload_base_url);
-    let (engine, hydration) = match auth.as_ref() {
+    let (mut engine, hydration) = match auth.as_ref() {
         Some(provider) => {
             let api_cfg = BoxApiConfig {
                 api_base_url: effective_api_url,
@@ -538,6 +625,29 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let watcher_arc = Arc::new(StdMutex::new(watcher));
+    if let Some(ref mut eng_arc) = engine {
+        let watcher_for_hook = Arc::clone(&watcher_arc);
+        let write_hook: openboxsync_core::reconciler::LocalWriteHook =
+            Arc::new(move |root_id: i64| {
+                let guard = watcher_for_hook.lock().unwrap_or_else(|e| e.into_inner());
+                guard.suppress_root(root_id, Duration::from_millis(600));
+            });
+        if let Some(eng_mut) = Arc::get_mut(eng_arc) {
+            eng_mut.set_local_write_hook(Some(write_hook));
+        }
+    }
+
+    let initial_activity_watermark = store
+        .recent_activity(1)
+        .ok()
+        .and_then(|v| v.first().map(|e| e.id))
+        .unwrap_or(0);
+    let effective_current_version = config
+        .current_version_override
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+
     let ops = Arc::new(OperationCoordinator::new(Arc::clone(&store)));
     let controller = Arc::new(DaemonController {
         paths: config.paths.clone(),
@@ -553,7 +663,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         use_live_mount_table: config.use_live_mount_table,
         mount_table_override: Arc::new(StdMutex::new(None)),
         executor,
-        watcher: Arc::new(StdMutex::new(watcher)),
+        watcher: watcher_arc,
         notifier: Arc::clone(&notifier),
         tray_handle: Arc::new(Mutex::new(None)),
         state: Arc::new(Mutex::new(RuntimeState {
@@ -572,6 +682,14 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         started_at: Instant::now(),
         reconcile_policy: config.reconcile_policy.clone(),
         hydration_config: config.hydration_config.clone(),
+        updater_config: config.updater_config.clone(),
+        current_version: effective_current_version,
+        appimage_path_override: config.appimage_path_override.clone(),
+        enable_tray: config.enable_tray,
+        enable_notifications: config.enable_notifications,
+        spawn_relaunch_after_shutdown: config.spawn_relaunch_after_shutdown,
+        last_notified_move_rejection_id: AtomicI64::new(initial_activity_watermark),
+        pending_self_update_relaunch: StdMutex::new(None),
         last_adoption_preview: Arc::new(Mutex::new(None)),
         adoption_job: Arc::new(Mutex::new(None)),
         adoption_job_seq: AtomicU64::new(0),
@@ -822,6 +940,46 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             .run_operation_coordinator_loop(ops_shutdown)
             .await;
     }));
+
+    // 9. Low-frequency background GitHub Release checker (48h default, never blocks startup,
+    //    never downloads or replaces binaries without explicit user approval).
+    if config.enable_background_update_checks {
+        let ctrl_for_updates = Arc::clone(&controller);
+        let mut updates_shutdown = shutdown_rx.clone();
+        let initial_delay = config.initial_update_check_delay;
+        let wake_tick = config
+            .updater_config
+            .check_interval
+            .min(Duration::from_secs(1800))
+            .max(Duration::from_millis(200));
+        tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                _ = updates_shutdown.changed() => {
+                    if *updates_shutdown.borrow() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(initial_delay) => {}
+            }
+            ctrl_for_updates.run_periodic_update_check_if_due().await;
+
+            let mut interval = tokio::time::interval(wake_tick);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = updates_shutdown.changed() => {
+                        if *updates_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        ctrl_for_updates.run_periodic_update_check_if_due().await;
+                    }
+                }
+            }
+        }));
+    }
 
     tracing::info!(
         pid = std::process::id(),
@@ -1429,10 +1587,16 @@ impl DaemonController {
             collect_active_and_recent_transfers(&self.store, &roots, Utc::now(), 15);
         let (active_operation, queued_operations, queued_operations_total) =
             self.ops.status_snapshot();
+        let move_rejections = collect_undismissed_move_rejections(&self.store, &roots, 10);
+        let update_status = Some(load_cached_update_status(
+            &self.store,
+            &self.current_version,
+            self.appimage_path_override.as_deref(),
+        ));
 
         DaemonStatus {
             pid: std::process::id(),
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            version: Some(self.current_version.clone()),
             uptime_secs: self.started_at.elapsed().as_secs(),
             state_root: self.paths.root().display().to_string(),
             phase: st.phase,
@@ -1455,6 +1619,8 @@ impl DaemonController {
             warnings,
             recovery_issues: st.recovery_issues.clone(),
             circuit_breaker: load_circuit_breaker_report(&self.store),
+            move_rejections,
+            update_status,
             last_sync_at: st.last_sync_at.clone(),
             last_error: st.last_error.clone(),
         }
@@ -1969,6 +2135,97 @@ impl DaemonController {
                     },
                 }
             }
+            IpcRequest::DismissMoveRejection { activity_id } => {
+                match dismiss_move_rejection(&self.store, activity_id) {
+                    Ok(()) => {
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack {
+                            message: "Dismissed shared-item move notice.".to_string(),
+                            status,
+                        })
+                    }
+                    Err(err) => IpcResponse::Error {
+                        code: "db_error".to_string(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::CopyRejectedMoveTarget { activity_id } => {
+                match self.copy_rejected_move_target(activity_id).await {
+                    Ok(msg) => {
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack {
+                            message: msg,
+                            status,
+                        })
+                    }
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::CheckForUpdates { ignore_skipped } => {
+                match check_for_updates(
+                    &self.store,
+                    &self.updater_config,
+                    &self.current_version,
+                    self.appimage_path_override.as_deref(),
+                    ignore_skipped,
+                )
+                .await
+                {
+                    Ok(dto) => {
+                        self.refresh_tray().await;
+                        IpcResponse::Ok(IpcPayload::UpdateStatus(dto))
+                    }
+                    Err(err) => IpcResponse::Error {
+                        code: "update_check_failed".to_string(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::SetUpdatePreferences {
+                auto_check_enabled,
+                skip_version,
+            } => {
+                if let Some(enabled) = auto_check_enabled {
+                    if let Err(err) = set_auto_update_check_enabled(&self.store, enabled) {
+                        return IpcResponse::Error {
+                            code: "db_error".to_string(),
+                            message: err.to_string(),
+                        };
+                    }
+                }
+                if let Some(skip_opt) = skip_version {
+                    if let Err(err) = set_skipped_update_version(&self.store, skip_opt.as_deref()) {
+                        return IpcResponse::Error {
+                            code: "db_error".to_string(),
+                            message: err.to_string(),
+                        };
+                    }
+                }
+                self.refresh_tray().await;
+                let dto = load_cached_update_status(
+                    &self.store,
+                    &self.current_version,
+                    self.appimage_path_override.as_deref(),
+                );
+                IpcResponse::Ok(IpcPayload::UpdateStatus(dto))
+            }
+            IpcRequest::ApplySelfUpdate {
+                relaunch_ui,
+                appimage_path,
+            } => match self
+                .apply_self_update(relaunch_ui, appimage_path.as_deref())
+                .await
+            {
+                Ok(payload) => IpcResponse::Ok(payload),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
             IpcRequest::Quit => {
                 let status = self.build_status().await;
                 let _ = self.shutdown_tx.send(true);
@@ -2308,6 +2565,13 @@ impl DaemonController {
         );
         if !self.use_live_mount_table {
             eng = eng.with_mount_table(self.env.mount_table.clone());
+        }
+        {
+            let watcher_for_hook = Arc::clone(&self.watcher);
+            eng = eng.with_local_write_hook(Arc::new(move |root_id: i64| {
+                let guard = watcher_for_hook.lock().unwrap_or_else(|e| e.into_inner());
+                guard.suppress_root(root_id, Duration::from_millis(600));
+            }));
         }
         let new_engine = Arc::new(eng);
 
@@ -4385,12 +4649,14 @@ impl DaemonController {
             root_id = root.id,
             sample_count = trigger.sample_paths.len(),
             dirty_prefixes = ?trigger.dirty_prefixes,
+            shallow_root_scan = trigger.shallow_root_scan,
             full_root_scan = trigger.full_root_scan,
             "debounced inotify change detected; queuing durable LocalWatchSync"
         );
         if let Err(err) = self.ops.enqueue_local_watch_sync(
             root.id,
             trigger.dirty_prefixes,
+            trigger.shallow_root_scan,
             trigger.full_root_scan,
             Some(&root.name),
         ) {
@@ -4402,6 +4668,7 @@ impl DaemonController {
         &self,
         root_id: i64,
         dirty_prefixes: &[String],
+        shallow_root_scan: bool,
         full_root_scan: bool,
         cancel: &CancelSignal,
         progress: &SyncProgressCallback,
@@ -4418,17 +4685,19 @@ impl DaemonController {
 
         self.set_syncing_phase(true).await;
         // Local inotify changes NEVER trigger a full remote Box folder crawl; when
-        // `full_root_scan` is set (e.g., top-level Trash/rename or `.boxignore`), run our
-        // local-first full-disk delta diff which only queries Box for actually-changed items.
-        let reconcile_res = if full_root_scan || dirty_prefixes.is_empty() {
+        // `full_root_scan` is set (e.g., `.boxignore` or path-cap overflow), run our
+        // local-first full-disk delta diff, while `shallow_root_scan` diffs top-level
+        // `<sync_root>/` non-recursively alongside `dirty_prefixes`.
+        let reconcile_res = if full_root_scan || (dirty_prefixes.is_empty() && !shallow_root_scan) {
             engine
                 .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
                 .await
         } else {
             engine
-                .reconcile_local_subtrees_with_hooks(
+                .reconcile_local_scoped_with_hooks(
                     &root,
                     dirty_prefixes,
+                    shallow_root_scan,
                     Some(cancel),
                     Some(progress),
                 )
@@ -4932,11 +5201,13 @@ impl DaemonController {
             DurableOpPayload::LocalWatchSync {
                 root_id,
                 dirty_prefixes,
+                shallow_root_scan,
                 full_root_scan,
             } => {
                 self.execute_local_watch_sync(
                     root_id,
                     &dirty_prefixes,
+                    shallow_root_scan,
                     full_root_scan,
                     cancel,
                     progress,
@@ -5388,6 +5659,285 @@ impl DaemonController {
         self.refresh_tray().await;
     }
 
+    async fn notify_new_move_rejections(&self) {
+        let Ok(roots) = self.store.list_sync_roots() else {
+            return;
+        };
+        let notices = collect_undismissed_move_rejections(&self.store, &roots, 10);
+        if notices.is_empty() {
+            return;
+        }
+        let prev = self.last_notified_move_rejection_id.load(Ordering::Relaxed);
+        let fresh: Vec<_> = notices
+            .into_iter()
+            .filter(|n| n.activity_id > prev)
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        if let Some(max_id) = fresh.iter().map(|n| n.activity_id).max() {
+            self.last_notified_move_rejection_id
+                .fetch_max(max_id, Ordering::Relaxed);
+        }
+
+        let body = if fresh.len() == 1 {
+            let n = &fresh[0];
+            let leaf = Path::new(&n.from_rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&n.from_rel_path);
+            format!(
+                "Box did not allow moving shared {} '{}' to '{}' (collaborator/read-only permission). Kept safely at '{}'.",
+                n.item_type, leaf, n.to_rel_path, n.from_rel_path
+            )
+        } else {
+            let first_leaf = Path::new(&fresh[0].from_rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&fresh[0].from_rel_path);
+            format!(
+                "Box did not allow moving {} shared/read-only items (including '{}'). Kept safely at their original locations.",
+                fresh.len(),
+                first_leaf
+            )
+        };
+
+        self.notifier
+            .notify(
+                "OpenBoxSync — Shared Item Kept in Original Folder",
+                &body,
+                NotificationUrgency::Normal,
+            )
+            .await;
+    }
+
+    async fn copy_rejected_move_target(
+        &self,
+        activity_id: i64,
+    ) -> Result<String, (&'static str, String)> {
+        let roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let Some(notice) = find_move_rejection_by_activity_id(&self.store, &roots, activity_id)
+        else {
+            return Err((
+                "not_found",
+                format!("Move rejection notice #{activity_id} is no longer active."),
+            ));
+        };
+        if notice.item_type != "file" {
+            return Err((
+                "unsupported_item_type",
+                "1-click target copy is supported for individual shared files.".to_string(),
+            ));
+        }
+        let Some(root) = roots.iter().find(|r| r.id == notice.sync_root_id) else {
+            return Err(("root_not_found", "Sync root no longer exists.".to_string()));
+        };
+        if root.sync_mode == SyncMode::OnlineOnly {
+            return Err((
+                "invalid_root_mode",
+                "Target sync root is Online-Only.".to_string(),
+            ));
+        }
+
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        let src_path = root_dir.join(&notice.from_rel_path);
+        if !src_path.is_file() {
+            return Err((
+                "source_missing",
+                format!(
+                    "Original file '{}' is no longer present on disk.",
+                    src_path.display()
+                ),
+            ));
+        }
+
+        let chosen_rel = pick_non_colliding_copy_rel_path(&root_dir, &notice.to_rel_path);
+        let dst_path = root_dir.join(&chosen_rel);
+        {
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            guard.suppress_root(root.id, Duration::from_millis(600));
+        }
+        if let Some(parent) = dst_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ("io_error", e.to_string()))?;
+        }
+        std::fs::copy(&src_path, &dst_path).map_err(|e| ("io_error", e.to_string()))?;
+
+        let _ = dismiss_move_rejection(&self.store, Some(activity_id));
+        let _ = self.ops.enqueue_local_watch_sync(
+            root.id,
+            vec![chosen_rel.clone()],
+            false,
+            false,
+            Some(&root.name),
+        );
+
+        Ok(format!(
+            "Created a separate copy at '{chosen_rel}' while keeping shared original at '{}'.",
+            notice.from_rel_path
+        ))
+    }
+
+    async fn run_periodic_update_check_if_due(&self) {
+        if !is_periodic_update_check_due(
+            &self.store,
+            Utc::now(),
+            self.updater_config.check_interval,
+        ) {
+            return;
+        }
+        match check_for_updates(
+            &self.store,
+            &self.updater_config,
+            &self.current_version,
+            self.appimage_path_override.as_deref(),
+            false,
+        )
+        .await
+        {
+            Ok(dto) => {
+                self.refresh_tray().await;
+                if dto.update_available {
+                    if let Some(ref rel) = dto.available_release {
+                        let already_notified = self
+                            .store
+                            .get_meta(META_UPDATE_LAST_NOTIFIED_VERSION)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|v| v == rel.version);
+                        if !already_notified {
+                            let _ = self
+                                .store
+                                .set_meta(META_UPDATE_LAST_NOTIFIED_VERSION, &rel.version);
+                            self.notifier
+                                .notify(
+                                    &format!("OpenBoxSync v{} Available", rel.version),
+                                    "Open OpenBoxSync to review release highlights and upgrade when ready.",
+                                    NotificationUrgency::Normal,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "periodic GitHub release check skipped/failed");
+            }
+        }
+    }
+
+    async fn apply_self_update(
+        &self,
+        relaunch_ui: bool,
+        appimage_override_arg: Option<&str>,
+    ) -> Result<IpcPayload, (&'static str, String)> {
+        let explicit_override = appimage_override_arg
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.appimage_path_override.clone());
+        let Some(target_appimage) = resolve_installed_appimage_path(explicit_override.as_deref())
+        else {
+            return Err((
+                "appimage_not_found",
+                "Could not locate an installed .AppImage binary to update in place. Launch OpenBoxSync from an AppImage or pass --appimage-path <FILE>.".to_string(),
+            ));
+        };
+
+        // Ensure no active OnlineOnly staging file is currently mid-upload or active transfer in flight.
+        let metrics = self.executor.metrics();
+        if metrics.fast_in_flight + metrics.heavy_in_flight > 0 {
+            return Err((
+                "transfers_in_flight",
+                "Please wait for active file transfers to finish before restarting for an upgrade."
+                    .to_string(),
+            ));
+        }
+
+        let status = check_for_updates(
+            &self.store,
+            &self.updater_config,
+            &self.current_version,
+            Some(&target_appimage),
+            true,
+        )
+        .await
+        .map_err(|e| ("update_check_failed", e.to_string()))?;
+
+        let Some(release) = status.available_release.filter(|_| status.update_available) else {
+            return Err((
+                "already_up_to_date",
+                format!(
+                    "OpenBoxSync v{} is already up to date.",
+                    status.current_version
+                ),
+            ));
+        };
+
+        let outcome = download_verify_and_swap_appimage(
+            &self.updater_config,
+            &release,
+            &self.current_version,
+            &target_appimage,
+        )
+        .await
+        .map_err(|e| ("update_failed", e.to_string()))?;
+
+        if skipped_update_version(&self.store)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == outcome.new_version)
+        {
+            let _ = set_skipped_update_version(&self.store, None);
+        }
+
+        let _ = self.store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: "self_update_applied".to_string(),
+            sync_root_id: None,
+            box_id: None,
+            rel_path: None,
+            message: format!(
+                "Verified SHA-256 ({}) and upgraded AppImage in place: v{} -> v{} ({})",
+                &outcome.sha256_hex[..12],
+                outcome.old_version,
+                outcome.new_version,
+                outcome.appimage_path.display()
+            ),
+            details_json: None,
+        });
+
+        {
+            let mut guard = self
+                .pending_self_update_relaunch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(PendingSelfUpdateRelaunch {
+                appimage_path: outcome.appimage_path.clone(),
+                relaunch_ui,
+            });
+        }
+
+        // Trigger graceful shutdown on a short post-response delay so the IPC response flushes
+        // over `run.sock` before the listener closes and FUSE mounts unmount cleanly.
+        let shutdown_tx = self.shutdown_tx.clone();
+        let ops = Arc::clone(&self.ops);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            ops.cancel_active_for_shutdown();
+            let _ = shutdown_tx.send(true);
+        });
+
+        Ok(IpcPayload::SelfUpdateApplied {
+            old_version: outcome.old_version,
+            new_version: outcome.new_version,
+            appimage_path: outcome.appimage_path.display().to_string(),
+            restarting_daemon: true,
+        })
+    }
+
     async fn finish_sync_cycle(&self) {
         {
             let mut st = self.state.lock().await;
@@ -5431,6 +5981,9 @@ impl DaemonController {
                 {
                     let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                     guard.suppress_root(root_id, Duration::from_secs(2));
+                }
+                if read_only_restored > 0 {
+                    self.notify_new_move_rejections().await;
                 }
                 if large_conflicts_flagged > 0 {
                     self.notifier
@@ -9688,4 +10241,38 @@ fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> {
             None
         }
     }
+}
+
+fn pick_non_colliding_copy_rel_path(root_dir: &Path, desired_rel_path: &str) -> String {
+    let norm = normalize_rel_path(desired_rel_path);
+    if std::fs::symlink_metadata(root_dir.join(&norm)).is_err() {
+        return norm;
+    }
+    let (parent_opt, base_name) = match norm.rsplit_once('/') {
+        Some((p, n)) => (Some(p), n),
+        None => (None, norm.as_str()),
+    };
+    let (stem, ext_opt) = match base_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (base_name, None),
+    };
+    for idx in 1usize..=10_000 {
+        let suffix = if idx == 1 {
+            " (copy)".to_string()
+        } else {
+            format!(" (copy {idx})")
+        };
+        let cand_name = match ext_opt {
+            Some(ext) => format!("{stem}{suffix}.{ext}"),
+            None => format!("{stem}{suffix}"),
+        };
+        let cand_rel = match parent_opt {
+            Some(p) => format!("{p}/{cand_name}"),
+            None => cand_name,
+        };
+        if std::fs::symlink_metadata(root_dir.join(&cand_rel)).is_err() {
+            return cand_rel;
+        }
+    }
+    norm
 }

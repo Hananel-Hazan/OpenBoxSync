@@ -12,6 +12,7 @@ pub mod queue;
 pub mod reconciler;
 pub mod startup;
 pub mod transfers;
+pub mod updater;
 
 pub const APP_NAME: &str = "OpenBoxSync";
 pub const UNOFFICIAL_NOTICE: &str =

@@ -817,9 +817,52 @@ where
 /// the daemon and stopping the daemon never leaves a zombie process.
 pub fn spawn_detached_daemon(launch: &DetachedDaemonLaunch) -> io::Result<u32> {
     let target = resolve_daemon_executable();
+    spawn_detached_daemon_with_target(&target, launch, false)
+}
+
+/// Spawns `target` detached in its own session (`setsid()` on Unix), optionally opening `--ui`
+/// immediately after startup (used after a confirmed in-place AppImage self-upgrade).
+pub fn spawn_detached_daemon_with_target(
+    target: &DaemonLaunchExecutable,
+    launch: &DetachedDaemonLaunch,
+    relaunch_ui_on_startup: bool,
+) -> io::Result<u32> {
     let real_home = RealUserHome::resolve().ok();
-    let mut cmd =
-        build_detached_daemon_command_with(&target, launch, env::vars_os(), real_home.as_ref());
+    let mut cmd = if relaunch_ui_on_startup {
+        let mut c = Command::new(&target.program);
+        if target.is_appimage {
+            if let Some(ref rh) = real_home {
+                sanitize_host_command_env_from_vars(
+                    &mut c,
+                    env::vars_os(),
+                    rh,
+                    Some(&launch.state_root),
+                );
+            } else {
+                for key in APPIMAGE_STRIP_ENV_KEYS {
+                    c.env_remove(key);
+                }
+            }
+        }
+        c.arg("--home")
+            .arg(&launch.state_root)
+            .arg("--api-base-url")
+            .arg(&launch.api_base_url)
+            .arg("--upload-base-url")
+            .arg(&launch.upload_base_url);
+        if launch.no_tray {
+            c.arg("--no-tray");
+        }
+        if launch.no_notifications {
+            c.arg("--no-notifications");
+        }
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    } else {
+        build_detached_daemon_command_with(target, launch, env::vars_os(), real_home.as_ref())
+    };
 
     #[cfg(unix)]
     // SAFETY: `libc::setsid()` is async-signal-safe and called inside `pre_exec` immediately after `fork`.

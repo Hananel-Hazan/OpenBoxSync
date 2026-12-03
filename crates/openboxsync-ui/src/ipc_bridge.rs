@@ -18,6 +18,7 @@ use openboxsync_core::ipc::{
     AdoptionJobState, BadgesStatusDto, BoxFolderListing, ConflictResolutionDto, ConflictSummary,
     DaemonStatus, DeselectDirtyPolicyDto, HydrationStatusDto, IpcClient, IpcPayload, IpcRequest,
     IpcResponse, PathBadgeEntry, RecoveryAction, RootStatusSummary, SystemCheckInfo,
+    UpdateStatusDto,
 };
 use openboxsync_core::paths::{
     open_url_on_host, sanitize_host_command_env, spawn_detached_daemon, AppPaths,
@@ -209,6 +210,8 @@ pub enum UiEvent {
     },
     DaemonStartRequested(Result<u32, String>),
     DaemonStopped(Result<String, String>),
+    UpdateStatusRefreshed(Result<(UpdateStatusDto, bool), String>),
+    SelfUpdateCompleted(Result<(String, String, String, bool), String>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -868,6 +871,75 @@ impl IpcBridge {
 
     pub fn set_desktop_shortcut(&self, enabled: bool) {
         self.spawn_ipc(IpcRequest::SetDesktopShortcut { enabled }, map_ack_feedback);
+    }
+
+    pub fn dismiss_move_rejection(&self, activity_id: Option<i64>) {
+        self.spawn_ipc(
+            IpcRequest::DismissMoveRejection { activity_id },
+            map_ack_feedback,
+        );
+    }
+
+    pub fn copy_rejected_move_target(&self, activity_id: i64) {
+        self.spawn_ipc_with_timeout(
+            IpcRequest::CopyRejectedMoveTarget { activity_id },
+            LONG_IPC_TIMEOUT,
+            map_ack_feedback,
+        );
+    }
+
+    pub fn check_for_updates(&self, manual: bool) {
+        self.spawn_ipc(
+            IpcRequest::CheckForUpdates {
+                ignore_skipped: manual,
+            },
+            move |res| {
+                UiEvent::UpdateStatusRefreshed(res.and_then(|p| match p {
+                    IpcPayload::UpdateStatus(dto) => Ok((dto, manual)),
+                    other => Err(format!("unexpected update_status payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
+    pub fn set_update_preferences(
+        &self,
+        auto_check_enabled: Option<bool>,
+        skip_version: Option<Option<String>>,
+    ) {
+        self.spawn_ipc(
+            IpcRequest::SetUpdatePreferences {
+                auto_check_enabled,
+                skip_version,
+            },
+            |res| {
+                UiEvent::UpdateStatusRefreshed(res.and_then(|p| match p {
+                    IpcPayload::UpdateStatus(dto) => Ok((dto, false)),
+                    other => Err(format!("unexpected update_status payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
+    pub fn apply_self_update(&self) {
+        self.spawn_ipc_with_timeout(
+            IpcRequest::ApplySelfUpdate {
+                relaunch_ui: true,
+                appimage_path: None,
+            },
+            Duration::from_secs(360),
+            |res| {
+                UiEvent::SelfUpdateCompleted(res.and_then(|p| match p {
+                    IpcPayload::SelfUpdateApplied {
+                        old_version,
+                        new_version,
+                        appimage_path,
+                        restarting_daemon,
+                    } => Ok((old_version, new_version, appimage_path, restarting_daemon)),
+                    other => Err(format!("unexpected self_update_applied payload: {other:?}")),
+                }))
+            },
+        );
     }
 
     pub fn quit_daemon(&self) {
@@ -2225,6 +2297,8 @@ sleep 60
                                     warnings: Vec::new(),
                                     recovery_issues: Vec::new(),
                                     circuit_breaker: None,
+                                    move_rejections: Vec::new(),
+                                    update_status: None,
                                     last_sync_at: None,
                                     last_error: None,
                                 },

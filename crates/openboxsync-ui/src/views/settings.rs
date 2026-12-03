@@ -2,7 +2,8 @@ use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 use crate::state::{format_bytes, validate_hydration_cache_ui_path, ActiveTab, UiAppState};
 use crate::theme::{
-    card_frame, muted_text, primary_button, section_title, status_pill, Tone, UiDensity, UiTheme,
+    callout_frame, card_frame, format_friendly_timestamp, muted_text, primary_button,
+    section_title, status_pill, Tone, UiDensity, UiTheme,
 };
 use openboxsync_core::paths::open_url_on_host;
 use openboxsync_core::startup::AuthHealth;
@@ -240,7 +241,119 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                     });
                 }
             });
+
+            ui.add_space(density.section_gap());
+
+            // 5. Software Updates
+            render_updates_card(ui, state, bridge);
         });
+}
+
+fn render_updates_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
+    let palette = state.palette();
+    let density = state.density();
+    let upd_opt = state
+        .daemon_status
+        .as_ref()
+        .and_then(|s| s.update_status.clone());
+
+    card_frame(palette, density).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            section_title(ui, density, "Software Updates");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let check_lbl = if state.update_check_in_flight {
+                    "Checking..."
+                } else {
+                    "Check for Updates Now"
+                };
+                if ui
+                    .add_enabled(
+                        state.daemon_status.is_some() && !state.update_check_in_flight,
+                        egui::Button::new(check_lbl),
+                    )
+                    .on_hover_text("Check GitHub Releases now for a newer OpenBoxSync AppImage.")
+                    .clicked()
+                {
+                    state.update_check_in_flight = true;
+                    bridge.check_for_updates(true);
+                }
+            });
+        });
+        muted_text(
+            ui,
+            palette,
+            "OpenBoxSync never downloads or installs updates without your confirmation. Upgrades verify SHA-256 checksums and AppImage headers before replacing the binary.",
+        );
+        ui.add_space(density.row_gap());
+
+        let mut auto_check = upd_opt
+            .as_ref()
+            .map(|u| u.auto_check_enabled)
+            .unwrap_or(true);
+        if ui
+            .add_enabled(
+                state.daemon_status.is_some(),
+                egui::Checkbox::new(
+                    &mut auto_check,
+                    "Automatically check GitHub Releases for updates (every 48 hours)",
+                ),
+            )
+            .changed()
+        {
+            bridge.set_update_preferences(Some(auto_check), None);
+        }
+
+        if let Some(ref upd) = upd_opt {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(ref last) = upd.last_checked_at {
+                    muted_text(
+                        ui,
+                        palette,
+                        format!("Last checked: {}", format_friendly_timestamp(last)),
+                    );
+                } else {
+                    muted_text(ui, palette, "Last checked: Not checked yet");
+                }
+
+                if let Some(ref skipped) = upd.skipped_version {
+                    status_pill(ui, palette, Tone::Neutral, format!("Skipped v{skipped}"));
+                    if ui.small_button("Clear Skip").clicked() {
+                        bridge.set_update_preferences(None, Some(None));
+                    }
+                }
+            });
+
+            if state.show_technical() {
+                if let Some(ref appimage) = upd.appimage_path {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        muted_text(ui, palette, "AppImage target:");
+                        ui.monospace(appimage);
+                    });
+                }
+            }
+
+            if upd.update_available {
+                ui.add_space(density.row_gap());
+                crate::views::overview::render_update_available_callout(ui, state, bridge, upd);
+            } else if let Some(ref rel) = upd.available_release {
+                if upd.skipped_version.as_deref() != Some(rel.version.as_str()) {
+                    ui.add_space(4.0);
+                    callout_frame(palette, density, Tone::Success).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            status_pill(ui, palette, Tone::Success, "✔ Up to date");
+                            ui.label(format!(
+                                "Running OpenBoxSync v{} (latest GitHub release: v{}).",
+                                upd.current_version, rel.version
+                            ));
+                        });
+                    });
+                }
+            }
+        }
+    });
 }
 
 fn render_temporary_cache_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {

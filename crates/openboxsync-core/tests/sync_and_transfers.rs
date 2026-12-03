@@ -4049,3 +4049,226 @@ async fn test_event_stream_page_cap_classifies_incrementally_without_full_root_c
         Some("p55")
     );
 }
+
+#[tokio::test]
+async fn test_folder_rename_with_50_subfolders_and_200_files_on_non_posix_mount_executes_single_put(
+) {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join(".AppImage.home");
+    let store = Arc::new(StateStore::open(&home.join("state.sqlite")).unwrap());
+    let root_dir = tmp.path().join("VeraCryptBox");
+    fs::create_dir_all(&root_dir).unwrap();
+
+    // Simulate a non-POSIX-inode `fuseblk` mount (`supports_reliable_posix_inodes == false`).
+    let mount_table = MountTable::from_entries([(tmp.path().to_path_buf(), Some("fuseblk"))]);
+    assert!(!mount_table.supports_reliable_posix_inodes(&root_dir));
+
+    let root = initialize_sync_root(
+        &store,
+        &mount_table,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    // Populate `FolderA` locally and in SQLite with 50 subfolders and 200 files (4 files per subfolder).
+    let folder_a = root_dir.join("FolderA");
+    fs::create_dir_all(&folder_a).unwrap();
+    let now = format_utc(Utc::now());
+    let mut tracked_batch = Vec::with_capacity(251);
+    tracked_batch.push(TrackedItem {
+        box_id: "fld-a-root".to_string(),
+        sync_root_id: root.id,
+        parent_box_id: Some("0".to_string()),
+        item_type: ItemType::Folder,
+        rel_path: "FolderA".to_string(),
+        name: "FolderA".to_string(),
+        size: 0,
+        sha1: None,
+        etag: Some("stale-etag-0".to_string()),
+        remote_modified_at: None,
+        local_mtime_ns: None,
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now.clone()),
+        updated_at: now.clone(),
+    });
+
+    for s in 0..50usize {
+        let sub_rel = format!("FolderA/sub_{s:02}");
+        let sub_dir = root_dir.join(&sub_rel);
+        fs::create_dir_all(&sub_dir).unwrap();
+        let sub_box_id = format!("fld-sub-{s:02}");
+        tracked_batch.push(TrackedItem {
+            box_id: sub_box_id.clone(),
+            sync_root_id: root.id,
+            parent_box_id: Some("fld-a-root".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: sub_rel.clone(),
+            name: format!("sub_{s:02}"),
+            size: 0,
+            sha1: None,
+            etag: Some("e-sub".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        });
+
+        for f in 0..4usize {
+            let file_idx = s * 4 + f;
+            let file_name = format!("doc_{file_idx:03}.txt");
+            let file_rel = format!("{sub_rel}/{file_name}");
+            let file_path = root_dir.join(&file_rel);
+            let payload = format!("folder-coalesce-payload-{s:02}-{f:02}-unique-bytes");
+            fs::write(&file_path, payload.as_bytes()).unwrap();
+            let sha1 = hex::encode(Sha1::digest(payload.as_bytes()));
+            let mtime_ns = openboxsync_core::transfers::metadata_mtime_ns(
+                &fs::symlink_metadata(&file_path).unwrap(),
+            );
+            tracked_batch.push(TrackedItem {
+                box_id: format!("file-{file_idx:03}"),
+                sync_root_id: root.id,
+                parent_box_id: Some(sub_box_id.clone()),
+                item_type: ItemType::File,
+                rel_path: file_rel,
+                name: file_name,
+                size: payload.len() as i64,
+                sha1: Some(sha1),
+                etag: Some("e-file".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: mtime_ns,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            });
+        }
+    }
+    assert_eq!(tracked_batch.len(), 251);
+    store.bulk_upsert_tracked_items(&tracked_batch).unwrap();
+
+    // Rename `FolderA` -> `FolderB` locally on the simulated `fuseblk` drive.
+    fs::rename(root_dir.join("FolderA"), root_dir.join("FolderB")).unwrap();
+
+    // Also exercise Box's stale-folder-etag `412 Precondition Failed` retry on folder rename:
+    // First PUT with `If-Match: stale-etag-0` returns 412 -> `GET /2.0/folders/fld-a-root` returns
+    // fresh `etag: fresh-etag-9` (still named `FolderA` under `0`) -> second PUT succeeds!
+    let put_calls = Arc::new(AtomicUsize::new(0));
+    let put_calls_srv = Arc::clone(&put_calls);
+    Mock::given(method("PUT"))
+        .and(path("/2.0/folders/fld-a-root"))
+        .respond_with(move |req: &Request| {
+            let call = put_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let if_match = req
+                .headers
+                .get("if-match")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if call == 0 {
+                assert_eq!(if_match, "stale-etag-0");
+                ResponseTemplate::new(412).set_body_json(serde_json::json!({
+                    "type": "error",
+                    "status": 412,
+                    "code": "precondition_failed",
+                    "message": "Folder etag incremented by earlier child uploads"
+                }))
+            } else {
+                assert_eq!(if_match, "fresh-etag-9");
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["name"], "FolderB");
+                assert_eq!(body["parent"]["id"], "0");
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "fld-a-root",
+                    "type": "folder",
+                    "name": "FolderB",
+                    "etag": "renamed-etag-10",
+                    "parent": { "id": "0", "type": "folder" }
+                }))
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a-root"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "fld-a-root",
+            "type": "folder",
+            "name": "FolderA",
+            "etag": "fresh-etag-9",
+            "parent": { "id": "0", "type": "folder" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Strict O(1) gate: ZERO folder-items crawls, ZERO folder creates, ZERO file uploads/moves, ZERO deletes!
+    for forbidden_method in ["POST", "DELETE"] {
+        Mock::given(method(forbidden_method))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy()).with_mount_table(mount_table);
+    let report = engine
+        .reconcile_local_scoped_with_hooks(
+            &root,
+            &["FolderA".to_string(), "FolderB".to_string()],
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    match report {
+        SyncRunReport::Completed {
+            remote_moves,
+            uploads,
+            downloads,
+            remote_deletes,
+            local_deletes,
+            ..
+        } => {
+            assert_eq!(remote_moves, 1, "must execute a single folder move");
+            assert_eq!(uploads, 0);
+            assert_eq!(downloads, 0);
+            assert_eq!(remote_deletes, 0);
+            assert_eq!(local_deletes, 0);
+        }
+        other => panic!("expected Completed report, got {other:?}"),
+    }
+
+    let all_rows = store.list_tracked_items_for_root(root.id).unwrap();
+    assert_eq!(all_rows.len(), 251);
+    assert!(
+        all_rows
+            .iter()
+            .all(|r| r.rel_path == "FolderB" || r.rel_path.starts_with("FolderB/")),
+        "every single tracked subfolder and file must be rewritten under FolderB/*"
+    );
+    let sample_file = store
+        .get_tracked_item_by_box_id("file-199")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sample_file.rel_path, "FolderB/sub_49/doc_199.txt");
+}

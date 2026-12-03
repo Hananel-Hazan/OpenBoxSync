@@ -316,6 +316,7 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::ActionFeedback(Ok((msg, status_opt))) => {
                     self.state.cb_action_in_flight = false;
+                    self.state.move_copy_in_flight_ids.clear();
                     if let Some(status) = status_opt {
                         self.state.folder_cache.sync_root_assignments(&status.roots);
                         self.state.sync_mount_point_tree_state(&status.roots);
@@ -332,6 +333,7 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::ActionFeedback(Err(err)) => {
                     self.state.cb_action_in_flight = false;
+                    self.state.move_copy_in_flight_ids.clear();
                     self.state.banner = Some((true, err));
                 }
                 UiEvent::HydrationStatusUpdated(Ok(dto)) => {
@@ -517,6 +519,50 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::DaemonStopped(Err(err)) => {
                     self.state.banner = Some((true, err));
+                }
+                UiEvent::UpdateStatusRefreshed(Ok((dto, manual))) => {
+                    self.state.update_check_in_flight = false;
+                    if manual {
+                        if let Some(ref rel) = dto.available_release {
+                            if dto.update_available {
+                                self.state.banner = Some((
+                                    false,
+                                    format!("Update available: OpenBoxSync v{}", rel.version),
+                                ));
+                            } else {
+                                self.state.banner = Some((
+                                    false,
+                                    format!("OpenBoxSync v{} is up to date.", dto.current_version),
+                                ));
+                            }
+                        } else {
+                            self.state.banner = Some((
+                                false,
+                                format!("OpenBoxSync v{} is up to date.", dto.current_version),
+                            ));
+                        }
+                    }
+                    if let Some(ref mut st) = self.state.daemon_status {
+                        st.update_status = Some(dto);
+                    }
+                }
+                UiEvent::UpdateStatusRefreshed(Err(err)) => {
+                    self.state.update_check_in_flight = false;
+                    self.state.banner = Some((true, format!("Update check failed: {err}")));
+                }
+                UiEvent::SelfUpdateCompleted(Ok((old_ver, new_ver, _path, restarting))) => {
+                    self.state.self_update_in_flight = false;
+                    self.state.banner = Some((
+                        false,
+                        format!("Upgraded OpenBoxSync v{old_ver} -> v{new_ver}. Restarting..."),
+                    ));
+                    if restarting {
+                        self.close_requested = true;
+                    }
+                }
+                UiEvent::SelfUpdateCompleted(Err(err)) => {
+                    self.state.self_update_in_flight = false;
+                    self.state.banner = Some((true, format!("Upgrade failed: {err}")));
                 }
             }
         }
@@ -1075,11 +1121,24 @@ impl eframe::App for OpenBoxSyncUiApp {
             .map(|s| s.recovery_issues.len())
             .unwrap_or(0)
             + circuit_breaker_count;
+        let move_rejection_count = self
+            .state
+            .daemon_status
+            .as_ref()
+            .map(|s| s.move_rejections.len())
+            .unwrap_or(0);
         let safety_attention_count = if waiting_for_drive_only {
-            conflict_count
+            conflict_count + move_rejection_count
         } else {
-            conflict_count + recovery_count
+            conflict_count + recovery_count + move_rejection_count
         };
+        let settings_update_badge = self
+            .state
+            .daemon_status
+            .as_ref()
+            .and_then(|s| s.update_status.as_ref())
+            .is_some_and(|u| u.update_available)
+            .then_some((1, Tone::Info));
         let show_setup_in_nav =
             self.state.active_tab == ActiveTab::Setup
                 || self.state.daemon_status.as_ref().is_some_and(|s| {
@@ -1187,7 +1246,7 @@ impl eframe::App for OpenBoxSyncUiApp {
                     "⚙",
                     "Settings",
                     self.state.active_tab == ActiveTab::Settings,
-                    None,
+                    settings_update_badge,
                 )
                 .on_hover_text("Theme, text size, startup options, temporary cache, and account.")
                 .clicked()

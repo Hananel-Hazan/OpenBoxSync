@@ -86,6 +86,7 @@ pub struct TraySnapshot {
     pub last_error: Option<String>,
     pub active_operation_label: Option<String>,
     pub queued_operations_total: usize,
+    pub update_available_version: Option<String>,
     pub active_transfers: Vec<ActiveTransferSummary>,
     pub recent_transfers: Vec<RecentTransferSummary>,
 }
@@ -108,6 +109,7 @@ impl Default for TraySnapshot {
             last_error: None,
             active_operation_label: None,
             queued_operations_total: 0,
+            update_available_version: None,
             active_transfers: Vec::new(),
             recent_transfers: Vec::new(),
         }
@@ -144,6 +146,12 @@ impl From<&DaemonStatus> for TraySnapshot {
             last_error: s.last_error.clone(),
             active_operation_label,
             queued_operations_total: s.queued_operations_total,
+            update_available_version: s
+                .update_status
+                .as_ref()
+                .filter(|u| u.update_available)
+                .and_then(|u| u.available_release.as_ref())
+                .map(|r| r.version.clone()),
             active_transfers: s.active_transfers.clone(),
             recent_transfers: s.recent_transfers.clone(),
         }
@@ -633,6 +641,20 @@ impl Tray for OpenBoxSyncTray {
                     icon_name: "tools-wizard".to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.send_cmd(TrayCommand::OpenUi("--setup"))
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        if let Some(ref next_ver) = self.snapshot.update_available_version {
+            items.push(
+                StandardItem {
+                    label: format!("Update Available (v{next_ver})..."),
+                    icon_name: "system-software-update".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.send_cmd(TrayCommand::OpenUi("--ui"))
                     }),
                     ..Default::default()
                 }

@@ -24,7 +24,11 @@ pub fn render_safety_and_log(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
     let recovery_count = state
         .daemon_status
         .as_ref()
-        .map(|s| s.recovery_issues.len() + usize::from(s.circuit_breaker.is_some()))
+        .map(|s| {
+            s.recovery_issues.len()
+                + usize::from(s.circuit_breaker.is_some())
+                + s.move_rejections.len()
+        })
         .unwrap_or(0);
 
     // Clean segmented sub-tab switcher
@@ -242,6 +246,16 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
                     }
                 });
             }
+        }
+
+        if !status.move_rejections.is_empty() {
+            ui.add_space(density.row_gap());
+            crate::views::overview::render_move_rejections_callout(
+                ui,
+                state,
+                bridge,
+                &status.move_rejections,
+            );
         }
     });
 

@@ -43,6 +43,11 @@ Append `--json` to any IPC command for machine-readable output:
 ./OpenBoxSync-x86_64.AppImage scan [--root-id <ID>]   # Forces immediate local scan (including LowFreqClone roots)
 ./OpenBoxSync-x86_64.AppImage pause
 ./OpenBoxSync-x86_64.AppImage resume
+./OpenBoxSync-x86_64.AppImage circuit-breaker <approve|restore|skip> [--root-id <ID>]
+./OpenBoxSync-x86_64.AppImage update --check          # Check GitHub Releases without downloading
+./OpenBoxSync-x86_64.AppImage update [--yes] [--appimage-path <FILE>]
+./OpenBoxSync-x86_64.AppImage update [--enable-auto-check | --disable-auto-check]
+./OpenBoxSync-x86_64.AppImage update [--skip-version <VER> | --clear-skip-version]
 ./OpenBoxSync-x86_64.AppImage quit
 ```
 

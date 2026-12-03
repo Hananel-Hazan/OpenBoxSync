@@ -42,6 +42,8 @@ pub enum DurableOpPayload {
         #[serde(default)]
         dirty_prefixes: Vec<String>,
         #[serde(default)]
+        shallow_root_scan: bool,
+        #[serde(default)]
         full_root_scan: bool,
     },
     RemoteEventsSync,
@@ -338,7 +340,7 @@ impl OperationCoordinator {
         {
             for (root_id, rel_paths) in pending_roots {
                 let full_scan = rel_paths.len() >= MAX_MERGED_WATCH_PREFIXES;
-                let _ = self.enqueue_local_watch_sync(root_id, rel_paths, full_scan, None);
+                let _ = self.enqueue_local_watch_sync(root_id, rel_paths, false, full_scan, None);
             }
         }
 
@@ -357,12 +359,14 @@ impl OperationCoordinator {
         &self,
         root_id: i64,
         dirty_prefixes: Vec<String>,
+        shallow_root_scan: bool,
         full_root_scan: bool,
         root_name: Option<&str>,
     ) -> Result<PendingOperation, String> {
         let payload = DurableOpPayload::LocalWatchSync {
             root_id,
             dirty_prefixes,
+            shallow_root_scan,
             full_root_scan,
         };
         let label = match root_name {
@@ -704,10 +708,12 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
             Some(DurableOpPayload::LocalWatchSync {
                 root_id,
                 dirty_prefixes: p1,
+                shallow_root_scan: s1,
                 full_root_scan: f1,
             }),
             Some(DurableOpPayload::LocalWatchSync {
                 dirty_prefixes: p2,
+                shallow_root_scan: s2,
                 full_root_scan: f2,
                 ..
             }),
@@ -716,20 +722,31 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
                 DurableOpPayload::LocalWatchSync {
                     root_id,
                     dirty_prefixes: Vec::new(),
+                    shallow_root_scan: false,
                     full_root_scan: true,
                 }
             } else {
-                let merged = coalesce_dirty_prefixes(p1.into_iter().chain(p2));
-                if merged.len() > MAX_MERGED_WATCH_PREFIXES || merged.is_empty() {
+                let mut shallow = s1 || s2;
+                let mut merged = coalesce_dirty_prefixes(p1.into_iter().chain(p2));
+                if merged.len() > MAX_MERGED_WATCH_PREFIXES {
+                    let before_len = merged.len();
+                    merged.retain(|p| p.contains('/'));
+                    if merged.len() < before_len {
+                        shallow = true;
+                    }
+                }
+                if merged.len() > MAX_MERGED_WATCH_PREFIXES || (merged.is_empty() && !shallow) {
                     DurableOpPayload::LocalWatchSync {
                         root_id,
                         dirty_prefixes: Vec::new(),
+                        shallow_root_scan: false,
                         full_root_scan: true,
                     }
                 } else {
                     DurableOpPayload::LocalWatchSync {
                         root_id,
                         dirty_prefixes: merged,
+                        shallow_root_scan: shallow,
                         full_root_scan: false,
                     }
                 }
