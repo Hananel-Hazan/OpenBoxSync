@@ -357,57 +357,125 @@ pub struct MoveRejectionNotice {
     pub box_message: String,
 }
 
+fn parse_legacy_move_rejection_message(
+    msg: &str,
+) -> Option<(&'static str, String, String, String)> {
+    let (item_type, rest) =
+        if let Some(r) = msg.strip_prefix("Cannot move/rename read-only Box file '") {
+            ("file", r)
+        } else {
+            let r = msg.strip_prefix("Cannot move/rename read-only Box folder '")?;
+            ("folder", r)
+        };
+    let (from_rel, after_arrow) = rest.split_once("' -> '")?;
+    let (to_rel, tail) = after_arrow.split_once("' (HTTP 403:")?;
+    let box_msg = tail
+        .split_once(");")
+        .map(|(m, _)| m.trim())
+        .unwrap_or_else(|| tail.trim_end_matches(')').trim());
+    Some((
+        item_type,
+        from_rel.to_string(),
+        to_rel.to_string(),
+        if box_msg.is_empty() {
+            "Insufficient permissions".to_string()
+        } else {
+            box_msg.to_string()
+        },
+    ))
+}
+
+/// Returns `true` if `entry` represents a `403` collaborated/read-only move rejection (either
+/// structured `move_rejected_403` JSON or legacy `Cannot move/rename read-only Box ...` log text).
+pub fn is_move_rejection_activity_entry(entry: &ActivityEntry) -> bool {
+    if entry.category != "read_only_restored" {
+        return false;
+    }
+    if let Some(raw) = entry.details_json.as_deref() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+            if val.get("kind").and_then(|v| v.as_str()) == Some("move_rejected_403") {
+                return true;
+            }
+        }
+    }
+    parse_legacy_move_rejection_message(&entry.message).is_some()
+}
+
 fn parse_move_rejection_entry(
     entry: &ActivityEntry,
     roots_by_id: &HashMap<i64, &SyncRoot>,
 ) -> Option<MoveRejectionNotice> {
-    let raw = entry.details_json.as_deref()?;
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    if val.get("kind").and_then(|v| v.as_str()) != Some("move_rejected_403") {
-        return None;
-    }
-    let sync_root_id = val
-        .get("sync_root_id")
-        .and_then(|v| v.as_i64())
-        .or(entry.sync_root_id)?;
-    let root_name = roots_by_id
-        .get(&sync_root_id)
-        .map(|r| r.name.clone())
-        .unwrap_or_else(|| format!("Root #{sync_root_id}"));
-    let box_id = val
-        .get("box_id")
-        .and_then(|v| v.as_str())
-        .or(entry.box_id.as_deref())
-        .unwrap_or_default()
-        .to_string();
-    let item_type = val
-        .get("item_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("file")
-        .to_string();
-    let from_rel_path = val
-        .get("from_rel_path")
-        .and_then(|v| v.as_str())
-        .or(entry.rel_path.as_deref())?
-        .to_string();
-    let to_rel_path = val.get("to_rel_path").and_then(|v| v.as_str())?.to_string();
-    let box_message = val
-        .get("box_message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Insufficient permissions")
-        .to_string();
+    if let Some(raw) = entry.details_json.as_deref() {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+            if val.get("kind").and_then(|v| v.as_str()) == Some("move_rejected_403") {
+                let sync_root_id = val
+                    .get("sync_root_id")
+                    .and_then(|v| v.as_i64())
+                    .or(entry.sync_root_id)?;
+                let root_name = roots_by_id
+                    .get(&sync_root_id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| format!("Root #{sync_root_id}"));
+                let box_id = val
+                    .get("box_id")
+                    .and_then(|v| v.as_str())
+                    .or(entry.box_id.as_deref())
+                    .unwrap_or_default()
+                    .to_string();
+                let item_type = val
+                    .get("item_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let from_rel_path = val
+                    .get("from_rel_path")
+                    .and_then(|v| v.as_str())
+                    .or(entry.rel_path.as_deref())?
+                    .to_string();
+                let to_rel_path = val.get("to_rel_path").and_then(|v| v.as_str())?.to_string();
+                let box_message = val
+                    .get("box_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Insufficient permissions")
+                    .to_string();
 
-    Some(MoveRejectionNotice {
-        activity_id: entry.id,
-        created_at: entry.created_at.clone(),
-        sync_root_id,
-        root_name,
-        box_id,
-        item_type,
-        from_rel_path,
-        to_rel_path,
-        box_message,
-    })
+                return Some(MoveRejectionNotice {
+                    activity_id: entry.id,
+                    created_at: entry.created_at.clone(),
+                    sync_root_id,
+                    root_name,
+                    box_id,
+                    item_type,
+                    from_rel_path,
+                    to_rel_path,
+                    box_message,
+                });
+            }
+        }
+    }
+
+    if entry.category == "read_only_restored" {
+        let sync_root_id = entry.sync_root_id?;
+        let (item_type, from_rel_path, to_rel_path, box_message) =
+            parse_legacy_move_rejection_message(&entry.message)?;
+        let root_name = roots_by_id
+            .get(&sync_root_id)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| format!("Root #{sync_root_id}"));
+        return Some(MoveRejectionNotice {
+            activity_id: entry.id,
+            created_at: entry.created_at.clone(),
+            sync_root_id,
+            root_name,
+            box_id: entry.box_id.clone().unwrap_or_default(),
+            item_type: item_type.to_string(),
+            from_rel_path,
+            to_rel_path,
+            box_message,
+        });
+    }
+
+    None
 }
 
 /// Collects recent undismissed `403` collaborated/read-only move rejections from `activity_log`.
@@ -439,15 +507,24 @@ pub fn collect_undismissed_move_rejections(
         return Vec::new();
     };
 
+    let mut seen_pairs: std::collections::HashSet<(i64, String, String)> =
+        std::collections::HashSet::new();
     let mut out = Vec::new();
     for entry in entries {
         if entry.id <= watermark || dismissed_ids.contains(&entry.id) {
             continue;
         }
         if let Some(notice) = parse_move_rejection_entry(&entry, &roots_by_id) {
-            out.push(notice);
-            if out.len() >= max_items {
-                break;
+            let dedup_key = (
+                notice.sync_root_id,
+                notice.from_rel_path.clone(),
+                notice.to_rel_path.clone(),
+            );
+            if seen_pairs.insert(dedup_key) {
+                out.push(notice);
+                if out.len() >= max_items {
+                    break;
+                }
             }
         }
     }

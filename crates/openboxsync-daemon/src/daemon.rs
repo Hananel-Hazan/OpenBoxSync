@@ -41,11 +41,11 @@ use openboxsync_core::ignore::{
 use openboxsync_core::ipc::{
     clear_circuit_breaker_report, collect_active_and_recent_transfers,
     collect_undismissed_move_rejections, dismiss_move_rejection,
-    find_move_rejection_by_activity_id, load_circuit_breaker_report, AdoptionJobState,
-    BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonPhase,
-    DaemonStatus, HydrationStatusDto, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry,
-    PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary, SystemCheckInfo,
-    MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
+    find_move_rejection_by_activity_id, is_move_rejection_activity_entry,
+    load_circuit_breaker_report, AdoptionJobState, BadgesStatusDto, BoxFolderItemDto,
+    BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, HydrationStatusDto, IpcPayload,
+    IpcRequest, IpcResponse, PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction,
+    RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
 };
 use openboxsync_core::paths::{
     open_url_on_host, spawn_detached_daemon_with_target, AppPaths, DaemonLaunchExecutable,
@@ -1573,6 +1573,9 @@ impl DaemonController {
                 for entry in recent {
                     if warnings.len() >= 10 {
                         break;
+                    }
+                    if is_move_rejection_activity_entry(&entry) {
+                        continue;
                     }
                     if entry.level == ActivityLevel::Warn
                         && !warnings.iter().any(|w| w.contains(&entry.message))

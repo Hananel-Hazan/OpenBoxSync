@@ -933,6 +933,18 @@ fn print_status(status: &DaemonStatus) {
     if let Some(ref err) = status.last_error {
         println!("  Last Error:       {err}");
     }
+    if !status.move_rejections.is_empty() {
+        println!(
+            "  Shared Move Notices: {} (Box kept shared item(s) at original location)",
+            status.move_rejections.len()
+        );
+        for n in &status.move_rejections {
+            println!(
+                "    - '{}' -> '{}' ({})",
+                n.from_rel_path, n.to_rel_path, n.box_message
+            );
+        }
+    }
     if !status.warnings.is_empty() {
         println!("  Warnings:");
         for warn in &status.warnings {
