@@ -142,6 +142,18 @@ impl Drop for DaemonShutdownGuard {
     }
 }
 
+struct FuseUnmountGuard(Option<PathBuf>);
+
+impl Drop for FuseUnmountGuard {
+    fn drop(&mut self) {
+        if let Some(ref mountpoint) = self.0 {
+            let _ = std::process::Command::new("fusermount3")
+                .args(["-uz", &mountpoint.display().to_string()])
+                .status();
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_adding_global_and_root_ignore_rules_untracks_with_zero_box_deletes_and_zero_folder_crawls(
 ) {
@@ -946,6 +958,7 @@ async fn test_cli_ignore_subcommands_analyze_root_and_cross_mode_adoption_and_fu
     cfg.reconcile_policy = make_test_policy();
     cfg.auth_override = Some(Arc::new(DummyAuth));
 
+    let _fuse_guard = FuseUnmountGuard(online_root_opt.as_ref().map(|_| online_dir.clone()));
     let daemon = start_daemon(cfg).await.unwrap();
     let _guard = DaemonShutdownGuard(daemon.shutdown_sender());
     let sock = daemon.socket_path.clone();

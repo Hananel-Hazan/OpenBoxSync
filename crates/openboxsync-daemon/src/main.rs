@@ -8,7 +8,7 @@ use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use openboxsync_core::auth::probe::probe_box_api;
 use openboxsync_core::auth::{
-    resolve_configured_api_urls, AuthModeConfig, AuthProvider, BoxCloudPreset,
+    resolve_configured_api_urls, AuthError, AuthModeConfig, AuthProvider, BoxCloudPreset,
 };
 use openboxsync_core::badges::{
     install_file_manager_badges, query_file_manager_badges_status, uninstall_file_manager_badges,
@@ -646,6 +646,10 @@ struct AuthTestArgs {
     #[arg(long)]
     login: bool,
 
+    /// Use manual `--code` copy-paste mode when logging in with `--provider cli --login`
+    #[arg(long)]
+    code: bool,
+
     /// Force an immediate token refresh before probing the Box API
     #[arg(long)]
     refresh: bool,
@@ -1030,6 +1034,14 @@ fn print_status(status: &DaemonStatus) {
         status.queue.heavy_completed,
         status.queue.heavy_failed
     );
+    if let Some(ref tel) = status.api_telemetry {
+        if tel.requests_total > 0 || tel.rate_limited_total > 0 || tel.retries_total > 0 {
+            println!(
+                "  Box API Calls:    requests={}, 429s={}, retries={}",
+                tel.requests_total, tel.rate_limited_total, tel.retries_total
+            );
+        }
+    }
     if let Some(ref op) = status.active_operation {
         let detail = op
             .detail
@@ -1282,8 +1294,36 @@ async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
             let mut cfg = BoxCliConfig::new(paths.root());
             cfg.bin_path = args.box_bin;
             let cli_provider = BoxCliBridgeProvider::new(cfg);
+            match cli_provider.probe_version_and_capabilities().await {
+                Ok(ver_info) => {
+                    println!("Box CLI:        {}", ver_info.summary_line());
+                    if ver_info.is_blocking_incompatible() {
+                        let msg = ver_info
+                            .warning_or_error
+                            .clone()
+                            .unwrap_or_else(|| ver_info.summary_line());
+                        bail!("{msg}");
+                    }
+                    if let Some(ref warn) = ver_info.warning_or_error {
+                        eprintln!("Warning: {warn}");
+                    }
+                }
+                Err(AuthError::CliNotFound(bin)) => {
+                    bail!(
+                        "Box CLI binary not found at {} — install `@box/cli` v4.6.0+ (`npm install --global @box/cli@latest`) or pass `--box-bin <PATH>`",
+                        bin.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("Note: could not pre-probe `@box/cli` version ({err})");
+                }
+            }
             if args.login {
-                cli_provider.interactive_login().await?;
+                if args.code {
+                    let _ = cli_provider.interactive_code_login().await?;
+                } else {
+                    cli_provider.interactive_login().await?;
+                }
             }
             Box::new(cli_provider)
         }
@@ -2979,6 +3019,21 @@ mod tests {
             };
             assert_eq!(args.cloud_preset, Some(CloudPresetArg::GovCloud));
         }
+
+        let parsed_code = Cli::try_parse_from([
+            "openboxsync",
+            "auth-test",
+            "--provider",
+            "cli",
+            "--login",
+            "--code",
+        ])
+        .unwrap();
+        let Some(Commands::AuthTest(code_args)) = parsed_code.command else {
+            panic!("expected AuthTest subcommand");
+        };
+        assert!(code_args.login);
+        assert!(code_args.code);
     }
 
     #[test]

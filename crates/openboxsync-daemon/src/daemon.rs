@@ -1609,6 +1609,10 @@ impl DaemonController {
             &self.current_version,
             self.appimage_path_override.as_deref(),
         ));
+        let api_telemetry = {
+            let eng_guard = self.engine.lock().await;
+            eng_guard.as_ref().map(|e| e.client.telemetry_snapshot())
+        };
 
         DaemonStatus {
             pid: std::process::id(),
@@ -1637,6 +1641,7 @@ impl DaemonController {
             circuit_breaker: load_circuit_breaker_report(&self.store),
             move_rejections,
             update_status,
+            api_telemetry,
             last_sync_at: st.last_sync_at.clone(),
             last_error: st.last_error.clone(),
         }

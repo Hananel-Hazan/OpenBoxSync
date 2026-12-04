@@ -245,6 +245,10 @@ impl OpenBoxSyncUiApp {
                 UiEvent::CliLoginOutputLine(line) => {
                     self.state.setup.push_cli_output_line(line);
                 }
+                UiEvent::BoxCliProbed(res) => {
+                    self.state.setup.cli_probe_busy = false;
+                    self.state.setup.cli_version_probe = Some(res);
+                }
                 UiEvent::AuthFlowCompleted(Ok(info)) => {
                     self.state.setup.auth_busy = false;
                     self.state.setup.login_in_flight = false;

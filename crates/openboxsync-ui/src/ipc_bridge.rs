@@ -2,7 +2,9 @@ use openboxsync_core::adopt::{
     AdoptionJobKind, AdoptionJobProgress, AdoptionPlan, AdoptionPreview, AdoptionReport,
     AdoptionScanOptions,
 };
-use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig, CliLoginEvent};
+use openboxsync_core::auth::box_cli::{
+    BoxCliBridgeProvider, BoxCliConfig, BoxCliVersionInfo, CliLoginEvent,
+};
 use openboxsync_core::auth::oauth2::{
     parse_loopback_callback_target, sanitize_oauth_input, NativeOAuth2Provider, OAuth2ClientConfig,
     DEFAULT_OAUTH_LOGIN_TIMEOUT,
@@ -217,6 +219,7 @@ pub enum UiEvent {
     IgnoreRulesUpdated(Result<Box<IgnoreRulesUpdateResultDto>, String>),
     IgnorePathTested(Result<Box<IgnorePathTestResultDto>, String>),
     NoisyFoldersAnalyzed(Result<NoisyFolderAdvisorDto, String>),
+    BoxCliProbed(Result<BoxCliVersionInfo, String>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -779,6 +782,35 @@ impl IpcBridge {
             }
 
             let _ = tx.send(ev);
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn probe_box_cli(&self, cli_bin: String) {
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = (async {
+                paths.ensure_dirs().map_err(|e| e.to_string())?;
+                let cleaned_bin = sanitize_oauth_input(&cli_bin);
+                let bin = if cleaned_bin.is_empty() {
+                    "box".to_string()
+                } else {
+                    cleaned_bin
+                };
+                let mut cfg = BoxCliConfig::new(paths.root());
+                cfg.bin_path = PathBuf::from(bin);
+                let provider = BoxCliBridgeProvider::new(cfg);
+                provider
+                    .probe_version_and_capabilities()
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            let _ = tx.send(UiEvent::BoxCliProbed(res));
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
             }
@@ -2359,6 +2391,7 @@ sleep 60
                                     circuit_breaker: None,
                                     move_rejections: Vec::new(),
                                     update_status: None,
+                                    api_telemetry: None,
                                     last_sync_at: None,
                                     last_error: None,
                                 },

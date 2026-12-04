@@ -6,6 +6,7 @@ use openboxsync_core::adopt::{
     AdoptionPlan, AdoptionPolicyPreset, AdoptionPreview, AdoptionReport, AdoptionScanOptions,
     RecommendationReason,
 };
+use openboxsync_core::auth::box_cli::BoxCliVersionInfo;
 use openboxsync_core::auth::oauth2::{
     resolve_compile_time_default_credentials, sanitize_oauth_input, OAuth2ClientConfig,
     DEFAULT_REDIRECT_URI,
@@ -841,6 +842,8 @@ pub struct SetupWizardState {
     pub redirect_copied: bool,
     pub port_check_status: Option<(bool, String)>,
     pub cli_bin: String,
+    pub cli_probe_busy: bool,
+    pub cli_version_probe: Option<Result<BoxCliVersionInfo, String>>,
     pub cli_output_lines: Vec<String>,
     pub auth_tab: AuthMethodTab,
     pub auth_busy: bool,
@@ -879,6 +882,8 @@ impl Default for SetupWizardState {
             redirect_copied: false,
             port_check_status: None,
             cli_bin: "box".to_string(),
+            cli_probe_busy: false,
+            cli_version_probe: None,
             cli_output_lines: Vec::new(),
             auth_tab: AuthMethodTab::NativeOAuth2,
             auth_busy: false,
@@ -2828,6 +2833,7 @@ mod tests {
             circuit_breaker: None,
             move_rejections: Vec::new(),
             update_status: None,
+            api_telemetry: None,
             last_sync_at: None,
             last_error: None,
         });
@@ -3642,6 +3648,7 @@ mod tests {
             circuit_breaker: None,
             move_rejections: Vec::new(),
             update_status: None,
+            api_telemetry: None,
             last_sync_at: None,
             last_error: None,
         });
@@ -3951,6 +3958,7 @@ mod tests {
             circuit_breaker: None,
             move_rejections: Vec::new(),
             update_status: None,
+            api_telemetry: None,
             last_sync_at: None,
             last_error: None,
             active_transfers: Vec::new(),

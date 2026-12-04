@@ -6096,6 +6096,7 @@ impl SyncEngine {
                             code: Some("parent_folder_rejected".to_string()),
                             message: "destination parent folder is read-only or rejected on Box"
                                 .to_string(),
+                            request_id: None,
                         })
                     }
                     Err(err) => return Err(err),
@@ -8936,7 +8937,26 @@ pub(crate) async fn ensure_remote_parents_exist(
             current_parent = existing_id.clone();
             continue;
         }
-        let created = client.create_folder(&current_parent, segment).await?;
+        let created = match client.create_folder(&current_parent, segment).await {
+            Ok(entry) => entry,
+            Err(BoxApiError::Conflict { conflicts, .. }) => {
+                if let Some(exact) = conflicts.iter().find(|c| {
+                    c.item_type == "folder"
+                        && !c.id.is_empty()
+                        && c.name.as_deref() == Some(*segment)
+                }) {
+                    client.get_folder_info(&exact.id).await?
+                } else {
+                    return Err(ReconcileError::Api(BoxApiError::Conflict {
+                        code: Some("item_name_in_use".to_string()),
+                        message: format!("Item '{segment}' already exists on Box"),
+                        conflicts,
+                        request_id: None,
+                    }));
+                }
+            }
+            Err(err) => return Err(ReconcileError::Api(err)),
+        };
         let local_snap =
             snapshot_single_local_with_inodes(&root_dir.join(&accum), &accum, trust_inodes).ok();
         store.upsert_tracked_item(&tracked_from_box_entry(

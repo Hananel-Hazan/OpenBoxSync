@@ -1,0 +1,135 @@
+name: Box CLI Upstream Contract Gate
+
+on:
+  schedule:
+    # Weekly Monday 09:17 UTC check against upstream @box/cli releases (zero Box credentials needed)
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  box-cli-contract:
+    name: Verify @box/cli Minimum (4.6.0) & Latest Contract Compatibility
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            python3
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 20 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run OpenBoxSync @box/cli unit tests and build CLI binary
+        run: |
+          cargo test -p openboxsync-core auth::box_cli
+          cargo build -p openboxsync-daemon --bin openboxsync
+
+      - name: Verify minimum supported baseline (@box/cli@4.6.0)
+        run: |
+          set -euo pipefail
+          MIN_PREFIX="$(mktemp -d)"
+          trap 'rm -rf "$MIN_PREFIX"' EXIT
+          npm install --prefix "$MIN_PREFIX" --no-audit --no-fund @box/cli@4.6.0
+          chmod +x ./scripts/check-box-cli-compat.sh
+          ./scripts/check-box-cli-compat.sh \
+            --box-bin "$MIN_PREFIX/node_modules/.bin/box" \
+            --openboxsync-bin "./target/debug/openboxsync"
+
+      - name: Verify latest upstream release (@box/cli@latest)
+        id: latest_check
+        run: |
+          set -euo pipefail
+          LATEST_PREFIX="$(mktemp -d)"
+          trap 'rm -rf "$LATEST_PREFIX"' EXIT
+          npm install --prefix "$LATEST_PREFIX" --no-audit --no-fund @box/cli@latest
+          DETECTED_VER="$("$LATEST_PREFIX/node_modules/.bin/box" --version | head -n 1 | tr -d '\r')"
+          echo "detected_version=$DETECTED_VER" >> "$GITHUB_OUTPUT"
+          ./scripts/check-box-cli-compat.sh \
+            --box-bin "$LATEST_PREFIX/node_modules/.bin/box" \
+            --openboxsync-bin "./target/debug/openboxsync"
+
+      - name: Open or update deduplicated compatibility issue on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const labelName = 'box-cli-compat';
+            const detectedVersion = '${{ steps.latest_check.outputs.detected_version }}' || 'unknown (failed during install or baseline check)';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const title = `[Compat] Upstream @box/cli contract check failed (${detectedVersion})`;
+            const body = [
+              `Automated weekly contract verification against upstream [\`@box/cli\`](https://github.com/box/boxcli/releases) failed.`,
+              ``,
+              `- **Detected \`@box/cli\` version:** \`${detectedVersion}\``,
+              `- **Failing workflow run:** ${runUrl}`,
+              `- **Upstream releases:** https://github.com/box/boxcli/releases`,
+              ``,
+              `### What to inspect`,
+              `1. Run \`./scripts/check-box-cli-compat.sh\` locally against \`@box/cli@latest\`.`,
+              `2. Check \`crates/openboxsync-core/src/auth/box_cli.rs\` (\`BoxCliVersionInfo\`, \`login\`, \`tokens:get\`, \`tokens:exchange\`, \`users:get\`, and \`DBUS_SESSION_BUS_ADDRESS\` keyring fallback).`,
+              `3. Keep backward compatibility for \`@box/cli >= 4.6.0\` while adapting to the new release.`
+            ].join('\n');
+
+            try {
+              await github.rest.issues.getLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: labelName,
+              });
+            } catch (_) {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: labelName,
+                color: 'd93f0b',
+                description: 'Upstream @box/cli compatibility contract alert',
+              });
+            }
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: labelName,
+              per_page: 5,
+            });
+
+            if (existing.data.length > 0) {
+              const issue = existing.data[0];
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                title,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: [labelName],
+              });
+            }

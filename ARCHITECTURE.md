@@ -65,7 +65,7 @@ OpenBoxSync uses a strict split-process design so that background syncing never 
 - **Zero Maintainer Auth Servers:** Credentials and single-use rotating Box `refresh_token` values are stored locally (`0600`) and guarded by a single-flight async refresh mutex. `Debug` formatters and error messages redact `client_secret`, `access_token`, `refresh_token`, and `Bearer` headers.
 - **Providers & Cloud Presets:**
   - `NativeOAuth2Provider`: Loopback `127.0.0.1` Authorization Code + `client_secret` + cryptographic CSRF `state` verification with configurable timeout and instant cancellation.
-  - `BoxCliBridgeProvider`: Isolated `@box/cli` subprocess (`box login -d` / `box tokens:exchange`) using a sandboxed browser shim that routes login URLs through `open_url_on_host` under `RealUserHome`.
+  - `BoxCliBridgeProvider`: Isolated `@box/cli` (`>= 4.6.0`, tested through `4.10.1`) subprocess adapter that pins `HOME`/`XDG_*` inside `<state_root>`, strips `DBUS_SESSION_BUS_ADDRESS` and `GNOME_KEYRING_CONTROL` so `@box/cli >= 4.9.0` (`@github/keytar`) keeps tokens strictly inside `<state_root>/.box/`, serializes concurrent CLI calls via `<state_root>/tmp/box-cli.lock`, auto-selects a free loopback port from `[3000, 3001, 4000, 5000, 8080]`, verifies post-login identity via `box users:get me --json`, and routes browser opens through `open_url_on_host` under `RealUserHome`.
   - Cloud presets support **Standard Box** (`api.box.com` / `upload.box.com`), **Box GovCloud** (`*.box-gov.com`), and validated custom enterprise endpoints.
 
 ---
@@ -91,6 +91,7 @@ OpenBoxSync uses a strict split-process design so that background syncing never 
 ## 5. Streaming Transfers & Two-Lane Queue
 
 - **Two-Lane Priority Executor:** Separates `< 20 MB` transfers (concurrent Fast Lane) from `>= 20 MB` chunked transfers (bounded Heavy Lane) so multi-gigabyte datasets never stall everyday document edits.
+- **Actor-Wide `429 Retry-After` Pacing, Diagnostics & Write Reconciliation:** `BoxApiClient` shares a single `429 Retry-After` cooldown gate (capped at `60s`, cancellation-aware, with bounded randomized jitter) and atomic API call/retry telemetry across all concurrent crawlers, transfer lanes, and FUSE hydrators; captures Box `request_id` (`box-request-id` / JSON body) with strict token and URL redaction; keeps multipart `attributes` strictly before `file` with ASCII-sanitized `Content-Disposition` headers and exact UTF-8 JSON names (`<= 255` characters); and reconciles ambiguous timeout/`5xx` retries against Box before failing on `409 item_name_in_use`.
 - **Chunked Delta Uploads (`>= 20 MB`):** Streams fixed-size parts in O(1) RAM (`SHA-1` + `SHA-512`), calls `POST /files/upload_sessions/{id}/plan` to reuse unchanged parts already on Box, uploads only missed parts via `PUT` `Content-Range`, and commits with `Digest` + `If-Match: <etag>` (`202 Accepted` polling).
 - **Resumable Downloads:** Streams to sibling `<name>.boxpart` files with HTTP `Range` + `If-Range` resume, verifies full `SHA-1` and byte length, applies remote `content_modified_at` timestamps prior to atomic `rename()`, and sweeps stale `.boxpart` leftovers (`> 24h`) on startup.
 

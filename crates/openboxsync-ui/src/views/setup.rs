@@ -7,6 +7,7 @@ use crate::state::{
 use crate::theme::{
     callout_frame, card_frame, muted_text, primary_button, section_title, status_pill, Tone,
 };
+use openboxsync_core::auth::box_cli::{BoxCliCompatibilityStatus, TESTED_BOX_CLI_VERSION};
 use openboxsync_core::auth::{probe_loopback_redirect_uri, BoxCloudPreset};
 use openboxsync_core::db::SyncMode;
 use openboxsync_core::paths::open_url_on_host;
@@ -630,13 +631,62 @@ fn render_box_cli_section(
     muted_text(
         ui,
         palette,
-        "Uses the official Box CLI (`box login -d`) for enterprise accounts that restrict custom OAuth apps.",
+        format!(
+            "Uses the official Box CLI (`box login -d`, v4.6.0+ required, tested up to v{TESTED_BOX_CLI_VERSION}) with isolated `.AppImage.home` credential storage."
+        ),
     );
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("CLI command:");
-        ui.add(egui::TextEdit::singleline(&mut state.setup.cli_bin).desired_width(240.0));
+        let changed = ui
+            .add(egui::TextEdit::singleline(&mut state.setup.cli_bin).desired_width(240.0))
+            .changed();
+        if changed {
+            state.setup.cli_version_probe = None;
+        }
+        if ui
+            .add_enabled(
+                !state.setup.cli_probe_busy && !state.setup.auth_busy,
+                egui::Button::new("Check CLI"),
+            )
+            .clicked()
+        {
+            state.setup.trim_inputs_in_place();
+            state.setup.cli_probe_busy = true;
+            state.setup.cli_version_probe = None;
+            bridge.probe_box_cli(state.setup.cli_bin.clone());
+        }
+        if state.setup.cli_probe_busy {
+            ui.spinner();
+        }
     });
+
+    if let Some(ref probe_res) = state.setup.cli_version_probe {
+        ui.add_space(4.0);
+        match probe_res {
+            Ok(info) => {
+                let (tone, color) = match info.status {
+                    BoxCliCompatibilityStatus::Supported => (Tone::Success, palette.success),
+                    BoxCliCompatibilityStatus::TooOld
+                    | BoxCliCompatibilityStatus::MissingRequiredFlags => {
+                        (Tone::Danger, palette.danger)
+                    }
+                    BoxCliCompatibilityStatus::UntestedMajor
+                    | BoxCliCompatibilityStatus::UnknownVersion => (Tone::Warning, palette.warning),
+                };
+                let _ = tone;
+                ui.colored_label(color, info.summary_line());
+            }
+            Err(err_msg) => {
+                ui.colored_label(palette.warning, format!("CLI check failed: {err_msg}"));
+                muted_text(
+                    ui,
+                    palette,
+                    "Tip: Install or upgrade with `npm install --global @box/cli@latest` (or use Browser Sign-In above, which requires no CLI).",
+                );
+            }
+        }
+    }
     ui.add_space(6.0);
 
     ui.horizontal_wrapped(|ui| {

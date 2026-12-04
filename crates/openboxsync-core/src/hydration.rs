@@ -1727,7 +1727,7 @@ impl HydrationCacheManager {
                     message: warn_msg,
                 })
             }
-            Err(TransferError::Api(BoxApiError::PreconditionFailed { message })) => {
+            Err(TransferError::Api(BoxApiError::PreconditionFailed { message, .. })) => {
                 self.handle_precondition_conflict_dirty_upload(
                     dirty,
                     &stg_path,

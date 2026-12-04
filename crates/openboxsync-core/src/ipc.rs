@@ -1,5 +1,6 @@
 pub use crate::adopt::{AdoptionJobKind, AdoptionJobPhase, AdoptionJobProgress};
 use crate::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
+pub use crate::box_api::BoxApiTelemetrySnapshot;
 use crate::db::{
     ActivityEntry, DbError, ExclusionRule, ExclusionRuleType, NoisyFolderCandidate, StateStore,
     SyncMode, SyncRoot, TrackedIgnorePreview, TransferDirection,
@@ -625,6 +626,8 @@ pub struct DaemonStatus {
     pub move_rejections: Vec<MoveRejectionNotice>,
     #[serde(default)]
     pub update_status: Option<UpdateStatusDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_telemetry: Option<BoxApiTelemetrySnapshot>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
 }
@@ -1812,6 +1815,7 @@ mod tests {
             circuit_breaker: None,
             move_rejections: Vec::new(),
             update_status: None,
+            api_telemetry: None,
             last_sync_at: None,
             last_error: None,
         };

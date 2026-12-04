@@ -410,8 +410,44 @@ pub fn explain_auth_error(raw_error: &str, redirect_uri: &str) -> Option<OAuthEr
     if lower.contains("box cli binary not found") {
         return Some(OAuthErrorHint {
             title: "`@box/cli` (`box`) Not Found",
-            guidance: "Install the official Box CLI (`npm install --global @box/cli` or download a standalone `@box/cli` release) \
-                       and verify `box --version` works, provide the full binary path, or use the 'Native OAuth 2.0 (Recommended)' tab (zero Node.js required)."
+            guidance: "Install the official Box CLI v4.6.0+ (`npm install --global @box/cli@latest` or download a standalone `@box/cli` release) \
+                       and verify `box --version` works, provide the full binary path, or use the 'Browser Sign-In (Recommended)' tab (zero Node.js required)."
+                .to_string(),
+        });
+    }
+
+    if lower.contains("minimum supported v4.6.0")
+        || lower.contains("does not advertise `-d`")
+        || lower.contains("does not advertise `--code`")
+        || lower.contains("older than the minimum supported")
+    {
+        return Some(OAuthErrorHint {
+            title: "Outdated `@box/cli` Version (`>= 4.6.0` Required)",
+            guidance: format!(
+                "OpenBoxSync requires `@box/cli` v4.6.0 or newer (tested up to v{}) for `box login -d` support. \
+                 Upgrade with `npm install --global @box/cli@latest` (or `box update` for standalone installs), \
+                 or switch to the 'Browser Sign-In (Recommended)' tab.",
+                crate::auth::box_cli::TESTED_BOX_CLI_VERSION
+            ),
+        });
+    }
+
+    if lower.contains("all supported `@box/cli` oauth callback ports") {
+        return Some(OAuthErrorHint {
+            title: "All `@box/cli` Local Callback Ports Busy",
+            guidance: "Box's built-in CLI app only accepts callbacks on localhost ports 3000, 3001, 4000, 5000, or 8080, and all five are currently occupied on 127.0.0.1. \
+                       Stop one of the local dev servers using those ports and retry, or switch to 'Browser Sign-In (Recommended)' which uses port 53682."
+                .to_string(),
+        });
+    }
+
+    if lower.contains("post-login verification (`box users:get me --json`)")
+        || lower.contains("reported an authorization error despite exit 0")
+    {
+        return Some(OAuthErrorHint {
+            title: "`@box/cli` Sign-In Did Not Complete",
+            guidance: "The Box CLI exited before storing a verified Box user session (for example if the browser sign-in window was closed, timed out, or enterprise SSO rejected access). \
+                       Click 'Sign In with Box CLI' again and finish approving access in your browser until Box confirms completion."
                 .to_string(),
         });
     }
@@ -619,6 +655,30 @@ mod tests {
         )
         .expect("expected port-in-use hint");
         assert!(h_port.title.contains("Port"));
+
+        let h_cli_old = explain_auth_error(
+            "Box CLI command failed: Installed `@box/cli` v4.5.0 is older than the minimum supported v4.6.0",
+            redirect,
+        )
+        .expect("expected outdated @box/cli hint");
+        assert!(h_cli_old.title.contains("Outdated `@box/cli`"));
+        assert!(h_cli_old
+            .guidance
+            .contains("npm install --global @box/cli@latest"));
+
+        let h_cli_ports = explain_auth_error(
+            "all supported `@box/cli` OAuth callback ports (3000, 3001, 4000, 5000, 8080) are currently in use",
+            redirect,
+        )
+        .expect("expected @box/cli busy ports hint");
+        assert!(h_cli_ports.title.contains("Callback Ports Busy"));
+
+        let h_cli_post = explain_auth_error(
+            "post-login verification (`box users:get me --json`) failed after `box login` exited 0",
+            redirect,
+        )
+        .expect("expected post-login verification hint");
+        assert!(h_cli_post.title.contains("Did Not Complete"));
 
         assert!(explain_auth_error("completely unrelated custom string", redirect).is_none());
     }

@@ -512,8 +512,44 @@ async fn upload_file_chunked_delta(
             return Err(TransferError::Api(api_err));
         }
         Err(BoxApiError::NotFound(msg)) => {
-            let _ = store.delete_transfer_session(&session_id);
-            return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+            if let Some(reconciled) = reconcile_committed_session_entry(
+                client,
+                req,
+                file_name,
+                total_size,
+                &manifest.file_sha1_hex,
+            )
+            .await
+            {
+                reconciled
+            } else {
+                let _ = store.delete_transfer_session(&session_id);
+                return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+            }
+        }
+        Err(api_err)
+            if matches!(
+                api_err,
+                BoxApiError::Http(_)
+                    | BoxApiError::Api {
+                        status: 500..=599,
+                        ..
+                    }
+            ) =>
+        {
+            if let Some(reconciled) = reconcile_committed_session_entry(
+                client,
+                req,
+                file_name,
+                total_size,
+                &manifest.file_sha1_hex,
+            )
+            .await
+            {
+                reconciled
+            } else {
+                return Err(TransferError::Api(api_err));
+            }
         }
         Err(api_err)
             if is_commit_parts_mismatch_error(&api_err) && endpoints.list_parts.is_some() =>
@@ -655,6 +691,49 @@ async fn upload_file_chunked_delta(
         parts_uploaded,
         file_sha1_hex: manifest.file_sha1_hex,
     })
+}
+
+async fn reconcile_committed_session_entry(
+    client: &BoxApiClient,
+    req: &UploadRequest<'_>,
+    file_name: &str,
+    expected_size: u64,
+    expected_sha1_hex: &str,
+) -> Option<BoxEntry> {
+    if let Some(existing_id) = req.existing_file_id {
+        if let Ok(entry) = client.get_file_info(existing_id).await {
+            if entry.size == Some(expected_size)
+                && entry
+                    .sha1
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(expected_sha1_hex))
+            {
+                tracing::info!(
+                    rel_path = req.rel_path,
+                    box_id = %entry.id,
+                    "reconciled version upload session already committed on Box"
+                );
+                return Some(entry);
+            }
+        }
+    } else if let Ok(items) = client.list_all_folder_items(req.parent_folder_id).await {
+        if let Some(found) = items.into_iter().find(|e| {
+            e.item_type == "file"
+                && e.name == file_name
+                && e.size == Some(expected_size)
+                && e.sha1
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(expected_sha1_hex))
+        }) {
+            tracing::info!(
+                rel_path = req.rel_path,
+                box_id = %found.id,
+                "reconciled new chunked upload session already committed on Box"
+            );
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn is_commit_parts_mismatch_error(err: &BoxApiError) -> bool {

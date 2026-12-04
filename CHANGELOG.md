@@ -7,6 +7,16 @@
 
 ---
 
+## [0.4.9] — 2026-12-04
+
+### Highlights
+- **Shared Actor-Wide Rate-Limit Pacing & Write-Timeout Reconciliation:** All concurrent sync, adoption, transfer, and Online-Only FUSE workers now coordinate on a shared `429 Retry-After` cooldown gate (with bounded randomized backoff jitter and instant cancellation support) and reconcile uncertain network timeouts or `5xx` gateway retries against Box before failing on `409` name collisions — preventing rate-limit storms and duplicate uploads.
+- **Box `request_id` Error Diagnostics & Safe Multipart Uploads:** Captures Box's `request_id` from JSON error envelopes and `box-request-id` headers across logs and errors (while strictly redacting tokens and download URLs), exposes lightweight API request/retry telemetry in `openboxsync status`, validates Box's 255-character item-name limit, and sanitizes multipart `Content-Disposition` headers to pure ASCII while preserving exact UTF-8 filenames in JSON metadata.
+- **Hardened `@box/cli` Isolation (`v4.6.0`–`v4.10.1+` Safe):** Strips desktop keyring environment variables (`DBUS_SESSION_BUS_ADDRESS`, `GNOME_KEYRING_CONTROL`) on `@box/cli` subprocesses so `@github/keytar` (`v4.9.0+`) keeps credentials strictly inside `<state_root>/.box/`, serializes concurrent CLI calls via `<state_root>/tmp/box-cli.lock`, fixes OAuth 2.0 vs. JWT/CCG token retrieval, automatically selects a free callback port (`3000, 3001, 4000, 5000, 8080`), verifies post-login identity via `box users:get me --json`, and adds a **Check CLI** button in Setup plus `--code` terminal login support.
+- **Automated Upstream `@box/cli` Compatibility CI:** Added a weekly and manual GitHub Actions contract workflow (`box-cli-compat.yml` + `scripts/check-box-cli-compat.sh`) validating `@box/cli@4.6.0` and `@box/cli@latest` without credentials and alerting via a deduplicated issue if upstream CLI flags change.
+
+---
+
 ## [0.4.8] — 2026-12-04
 
 ### Highlights

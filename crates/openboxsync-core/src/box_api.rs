@@ -1,6 +1,19 @@
+//! Box REST v2.0 HTTP/2 client, adaptive rate-limit coordinator, and chunked upload primitives.
+//!
+//! ### OpenAPI Schema Source of Truth & Bulk Download Notes
+//! - Authoritative Box REST v2.0 request/response schemas live in Box's versioned OpenAPI
+//!   repository (`https://github.com/box/box-openapi`, under `openapi/`).
+//! - Future optional optimization note for massive initial small-file downloads: `POST /2.0/zip_downloads`
+//!   bundles up to 10,000 files (~25 GB) per archive, **but** Box resolves archive members at
+//!   extraction time without `etag` version pinning — so any future bulk-archive path must verify
+//!   per-file byte size and `SHA-1` against expected metadata before recording `TrackedItem` rows.
+
 use crate::auth::{AuthError, AuthProvider};
+use crate::reconciler::CancelSignal;
 use crate::startup::UploadSessionAborter;
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use bytes::Bytes;
 use rand::Rng;
 use reqwest::header::{
@@ -11,7 +24,9 @@ use reqwest::multipart::{Form, Part};
 use reqwest::{Method, Response, StatusCode};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
+use sha1::{Digest as _, Sha1};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -21,6 +36,10 @@ pub const DEFAULT_BOX_API_BASE_URL: &str = "https://api.box.com";
 pub const DEFAULT_BOX_UPLOAD_BASE_URL: &str = "https://upload.box.com";
 pub const DEFAULT_FOLDER_ITEM_FIELDS: &str =
     "id,type,name,size,sha1,etag,modified_at,content_modified_at,parent,item_status";
+/// Maximum item name length enforced by the Box REST v2.0 API (`maxLength: 255` characters).
+pub const MAX_BOX_ITEM_NAME_CHARS: usize = 255;
+/// Upper bound on actor-wide `429 Retry-After` cooldown delays (`60s`).
+pub const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 const MIN_UPLOAD_FLOOR_BYTES_PER_SEC: u64 = 64 * 1024;
 const MAX_UPLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(1800);
 const SHORT_TEST_TIMEOUT_THRESHOLD: Duration = Duration::from_secs(30);
@@ -59,6 +78,38 @@ pub struct BoxConflictItem {
     pub name: Option<String>,
 }
 
+fn fmt_request_id_suffix(request_id: &Option<String>) -> String {
+    match request_id.as_deref() {
+        Some(id) if !id.trim().is_empty() => format!(" [request_id={id}]"),
+        _ => String::new(),
+    }
+}
+
+/// Lightweight atomic Box REST API telemetry counters exposed for diagnostics and `status --json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxApiTelemetrySnapshot {
+    pub requests_total: u64,
+    pub rate_limited_total: u64,
+    pub retries_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct BoxApiTelemetry {
+    requests_total: AtomicU64,
+    rate_limited_total: AtomicU64,
+    retries_total: AtomicU64,
+}
+
+impl BoxApiTelemetry {
+    fn snapshot(&self) -> BoxApiTelemetrySnapshot {
+        BoxApiTelemetrySnapshot {
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            rate_limited_total: self.rate_limited_total.load(Ordering::Relaxed),
+            retries_total: self.retries_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BoxApiError {
     #[error("authentication error: {0}")]
@@ -67,50 +118,74 @@ pub enum BoxApiError {
     #[error("HTTP transport error: {0}")]
     Http(String),
 
-    #[error("forbidden (403): {message}")]
+    #[error("forbidden (403): {message}{}", fmt_request_id_suffix(request_id))]
     Forbidden {
         code: Option<String>,
         message: String,
+        request_id: Option<String>,
     },
 
-    #[error("precondition failed (412 If-Match): {message}")]
-    PreconditionFailed { message: String },
+    #[error(
+        "precondition failed (412 If-Match): {message}{}",
+        fmt_request_id_suffix(request_id)
+    )]
+    PreconditionFailed {
+        message: String,
+        request_id: Option<String>,
+    },
 
     #[error("resource not found (404): {0}")]
     NotFound(String),
 
-    #[error("conflict (409): {message}")]
+    #[error("conflict (409): {message}{}", fmt_request_id_suffix(request_id))]
     Conflict {
         code: Option<String>,
         message: String,
         conflicts: Vec<BoxConflictItem>,
+        request_id: Option<String>,
     },
 
-    #[error("file size limit exceeded (HTTP {status}): {message}")]
+    #[error(
+        "file size limit exceeded (HTTP {status}): {message}{}",
+        fmt_request_id_suffix(request_id)
+    )]
     FileSizeLimitExceeded {
         status: u16,
         code: Option<String>,
         message: String,
+        request_id: Option<String>,
     },
 
-    #[error("Box storage quota exceeded (HTTP {status}): {message}")]
+    #[error(
+        "Box storage quota exceeded (HTTP {status}): {message}{}",
+        fmt_request_id_suffix(request_id)
+    )]
     StorageQuotaExceeded {
         status: u16,
         code: Option<String>,
         message: String,
+        request_id: Option<String>,
     },
 
-    #[error("rate limited (429, retry after {retry_after_secs}s): {message}")]
+    #[error(
+        "rate limited (429, retry after {retry_after_secs}s): {message}{}",
+        fmt_request_id_suffix(request_id)
+    )]
     RateLimited {
         retry_after_secs: u64,
         message: String,
+        request_id: Option<String>,
     },
 
-    #[error("Box API error (HTTP {status}): {message}")]
+    #[error(
+        "Box API error (HTTP {status}): {message}{}",
+        fmt_request_id_suffix(request_id)
+    )]
     Api {
         status: u16,
         code: Option<String>,
         message: String,
+        request_id: Option<String>,
     },
 
     #[error("JSON serialization/deserialization error: {0}")]
@@ -121,6 +196,25 @@ pub enum BoxApiError {
 }
 
 impl BoxApiError {
+    /// Returns the captured Box `request_id` (from JSON body or `box-request-id` header), if any.
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Forbidden { request_id, .. }
+            | Self::PreconditionFailed { request_id, .. }
+            | Self::Conflict { request_id, .. }
+            | Self::FileSizeLimitExceeded { request_id, .. }
+            | Self::StorageQuotaExceeded { request_id, .. }
+            | Self::RateLimited { request_id, .. }
+            | Self::Api { request_id, .. } => request_id.as_deref(),
+            Self::NotFound(msg) => {
+                let (_, tail) = msg.rsplit_once(" [request_id=")?;
+                let id = tail.strip_suffix(']')?;
+                (!id.is_empty()).then_some(id)
+            }
+            _ => None,
+        }
+    }
+
     /// Returns `true` when this error is a `409` `item_name_in_use` name collision on Box.
     pub fn is_item_name_in_use(&self) -> bool {
         match self {
@@ -134,14 +228,19 @@ impl BoxApiError {
     /// Returns `true` when an upload/mutation was deterministically rejected by Box policy/permissions
     /// and an active chunked upload session should be aborted rather than kept for retry.
     pub fn is_non_retried_transfer_rejection(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Forbidden { .. }
-                | Self::FileSizeLimitExceeded { .. }
-                | Self::StorageQuotaExceeded { .. }
-                | Self::Conflict { .. }
-                | Self::PreconditionFailed { .. }
-        )
+            | Self::FileSizeLimitExceeded { .. }
+            | Self::StorageQuotaExceeded { .. }
+            | Self::Conflict { .. }
+            | Self::PreconditionFailed { .. } => true,
+            Self::Api {
+                status: 400,
+                code: Some(ref code),
+                ..
+            } => matches!(code.as_str(), "item_name_too_long" | "item_name_invalid"),
+            _ => false,
+        }
     }
 
     fn is_transient_http_error(&self, status: StatusCode) -> bool {
@@ -389,11 +488,13 @@ struct BoxErrorBody {
     #[serde(default)]
     message: Option<String>,
     #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
     context_info: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RequestRetryPolicy {
+struct RequestRetryPolicy<'a> {
     allow_416: bool,
     /// `true` for idempotent methods (`GET`, `HEAD`, `OPTIONS`, `DELETE`, `PUT`, and `/plan`)
     /// where mid-flight TCP/HTTP2 resets or broken pipes are safe to retry transparently.
@@ -401,6 +502,10 @@ struct RequestRetryPolicy {
     /// Optional per-request total deadline. `None` for streaming downloads that rely on
     /// `connect_timeout` + `read_timeout` so multi-GB transfers never abort while actively flowing.
     total_timeout: Option<Duration>,
+    /// Optional tracker set to `true` whenever an attempt encounters an uncertain post-connect
+    /// outcome (such as a response timeout or `5xx` gateway error) so mutating callers can
+    /// reconcile server state cleanly if a retry hits `409 item_name_in_use`.
+    ambiguous_write_tracker: Option<&'a AtomicBool>,
 }
 
 #[derive(Debug, Default)]
@@ -422,6 +527,8 @@ pub struct BoxApiClient {
     /// Shared client-wide `429 Retry-After` cooldown deadline and adaptive concurrency state so
     /// concurrent workers pause and throttle cooperatively during rate-limit bursts.
     rate_limit_state: Arc<Mutex<RateLimitThrottleState>>,
+    /// Shared atomic API call, `429`, and retry telemetry counters.
+    telemetry: Arc<BoxApiTelemetry>,
 }
 
 impl BoxApiClient {
@@ -450,29 +557,75 @@ impl BoxApiClient {
             auth,
             config,
             rate_limit_state: Arc::new(Mutex::new(RateLimitThrottleState::default())),
+            telemetry: Arc::new(BoxApiTelemetry::default()),
         })
     }
 
-    async fn wait_for_rate_limit_cooldown(&self) {
-        let deadline = {
-            self.rate_limit_state
-                .lock()
-                .ok()
-                .and_then(|guard| guard.cooldown_until)
-        };
-        if let Some(until) = deadline {
+    /// Returns a point-in-time snapshot of outgoing request, `429`, and retry counts.
+    pub fn telemetry_snapshot(&self) -> BoxApiTelemetrySnapshot {
+        self.telemetry.snapshot()
+    }
+
+    /// Returns the remaining shared actor-wide `429` cooldown duration, if currently active.
+    pub fn active_rate_limit_cooldown_remaining(&self) -> Option<Duration> {
+        let deadline = self
+            .rate_limit_state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.cooldown_until)?;
+        let now = tokio::time::Instant::now();
+        (deadline > now).then(|| deadline - now)
+    }
+
+    /// Waits for any active actor-wide `429 Retry-After` cooldown to expire, honoring an optional
+    /// [`CancelSignal`]. Re-checks on wake in case another worker extended the deadline while sleeping.
+    /// Returns `false` if interrupted by `cancel`.
+    pub async fn wait_for_rate_limit_cooldown_cancellable(
+        &self,
+        cancel: Option<&CancelSignal>,
+    ) -> bool {
+        loop {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return false;
+            }
+            let deadline = {
+                self.rate_limit_state
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.cooldown_until)
+            };
+            let Some(until) = deadline else {
+                return true;
+            };
             let now = tokio::time::Instant::now();
-            if until > now {
-                let remaining = until - now;
-                let jitter = rate_limit_jitter(remaining);
-                tokio::time::sleep(remaining + jitter).await;
+            if until <= now {
+                return true;
+            }
+            let remaining = until - now;
+            let jitter = rate_limit_jitter(remaining);
+            match cancel {
+                Some(sig) => {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return false,
+                        _ = tokio::time::sleep(remaining + jitter) => {}
+                    }
+                }
+                None => {
+                    tokio::time::sleep(remaining + jitter).await;
+                }
             }
         }
     }
 
+    async fn wait_for_rate_limit_cooldown(&self) {
+        let _ = self.wait_for_rate_limit_cooldown_cancellable(None).await;
+    }
+
     fn record_rate_limit_cooldown(&self, delay: Duration) {
+        let capped = delay.min(MAX_RATE_LIMIT_COOLDOWN);
         let now = tokio::time::Instant::now();
-        let until = now + delay;
+        let until = now + capped;
         if let Ok(mut guard) = self.rate_limit_state.lock() {
             let should_extend = guard.cooldown_until.is_none_or(|existing| until > existing);
             if should_extend {
@@ -629,13 +782,89 @@ impl BoxApiClient {
         parent_folder_id: &str,
         name: &str,
     ) -> Result<BoxEntry, BoxApiError> {
+        validate_box_item_name(name)?;
         let url = self.api_url("2.0/folders");
         let body = serde_json::json!({
             "name": name,
             "parent": { "id": parent_folder_id }
         });
-        self.request_json(Method::POST, &url, None, Some(body))
-            .await
+        let had_ambiguous = AtomicBool::new(false);
+        let policy = RequestRetryPolicy {
+            allow_416: false,
+            idempotent: false,
+            total_timeout: Some(self.config.request_timeout),
+            ambiguous_write_tracker: Some(&had_ambiguous),
+        };
+        let res = self
+            .execute_json_with_policy(policy, || Ok(self.http.post(&url).json(&body)))
+            .await;
+
+        match res {
+            Ok(entry) => Ok(entry),
+            Err(err) if had_ambiguous.load(Ordering::SeqCst) => {
+                if let Some(reconciled) = self
+                    .reconcile_ambiguous_folder_create(parent_folder_id, name, &err)
+                    .await
+                {
+                    tracing::info!(
+                        parent_folder_id,
+                        folder_name = name,
+                        box_id = %reconciled.id,
+                        "reconciled folder created on Box across ambiguous timeout/5xx retry"
+                    );
+                    return Ok(reconciled);
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn reconcile_ambiguous_folder_create(
+        &self,
+        parent_folder_id: &str,
+        name: &str,
+        err: &BoxApiError,
+    ) -> Option<BoxEntry> {
+        if let BoxApiError::Conflict { conflicts, .. } = err {
+            for c in conflicts {
+                if c.item_type == "folder"
+                    && !c.id.is_empty()
+                    && c.name.as_deref().is_none_or(|n| n == name)
+                {
+                    if let Ok(entry) = self.get_folder_info(&c.id).await {
+                        if entry.item_type == "folder"
+                            && entry.name == name
+                            && entry
+                                .parent
+                                .as_ref()
+                                .is_none_or(|p| p.id == parent_folder_id)
+                        {
+                            return Some(entry);
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            err,
+            BoxApiError::Conflict { .. }
+                | BoxApiError::Http(_)
+                | BoxApiError::Api {
+                    status: 500..=599,
+                    ..
+                }
+        ) {
+            if let Ok(items) = self.list_all_folder_items(parent_folder_id).await {
+                if let Some(found) = items
+                    .into_iter()
+                    .find(|e| e.item_type == "folder" && e.name == name)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     pub async fn move_or_rename_file(
@@ -645,6 +874,9 @@ impl BoxApiClient {
         new_name: Option<&str>,
         if_match_etag: Option<&str>,
     ) -> Result<BoxEntry, BoxApiError> {
+        if let Some(name) = new_name {
+            validate_box_item_name(name)?;
+        }
         let url = self.api_url(&format!("2.0/files/{file_id}"));
         let mut payload = serde_json::Map::new();
         if let Some(name) = new_name {
@@ -670,6 +902,9 @@ impl BoxApiClient {
         new_name: Option<&str>,
         if_match_etag: Option<&str>,
     ) -> Result<BoxEntry, BoxApiError> {
+        if let Some(name) = new_name {
+            validate_box_item_name(name)?;
+        }
         let url = self.api_url(&format!("2.0/folders/{folder_id}"));
         let mut payload = serde_json::Map::new();
         if let Some(name) = new_name {
@@ -773,6 +1008,9 @@ impl BoxApiClient {
 
         loop {
             self.wait_for_rate_limit_cooldown().await;
+            self.telemetry
+                .requests_total
+                .fetch_add(1, Ordering::Relaxed);
             let req = self
                 .long_poll_http
                 .get(server_url)
@@ -801,19 +1039,29 @@ impl BoxApiClient {
             }
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
                 refreshed_after_401 = true;
+                self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
                 token = self.auth.force_refresh().await?;
                 continue;
             }
 
             let retry_after = parse_retry_after(resp.headers());
+            let header_request_id = parse_box_request_id(resp.headers(), &token);
             let body_text = resp.text().await.unwrap_or_default();
             let clean_body = redact_token(&body_text, &token);
-            let mapped = map_error_status(status, &clean_body, retry_after);
+            let mapped = map_error_status_with_request_id(
+                status,
+                &clean_body,
+                retry_after,
+                header_request_id,
+            );
             if status == StatusCode::TOO_MANY_REQUESTS {
+                self.telemetry
+                    .rate_limited_total
+                    .fetch_add(1, Ordering::Relaxed);
                 let delay = retry_after
                     .map(Duration::from_secs)
                     .unwrap_or(Duration::from_secs(5))
-                    .min(Duration::from_secs(60));
+                    .min(MAX_RATE_LIMIT_COOLDOWN);
                 self.record_rate_limit_cooldown(delay);
             }
             return Err(mapped);
@@ -821,6 +1069,10 @@ impl BoxApiClient {
     }
 
     /// Uploads a new file (`< 20 MB` recommended) via multipart `POST /api/2.0/files/content`.
+    ///
+    /// Keeps `attributes` strictly before `file`, preserves the exact UTF-8 filename inside the
+    /// authoritative JSON `attributes` part while passing a sanitized ASCII token in the
+    /// `Content-Disposition` header, and reconciles ambiguous timeout/`5xx` writes against Box.
     pub async fn upload_new_file(
         &self,
         parent_folder_id: &str,
@@ -828,6 +1080,7 @@ impl BoxApiClient {
         bytes: Bytes,
         content_modified_at: Option<&str>,
     ) -> Result<BoxEntry, BoxApiError> {
+        validate_box_item_name(file_name)?;
         let url = self.upload_url("api/2.0/files/content");
         let mut attrs = serde_json::json!({
             "name": file_name,
@@ -837,26 +1090,101 @@ impl BoxApiClient {
             attrs["content_modified_at"] = serde_json::json!(normalize_box_rfc3339(ts));
         }
         let attrs_json = serde_json::to_string(&attrs)?;
-        let file_name_owned = file_name.to_string();
+        let safe_header_filename = sanitize_multipart_filename(file_name);
 
         let upload_timeout = self.upload_timeout_for_bytes(bytes.len());
-        let parsed: EntryOrEntries = self
+        let had_ambiguous = AtomicBool::new(false);
+        let res: Result<EntryOrEntries, BoxApiError> = self
             .execute_json_with_policy(
                 RequestRetryPolicy {
                     allow_416: false,
                     idempotent: false,
                     total_timeout: Some(upload_timeout),
+                    ambiguous_write_tracker: Some(&had_ambiguous),
                 },
                 || {
+                    // Box requires `attributes` BEFORE `file` in multipart uploads.
                     let form = Form::new().text("attributes", attrs_json.clone()).part(
                         "file",
-                        Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
+                        Part::bytes(bytes.to_vec()).file_name(safe_header_filename.clone()),
                     );
                     Ok(self.http.post(&url).multipart(form))
                 },
             )
-            .await?;
-        parsed.into_single()
+            .await;
+
+        match res {
+            Ok(parsed) => parsed.into_single(),
+            Err(err) if had_ambiguous.load(Ordering::SeqCst) => {
+                if let Some(reconciled) = self
+                    .reconcile_ambiguous_new_file_upload(parent_folder_id, file_name, &bytes, &err)
+                    .await
+                {
+                    tracing::info!(
+                        parent_folder_id,
+                        file_name,
+                        box_id = %reconciled.id,
+                        "reconciled file uploaded on Box across ambiguous timeout/5xx retry"
+                    );
+                    return Ok(reconciled);
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn reconcile_ambiguous_new_file_upload(
+        &self,
+        parent_folder_id: &str,
+        file_name: &str,
+        bytes: &Bytes,
+        err: &BoxApiError,
+    ) -> Option<BoxEntry> {
+        let expected_size = bytes.len() as u64;
+        let expected_sha1 = sha1_hex_bytes(bytes);
+
+        if let BoxApiError::Conflict { conflicts, .. } = err {
+            for c in conflicts {
+                if c.item_type == "file" && !c.id.is_empty() {
+                    if let Ok(entry) = self.get_file_info(&c.id).await {
+                        if entry.item_type == "file"
+                            && entry.name == file_name
+                            && entry.size == Some(expected_size)
+                            && entry
+                                .sha1
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(&expected_sha1))
+                        {
+                            return Some(entry);
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            err,
+            BoxApiError::Conflict { .. }
+                | BoxApiError::Http(_)
+                | BoxApiError::Api {
+                    status: 500..=599,
+                    ..
+                }
+        ) {
+            if let Ok(items) = self.list_all_folder_items(parent_folder_id).await {
+                if let Some(found) = items.into_iter().find(|e| {
+                    e.item_type == "file"
+                        && e.name == file_name
+                        && e.size == Some(expected_size)
+                        && e.sha1
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&expected_sha1))
+                }) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     /// Uploads a new version of an existing file (`< 20 MB` recommended) with `If-Match` safety.
@@ -868,6 +1196,7 @@ impl BoxApiClient {
         if_match_etag: Option<&str>,
         content_modified_at: Option<&str>,
     ) -> Result<BoxEntry, BoxApiError> {
+        validate_box_item_name(file_name)?;
         let url = self.upload_url(&format!("api/2.0/files/{file_id}/content"));
         let mut attrs = serde_json::json!({
             "name": file_name,
@@ -876,7 +1205,7 @@ impl BoxApiClient {
             attrs["content_modified_at"] = serde_json::json!(normalize_box_rfc3339(ts));
         }
         let attrs_json = serde_json::to_string(&attrs)?;
-        let file_name_owned = file_name.to_string();
+        let safe_header_filename = sanitize_multipart_filename(file_name);
         let headers = if_match_headers(if_match_etag)?;
         let upload_timeout = self.upload_timeout_for_bytes(bytes.len());
 
@@ -886,11 +1215,13 @@ impl BoxApiClient {
                     allow_416: false,
                     idempotent: false,
                     total_timeout: Some(upload_timeout),
+                    ambiguous_write_tracker: None,
                 },
                 || {
+                    // Box requires `attributes` BEFORE `file` in multipart uploads.
                     let form = Form::new().text("attributes", attrs_json.clone()).part(
                         "file",
-                        Part::bytes(bytes.to_vec()).file_name(file_name_owned.clone()),
+                        Part::bytes(bytes.to_vec()).file_name(safe_header_filename.clone()),
                     );
                     let mut req = self.http.post(&url).multipart(form);
                     if let Some(ref hdrs) = headers {
@@ -909,6 +1240,7 @@ impl BoxApiClient {
         file_name: &str,
         file_size: u64,
     ) -> Result<UploadSession, BoxApiError> {
+        validate_box_item_name(file_name)?;
         let url = self.upload_url("api/2.0/files/upload_sessions");
         let body = serde_json::json!({
             "folder_id": folder_id,
@@ -925,6 +1257,9 @@ impl BoxApiClient {
         file_name: Option<&str>,
         file_size: u64,
     ) -> Result<UploadSession, BoxApiError> {
+        if let Some(name) = file_name {
+            validate_box_item_name(name)?;
+        }
         let url = self.upload_url(&format!("api/2.0/files/{file_id}/upload_sessions"));
         let mut body = serde_json::json!({
             "file_size": file_size,
@@ -947,6 +1282,7 @@ impl BoxApiClient {
                 allow_416: false,
                 idempotent: true,
                 total_timeout: Some(self.config.request_timeout),
+                ambiguous_write_tracker: None,
             },
             || Ok(self.http.post(plan_url).json(&body)),
         )
@@ -978,6 +1314,7 @@ impl BoxApiClient {
                     allow_416: false,
                     idempotent: true,
                     total_timeout: Some(part_timeout),
+                    ambiguous_write_tracker: None,
                 },
                 || {
                     Ok(self
@@ -1025,7 +1362,8 @@ impl BoxApiClient {
         Ok(parts)
     }
 
-    /// Commits a chunked upload session, handling HTTP 202 `Retry-After` assembly polling.
+    /// Commits a chunked upload session, handling HTTP 202 `Retry-After` assembly polling and
+    /// reconciling ambiguous timeout/`5xx` retries if Box already committed the session.
     pub async fn commit_upload_session(
         &self,
         commit_url: &str,
@@ -1046,26 +1384,66 @@ impl BoxApiClient {
             HeaderValue::from_str(&digest).map_err(|e| BoxApiError::Http(e.to_string()))?,
         );
 
+        let had_ambiguous = AtomicBool::new(false);
         let max_accepted_polls = 10usize;
         for poll in 0..=max_accepted_polls {
-            let resp = self
-                .send_with_retry(|| {
-                    Ok(self
-                        .http
-                        .post(commit_url)
-                        .headers(headers.clone())
-                        .json(&payload))
-                })
-                .await?;
+            let send_res = self
+                .send_with_retry_inner(
+                    || {
+                        Ok(self
+                            .http
+                            .post(commit_url)
+                            .headers(headers.clone())
+                            .json(&payload))
+                    },
+                    RequestRetryPolicy {
+                        allow_416: false,
+                        idempotent: false,
+                        total_timeout: Some(self.config.request_timeout),
+                        ambiguous_write_tracker: Some(&had_ambiguous),
+                    },
+                )
+                .await;
+
+            let resp = match send_res {
+                Ok(r) => r,
+                Err(BoxApiError::Conflict { ref conflicts, .. })
+                    if had_ambiguous.load(Ordering::SeqCst) =>
+                {
+                    if let Some(expected_hex) = decode_sha1_base64_to_hex(whole_file_sha1_base64) {
+                        for c in conflicts {
+                            if c.item_type == "file" && !c.id.is_empty() {
+                                if let Ok(entry) = self.get_file_info(&c.id).await {
+                                    if entry
+                                        .sha1
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&expected_hex))
+                                    {
+                                        tracing::info!(
+                                            box_id = %entry.id,
+                                            "reconciled chunked upload commit across ambiguous timeout/5xx retry"
+                                        );
+                                        return Ok(entry);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Err(send_res.unwrap_err());
+                }
+                Err(err) => return Err(err),
+            };
 
             let status = resp.status();
             if status == StatusCode::ACCEPTED {
                 let retry_secs = parse_retry_after(resp.headers()).unwrap_or(1);
+                let header_request_id = parse_box_request_id(resp.headers(), "");
                 if poll == max_accepted_polls {
                     return Err(BoxApiError::Api {
                         status: 202,
                         code: Some("commit_processing_timeout".to_string()),
                         message: "upload commit stayed in 202 Accepted state".to_string(),
+                        request_id: header_request_id,
                     });
                 }
                 let delay = if retry_secs == 0 {
@@ -1180,6 +1558,7 @@ impl BoxApiClient {
             allow_416: false,
             idempotent: is_idempotent_method(&method),
             total_timeout: Some(self.config.request_timeout),
+            ambiguous_write_tracker: None,
         };
         self.execute_json_with_policy(policy, || {
             let mut req = self.http.request(method.clone(), url);
@@ -1205,6 +1584,7 @@ impl BoxApiClient {
             allow_416: false,
             idempotent: is_idempotent_method(&method),
             total_timeout: Some(self.config.request_timeout),
+            ambiguous_write_tracker: None,
         };
         let resp = self
             .send_with_retry_inner(
@@ -1227,7 +1607,7 @@ impl BoxApiClient {
 
     async fn execute_json_with_policy<T, F>(
         &self,
-        policy: RequestRetryPolicy,
+        policy: RequestRetryPolicy<'_>,
         build_req: F,
     ) -> Result<T, BoxApiError>
     where
@@ -1238,6 +1618,7 @@ impl BoxApiClient {
         parse_json_response(resp).await
     }
 
+    #[allow(dead_code)]
     async fn send_with_retry<F>(&self, build_req: F) -> Result<Response, BoxApiError>
     where
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
@@ -1248,6 +1629,7 @@ impl BoxApiClient {
                 allow_416: false,
                 idempotent: false,
                 total_timeout: Some(self.config.request_timeout),
+                ambiguous_write_tracker: None,
             },
         )
         .await
@@ -1265,6 +1647,7 @@ impl BoxApiClient {
                 // Streaming file downloads use `connect_timeout` + `read_timeout` so multi-GB
                 // downloads never abort mid-stream while data is actively flowing.
                 total_timeout: None,
+                ambiguous_write_tracker: None,
             },
         )
         .await
@@ -1273,7 +1656,7 @@ impl BoxApiClient {
     async fn send_with_retry_inner<F>(
         &self,
         build_req: F,
-        policy: RequestRetryPolicy,
+        policy: RequestRetryPolicy<'_>,
     ) -> Result<Response, BoxApiError>
     where
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
@@ -1283,27 +1666,45 @@ impl BoxApiClient {
 
         for attempt in 0..=self.config.max_retries {
             self.wait_for_rate_limit_cooldown().await;
-            let mut req = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
+            let mut req_builder = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
             if let Some(total_timeout) = policy.total_timeout {
-                req = req.timeout(total_timeout);
+                req_builder = req_builder.timeout(total_timeout);
             }
-            let resp = match req.send().await {
+            let built_req = req_builder
+                .build()
+                .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, &token)))?;
+            let diag_method = built_req.method().as_str().to_string();
+            let diag_endpoint = sanitize_url_for_diagnostics(built_req.url());
+
+            self.telemetry
+                .requests_total
+                .fetch_add(1, Ordering::Relaxed);
+            let resp = match self.http.execute(built_req).await {
                 Ok(r) => r,
                 Err(err) => {
+                    if !err.is_connect() {
+                        if let Some(flag) = policy.ambiguous_write_tracker {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
                     let msg = format_reqwest_error(&err, &token);
                     if attempt < self.config.max_retries
                         && is_transient_transport_error(&err, policy.idempotent)
                     {
-                        let delay = backoff_delay(self.config.base_retry_delay, attempt)
+                        self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
+                        let base_delay = backoff_delay(self.config.base_retry_delay, attempt)
                             .min(Duration::from_secs(30));
+                        let sleep_for = base_delay + rate_limit_jitter(base_delay);
                         tracing::warn!(
+                            method = %diag_method,
+                            endpoint = %diag_endpoint,
                             attempt = attempt + 1,
                             max_retries = self.config.max_retries,
-                            delay_ms = delay.as_millis() as u64,
+                            delay_ms = sleep_for.as_millis() as u64,
                             error = %msg,
                             "transient Box API transport error; retrying"
                         );
-                        tokio::time::sleep(delay).await;
+                        tokio::time::sleep(sleep_for).await;
                         continue;
                     }
                     return Err(BoxApiError::Http(msg));
@@ -1317,36 +1718,61 @@ impl BoxApiClient {
                 return Ok(resp);
             }
 
+            if status.is_server_error() {
+                if let Some(flag) = policy.ambiguous_write_tracker {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
                 refreshed_after_401 = true;
+                self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
                 token = self.auth.force_refresh().await?;
                 continue;
             }
 
             let retry_after = parse_retry_after(resp.headers());
+            let header_request_id = parse_box_request_id(resp.headers(), &token);
             let body_text = resp.text().await.unwrap_or_default();
             let clean_body = redact_token(&body_text, &token);
-            let mapped = map_error_status(status, &clean_body, retry_after);
+            let mapped = map_error_status_with_request_id(
+                status,
+                &clean_body,
+                retry_after,
+                header_request_id,
+            );
+
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                self.telemetry
+                    .rate_limited_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let cooldown = retry_after
+                    .map(Duration::from_secs)
+                    .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt))
+                    .min(MAX_RATE_LIMIT_COOLDOWN);
+                self.record_rate_limit_cooldown(cooldown);
+            }
 
             if mapped.is_transient_http_error(status) && attempt < self.config.max_retries {
+                self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
                 let delay = retry_after
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt));
                 let max_cap = if status == StatusCode::TOO_MANY_REQUESTS {
-                    Duration::from_secs(60)
+                    MAX_RATE_LIMIT_COOLDOWN
                 } else {
                     Duration::from_secs(30)
                 };
                 let capped = delay.min(max_cap);
-                if status == StatusCode::TOO_MANY_REQUESTS {
-                    self.record_rate_limit_cooldown(capped);
-                }
                 let jitter = rate_limit_jitter(capped);
                 let sleep_for = capped + jitter;
                 tracing::warn!(
+                    method = %diag_method,
+                    endpoint = %diag_endpoint,
                     attempt = attempt + 1,
                     max_retries = self.config.max_retries,
                     status = status.as_u16(),
+                    request_id = mapped.request_id().unwrap_or("-"),
                     delay_ms = sleep_for.as_millis() as u64,
                     "transient Box API HTTP error; retrying"
                 );
@@ -1354,6 +1780,15 @@ impl BoxApiClient {
                 continue;
             }
 
+            if let Some(req_id) = mapped.request_id() {
+                tracing::debug!(
+                    method = %diag_method,
+                    endpoint = %diag_endpoint,
+                    status = status.as_u16(),
+                    request_id = req_id,
+                    "Box API request returned non-retried status"
+                );
+            }
             return Err(mapped);
         }
 
@@ -1371,6 +1806,94 @@ impl UploadSessionAborter for BoxApiClient {
             Err(err) => Err(err.to_string()),
         }
     }
+}
+
+/// Validates that a Box file or folder name conforms to Box REST v2.0 naming limits
+/// (`1..=255` characters, not `.` or `..`, and containing no `/` or `\0`).
+pub fn validate_box_item_name(name: &str) -> Result<(), BoxApiError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(BoxApiError::Api {
+            status: 400,
+            code: Some("item_name_invalid".to_string()),
+            message: "Box item name cannot be empty, '.'/'..', or contain '/' or NUL".to_string(),
+            request_id: None,
+        });
+    }
+    let char_count = name.chars().count();
+    if char_count > MAX_BOX_ITEM_NAME_CHARS {
+        return Err(BoxApiError::Api {
+            status: 400,
+            code: Some("item_name_too_long".to_string()),
+            message: format!(
+                "Box item name exceeds {MAX_BOX_ITEM_NAME_CHARS} characters ({char_count} chars)"
+            ),
+            request_id: None,
+        });
+    }
+    Ok(())
+}
+
+/// Produces a safe ASCII `Content-Disposition` `filename="..."` token for multipart uploads
+/// (stripping CR/LF/control chars and replacing `"`, `\`, `/`, and non-ASCII characters with `_`),
+/// while the exact unmodified UTF-8 filename is sent inside Box's authoritative `attributes` JSON.
+pub fn sanitize_multipart_filename(file_name: &str) -> String {
+    let mut out = String::with_capacity(file_name.len().min(MAX_BOX_ITEM_NAME_CHARS));
+    for c in file_name.chars() {
+        if c.is_control() {
+            continue;
+        }
+        if c.is_ascii() && !matches!(c, '"' | '\\' | '/') {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        out
+    }
+}
+
+fn sha1_hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn decode_sha1_base64_to_hex(raw_b64: &str) -> Option<String> {
+    let decoded = BASE64.decode(raw_b64.trim()).ok()?;
+    (decoded.len() == 20).then(|| hex::encode(decoded))
+}
+
+fn sanitize_url_for_diagnostics(url: &Url) -> String {
+    // Strip query parameters (such as realtime channel tokens or signed download parameters)
+    // and fragment tokens; keep only scheme, host, and bounded path.
+    let host = url.host_str().unwrap_or("box");
+    let path = url.path();
+    let safe_path = if path.contains("/shared_files/") || path.contains("/public/") {
+        "/[redacted-download-path]"
+    } else {
+        path
+    };
+    crate::truncate_utf8(&format!("{}://{host}{safe_path}", url.scheme()), 160)
+}
+
+fn parse_box_request_id(headers: &HeaderMap, token: &str) -> Option<String> {
+    for key in ["box-request-id", "x-box-request-id"] {
+        if let Some(val) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            let cleaned: String = redact_token(val, token)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                return Some(crate::truncate_utf8(trimmed, 128));
+            }
+        }
+    }
+    None
 }
 
 fn normalize_box_rfc3339(raw: &str) -> String {
@@ -1402,16 +1925,33 @@ async fn parse_json_response<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_str(&body)?)
 }
 
+#[allow(dead_code)]
 pub(crate) fn map_error_status(
     status: StatusCode,
     body: &str,
     retry_after: Option<u64>,
+) -> BoxApiError {
+    map_error_status_with_request_id(status, body, retry_after, None)
+}
+
+pub(crate) fn map_error_status_with_request_id(
+    status: StatusCode,
+    body: &str,
+    retry_after: Option<u64>,
+    header_request_id: Option<String>,
 ) -> BoxApiError {
     let parsed: Option<BoxErrorBody> = serde_json::from_str(body).ok();
     let code = parsed
         .as_ref()
         .and_then(|p| p.code.clone())
         .filter(|c| !c.trim().is_empty());
+    let request_id = parsed
+        .as_ref()
+        .and_then(|p| p.request_id.clone())
+        .map(|id| id.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| crate::truncate_utf8(id.trim(), 128))
+        .or(header_request_id);
     let conflicts = parsed
         .as_ref()
         .and_then(|p| p.context_info.as_ref())
@@ -1440,6 +1980,7 @@ pub(crate) fn map_error_status(
                     status: status.as_u16(),
                     code,
                     message,
+                    request_id,
                 };
             }
             "file_size_limit_exceeded" | "total_size_too_large" => {
@@ -1447,6 +1988,7 @@ pub(crate) fn map_error_status(
                     status: status.as_u16(),
                     code,
                     message,
+                    request_id,
                 };
             }
             "item_name_in_use" => {
@@ -1454,6 +1996,7 @@ pub(crate) fn map_error_status(
                     code,
                     message,
                     conflicts,
+                    request_id,
                 };
             }
             _ => {}
@@ -1461,32 +2004,47 @@ pub(crate) fn map_error_status(
     }
 
     match status {
-        StatusCode::FORBIDDEN => BoxApiError::Forbidden { code, message },
+        StatusCode::FORBIDDEN => BoxApiError::Forbidden {
+            code,
+            message,
+            request_id,
+        },
         StatusCode::PAYLOAD_TOO_LARGE => BoxApiError::FileSizeLimitExceeded {
             status: status.as_u16(),
             code,
             message,
+            request_id,
         },
         StatusCode::INSUFFICIENT_STORAGE => BoxApiError::StorageQuotaExceeded {
             status: status.as_u16(),
             code,
             message,
+            request_id,
         },
-        StatusCode::PRECONDITION_FAILED => BoxApiError::PreconditionFailed { message },
-        StatusCode::NOT_FOUND => BoxApiError::NotFound(message),
+        StatusCode::PRECONDITION_FAILED => BoxApiError::PreconditionFailed {
+            message,
+            request_id,
+        },
+        StatusCode::NOT_FOUND => {
+            let suffix = fmt_request_id_suffix(&request_id);
+            BoxApiError::NotFound(format!("{message}{suffix}"))
+        }
         StatusCode::CONFLICT => BoxApiError::Conflict {
             code,
             message,
             conflicts,
+            request_id,
         },
         StatusCode::TOO_MANY_REQUESTS => BoxApiError::RateLimited {
             retry_after_secs: retry_after.unwrap_or(1),
             message,
+            request_id,
         },
         _ => BoxApiError::Api {
             status: status.as_u16(),
             code,
             message,
+            request_id,
         },
     }
 }
@@ -1984,6 +2542,7 @@ mod tests {
             BoxApiError::Forbidden {
                 ref code,
                 ref message,
+                ..
             } if code.as_deref() == Some("access_denied_insufficient_permissions")
                 && message.contains("insufficient permission")
         ));
