@@ -7,6 +7,16 @@
 
 ---
 
+## [0.4.7] — 2026-12-04
+
+### Highlights
+- **Local-First Single-File Sync & Smart "Sync Now":** Editing or renaming a single file inside a large watched folder now checks only the changed item locally and on Box without walking untouched nested subfolders, and clicking **Sync Now** after the live Box event stream catches up checks local disk changes directly instead of re-crawling all cloud folders.
+- **Empty-File Move Safety & Verified Folder Moves:** Prevented empty (`0-byte`) files in separate folders from matching each other by empty content hash as false cloud moves, accelerated large-baseline folder-move detection via binary search, and verified pre-matched moved root folders on Box before planning.
+- **Instant Startup Socket, `.boxignore`-Clean Folder Watches & Parallel Shutdown:** Bound and started the local IPC server before background folder-watch and temp-file sweeps, skipped `lstat` calls on normal files during startup `.boxpart` checks, skipped `.boxignore`d build/cache directories in `inotify` watches, skipped idle 5-second dirty-staging database polls when no Online-Only files are staged, and unmounted **Online-Only** FUSE mounts in parallel on shutdown/logout.
+- **Seamless "↻ Syncing" Badge Handoff & Non-Blocking GNOME/Nemo/Caja Badges:** Kept watched local files badged as **Syncing** continuously from initial file edit through queued/running small-file uploads, cached badge runtime metadata in Dolphin, and upgraded the Python `Nautilus`/`Nemo`/`Caja` extension to use negative caching and coalesced background batch requests off the main window thread.
+
+---
+
 ## [0.4.6] — 2026-12-03
 
 ### Highlights

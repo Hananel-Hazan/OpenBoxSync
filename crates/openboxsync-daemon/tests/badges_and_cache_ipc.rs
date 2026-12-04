@@ -1565,3 +1565,325 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[tokio::test]
+async fn test_badge_stays_syncing_across_queued_watch_op_and_smart_sync_now_skips_cloud_crawl() {
+    let tmp = TempDir::new().unwrap();
+    let state_root = tmp.path().join("OpenBoxSync.AppImage.home");
+    let real_home = tmp.path().join("real-home");
+    let disk_root = real_home.join("BoxSync");
+    fs::create_dir_all(disk_root.join("FolderA")).unwrap();
+
+    let edited_path = disk_root.join("FolderA/edited.txt");
+    let clean_path = disk_root.join("FolderA/sibling_clean.txt");
+    fs::write(&edited_path, b"v1-original").unwrap();
+    fs::write(&clean_path, b"clean-untouched").unwrap();
+
+    let paths = AppPaths::from_root(state_root);
+    paths.ensure_dirs().unwrap();
+    let host_mt = MountTable::from_proc_mountinfo()
+        .unwrap_or_else(|_| MountTable::from_mount_points([tmp.path().to_path_buf()]));
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-badge-handoff").unwrap();
+    store.set_event_stream_position("cursor-ready-1").unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &host_mt,
+        "0",
+        "BoxSync",
+        SyncMode::ActiveTwoWay,
+        &disk_root,
+        None,
+    )
+    .unwrap();
+    store
+        .update_sync_root_last_full_scan(root.id, chrono::Utc::now())
+        .unwrap();
+
+    let now_s = openboxsync_core::db::format_utc(chrono::Utc::now());
+    let mtime_of = |p: &Path| -> i64 {
+        fs::metadata(p)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64
+    };
+    store
+        .bulk_upsert_tracked_items(&[
+            TrackedItem {
+                box_id: "fld_a".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "FolderA".to_string(),
+                name: "FolderA".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: Some(mtime_of(&disk_root.join("FolderA"))),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            },
+            TrackedItem {
+                box_id: "file_edited".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld_a".to_string()),
+                item_type: ItemType::File,
+                rel_path: "FolderA/edited.txt".to_string(),
+                name: "edited.txt".to_string(),
+                size: 11,
+                sha1: Some(sha1_hex(b"v1-original")),
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: Some(mtime_of(&edited_path)),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            },
+            TrackedItem {
+                box_id: "file_clean".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld_a".to_string()),
+                item_type: ItemType::File,
+                rel_path: "FolderA/sibling_clean.txt".to_string(),
+                name: "sibling_clean.txt".to_string(),
+                size: 15,
+                sha1: Some(sha1_hex(b"clean-untouched")),
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: Some(mtime_of(&clean_path)),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s,
+            },
+        ])
+        .unwrap();
+    drop(store);
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": "cursor-ready-2",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    // Strict gate: `SyncNow` with valid event cursor and 0 remote events must NEVER crawl `/2.0/folders/0/items`!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld_a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 2,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "file_edited",
+                    "name": "edited.txt",
+                    "etag": "1",
+                    "sha1": sha1_hex(b"v1-original"),
+                    "size": 11,
+                    "parent": { "id": "fld_a", "type": "folder" }
+                },
+                {
+                    "type": "file",
+                    "id": "file_clean",
+                    "name": "sibling_clean.txt",
+                    "etag": "1",
+                    "sha1": sha1_hex(b"clean-untouched"),
+                    "size": 15,
+                    "parent": { "id": "fld_a", "type": "folder" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file_edited"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(350))
+                .set_body_json(json!({
+                    "type": "file",
+                    "id": "file_edited",
+                    "name": "edited.txt",
+                    "etag": "1",
+                    "sha1": sha1_hex(b"v1-original"),
+                    "size": 11,
+                    "item_status": "active",
+                    "parent": { "id": "fld_a", "type": "folder" }
+                })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/file_edited/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "total_count": 1,
+            "entries": [{
+                "type": "file",
+                "id": "file_edited",
+                "name": "edited.txt",
+                "etag": "2",
+                "sha1": sha1_hex(b"v2-updated-content"),
+                "size": 18,
+                "parent": { "id": "fld_a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let env = make_test_env(
+        paths.clone(),
+        RealUserHome::from_path(real_home),
+        "machine-badge-handoff",
+    );
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.settle_debounce = Duration::from_millis(60);
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = paths.socket_path();
+
+    fs::write(&edited_path, b"v2-updated-content").unwrap();
+    // Wait past the 60ms `inotify` settle debounce (`150ms`) so `ActiveFolderWatcher` has drained
+    // `pending_dirty` and handed off to `LocalWatchSync` (which is mid-flight during the 350ms
+    // `GET /2.0/files/file_edited` call inside `OperationCoordinator`).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let root_s = disk_root.display().to_string();
+    let flda_s = disk_root.join("FolderA").display().to_string();
+    let edited_s = edited_path.display().to_string();
+    let clean_s = clean_path.display().to_string();
+
+    let IpcResponse::Ok(IpcPayload::PathBadges(queued_badges)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![
+                root_s.clone(),
+                flda_s.clone(),
+                edited_s.clone(),
+                clean_s.clone(),
+            ],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    let qm = badge_map(queued_badges);
+    assert_eq!(qm[&root_s].status, PathBadgeStatus::Syncing);
+    assert_eq!(qm[&flda_s].status, PathBadgeStatus::Syncing);
+    assert_eq!(qm[&edited_s].status, PathBadgeStatus::Syncing);
+    assert_eq!(
+        qm[&clean_s].status,
+        PathBadgeStatus::Offline,
+        "untouched sibling file inside a dirty directory must stay Offline"
+    );
+
+    // Wait for `LocalWatchSync` to finish uploading `edited.txt`, then call `SyncNow { root_id: None }`:
+    // completes with ZERO calls to `GET /2.0/folders/0/items`!
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    let IpcResponse::Ok(IpcPayload::PathBadges(after_badges)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![
+                root_s.clone(),
+                flda_s.clone(),
+                edited_s.clone(),
+                clean_s.clone(),
+            ],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges after sync");
+    };
+    assert!(after_badges
+        .iter()
+        .all(|b| b.status == PathBadgeStatus::Offline));
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+#[test]
+fn test_python_badge_cache_negative_entries_and_config_cache() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let cfg_dir = fake_home.join(".config/openboxsync");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("badges.json"),
+        r#"{"socket_path":"/tmp/custom-obs.sock","exec_path":"/opt/obs"}"#,
+    )
+    .unwrap();
+
+    let script_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/filemanager-python");
+    let py_code = format!(
+        r#"
+import sys
+sys.path.insert(0, {script_dir:?})
+import openboxsync_badges as b
+
+cfg1 = b.resolve_runtime_config(real_home={home:?})
+cfg2 = b.resolve_runtime_config(real_home={home:?})
+assert cfg1["socket_path"] == "/tmp/custom-obs.sock"
+assert cfg2 == cfg1
+
+cache = b.BadgeCache(max_entries=128, ttl_secs=15.0, syncing_ttl_secs=2.0)
+cache.put_many(
+    {{"/box/synced.txt": {{"path": "/box/synced.txt", "status": "offline", "pinned": True}}}},
+    requested_paths=["/box/synced.txt", "/downloads/outside.zip"],
+)
+assert cache.get("/box/synced.txt")["status"] == "offline"
+neg = cache.get("/downloads/outside.zip")
+assert neg is not None and neg["status"] == "untracked", f"expected cached negative entry, got {{neg}}"
+"#,
+        script_dir = script_dir.display().to_string(),
+        home = fake_home.display().to_string(),
+    );
+
+    let out = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg("-c")
+        .arg(&py_code)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "python badge cache test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}

@@ -52,6 +52,8 @@ private:
     void applyBatchResultsOnUiThread(
         const QVector<QPair<QUrl, QStringList>> &updates,
         bool hasSyncRootEntries);
+    QString resolveSocketPathCached(qint64 nowMs);
+    void refreshOverlayMapIfNeeded(qint64 nowMs);
 
     static QString resolveRealUserHome();
     static QString resolveSocketPath(const QString &realHome);
@@ -65,6 +67,11 @@ private:
     static QString readStatusXattrFallback(const QString &localPath);
 
     QString m_realHome;
+    QString m_cachedSocketPath;
+    qint64 m_socketConfigCheckedAtMs = 0;
+    qint64 m_socketConfigMtimeMs = -2;
+    QHash<QString, QStringList> m_overlayMapByStatus;
+    qint64 m_overlayMapRefreshedAtMs = 0;
     mutable QMutex m_cacheMutex;
     QHash<QString, CacheEntry> m_cache;
     QHash<QString, QSet<QUrl>> m_pendingUrlsByPath;

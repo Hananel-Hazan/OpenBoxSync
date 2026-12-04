@@ -1,4 +1,4 @@
-use crate::watcher::coalesce_dirty_prefixes;
+use crate::watcher::{coalesce_dirty_prefixes, PendingWatchSummary};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use openboxsync_core::db::{
     NewPendingOperation, PendingOpStatus, PendingOperation, StateStore, SyncMode,
@@ -10,7 +10,7 @@ use openboxsync_core::ipc::{
 };
 use openboxsync_core::reconciler::{CancelSignal, SyncProgressCallback, SyncProgressUpdate};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -41,6 +41,8 @@ pub enum DurableOpPayload {
         root_id: i64,
         #[serde(default)]
         dirty_prefixes: Vec<String>,
+        #[serde(default)]
+        shallow_dirs: Vec<String>,
         #[serde(default)]
         shallow_root_scan: bool,
         #[serde(default)]
@@ -266,6 +268,7 @@ struct ActiveOperationState {
     op_kind: String,
     priority: i32,
     label: String,
+    payload: Option<DurableOpPayload>,
     detail: Option<String>,
     completed: Option<usize>,
     total: Option<usize>,
@@ -363,9 +366,31 @@ impl OperationCoordinator {
         full_root_scan: bool,
         root_name: Option<&str>,
     ) -> Result<PendingOperation, String> {
+        self.enqueue_local_watch_sync_with_shallow(
+            root_id,
+            dirty_prefixes,
+            Vec::new(),
+            shallow_root_scan,
+            full_root_scan,
+            root_name,
+        )
+    }
+
+    /// Enqueues (or coalesces) a durable local `inotify` watch sync preserving `shallow_dirs`
+    /// for single-directory file events that do not require recursive subtree crawling.
+    pub fn enqueue_local_watch_sync_with_shallow(
+        &self,
+        root_id: i64,
+        dirty_prefixes: Vec<String>,
+        shallow_dirs: Vec<String>,
+        shallow_root_scan: bool,
+        full_root_scan: bool,
+        root_name: Option<&str>,
+    ) -> Result<PendingOperation, String> {
         let payload = DurableOpPayload::LocalWatchSync {
             root_id,
             dirty_prefixes,
+            shallow_dirs,
             shallow_root_scan,
             full_root_scan,
         };
@@ -559,6 +584,7 @@ impl OperationCoordinator {
         op: &PendingOperation,
     ) -> (CancelSignal, SyncProgressCallback) {
         let cancel = CancelSignal::new();
+        let parsed_payload = DurableOpPayload::from_json(&op.payload_json).ok();
         {
             let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(ActiveOperationState {
@@ -566,6 +592,7 @@ impl OperationCoordinator {
                 op_kind: op.op_kind.clone(),
                 priority: op.priority,
                 label: op.label.clone(),
+                payload: parsed_payload,
                 detail: None,
                 completed: None,
                 total: None,
@@ -692,11 +719,57 @@ impl OperationCoordinator {
         (active, queued, queued_total)
     }
 
+    /// Returns dirty watch summaries for any currently running, queued, or preempted
+    /// `LocalWatchSync` operations so file-manager badges stay continuously `Syncing` after
+    /// the `inotify` settle window hands off to `OperationCoordinator`.
+    /// Performs zero SQLite queries when `pending_operations` is empty.
+    pub fn active_or_queued_dirty_by_root(&self) -> HashMap<i64, PendingWatchSummary> {
+        let mut out: HashMap<i64, PendingWatchSummary> = HashMap::new();
+        let active_payload = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|a| a.payload.clone())
+        };
+        if let Some(payload) = active_payload {
+            accumulate_watch_summary_from_payload(&mut out, payload);
+        }
+        if self.store.may_have_pending_operations() {
+            if let Ok(rows) = self.store.list_pending_operations(64) {
+                for row in rows {
+                    if let Ok(payload) = DurableOpPayload::from_json(&row.payload_json) {
+                        accumulate_watch_summary_from_payload(&mut out, payload);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Computes exponential retry backoff for transient background operation failures.
     pub fn compute_retry_not_before(attempts: i64) -> DateTime<Utc> {
         let exp = (attempts.saturating_sub(1)).clamp(0, 4) as u32;
         let secs = (5i64 * (1i64 << exp)).min(60);
         Utc::now() + ChronoDuration::seconds(secs)
+    }
+}
+
+fn accumulate_watch_summary_from_payload(
+    out: &mut HashMap<i64, PendingWatchSummary>,
+    payload: DurableOpPayload,
+) {
+    if let DurableOpPayload::LocalWatchSync {
+        root_id,
+        dirty_prefixes,
+        shallow_root_scan,
+        full_root_scan,
+        ..
+    } = payload
+    {
+        let incoming = PendingWatchSummary {
+            prefixes: dirty_prefixes.into_iter().collect(),
+            shallow_root_scan,
+            full_root_scan,
+        };
+        out.entry(root_id).or_default().merge_from(&incoming);
     }
 }
 
@@ -708,11 +781,13 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
             Some(DurableOpPayload::LocalWatchSync {
                 root_id,
                 dirty_prefixes: p1,
+                shallow_dirs: sd1,
                 shallow_root_scan: s1,
                 full_root_scan: f1,
             }),
             Some(DurableOpPayload::LocalWatchSync {
                 dirty_prefixes: p2,
+                shallow_dirs: sd2,
                 shallow_root_scan: s2,
                 full_root_scan: f2,
                 ..
@@ -722,10 +797,25 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
                 DurableOpPayload::LocalWatchSync {
                     root_id,
                     dirty_prefixes: Vec::new(),
+                    shallow_dirs: Vec::new(),
                     shallow_root_scan: false,
                     full_root_scan: true,
                 }
             } else {
+                let sd1_set: HashSet<&str> = sd1.iter().map(String::as_str).collect();
+                let sd2_set: HashSet<&str> = sd2.iter().map(String::as_str).collect();
+                let mut deep_prefixes: Vec<String> = Vec::new();
+                for p in &p1 {
+                    if !sd1_set.contains(p.as_str()) {
+                        deep_prefixes.push(p.clone());
+                    }
+                }
+                for p in &p2 {
+                    if !sd2_set.contains(p.as_str()) {
+                        deep_prefixes.push(p.clone());
+                    }
+                }
+
                 let mut shallow = s1 || s2;
                 let mut merged = coalesce_dirty_prefixes(p1.into_iter().chain(p2));
                 if merged.len() > MAX_MERGED_WATCH_PREFIXES {
@@ -739,13 +829,29 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
                     DurableOpPayload::LocalWatchSync {
                         root_id,
                         dirty_prefixes: Vec::new(),
+                        shallow_dirs: Vec::new(),
                         shallow_root_scan: false,
                         full_root_scan: true,
                     }
                 } else {
+                    let shallow_dirs: Vec<String> = merged
+                        .iter()
+                        .filter(|p| {
+                            !deep_prefixes.iter().any(|dp| {
+                                dp == *p
+                                    || dp
+                                        .strip_prefix(p.as_str())
+                                        .is_some_and(|r| r.starts_with('/'))
+                                    || p.strip_prefix(dp.as_str())
+                                        .is_some_and(|r| r.starts_with('/'))
+                            })
+                        })
+                        .cloned()
+                        .collect();
                     DurableOpPayload::LocalWatchSync {
                         root_id,
                         dirty_prefixes: merged,
+                        shallow_dirs,
                         shallow_root_scan: shallow,
                         full_root_scan: false,
                     }

@@ -29,6 +29,8 @@ constexpr int kMaxBatchPaths = 512;
 constexpr int kMaxLiveWatchPaths = 512;
 constexpr qint64 kSteadyCacheTtlMs = 15000;
 constexpr qint64 kSyncingCacheTtlMs = 2000;
+constexpr qint64 kConfigRecheckIntervalMs = 5000;
+constexpr qint64 kIconRecheckIntervalMs = 30000;
 constexpr int kCoalesceDelayMs = 30;
 constexpr int kLiveRefreshIntervalMs = 2000;
 constexpr int kSocketTimeoutMs = 1500;
@@ -189,7 +191,9 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
             continue;
         }
 
-        const QString socketPath = resolveSocketPath(m_realHome);
+        const qint64 preBatchMs = QDateTime::currentMSecsSinceEpoch();
+        const QString socketPath = resolveSocketPathCached(preBatchMs);
+        refreshOverlayMapIfNeeded(preBatchMs);
         QHash<QString, BatchItemResult> statuses = querySocketBatch(socketPath, uniquePaths);
 
         if (statuses.isEmpty()) {
@@ -215,7 +219,7 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
                 const bool itemSyncing = (itemRes.status == QLatin1String("syncing"));
                 const qint64 expiresAt =
                     nowMs + (itemSyncing ? kSyncingCacheTtlMs : kSteadyCacheTtlMs);
-                const QStringList nextOverlays = statusToOverlays(itemRes.status, m_realHome);
+                const QStringList nextOverlays = m_overlayMapByStatus.value(itemRes.status);
                 const CacheEntry prevEntry = m_cache.value(p);
                 QSet<QUrl> mergedUrls = prevEntry.urls;
                 const auto reqUrls = urlsByPath.value(p);
@@ -285,6 +289,45 @@ QString OpenBoxSyncOverlayPlugin::resolveRealUserHome()
         return QString::fromLocal8Bit(result->pw_dir);
     }
     return QDir::homePath();
+}
+
+QString OpenBoxSyncOverlayPlugin::resolveSocketPathCached(qint64 nowMs)
+{
+    if (!m_cachedSocketPath.isEmpty()
+        && (nowMs - m_socketConfigCheckedAtMs) < kConfigRecheckIntervalMs) {
+        return m_cachedSocketPath;
+    }
+    m_socketConfigCheckedAtMs = nowMs;
+
+    const QString cfgPath = m_realHome + QStringLiteral("/.config/openboxsync/badges.json");
+    const QFileInfo cfgInfo(cfgPath);
+    const qint64 curMtimeMs = cfgInfo.exists() ? cfgInfo.lastModified().toMSecsSinceEpoch() : -1;
+    if (!m_cachedSocketPath.isEmpty() && curMtimeMs == m_socketConfigMtimeMs) {
+        return m_cachedSocketPath;
+    }
+
+    m_socketConfigMtimeMs = curMtimeMs;
+    m_cachedSocketPath = resolveSocketPath(m_realHome);
+    return m_cachedSocketPath;
+}
+
+void OpenBoxSyncOverlayPlugin::refreshOverlayMapIfNeeded(qint64 nowMs)
+{
+    if (!m_overlayMapByStatus.isEmpty()
+        && (nowMs - m_overlayMapRefreshedAtMs) < kIconRecheckIntervalMs) {
+        return;
+    }
+    m_overlayMapRefreshedAtMs = nowMs;
+    const QString statuses[] = {
+        QStringLiteral("online_only"),
+        QStringLiteral("offline"),
+        QStringLiteral("partial_offline"),
+        QStringLiteral("syncing"),
+        QStringLiteral("error"),
+    };
+    for (const QString &st : statuses) {
+        m_overlayMapByStatus.insert(st, statusToOverlays(st, m_realHome));
+    }
 }
 
 QString OpenBoxSyncOverlayPlugin::resolveSocketPath(const QString &realHome)

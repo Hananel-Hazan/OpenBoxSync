@@ -26,6 +26,10 @@ MAX_IPC_BYTES = 1024 * 1024
 MAX_BADGE_QUERY_PATHS = 512
 XATTR_STATUS = "user.openboxsync.status"
 EMBLEM_PREFIX = "emblem-openboxsync-"
+STEADY_CACHE_TTL_SECS = 15.0
+SYNCING_CACHE_TTL_SECS = 2.0
+CONFIG_RECHECK_INTERVAL_SECS = 5.0
+ASYNC_COALESCE_DELAY_SECS = 0.03
 
 STATUS_TO_EMBLEM: Dict[str, str] = {
     "online_only": "emblem-openboxsync-online-only",
@@ -34,6 +38,9 @@ STATUS_TO_EMBLEM: Dict[str, str] = {
     "syncing": "emblem-openboxsync-syncing",
     "error": "emblem-openboxsync-error",
 }
+
+_RUNTIME_CFG_LOCK = threading.Lock()
+_RUNTIME_CFG_CACHE: Dict[str, Tuple[float, float, Dict[str, str]]] = {}
 
 
 def resolve_real_user_home(override_home: Optional[str] = None) -> str:
@@ -61,12 +68,35 @@ def resolve_runtime_config(
     real_home: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
+    use_cache = env is None
     environ = env if env is not None else os.environ
     home = resolve_real_user_home(real_home)
     cfg_path = os.path.join(home, ".config", "openboxsync", "badges.json")
 
+    now_mono = time.monotonic()
+    cur_mtime = -1.0
+    if use_cache:
+        with _RUNTIME_CFG_LOCK:
+            cached = _RUNTIME_CFG_CACHE.get(home)
+            if cached is not None:
+                checked_at, cached_mtime, cached_val = cached
+                if (now_mono - checked_at) < CONFIG_RECHECK_INTERVAL_SECS:
+                    return dict(cached_val)
+                try:
+                    cur_mtime = os.path.getmtime(cfg_path)
+                except OSError:
+                    cur_mtime = -1.0
+                if cur_mtime == cached_mtime:
+                    _RUNTIME_CFG_CACHE[home] = (now_mono, cached_mtime, cached_val)
+                    return dict(cached_val)
+    if cur_mtime == -1.0:
+        try:
+            cur_mtime = os.path.getmtime(cfg_path)
+        except OSError:
+            cur_mtime = -1.0
+
     file_cfg: Dict[str, str] = {}
-    if os.path.isfile(cfg_path):
+    if cur_mtime >= 0.0:
         try:
             with open(cfg_path, "r", encoding="utf-8") as fh:
                 loaded = json.load(fh)
@@ -96,11 +126,15 @@ def resolve_runtime_config(
         or file_cfg.get("exec_path", "").strip()
         or "openboxsync"
     )
-    return {
+    resolved = {
         "real_home": home,
         "socket_path": socket_path,
         "exec_path": exec_path,
     }
+    if use_cache:
+        with _RUNTIME_CFG_LOCK:
+            _RUNTIME_CFG_CACHE[home] = (now_mono, cur_mtime, dict(resolved))
+    return resolved
 
 
 def status_to_emblem(status: Optional[str]) -> Optional[str]:
@@ -258,11 +292,17 @@ def convert_subtree_mode(
 
 
 class BadgeCache:
-    """Bounded LRU/TTL cache avoiding repeated socket calls during folder scrolling."""
+    """Bounded LRU/TTL cache with negative caching so folder scrolling avoids repeat IPC."""
 
-    def __init__(self, max_entries: int = 4096, ttl_secs: float = 2.0) -> None:
+    def __init__(
+        self,
+        max_entries: int = 8192,
+        ttl_secs: float = STEADY_CACHE_TTL_SECS,
+        syncing_ttl_secs: float = SYNCING_CACHE_TTL_SECS,
+    ) -> None:
         self._max_entries = max(64, max_entries)
         self._ttl_secs = max(0.1, ttl_secs)
+        self._syncing_ttl_secs = max(0.1, min(self._ttl_secs, syncing_ttl_secs))
         self._lock = threading.Lock()
         self._entries: "OrderedDict[str, Tuple[float, Dict[str, object]]]" = OrderedDict()
 
@@ -280,13 +320,32 @@ class BadgeCache:
             self._entries.move_to_end(norm)
             return data
 
-    def put_many(self, items: Dict[str, Dict[str, object]]) -> None:
-        expires_at = time.monotonic() + self._ttl_secs
+    def put_many(
+        self,
+        items: Dict[str, Dict[str, object]],
+        requested_paths: Optional[Sequence[str]] = None,
+    ) -> None:
+        now = time.monotonic()
+        steady_exp = now + self._ttl_secs
+        syncing_exp = now + self._syncing_ttl_secs
         with self._lock:
             for raw_path, data in items.items():
                 norm = os.path.normpath(raw_path)
-                self._entries[norm] = (expires_at, data)
+                is_syncing = str(data.get("status", "")).strip().lower() == "syncing"
+                exp = syncing_exp if is_syncing else steady_exp
+                self._entries[norm] = (exp, data)
                 self._entries.move_to_end(norm)
+            if requested_paths:
+                for req_path in requested_paths:
+                    if not req_path:
+                        continue
+                    norm_req = os.path.normpath(req_path)
+                    if norm_req not in self._entries or self._entries[norm_req][0] <= now:
+                        self._entries[norm_req] = (
+                            steady_exp,
+                            {"path": norm_req, "status": "untracked", "pinned": False},
+                        )
+                        self._entries.move_to_end(norm_req)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
 
@@ -432,7 +491,89 @@ def _detect_gi_filemanager_module():
 _GOBJECT, _FM = _detect_gi_filemanager_module()
 
 if _GOBJECT is not None and _FM is not None:
+    try:
+        from gi.repository import GLib as _GLIB  # type: ignore
+    except Exception:
+        _GLIB = None
+
     _CACHE = BadgeCache()
+    _SUPPORTS_ASYNC_INFO = (
+        _GLIB is not None
+        and hasattr(_FM, "OperationResult")
+        and hasattr(_FM.InfoProvider, "update_complete_invoke")
+    )
+
+    class _AsyncBadgeBatcher:
+        """Coalesces GTK file-manager badge misses onto a single background worker thread."""
+
+        def __init__(self) -> None:
+            self._cond = threading.Condition()
+            self._pending: List[Tuple[str, object, object, object, object]] = []
+            self._worker = threading.Thread(
+                target=self._run_loop,
+                name="openboxsync-fm-badges",
+                daemon=True,
+            )
+            self._worker.start()
+
+        def enqueue(
+            self,
+            local_path: str,
+            provider: object,
+            handle: object,
+            closure: object,
+            file_info: object,
+        ) -> None:
+            with self._cond:
+                self._pending.append((os.path.normpath(local_path), provider, handle, closure, file_info))
+                self._cond.notify()
+
+        def _run_loop(self) -> None:
+            while True:
+                with self._cond:
+                    while not self._pending:
+                        self._cond.wait()
+                    deadline = time.monotonic() + ASYNC_COALESCE_DELAY_SECS
+                    while len(self._pending) < MAX_BADGE_QUERY_PATHS:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._cond.wait(timeout=rem)
+                    batch = self._pending[:MAX_BADGE_QUERY_PATHS]
+                    del self._pending[:MAX_BADGE_QUERY_PATHS]
+
+                unique_paths = list(dict.fromkeys(item[0] for item in batch))
+                cfg = resolve_runtime_config()
+                fetched = query_path_badges(cfg["socket_path"], unique_paths, timeout=0.5)
+                _CACHE.put_many(fetched, requested_paths=unique_paths)
+
+                if _GLIB is not None:
+                    _GLIB.idle_add(self._complete_on_main_loop, batch)
+
+        @staticmethod
+        def _complete_on_main_loop(
+            batch: List[Tuple[str, object, object, object, object]],
+        ) -> bool:
+            for norm_path, provider, handle, closure, file_info in batch:
+                entry = _CACHE.get(norm_path)
+                emblem = status_to_emblem(str(entry.get("status", "")) if entry else None)
+                if emblem:
+                    try:
+                        file_info.add_emblem(emblem)  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                try:
+                    _FM.InfoProvider.update_complete_invoke(
+                        closure,
+                        provider,
+                        handle,
+                        _FM.OperationResult.COMPLETE,
+                    )
+                except Exception:
+                    pass
+            return False
+
+    _BATCHER: Optional[_AsyncBadgeBatcher] = _AsyncBadgeBatcher() if _SUPPORTS_ASYNC_INFO else None
 
     class OpenBoxSyncExtension(  # type: ignore[misc]
         _GOBJECT.GObject,
@@ -442,21 +583,46 @@ if _GOBJECT is not None and _FM is not None:
         def __init__(self) -> None:
             super().__init__()
 
-        def update_file_info(self, file_info) -> None:  # noqa: ANN001
-            local_path = _uri_to_local_path(file_info.get_uri())
-            if not local_path:
-                return
-            entry = _CACHE.get(local_path)
-            if entry is None:
-                cfg = resolve_runtime_config()
-                fetched = query_path_badges(cfg["socket_path"], [local_path], timeout=0.25)
-                _CACHE.put_many(fetched)
-                entry = fetched.get(os.path.normpath(local_path))
-            if not entry:
-                return
-            emblem = status_to_emblem(str(entry.get("status", "")))
-            if emblem:
-                file_info.add_emblem(emblem)
+        if _SUPPORTS_ASYNC_INFO:
+
+            def update_file_info_full(  # noqa: ANN001
+                self,
+                provider,
+                handle,
+                closure,
+                file_info,
+            ):
+                local_path = _uri_to_local_path(file_info.get_uri())
+                if not local_path:
+                    return _FM.OperationResult.COMPLETE
+                entry = _CACHE.get(local_path)
+                if entry is not None:
+                    emblem = status_to_emblem(str(entry.get("status", "")))
+                    if emblem:
+                        file_info.add_emblem(emblem)
+                    return _FM.OperationResult.COMPLETE
+                if _BATCHER is not None:
+                    _BATCHER.enqueue(local_path, provider, handle, closure, file_info)
+                    return _FM.OperationResult.IN_PROGRESS
+                return _FM.OperationResult.COMPLETE
+
+        else:
+
+            def update_file_info(self, file_info) -> None:  # noqa: ANN001
+                local_path = _uri_to_local_path(file_info.get_uri())
+                if not local_path:
+                    return
+                entry = _CACHE.get(local_path)
+                if entry is None:
+                    cfg = resolve_runtime_config()
+                    fetched = query_path_badges(cfg["socket_path"], [local_path], timeout=0.25)
+                    _CACHE.put_many(fetched, requested_paths=[local_path])
+                    entry = _CACHE.get(local_path)
+                if not entry:
+                    return
+                emblem = status_to_emblem(str(entry.get("status", "")))
+                if emblem:
+                    file_info.add_emblem(emblem)
 
         def get_file_items(self, *args):  # noqa: ANN002
             files = args[-1] if args else []
@@ -475,7 +641,8 @@ if _GOBJECT is not None and _FM is not None:
             missing = [p for p, _ in selected_paths if _CACHE.get(p) is None]
             if missing:
                 _CACHE.put_many(
-                    query_path_badges(cfg["socket_path"], missing, timeout=0.25)
+                    query_path_badges(cfg["socket_path"], missing, timeout=0.25),
+                    requested_paths=missing,
                 )
 
             online_only_items: List[Tuple[str, object, Dict[str, object]]] = []

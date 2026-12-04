@@ -573,7 +573,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     };
 
     let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<WatchTrigger>();
-    let mut watcher = ActiveFolderWatcher::start(config.settle_debounce, trigger_tx)?;
+    let watcher = ActiveFolderWatcher::start(config.settle_debounce, trigger_tx)?;
 
     let (mut initial_phase, mut initial_paused, recovery_issues) = match report.mode {
         StartupMode::NeedsFirstRunSetup => (DaemonPhase::NeedsFirstRunSetup, false, Vec::new()),
@@ -601,19 +601,6 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                 "Mass deletion circuit breaker tripped ({} deletes > limit {})",
                 cb.detected_file_deletes, cb.limit
             ));
-        }
-    }
-
-    if !matches!(
-        initial_phase,
-        DaemonPhase::WaitingForDrive
-            | DaemonPhase::PausedNeedsRecovery
-            | DaemonPhase::NeedsFirstRunSetup
-    ) {
-        let roots = store.list_sync_roots()?;
-        let exclusions_by_root = load_exclusions_by_root(&store, &roots);
-        if let Err(err) = watcher.sync_roots_with_exclusions(&roots, &exclusions_by_root) {
-            tracing::error!(error = %err, "failed to initialize inotify folder watches");
         }
     }
 
@@ -697,15 +684,35 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         badge_query_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BADGE_QUERIES)),
     });
 
+    let mut tasks = Vec::new();
+
+    // 1. Unix Socket IPC Server — start accepting IPC immediately so `--ui`, CLI, and file-manager
+    //    badge plugins never wait behind multi-thousand-folder `inotify` setup or parallel FUSE mounts.
+    let ctrl_for_ipc = Arc::clone(&controller);
+    tasks.push(spawn_ipc_server(
+        listener,
+        socket_path.clone(),
+        shutdown_rx.clone(),
+        move |req| {
+            let ctrl = Arc::clone(&ctrl_for_ipc);
+            async move { ctrl.handle_ipc_request(req).await }
+        },
+    ));
+
     if !matches!(
         initial_phase,
         DaemonPhase::WaitingForDrive
             | DaemonPhase::PausedNeedsRecovery
             | DaemonPhase::NeedsFirstRunSetup
     ) {
-        if let Err(err) = controller.sync_online_only_mounts().await {
-            tracing::error!(error = %err, "failed to mount OnlineOnly FUSE root(s) at startup");
-        }
+        tokio::join!(controller.sync_watcher_from_store_async(), async {
+            if let Err(err) = controller.sync_online_only_mounts().await {
+                tracing::error!(
+                    error = %err,
+                    "failed to mount OnlineOnly FUSE root(s) at startup"
+                );
+            }
+        });
     }
 
     if initial_phase == DaemonPhase::WaitingForDrive {
@@ -754,9 +761,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         controller.spawn_ui_helper("--setup");
     }
 
-    let mut tasks = Vec::new();
-
-    // 1. StatusNotifierItem system tray
+    // 2. StatusNotifierItem system tray
     let (tray_cmd_tx, mut tray_cmd_rx) = mpsc::unbounded_channel::<TrayCommand>();
     if config.enable_tray {
         let initial_snap = controller.build_tray_snapshot().await;
@@ -800,18 +805,6 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             }
         }
     }));
-
-    // 2. Unix Socket IPC Server
-    let ctrl_for_ipc = Arc::clone(&controller);
-    tasks.push(spawn_ipc_server(
-        listener,
-        socket_path.clone(),
-        shutdown_rx.clone(),
-        move |req| {
-            let ctrl = Arc::clone(&ctrl_for_ipc);
-            async move { ctrl.handle_ipc_request(req).await }
-        },
-    ));
 
     // 3. Debounced inotify watcher consumer (persists & coalesces durable LocalWatchSync ops)
     let ctrl_for_watch = Arc::clone(&controller);
@@ -886,7 +879,6 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             tokio::select! {
                 _ = hyd_shutdown.changed() => {
                     if *hyd_shutdown.borrow() {
-                        ctrl_for_hydration.mount_manager.unmount_all().await;
                         break;
                     }
                 }
@@ -1062,10 +1054,12 @@ impl DaemonController {
         let Some(hyd) = self.current_hydration().await else {
             return;
         };
-        if let Err(err) = hyd.evict_expired_clean_blocks().await {
-            tracing::warn!(error = %err, "hydration idle sweeper tick failed");
+        if hyd.has_cached_clean_blocks() {
+            if let Err(err) = hyd.evict_expired_clean_blocks().await {
+                tracing::warn!(error = %err, "hydration idle sweeper tick failed");
+            }
         }
-        if self.ensure_sync_allowed().await.is_ok() {
+        if self.store.may_have_dirty_staging() && self.ensure_sync_allowed().await.is_ok() {
             if let Ok(dirty_rows) = self.store.list_all_dirty_staging_files() {
                 let has_ready_dirty = dirty_rows.iter().any(|r| {
                     r.dirty_state == DirtyStagingState::PendingUpload
@@ -4516,6 +4510,8 @@ impl DaemonController {
             }
         }
 
+        let has_cursor = self.store.event_stream_position().ok().flatten().is_some();
+
         if root_id.is_none() {
             match self
                 .consume_remote_events_with_fuse_safety(&engine, &targets, cancel, progress)
@@ -4538,10 +4534,20 @@ impl DaemonController {
                             .iter()
                             .filter(|r| r.sync_mode == SyncMode::ActiveTwoWay)
                         {
-                            match engine
-                                .reconcile_and_sync_root_with_hooks(root, true, cancel, progress)
-                                .await
-                            {
+                            let sync_res = if has_cursor && root.last_full_scan_at.is_some() {
+                                engine
+                                    .reconcile_local_full_disk_diff_with_hooks(
+                                        root, cancel, progress,
+                                    )
+                                    .await
+                            } else {
+                                engine
+                                    .reconcile_and_sync_root_with_hooks(
+                                        root, true, cancel, progress,
+                                    )
+                                    .await
+                            };
+                            match sync_res {
                                 Ok(rep) => {
                                     total_actions += self.process_sync_report(root.id, rep).await
                                 }
@@ -4653,13 +4659,15 @@ impl DaemonController {
             root_id = root.id,
             sample_count = trigger.sample_paths.len(),
             dirty_prefixes = ?trigger.dirty_prefixes,
+            shallow_dirs = ?trigger.shallow_dirs,
             shallow_root_scan = trigger.shallow_root_scan,
             full_root_scan = trigger.full_root_scan,
             "debounced inotify change detected; queuing durable LocalWatchSync"
         );
-        if let Err(err) = self.ops.enqueue_local_watch_sync(
+        if let Err(err) = self.ops.enqueue_local_watch_sync_with_shallow(
             root.id,
             trigger.dirty_prefixes,
+            trigger.shallow_dirs,
             trigger.shallow_root_scan,
             trigger.full_root_scan,
             Some(&root.name),
@@ -4668,10 +4676,12 @@ impl DaemonController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_local_watch_sync(
         &self,
         root_id: i64,
         dirty_prefixes: &[String],
+        shallow_dirs: &[String],
         shallow_root_scan: bool,
         full_root_scan: bool,
         cancel: &CancelSignal,
@@ -4689,18 +4699,28 @@ impl DaemonController {
 
         self.set_syncing_phase(true).await;
         // Local inotify changes NEVER trigger a full remote Box folder crawl; when
-        // `full_root_scan` is set (e.g., `.boxignore` or path-cap overflow), run our
-        // local-first full-disk delta diff, while `shallow_root_scan` diffs top-level
-        // `<sync_root>/` non-recursively alongside `dirty_prefixes`.
+        // `full_root_scan` is set (e.g., `.boxignore` edit or path-cap overflow), refresh
+        // `.boxignore`-aware inotify watches first and run our local-first full-disk delta diff,
+        // while `shallow_dirs` + `shallow_root_scan` diff single modified directories
+        // non-recursively alongside any deep `dirty_prefixes`.
         let reconcile_res = if full_root_scan || (dirty_prefixes.is_empty() && !shallow_root_scan) {
+            self.sync_watcher_from_store_async().await;
             engine
                 .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
                 .await
         } else {
+            let shallow_set: std::collections::HashSet<&str> =
+                shallow_dirs.iter().map(String::as_str).collect();
+            let deep_prefixes: Vec<String> = dirty_prefixes
+                .iter()
+                .filter(|p| !shallow_set.contains(p.as_str()))
+                .cloned()
+                .collect();
             engine
-                .reconcile_local_scoped_with_hooks(
+                .reconcile_local_scoped_with_shallow_dirs(
                     &root,
-                    dirty_prefixes,
+                    &deep_prefixes,
+                    shallow_dirs,
                     shallow_root_scan,
                     Some(cancel),
                     Some(progress),
@@ -5205,12 +5225,14 @@ impl DaemonController {
             DurableOpPayload::LocalWatchSync {
                 root_id,
                 dirty_prefixes,
+                shallow_dirs,
                 shallow_root_scan,
                 full_root_scan,
             } => {
                 self.execute_local_watch_sync(
                     root_id,
                     &dirty_prefixes,
+                    &shallow_dirs,
                     shallow_root_scan,
                     full_root_scan,
                     cancel,
@@ -6526,12 +6548,18 @@ impl DaemonController {
         let engine = self.current_engine().await;
         let hyd = self.current_hydration().await;
 
-        let (watched_root_ids, watcher_dirty_by_root) = {
+        let (watched_root_ids, mut watcher_dirty_by_root) = {
             let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             let ids: std::collections::HashSet<i64> =
                 guard.watched_root_ids().into_iter().collect();
             (ids, guard.pending_dirty_snapshot())
         };
+        for (rid, summary) in self.ops.active_or_queued_dirty_by_root() {
+            watcher_dirty_by_root
+                .entry(rid)
+                .or_default()
+                .merge_from(&summary);
+        }
 
         enum BatchSlot {
             Resolved(PathBadgeEntry),
@@ -9950,11 +9978,10 @@ fn evaluate_disk_badge_slot_sync(
                 detail: None,
             });
         }
-        if watcher_dirty
-            || snap
-                .active_transfer_rels
-                .iter()
-                .any(|r| rel_matches_or_under_badge_prefix(r, norm_rel))
+        if snap
+            .active_transfer_rels
+            .iter()
+            .any(|r| rel_matches_or_under_badge_prefix(r, norm_rel))
         {
             return DiskSlotResult::Final(PathBadgeEntry {
                 path: raw_owned,
@@ -9992,7 +10019,7 @@ fn evaluate_disk_badge_slot_sync(
                                 let mtime_diff =
                                     match (metadata_mtime_ns(m), tracked.local_mtime_ns) {
                                         (Some(cur), Some(saved)) => cur != saved,
-                                        _ => false,
+                                        _ => watcher_dirty,
                                     };
                                 if size_diff || mtime_diff {
                                     PathBadgeStatus::Syncing

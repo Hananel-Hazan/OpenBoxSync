@@ -1810,6 +1810,20 @@ pub fn sweep_stale_boxparts_skipping(
     now: SystemTime,
     max_age: Duration,
 ) -> SweepFilesResult {
+    sweep_stale_boxparts_with_ignores(scan_dirs, skip_dirs, &[], active_temp_paths, now, max_age)
+}
+
+/// Deletes stale `.boxpart` temporary files older than `max_age`, pre-filtering regular non-`.boxpart`
+/// files via `readdir` `d_type` + filename suffix BEFORE calling `symlink_metadata`, and skipping
+/// both `skip_dirs` and ignored/excluded directories under `root_ignores`.
+pub fn sweep_stale_boxparts_with_ignores(
+    scan_dirs: &[PathBuf],
+    skip_dirs: &[PathBuf],
+    root_ignores: &[(PathBuf, crate::ignore::IgnoreFilter)],
+    active_temp_paths: &HashSet<PathBuf>,
+    now: SystemTime,
+    max_age: Duration,
+) -> SweepFilesResult {
     let normalized_active: HashSet<PathBuf> = active_temp_paths
         .iter()
         .map(|p| normalize_lexical_path(p))
@@ -1818,11 +1832,29 @@ pub fn sweep_stale_boxparts_skipping(
         .iter()
         .map(|p| normalize_lexical_path(p))
         .collect();
+    let normalized_root_ignores: Vec<(PathBuf, &crate::ignore::IgnoreFilter)> = root_ignores
+        .iter()
+        .map(|(root, ig)| (normalize_lexical_path(root), ig))
+        .collect();
+
     let is_skipped_dir = |p: &Path| {
         let lp = normalize_lexical_path(p);
-        normalized_skips
+        if normalized_skips
             .iter()
             .any(|sk| lp == *sk || lp.starts_with(sk))
+        {
+            return true;
+        }
+        for (norm_root, ig) in &normalized_root_ignores {
+            if lp != *norm_root && lp.starts_with(norm_root) {
+                if let Some(rel) = relative_subpath_str(norm_root, &lp) {
+                    if !rel.ends_with(".boxpart") && ig.should_ignore_local(&rel, true) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     };
 
     let mut result = SweepFilesResult::default();
@@ -1835,7 +1867,7 @@ pub fn sweep_stale_boxparts_skipping(
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || is_enotconn_error(&e) => continue,
             Err(e) => {
                 result
                     .errors
@@ -1847,6 +1879,7 @@ pub fn sweep_stale_boxparts_skipping(
         for entry in entries {
             let entry = match entry {
                 Ok(e) => e,
+                Err(e) if is_enotconn_error(&e) => continue,
                 Err(e) => {
                     result
                         .errors
@@ -1854,10 +1887,35 @@ pub fn sweep_stale_boxparts_skipping(
                     continue;
                 }
             };
+            let file_name = entry.file_name();
+            let is_boxpart = file_name.to_str().is_some_and(|n| n.ends_with(".boxpart"));
             let path = entry.path();
-            if is_skipped_dir(&path) {
-                continue;
+
+            // Zero-`lstat` fast path using `readdir` `d_type`: skip non-`.boxpart` regular files,
+            // symlinks, and excluded/ignored subdirectories without issuing `symlink_metadata`.
+            match entry.file_type() {
+                Ok(ft) => {
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        if !is_skipped_dir(&path) {
+                            stack.push(path);
+                        }
+                        continue;
+                    }
+                    if !ft.is_file() || !is_boxpart {
+                        continue;
+                    }
+                }
+                Err(e) if is_enotconn_error(&e) => continue,
+                Err(_) => {
+                    if is_skipped_dir(&path) {
+                        continue;
+                    }
+                }
             }
+
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) if is_enotconn_error(&e) => continue,
@@ -1873,17 +1931,12 @@ pub fn sweep_stale_boxparts_skipping(
                 continue;
             }
             if meta.is_dir() {
-                stack.push(path);
+                if !is_skipped_dir(&path) {
+                    stack.push(path);
+                }
                 continue;
             }
-            if !meta.is_file() {
-                continue;
-            }
-            let is_boxpart = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".boxpart"));
-            if !is_boxpart {
+            if !meta.is_file() || !is_boxpart {
                 continue;
             }
 
@@ -2348,7 +2401,7 @@ impl StartupValidator {
 
         // 5. Self-cleaning sweep
         let pruned_activity_rows = store.prune_activity_log(ACTIVITY_LOG_MAX_ROWS)?;
-        let reclaimed_db_pages = store.reclaim_space()?;
+        let reclaimed_db_pages = store.reclaim_space_for_startup()?;
 
         let active_temp_paths: HashSet<PathBuf> = store
             .list_active_temp_paths(env.now)?
@@ -2356,15 +2409,34 @@ impl StartupValidator {
             .map(PathBuf::from)
             .collect();
 
+        let mut root_ignores: Vec<(PathBuf, crate::ignore::IgnoreFilter)> = Vec::new();
+        for &rid in &healthy_roots {
+            if let Ok(Some(r)) = store.get_sync_root(rid) {
+                if r.sync_mode != SyncMode::OnlineOnly {
+                    let eff = effective_sync_root_path(&r).to_path_buf();
+                    let rules = store.list_exclusion_rules(r.id).unwrap_or_default();
+                    let ig = crate::ignore::IgnoreFilter::load_from_root(&eff, &rules);
+                    root_ignores.push((eff, ig));
+                }
+            }
+        }
+
         let mut scan_dirs = vec![env.app_paths.tmp_dir()];
         scan_dirs.extend(healthy_root_dirs);
-        let boxpart_sweep = sweep_stale_boxparts_skipping(
-            &scan_dirs,
-            &skip_boxpart_dirs,
-            &active_temp_paths,
-            env.now_system,
-            env.stale_boxpart_age,
-        );
+        let now_system = env.now_system;
+        let stale_boxpart_age = env.stale_boxpart_age;
+        let boxpart_sweep = tokio::task::spawn_blocking(move || {
+            sweep_stale_boxparts_with_ignores(
+                &scan_dirs,
+                &skip_boxpart_dirs,
+                &root_ignores,
+                &active_temp_paths,
+                now_system,
+                stale_boxpart_age,
+            )
+        })
+        .await
+        .map_err(|e| StartupError::Io(io::Error::other(e.to_string())))?;
 
         let mut aborted_upload_sessions = Vec::new();
         let mut abort_errors = Vec::new();

@@ -2093,6 +2093,11 @@ impl HydrationCacheManager {
 
     // --- Idle Sweeper & Immediate Clean Cache Purge ---
 
+    /// Fast lock-only check returning `true` when at least one clean read-cache block is resident.
+    pub fn has_cached_clean_blocks(&self) -> bool {
+        !self.lock_pool().blocks.is_empty()
+    }
+
     /// Evicts closed, clean, unpinned read-cache blocks whose last access is older than
     /// `idle_evict_secs`, shrinking clean cache disk usage to `0 bytes` when idle.
     /// Never touches `dirty_staging_files`, `pinned_items`, or blocks with active readers.
@@ -2184,8 +2189,10 @@ impl HydrationCacheManager {
                         }
                     }
                     _ = ticker.tick() => {
-                        if let Err(err) = mgr.evict_expired_clean_blocks().await {
-                            tracing::warn!(error = %err, "hydration idle sweeper tick failed");
+                        if mgr.has_cached_clean_blocks() {
+                            if let Err(err) = mgr.evict_expired_clean_blocks().await {
+                                tracing::warn!(error = %err, "hydration idle sweeper tick failed");
+                            }
                         }
                     }
                 }

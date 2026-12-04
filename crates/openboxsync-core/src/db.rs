@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
@@ -638,6 +639,8 @@ pub struct DeselectReport {
 /// Never stores unselected remote Box items or unpinned clean `OnlineOnly` items.
 pub struct StateStore {
     conn: Mutex<Connection>,
+    may_have_dirty_staging: AtomicBool,
+    may_have_pending_operations: AtomicBool,
 }
 
 impl StateStore {
@@ -697,6 +700,8 @@ impl StateStore {
 
         let store = Self {
             conn: Mutex::new(conn),
+            may_have_dirty_staging: AtomicBool::new(true),
+            may_have_pending_operations: AtomicBool::new(true),
         };
         if store.get_meta("schema_version")?.as_deref() != Some("2") {
             store.set_meta("schema_version", "2")?;
@@ -708,6 +713,18 @@ impl StateStore {
         }
 
         Ok(store)
+    }
+
+    /// Lock-free hint returning `false` when `dirty_staging_files` has been verified empty and no
+    /// dirty staging mutations have occurred since.
+    pub fn may_have_dirty_staging(&self) -> bool {
+        self.may_have_dirty_staging.load(Ordering::Acquire)
+    }
+
+    /// Lock-free hint returning `false` when `pending_operations` has been verified empty and no
+    /// operation enqueue/requeue mutations have occurred since.
+    pub fn may_have_pending_operations(&self) -> bool {
+        self.may_have_pending_operations.load(Ordering::Acquire)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
@@ -804,6 +821,28 @@ impl StateStore {
     /// Returns the number of freelist pages reclaimed.
     pub fn reclaim_space(&self) -> Result<i64, DbError> {
         let conn = self.lock_conn();
+        reclaim_space_conn(&conn)
+    }
+
+    /// Fast startup variant of [`Self::reclaim_space`]: skips `incremental_vacuum` and full
+    /// `wal_checkpoint(TRUNCATE)` when `freelist_count == 0` and the WAL file is small (`< 4 MiB`).
+    pub fn reclaim_space_for_startup(&self) -> Result<i64, DbError> {
+        const STARTUP_WAL_TRUNCATE_MIN_BYTES: u64 = 4 * 1024 * 1024;
+        let conn = self.lock_conn();
+        let before: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+        if before <= 0 {
+            let wal_large = conn
+                .path()
+                .filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(format!("{p}-wal")))
+                .and_then(|wal_path| fs::metadata(wal_path).ok())
+                .is_some_and(|m| m.len() >= STARTUP_WAL_TRUNCATE_MIN_BYTES);
+            if !wal_large {
+                return Ok(0);
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            return Ok(0);
+        }
         reclaim_space_conn(&conn)
     }
 
@@ -3080,6 +3119,7 @@ impl StateStore {
                 now,
             ],
         )?;
+        self.may_have_dirty_staging.store(true, Ordering::Release);
         conn.query_row(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -3188,6 +3228,8 @@ impl StateStore {
         while let Some(row) = rows.next()? {
             out.push(row_to_dirty_staging_file(row)?);
         }
+        self.may_have_dirty_staging
+            .store(!out.is_empty(), Ordering::Release);
         Ok(out)
     }
 
@@ -3210,6 +3252,9 @@ impl StateStore {
              WHERE dirty_state = 'uploading';",
             [now],
         )?;
+        if changed > 0 {
+            self.may_have_dirty_staging.store(true, Ordering::Release);
+        }
         Ok(changed)
     }
 
@@ -3240,6 +3285,7 @@ impl StateStore {
         if changed == 0 {
             return Err(DbError::NotFound(format!("dirty_staging_file {id}")));
         }
+        self.may_have_dirty_staging.store(true, Ordering::Release);
         conn.query_row(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -3283,6 +3329,7 @@ impl StateStore {
         if changed == 0 {
             return Err(DbError::NotFound(format!("dirty_staging_file {id}")));
         }
+        self.may_have_dirty_staging.store(true, Ordering::Release);
         conn.query_row(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -3509,6 +3556,7 @@ impl StateStore {
         )??;
 
         tx.commit()?;
+        self.may_have_dirty_staging.store(true, Ordering::Release);
         Ok((updated, superseded_staging_path))
     }
 
@@ -3523,6 +3571,9 @@ impl StateStore {
              WHERE dirty_state = 'uploading';",
             [&now],
         )?;
+        if n > 0 {
+            self.may_have_dirty_staging.store(true, Ordering::Release);
+        }
         Ok(n)
     }
 
@@ -3537,6 +3588,10 @@ impl StateStore {
              WHERE status IN ('running', 'preempted');",
             [&now],
         )?;
+        if n > 0 {
+            self.may_have_pending_operations
+                .store(true, Ordering::Release);
+        }
         Ok(n)
     }
 
@@ -3561,6 +3616,8 @@ impl StateStore {
                 now,
             ],
         )?;
+        self.may_have_pending_operations
+            .store(true, Ordering::Release);
         let id = conn.last_insert_rowid();
         conn.query_row(
             "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
@@ -3644,6 +3701,8 @@ impl StateStore {
             |row| Ok(row_to_pending_operation(row)),
         )??;
         tx.commit()?;
+        self.may_have_pending_operations
+            .store(true, Ordering::Release);
         Ok(row)
     }
 
@@ -3778,6 +3837,10 @@ impl StateStore {
         let mut out = Vec::new();
         for r in rows {
             out.push(r??);
+        }
+        if limit > 0 {
+            self.may_have_pending_operations
+                .store(!out.is_empty(), Ordering::Release);
         }
         Ok(out)
     }
@@ -4080,9 +4143,9 @@ fn has_tracked_file_under_prefix_conn(
 
 fn reclaim_space_conn(conn: &Connection) -> Result<i64, DbError> {
     let before: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
-    // PRAGMA incremental_vacuum yields one row per vacuumed page; we must drain
-    // the cursor completely so SQLite frees every freelist page instead of stopping after page 1.
-    {
+    if before > 0 {
+        // PRAGMA incremental_vacuum yields one row per vacuumed page; we must drain
+        // the cursor completely so SQLite frees every freelist page instead of stopping after page 1.
         let mut stmt = conn.prepare("PRAGMA incremental_vacuum;")?;
         let mut rows = stmt.query([])?;
         while rows.next()?.is_some() {}

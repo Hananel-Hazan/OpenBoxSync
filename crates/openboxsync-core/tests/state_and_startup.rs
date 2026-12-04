@@ -666,3 +666,68 @@ async fn test_unclean_previous_daemon_run_triggers_deep_integrity_check_and_logs
     assert!(!r2.previous_run_unclean);
     assert!(!r2.deep_integrity_check_ran);
 }
+
+#[tokio::test]
+async fn test_startup_boxpart_sweep_skips_boxignore_dirs_and_fast_reclaim_on_clean_db() {
+    let tmp = TempDir::new().unwrap();
+    let app_home = tmp.path().join("OpenBoxSync.AppImage.home");
+    let real_home = tmp.path().join("real-home");
+    let sync_dir = real_home.join("Box");
+    fs::create_dir_all(&app_home).unwrap();
+    fs::create_dir_all(&sync_dir).unwrap();
+
+    let paths = AppPaths::from_root(app_home);
+    paths.ensure_dirs().unwrap();
+    let mount_table = MountTable::from_mount_points([tmp.path().to_path_buf()]);
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("host-fast-startup").unwrap();
+    initialize_sync_root(
+        &store,
+        &mount_table,
+        "Box",
+        "0",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .mark_daemon_clean_shutdown("graceful_shutdown")
+        .unwrap();
+
+    // `.boxignore` excludes `build/` and `__pycache__/`.
+    fs::write(sync_dir.join(".boxignore"), "build/\n__pycache__/\n").unwrap();
+    fs::create_dir_all(sync_dir.join("docs")).unwrap();
+    fs::create_dir_all(sync_dir.join("build")).unwrap();
+    fs::write(sync_dir.join("docs/report.pdf"), b"clean-pdf").unwrap();
+    let active_stale_part = sync_dir.join("docs/report.pdf.boxpart");
+    let ignored_part = sync_dir.join("build/artifact.bin.boxpart");
+    fs::write(&active_stale_part, b"stale-part").unwrap();
+    fs::write(&ignored_part, b"ignored-dir-part").unwrap();
+
+    // Age `active_stale_part` and `ignored_part` well past the 24h stale threshold via `env.now_system`.
+    let future_now = std::time::SystemTime::now() + Duration::from_secs(48 * 3600);
+    let mut env = make_env(
+        paths,
+        RealUserHome::from_path(real_home),
+        "host-fast-startup",
+        mount_table,
+        None,
+    );
+    env.now_system = future_now;
+
+    let report = StartupValidator::validate(&store, &env, None, None)
+        .await
+        .unwrap();
+    assert_eq!(report.mode, StartupMode::Ready);
+    assert_eq!(report.sweep.boxparts_removed.len(), 1);
+    assert!(!active_stale_part.exists());
+    assert!(
+        ignored_part.exists(),
+        "startup sweep must skip .boxignore-excluded directories completely"
+    );
+
+    // Clean database with 0 freelist pages and tiny WAL performs 0-page fast startup reclaim.
+    assert_eq!(store.reclaim_space_for_startup().unwrap(), 0);
+}

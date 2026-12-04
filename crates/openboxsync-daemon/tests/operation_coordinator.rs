@@ -422,6 +422,7 @@ async fn test_durable_operation_queue_and_dirty_uploads_survive_daemon_restart()
     let p2_op = DurableOpPayload::LocalWatchSync {
         root_id: disk_root.id,
         dirty_prefixes: vec!["gone_before_restart.txt".to_string()],
+        shallow_dirs: Vec::new(),
         shallow_root_scan: false,
         full_root_scan: false,
     };

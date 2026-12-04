@@ -1551,18 +1551,30 @@ where
         }
     }
 
-    // Pass 2b: Fallback (size, sha1) match for files whose inode changed
+    // Pass 2b: Fallback (size, sha1) match for non-empty files whose inode changed.
+    // Empty (`0-byte`) files all share the identical empty SHA-1 (`da39a3ee...`), so never pair
+    // arbitrary `0-byte` files across unrelated folders by hash alone.
+    let mut new_local_files_by_size: HashMap<i64, Vec<&LocalSnapshotEntry>> = HashMap::new();
+    for &cand in &new_local_candidates {
+        if cand.item_type == ItemType::File && cand.size > 0 {
+            new_local_files_by_size
+                .entry(cand.size as i64)
+                .or_default()
+                .push(cand);
+        }
+    }
     for b in &missing_baseline {
-        if handled_box_ids.contains(&b.box_id) || b.item_type != ItemType::File {
+        if handled_box_ids.contains(&b.box_id) || b.item_type != ItemType::File || b.size <= 0 {
             continue;
         }
         let Some(ref b_sha1) = b.sha1 else {
             continue;
         };
-        if let Some(l) = new_local_candidates.iter().find(|cand| {
+        let Some(size_bucket) = new_local_files_by_size.get(&b.size) else {
+            continue;
+        };
+        if let Some(&l) = size_bucket.iter().find(|cand| {
             !used_new_local.contains(&cand.rel_path)
-                && cand.item_type == ItemType::File
-                && cand.size as i64 == b.size
                 && get_local_sha1(cand)
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case(b_sha1))
@@ -1924,6 +1936,9 @@ where
         return Vec::new();
     }
 
+    let mut sorted_baseline: Vec<&TrackedItem> = baseline.iter().collect();
+    sorted_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
     let mut claimed_box_ids: HashSet<String> = HashSet::new();
     let mut claimed_local_rels: HashSet<String> = HashSet::new();
     let mut detected = Vec::new();
@@ -1933,12 +1948,17 @@ where
             continue;
         }
         let from_prefix_slash = format!("{}/", b_folder.rel_path);
-        let mut b_descendants: Vec<&TrackedItem> = baseline
+        let from_prefix_upper = format!("{}0", b_folder.rel_path);
+        let desc_start =
+            sorted_baseline.partition_point(|b| b.rel_path.as_str() < from_prefix_slash.as_str());
+        let desc_end = desc_start
+            + sorted_baseline[desc_start..]
+                .partition_point(|b| b.rel_path.as_str() < from_prefix_upper.as_str());
+        let mut b_descendants: Vec<&TrackedItem> = sorted_baseline[desc_start..desc_end]
             .iter()
+            .copied()
             .filter(|b| {
-                b.rel_path.starts_with(&from_prefix_slash)
-                    && !already_handled_box_ids.contains(&b.box_id)
-                    && !claimed_box_ids.contains(&b.box_id)
+                !already_handled_box_ids.contains(&b.box_id) && !claimed_box_ids.contains(&b.box_id)
             })
             .collect();
         b_descendants.sort_by(|a, b| {
@@ -3141,6 +3161,29 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        self.reconcile_local_scoped_with_shallow_dirs(
+            root,
+            dirty_prefixes,
+            &[],
+            shallow_root_scan,
+            cancel,
+            progress,
+        )
+        .await
+    }
+
+    /// Scoped local reconciliation supporting non-recursive single-directory checks (`shallow_dirs`
+    /// and `shallow_root_scan`) alongside subtree `dirty_prefixes`, offloading all disk walks onto
+    /// `spawn_blocking` and pruning unchanged child folder subtrees before querying Box API.
+    pub async fn reconcile_local_scoped_with_shallow_dirs(
+        &self,
+        root: &SyncRoot,
+        dirty_prefixes: &[String],
+        shallow_dirs: &[String],
+        shallow_root_scan: bool,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
         if root.sync_mode == SyncMode::OnlineOnly {
             return Ok(SyncRunReport::empty_completed());
         }
@@ -3153,7 +3196,21 @@ impl SyncEngine {
                 .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
                 .await;
         }
-        if !shallow_root_scan && dirty_prefixes.is_empty() {
+
+        let mut do_shallow_root = shallow_root_scan;
+        let mut norm_shallow_dirs: Vec<String> = Vec::new();
+        for raw_dir in shallow_dirs {
+            let norm = normalize_rel_path(raw_dir);
+            if norm.is_empty() {
+                do_shallow_root = true;
+            } else {
+                norm_shallow_dirs.push(norm);
+            }
+        }
+        norm_shallow_dirs.sort();
+        norm_shallow_dirs.dedup();
+
+        if !do_shallow_root && norm_shallow_dirs.is_empty() && dirty_prefixes.is_empty() {
             return self
                 .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
                 .await;
@@ -3177,70 +3234,130 @@ impl SyncEngine {
         let mut scoped_rejected_map: HashMap<String, RejectedUpload> = HashMap::new();
         let mut combined_prefixes: Vec<String> = dirty_prefixes.to_vec();
 
-        if shallow_root_scan {
+        // Collect shallow directory targets (`""` for root, plus any non-empty `shallow_dirs` whose
+        // folder row is already tracked in SQLite; untracked folders fall back to subtree scan).
+        let mut shallow_targets: Vec<(String, Vec<TrackedItem>)> = Vec::new();
+        if do_shallow_root {
             let direct_root_baseline =
                 self.store
                     .list_direct_tracked_children(root.id, &root.box_folder_id, "")?;
-            let direct_tracked_rels: HashSet<String> = direct_root_baseline
-                .iter()
-                .map(|b| b.rel_path.clone())
-                .collect();
-            let direct_root_scan = scan_local_direct_children_checked(
-                &root_dir,
-                "",
-                &base_ignore,
-                Some(&direct_tracked_rels),
-                trust_inodes,
-            )?;
-            for col in direct_root_scan.case_collisions {
-                scoped_collisions.insert(col.skipped_rel_path.clone(), col);
-            }
             for rej in self.store.list_rejected_uploads_for_root(root.id)? {
                 if parent_rel_of(&rej.rel_path).is_empty() {
                     scoped_rejected_map.insert(rej.rel_path.clone(), rej);
                 }
             }
-
-            let direct_local_by_rel: HashMap<&str, &LocalSnapshotEntry> = direct_root_scan
-                .entries
-                .iter()
-                .map(|l| (l.rel_path.as_str(), l))
-                .collect();
-            let direct_base_by_rel: HashMap<&str, &TrackedItem> = direct_root_baseline
-                .iter()
-                .map(|b| (b.rel_path.as_str(), b))
-                .collect();
-
-            for base in &direct_root_baseline {
-                if base_ignore
-                    .should_ignore_local(&base.rel_path, base.item_type == ItemType::Folder)
-                {
-                    combined_prefixes.push(base.rel_path.clone());
-                    continue;
-                }
-                match direct_local_by_rel.get(base.rel_path.as_str()) {
-                    None => {
-                        combined_prefixes.push(base.rel_path.clone());
-                    }
-                    Some(loc) => {
-                        let unchanged_top_item = base.item_type == loc.item_type
-                            && matches!(
-                                base.sync_state,
-                                SyncState::Synced | SyncState::ConflictPendingUser
-                            )
-                            && (base.item_type == ItemType::Folder
-                                || (base.size == loc.size as i64
-                                    && base.local_mtime_ns == Some(loc.mtime_ns)));
-                        if !unchanged_top_item {
-                            combined_prefixes.push(base.rel_path.clone());
+            shallow_targets.push((String::new(), direct_root_baseline));
+        }
+        for sdir in norm_shallow_dirs {
+            match self.store.get_tracked_item_by_rel_path(root.id, &sdir)? {
+                Some(tracked_dir) if tracked_dir.item_type == ItemType::Folder => {
+                    let direct_base = self.store.list_direct_tracked_children(
+                        root.id,
+                        &tracked_dir.box_id,
+                        &sdir,
+                    )?;
+                    for rej in self.store.list_rejected_uploads_by_prefix(root.id, &sdir)? {
+                        if parent_rel_of(&rej.rel_path) == sdir {
+                            scoped_rejected_map.insert(rej.rel_path.clone(), rej);
                         }
                     }
+                    shallow_targets.push((sdir, direct_base));
+                }
+                _ => {
+                    combined_prefixes.push(sdir);
                 }
             }
-            for loc in &direct_root_scan.entries {
-                if !direct_base_by_rel.contains_key(loc.rel_path.as_str()) {
-                    combined_prefixes.push(loc.rel_path.clone());
-                }
+        }
+
+        if !shallow_targets.is_empty() {
+            let shallow_root_dir = root_dir.clone();
+            let shallow_base_ignore = base_ignore.clone();
+            let (shallow_discovered_prefixes, shallow_cols) = tokio::task::spawn_blocking(
+                move || -> Result<(Vec<String>, Vec<CaseCollisionWarning>), ReconcileError> {
+                    let mut out_prefixes = Vec::new();
+                    let mut out_cols = Vec::new();
+                    for (dir_rel, direct_baseline) in shallow_targets {
+                        if !dir_rel.is_empty()
+                            && fs::symlink_metadata(shallow_root_dir.join(&dir_rel)).is_err()
+                        {
+                            out_prefixes.push(dir_rel);
+                            continue;
+                        }
+                        let mut dir_ignore = ignore_for_rel_prefix(
+                            &shallow_root_dir,
+                            &dir_rel,
+                            &shallow_base_ignore,
+                        );
+                        if !dir_rel.is_empty() {
+                            if let Ok(content) = fs::read_to_string(
+                                shallow_root_dir.join(&dir_rel).join(BOXIGNORE_FILENAME),
+                            ) {
+                                dir_ignore.add_boxignore_file(&dir_rel, &content);
+                            }
+                        }
+                        let direct_tracked_rels: HashSet<String> =
+                            direct_baseline.iter().map(|b| b.rel_path.clone()).collect();
+                        let direct_scan = scan_local_direct_children_checked(
+                            &shallow_root_dir,
+                            &dir_rel,
+                            &dir_ignore,
+                            Some(&direct_tracked_rels),
+                            trust_inodes,
+                        )?;
+                        out_cols.extend(direct_scan.case_collisions);
+
+                        let direct_local_by_rel: HashMap<&str, &LocalSnapshotEntry> = direct_scan
+                            .entries
+                            .iter()
+                            .map(|l| (l.rel_path.as_str(), l))
+                            .collect();
+                        let direct_base_by_rel: HashMap<&str, &TrackedItem> = direct_baseline
+                            .iter()
+                            .map(|b| (b.rel_path.as_str(), b))
+                            .collect();
+
+                        for base in &direct_baseline {
+                            if dir_ignore.should_ignore_local(
+                                &base.rel_path,
+                                base.item_type == ItemType::Folder,
+                            ) {
+                                out_prefixes.push(base.rel_path.clone());
+                                continue;
+                            }
+                            match direct_local_by_rel.get(base.rel_path.as_str()) {
+                                None => {
+                                    out_prefixes.push(base.rel_path.clone());
+                                }
+                                Some(loc) => {
+                                    let unchanged_item = base.item_type == loc.item_type
+                                        && matches!(
+                                            base.sync_state,
+                                            SyncState::Synced | SyncState::ConflictPendingUser
+                                        )
+                                        && (base.item_type == ItemType::Folder
+                                            || (base.size == loc.size as i64
+                                                && base.local_mtime_ns == Some(loc.mtime_ns)));
+                                    if !unchanged_item {
+                                        out_prefixes.push(base.rel_path.clone());
+                                    }
+                                }
+                            }
+                        }
+                        for loc in &direct_scan.entries {
+                            if !direct_base_by_rel.contains_key(loc.rel_path.as_str()) {
+                                out_prefixes.push(loc.rel_path.clone());
+                            }
+                        }
+                    }
+                    Ok((out_prefixes, out_cols))
+                },
+            )
+            .await
+            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+            check_cancelled(cancel)?;
+            combined_prefixes.extend(shallow_discovered_prefixes);
+            for col in shallow_cols {
+                scoped_collisions.insert(col.skipped_rel_path.clone(), col);
             }
         }
 
@@ -3290,38 +3407,52 @@ impl SyncEngine {
                     known_tracked_rels.insert(sib.rel_path);
                 }
             }
-        }
-
-        // 2. Scan ONLY dirty local prefixes (with sibling case-collision detection).
-        let mut local_by_rel: HashMap<String, LocalSnapshotEntry> = HashMap::new();
-        for pfx in &prefixes {
-            check_cancelled(cancel)?;
-            let scan_out = scan_local_subtree_checked_with_progress(
-                &root_dir,
-                pfx,
-                &base_ignore,
-                Some(&known_tracked_rels),
-                trust_inodes,
-                cancel,
-                |_| {},
-            )?;
-            for entry in scan_out.entries {
-                local_by_rel.insert(entry.rel_path.clone(), entry);
-            }
-            for col in scan_out.case_collisions {
-                scoped_collisions.insert(col.skipped_rel_path.clone(), col);
-            }
             for rej in self.store.list_rejected_uploads_by_prefix(root.id, pfx)? {
                 scoped_rejected_map.insert(rej.rel_path.clone(), rej);
             }
         }
-        let mut local_entries: Vec<LocalSnapshotEntry> = local_by_rel.into_values().collect();
-        local_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        // 2. Scan ONLY dirty local prefixes off Tokio async workers (with sibling case-collision detection).
+        let scan_root_dir = root_dir.clone();
+        let scan_ignore = base_ignore.clone();
+        let scan_prefixes = prefixes.clone();
+        let scan_cancel = cancel.cloned();
+        let (mut local_entries, subtree_cols) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<LocalSnapshotEntry>, Vec<CaseCollisionWarning>), ReconcileError> {
+                let mut local_by_rel: HashMap<String, LocalSnapshotEntry> = HashMap::new();
+                let mut cols: Vec<CaseCollisionWarning> = Vec::new();
+                for pfx in &scan_prefixes {
+                    check_cancelled(scan_cancel.as_ref())?;
+                    let scan_out = scan_local_subtree_checked_with_progress(
+                        &scan_root_dir,
+                        pfx,
+                        &scan_ignore,
+                        Some(&known_tracked_rels),
+                        trust_inodes,
+                        scan_cancel.as_ref(),
+                        |_| {},
+                    )?;
+                    for entry in scan_out.entries {
+                        local_by_rel.insert(entry.rel_path.clone(), entry);
+                    }
+                    cols.extend(scan_out.case_collisions);
+                }
+                let mut entries: Vec<LocalSnapshotEntry> = local_by_rel.into_values().collect();
+                entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                Ok((entries, cols))
+            },
+        )
+        .await
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+        check_cancelled(cancel)?;
+        for col in subtree_cols {
+            scoped_collisions.insert(col.skipped_rel_path.clone(), col);
+        }
 
         // Cross-folder move guard (direction 1): if a new local item inside `dirty_prefixes` has
-        // an inode (or, on non-POSIX-inode mounts, byte size + SHA-1) matching a vanished tracked
-        // file outside our scanned prefixes, pull that vanished baseline file directly into the
-        // scoped batch so it pairs in O(1) without walking unrelated folders on disk.
+        // an inode (or, on non-POSIX-inode mounts, non-zero byte size + SHA-1) matching a vanished
+        // tracked file outside our scanned prefixes, pull that vanished baseline file directly into
+        // the scoped batch so it pairs in O(1) without walking unrelated folders on disk.
         let mut shared_sha1_cache: HashMap<String, Option<String>> = HashMap::new();
         let mut extra_source_files: Vec<TrackedItem> = Vec::new();
         {
@@ -3357,7 +3488,7 @@ impl SyncEngine {
                             }
                         }
                     }
-                } else if l.item_type == ItemType::File {
+                } else if l.item_type == ItemType::File && l.size > 0 {
                     for existing in self
                         .store
                         .list_tracked_files_by_size(root.id, l.size as i64)?
@@ -3395,12 +3526,93 @@ impl SyncEngine {
         let scoped_existing_rejected: Vec<RejectedUpload> =
             scoped_rejected_map.into_values().collect();
         let scoped_collision_vec: Vec<CaseCollisionWarning> =
-            scoped_collisions.into_values().collect();
+            scoped_collisions.values().cloned().collect();
         let case_collisions_skipped =
             self.sync_case_collisions(root.id, &scoped_existing_rejected, &scoped_collision_vec)?;
 
         let mut baseline: Vec<TrackedItem> = baseline_by_id.into_values().collect();
         baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        // 2a. Prune 100%-unchanged tracked subfolders under `prefixes` BEFORE crawling Box API so
+        //     editing a single file inside a large directory never crawls its untouched child trees.
+        let mut dirty_ancestor_folders: HashSet<String> = HashSet::new();
+        {
+            let mark_ancestors = |rel: &str, is_folder: bool, set: &mut HashSet<String>| {
+                if is_folder && !rel.is_empty() {
+                    set.insert(rel.to_string());
+                }
+                let mut cur = rel;
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    if parent.is_empty() || !set.insert(parent.to_string()) {
+                        break;
+                    }
+                    cur = parent;
+                }
+            };
+
+            let local_ref_by_rel: HashMap<&str, &LocalSnapshotEntry> = local_entries
+                .iter()
+                .map(|l| (l.rel_path.as_str(), l))
+                .collect();
+            let base_ref_by_rel: HashMap<&str, &TrackedItem> =
+                baseline.iter().map(|b| (b.rel_path.as_str(), b)).collect();
+
+            for b in &baseline {
+                let is_dirty = base_ignore
+                    .should_ignore_local(&b.rel_path, b.item_type == ItemType::Folder)
+                    || match local_ref_by_rel.get(b.rel_path.as_str()) {
+                        None => true,
+                        Some(loc) => {
+                            !(b.item_type == loc.item_type
+                                && matches!(
+                                    b.sync_state,
+                                    SyncState::Synced | SyncState::ConflictPendingUser
+                                )
+                                && (b.item_type == ItemType::Folder
+                                    || (b.size == loc.size as i64
+                                        && b.local_mtime_ns == Some(loc.mtime_ns))))
+                        }
+                    };
+                if is_dirty {
+                    mark_ancestors(
+                        &b.rel_path,
+                        b.item_type == ItemType::Folder,
+                        &mut dirty_ancestor_folders,
+                    );
+                }
+            }
+            for l in &local_entries {
+                if !base_ref_by_rel.contains_key(l.rel_path.as_str()) {
+                    mark_ancestors(
+                        &l.rel_path,
+                        l.item_type == ItemType::Folder,
+                        &mut dirty_ancestor_folders,
+                    );
+                }
+            }
+            for col_rel in scoped_collisions.keys() {
+                mark_ancestors(col_rel, false, &mut dirty_ancestor_folders);
+            }
+        }
+
+        let mut clean_unchanged_folder_ids: HashSet<String> = HashSet::new();
+        let mut clean_unchanged_folder_rels_raw: Vec<String> = Vec::new();
+        for b in &baseline {
+            if b.item_type == ItemType::Folder && !dirty_ancestor_folders.contains(&b.rel_path) {
+                clean_unchanged_folder_ids.insert(b.box_id.clone());
+                clean_unchanged_folder_rels_raw.push(b.rel_path.clone());
+            }
+        }
+        let clean_unchanged_prefixes: Vec<String> =
+            coalesce_rel_prefixes(&clean_unchanged_folder_rels_raw).unwrap_or_default();
+        if !clean_unchanged_prefixes.is_empty() {
+            baseline
+                .retain(|b| !is_equal_or_under_any_prefix(&b.rel_path, &clean_unchanged_prefixes));
+            local_entries
+                .retain(|l| !is_equal_or_under_any_prefix(&l.rel_path, &clean_unchanged_prefixes));
+        }
+        let clean_unchanged_prefix_set: HashSet<String> =
+            clean_unchanged_folder_rels_raw.into_iter().collect();
 
         // 2b. Pre-detect vanished -> new folder subtree moves before querying Box API so renaming
         //     or moving a folder with M subfolders + N files executes 0 subfolder crawls.
@@ -3436,7 +3648,8 @@ impl SyncEngine {
             }
         }
 
-        // 3. Fetch remote Box metadata ONLY for the dirty prefixes (never listing siblings).
+        // 3. Fetch remote Box metadata ONLY for the dirty prefixes (never listing siblings or
+        //    clean unchanged child folder subtrees).
         let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
         let mut parent_listing_cache: HashMap<String, Vec<BoxEntry>> = HashMap::new();
 
@@ -3534,22 +3747,31 @@ impl SyncEngine {
 
         for pfx in &prefixes {
             check_cancelled(cancel)?;
-            if pre_moved_local_rels.contains(pfx) {
+            if pre_moved_local_rels.contains(pfx) || clean_unchanged_prefix_set.contains(pfx) {
                 continue;
             }
             let pfx_ignore = ignore_for_rel_prefix(&root_dir, pfx, &base_ignore);
             if let Some(tracked) = self.store.get_tracked_item_by_rel_path(root.id, pfx)? {
-                if pre_moved_box_ids.contains(&tracked.box_id) {
+                if pre_moved_box_ids.contains(&tracked.box_id)
+                    || clean_unchanged_folder_ids.contains(&tracked.box_id)
+                {
                     continue;
                 }
                 match tracked.item_type {
                     ItemType::Folder => {
-                        let children = match fetch_remote_subtrees_concurrent(
+                        let children = match fetch_remote_subtrees_concurrent_with_folder_filter(
                             &self.client,
                             vec![(tracked.box_id.clone(), pfx.clone())],
                             &pfx_ignore,
                             DEFAULT_REMOTE_CRAWL_CONCURRENCY,
                             cancel,
+                            |entry, child_rel| {
+                                !(clean_unchanged_folder_ids.contains(&entry.id)
+                                    && is_equal_or_under_any_prefix(
+                                        child_rel,
+                                        &clean_unchanged_prefixes,
+                                    ))
+                            },
                             |_| {},
                         )
                         .await
@@ -9231,12 +9453,27 @@ fn should_fallback_for_scoped_deletes(
     if deletes.is_empty() {
         return false;
     }
-    if !trust_inodes {
-        return true;
-    }
 
     let base_by_id: HashMap<&str, &TrackedItem> =
         baseline.iter().map(|b| (b.box_id.as_str(), b)).collect();
+
+    if !trust_inodes {
+        for (box_id, rel_path) in &deletes {
+            if fs::symlink_metadata(root_dir.join(rel_path)).is_ok() {
+                return true;
+            }
+            let Some(base) = base_by_id.get(box_id) else {
+                return true;
+            };
+            // On non-POSIX-inode mounts, 0-byte files are never paired as moves, so deleting
+            // 0-byte lock/marker files never requires falling back to a full-root disk scan.
+            if base.item_type == ItemType::Folder || base.size > 0 {
+                return true;
+            }
+        }
+        return false;
+    }
+
     let mut missing_inodes: HashSet<(i64, i64)> = HashSet::new();
 
     for (box_id, rel_path) in deletes {

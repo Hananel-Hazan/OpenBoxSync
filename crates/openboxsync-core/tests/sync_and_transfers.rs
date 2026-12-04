@@ -4272,3 +4272,455 @@ async fn test_folder_rename_with_50_subfolders_and_200_files_on_non_posix_mount_
         .unwrap();
     assert_eq!(sample_file.rel_path, "FolderB/sub_49/doc_199.txt");
 }
+
+#[tokio::test]
+async fn test_zero_byte_files_never_paired_as_moves_on_non_posix_mount() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join(".AppImage.home");
+    let store = Arc::new(StateStore::open(&home.join("state.sqlite")).unwrap());
+    let root_dir = tmp.path().join("FuseblkBox");
+    fs::create_dir_all(root_dir.join("FolderA")).unwrap();
+    fs::create_dir_all(root_dir.join("FolderB")).unwrap();
+
+    let mount_table = MountTable::from_entries([(tmp.path().to_path_buf(), Some("fuseblk"))]);
+    assert!(!mount_table.supports_reliable_posix_inodes(&root_dir));
+
+    let root = initialize_sync_root(
+        &store,
+        &mount_table,
+        "0",
+        "FuseblkBox",
+        SyncMode::ActiveTwoWay,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    let now = format_utc(Utc::now());
+    let empty_sha1 = hex::encode(Sha1::digest(b""));
+    let fld_a_mtime = fs::metadata(root_dir.join("FolderA"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let fld_b_mtime = fs::metadata(root_dir.join("FolderB"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+
+    store
+        .bulk_upsert_tracked_items(&[
+            TrackedItem {
+                box_id: "fld-a".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "FolderA".to_string(),
+                name: "FolderA".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now.clone()),
+                local_mtime_ns: Some(fld_a_mtime),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "fld-b".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "FolderB".to_string(),
+                name: "FolderB".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now.clone()),
+                local_mtime_ns: Some(fld_b_mtime),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "empty-old-id".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld-a".to_string()),
+                item_type: ItemType::File,
+                rel_path: "FolderA/old_empty.flag".to_string(),
+                name: "old_empty.flag".to_string(),
+                size: 0,
+                sha1: Some(empty_sha1.clone()),
+                etag: Some("etag-empty-1".to_string()),
+                remote_modified_at: Some(now.clone()),
+                local_mtime_ns: Some(fld_a_mtime),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now,
+            },
+        ])
+        .unwrap();
+
+    // `FolderA/old_empty.flag` is deleted locally while an unrelated 0-byte `FolderB/new_empty.lock` is created.
+    fs::write(root_dir.join("FolderB/new_empty.lock"), b"").unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/empty-old-id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "type": "file",
+            "id": "empty-old-id",
+            "name": "old_empty.flag",
+            "etag": "etag-empty-1",
+            "sha1": empty_sha1,
+            "size": 0,
+            "item_status": "active",
+            "parent": { "id": "fld-a", "type": "folder" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-b/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 0,
+            "entries": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Must NEVER move/rename `empty-old-id` via PUT!
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/empty-old-id"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Must delete `empty-old-id` and upload `new_empty.lock` as a brand-new Box file!
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/files/empty-old-id"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [{
+                "type": "file",
+                "id": "empty-new-id",
+                "name": "new_empty.lock",
+                "etag": "etag-new-1",
+                "sha1": empty_sha1,
+                "size": 0,
+                "parent": { "id": "fld-b", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy()).with_mount_table(mount_table);
+    let report = engine
+        .reconcile_local_scoped_with_shallow_dirs(
+            &root,
+            &[],
+            &["FolderA".to_string(), "FolderB".to_string()],
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    match report {
+        SyncRunReport::Completed {
+            remote_moves,
+            remote_deletes,
+            uploads,
+            ..
+        } => {
+            assert_eq!(
+                remote_moves, 0,
+                "0-byte files must never be paired as moves"
+            );
+            assert_eq!(remote_deletes, 1);
+            assert_eq!(uploads, 1);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    assert!(store
+        .get_tracked_item_by_box_id("empty-old-id")
+        .unwrap()
+        .is_none());
+    let new_item = store
+        .get_tracked_item_by_box_id("empty-new-id")
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_item.rel_path, "FolderB/new_empty.lock");
+}
+
+#[tokio::test]
+async fn test_scoped_sync_with_shallow_dirs_skips_untouched_nested_subfolders() {
+    let tmp = TempDir::new().unwrap();
+    let (store, root, root_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let proj_dir = root_dir.join("Project");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let notes_path = proj_dir.join("notes.md");
+    let v1 = b"initial project notes";
+    fs::write(&notes_path, v1).unwrap();
+
+    let now = format_utc(Utc::now());
+    let mtime_of = |p: &Path| -> i64 {
+        fs::metadata(p)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64
+    };
+
+    let mut seeded: Vec<TrackedItem> = vec![
+        TrackedItem {
+            box_id: "fld-proj".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "Project".to_string(),
+            name: "Project".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now.clone()),
+            local_mtime_ns: Some(mtime_of(&proj_dir)),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        },
+        TrackedItem {
+            box_id: "file-notes".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("fld-proj".to_string()),
+            item_type: ItemType::File,
+            rel_path: "Project/notes.md".to_string(),
+            name: "notes.md".to_string(),
+            size: v1.len() as i64,
+            sha1: Some(hex::encode(Sha1::digest(v1))),
+            etag: Some("etag-notes-1".to_string()),
+            remote_modified_at: Some(now.clone()),
+            local_mtime_ns: Some(mtime_of(&notes_path)),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        },
+    ];
+
+    let mut sub_entries_json = Vec::new();
+    for s in 0..8 {
+        let sub_name = format!("Sub_{s:02}");
+        let sub_rel = format!("Project/{sub_name}");
+        let sub_id = format!("fld-sub-{s:02}");
+        let sub_dir = root_dir.join(&sub_rel);
+        fs::create_dir_all(&sub_dir).unwrap();
+        let child_file = sub_dir.join("data.txt");
+        let child_bytes = format!("clean-child-{s}").into_bytes();
+        fs::write(&child_file, &child_bytes).unwrap();
+
+        sub_entries_json.push(serde_json::json!({
+            "type": "folder",
+            "id": sub_id,
+            "name": sub_name,
+            "etag": "1",
+            "parent": { "id": "fld-proj", "type": "folder" }
+        }));
+        seeded.push(TrackedItem {
+            box_id: sub_id.clone(),
+            sync_root_id: root.id,
+            parent_box_id: Some("fld-proj".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: sub_rel.clone(),
+            name: sub_name,
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now.clone()),
+            local_mtime_ns: Some(mtime_of(&sub_dir)),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        });
+        seeded.push(TrackedItem {
+            box_id: format!("file-sub-{s:02}"),
+            sync_root_id: root.id,
+            parent_box_id: Some(sub_id),
+            item_type: ItemType::File,
+            rel_path: format!("{sub_rel}/data.txt"),
+            name: "data.txt".to_string(),
+            size: child_bytes.len() as i64,
+            sha1: Some(hex::encode(Sha1::digest(&child_bytes))),
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now.clone()),
+            local_mtime_ns: Some(mtime_of(&child_file)),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        });
+    }
+    store.bulk_upsert_tracked_items(&seeded).unwrap();
+
+    // Edit `Project/notes.md` while leaving all 8 nested subfolders untouched.
+    let v2 = b"updated project notes without touching child trees";
+    fs::write(&notes_path, v2).unwrap();
+    let v2_sha1 = hex::encode(Sha1::digest(v2));
+
+    let server = MockServer::start().await;
+    let mut proj_entries = sub_entries_json;
+    proj_entries.push(serde_json::json!({
+        "type": "file",
+        "id": "file-notes",
+        "name": "notes.md",
+        "etag": "etag-notes-2",
+        "sha1": v2_sha1,
+        "size": v2.len(),
+        "parent": { "id": "fld-proj", "type": "folder" }
+    }));
+
+    // Pass A (`shallow_dirs = ["Project"]`): narrows directly to `Project/notes.md` via O(1)
+    // `GET /2.0/files/file-notes` without listing ANY folder!
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file-notes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "type": "file",
+            "id": "file-notes",
+            "name": "notes.md",
+            "etag": "etag-notes-1",
+            "sha1": hex::encode(Sha1::digest(v1)),
+            "size": v1.len(),
+            "item_status": "active",
+            "parent": { "id": "fld-proj", "type": "folder" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Pass B (deep `prefixes = ["Project"]`): lists `fld-proj` once while pruning all 8 clean
+    // nested subfolders (`fld-sub-00..07`)!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-proj/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": proj_entries.len(),
+            "entries": proj_entries
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Forbid ANY Box API folder-items call to `0` or to ANY untouched child subfolder `fld-sub-00..07`!
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    for s in 0..8 {
+        Mock::given(method("GET"))
+            .and(path(format!("/2.0/folders/fld-sub-{s:02}/items")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+
+    let v3 = b"third revision via deep prefix with child subfolder pruning";
+    let v3_sha1 = hex::encode(Sha1::digest(v3));
+    let upload_calls = Arc::new(AtomicUsize::new(0));
+    let upload_calls_srv = Arc::clone(&upload_calls);
+    let v2_sha1_srv = v2_sha1.clone();
+    let v3_sha1_srv = v3_sha1.clone();
+    let v2_len = v2.len();
+    let v3_len = v3.len();
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/file-notes/content"))
+        .respond_with(move |_req: &Request| {
+            let call = upload_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let (etag, sha, sz) = if call == 0 {
+                ("etag-notes-2", v2_sha1_srv.as_str(), v2_len)
+            } else {
+                ("etag-notes-3", v3_sha1_srv.as_str(), v3_len)
+            };
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [{
+                    "type": "file",
+                    "id": "file-notes",
+                    "name": "notes.md",
+                    "etag": etag,
+                    "sha1": sha,
+                    "size": sz,
+                    "parent": { "id": "fld-proj", "type": "folder" }
+                }]
+            }))
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep_shallow = engine
+        .reconcile_local_scoped_with_shallow_dirs(
+            &root,
+            &[],
+            &["Project".to_string()],
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    match rep_shallow {
+        SyncRunReport::Completed { uploads, .. } => assert_eq!(uploads, 1),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    fs::write(&notes_path, v3).unwrap();
+    let rep_deep = engine
+        .reconcile_local_scoped_with_hooks(&root, &["Project".to_string()], false, None, None)
+        .await
+        .unwrap();
+    match rep_deep {
+        SyncRunReport::Completed { uploads, .. } => assert_eq!(uploads, 1),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 18);
+}

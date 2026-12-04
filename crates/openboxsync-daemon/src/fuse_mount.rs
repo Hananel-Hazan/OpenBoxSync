@@ -4308,7 +4308,10 @@ impl OnlineOnlyMountHandle {
     /// `/dev/fuse` loop task to exit (preventing any orphaned `ENOTCONN` mountpoint).
     pub async fn unmount(self) -> io::Result<()> {
         let _ = self.shutdown_tx.send(true);
-        let unmount_res = unmount_fuse_mountpoint(&self.mountpoint);
+        let mp = self.mountpoint.clone();
+        let unmount_res = tokio::task::spawn_blocking(move || unmount_fuse_mountpoint(&mp))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
         let _ = tokio::time::timeout(Duration::from_secs(5), self.loop_task).await;
         unmount_res
     }
@@ -4376,7 +4379,7 @@ impl OnlineOnlyMountManager {
             HashMap::new()
         };
 
-        let mut to_unmount: Vec<OnlineOnlyMountHandle> = {
+        let to_unmount: Vec<OnlineOnlyMountHandle> = {
             let mut guard = self.mounts.lock().await;
             let stale_ids: Vec<i64> = guard
                 .iter()
@@ -4392,22 +4395,8 @@ impl OnlineOnlyMountManager {
                 .collect()
         };
 
-        // Always unmount nested child mounts deepest-first.
-        to_unmount.sort_by(|a, b| {
-            let ka = (
-                a.mountpoint().components().count(),
-                a.mountpoint().as_os_str().len(),
-            );
-            let kb = (
-                b.mountpoint().components().count(),
-                b.mountpoint().as_os_str().len(),
-            );
-            kb.cmp(&ka).then_with(|| b.root_id().cmp(&a.root_id()))
-        });
-
-        for h in to_unmount {
-            let _ = h.unmount().await;
-        }
+        // Unmount nested child mounts deepest-first, running mounts at the same depth concurrently.
+        unmount_handles_parallel_deepest_first(to_unmount).await;
 
         let Some((client, hydration)) = client_and_hydration else {
             return Ok(());
@@ -4420,32 +4409,70 @@ impl OnlineOnlyMountManager {
             return Ok(());
         }
 
-        // Mount shallowest-first for deterministic ordering.
-        let mut ordered_desired: Vec<(i64, SyncRoot)> = desired.into_iter().collect();
-        ordered_desired.sort_by(|a, b| {
-            let pa = effective_sync_root_path(&a.1);
-            let pb = effective_sync_root_path(&b.1);
-            let ka = (pa.components().count(), pa.as_os_str().len());
-            let kb = (pb.components().count(), pb.as_os_str().len());
-            ka.cmp(&kb).then_with(|| a.0.cmp(&b.0))
-        });
-
-        for (rid, root) in ordered_desired {
-            let already_mounted = self.mounts.lock().await.contains_key(&rid);
-            if already_mounted {
+        // Mount shallowest-first by depth tier, mounting disjoint roots in the same tier concurrently.
+        let already_mounted: HashSet<i64> = {
+            let guard = self.mounts.lock().await;
+            guard.keys().copied().collect()
+        };
+        let mut by_depth: std::collections::BTreeMap<usize, Vec<(i64, SyncRoot)>> =
+            std::collections::BTreeMap::new();
+        for (rid, root) in desired {
+            if already_mounted.contains(&rid) {
                 continue;
             }
-            let handle = OnlineOnlyMountHandle::mount(
-                root,
-                self.app_paths.clone(),
-                Arc::clone(&self.store),
-                Arc::clone(&client),
-                Arc::clone(&hydration),
-                Arc::clone(&self.notifier),
-                self.config.clone(),
-            )
-            .await?;
-            self.mounts.lock().await.insert(rid, handle);
+            let depth = effective_sync_root_path(&root).components().count();
+            by_depth.entry(depth).or_default().push((rid, root));
+        }
+
+        for (_depth, mut tier) in by_depth {
+            tier.sort_by_key(|(rid, _)| *rid);
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (rid, root) in tier {
+                let app_paths = self.app_paths.clone();
+                let store = Arc::clone(&self.store);
+                let client = Arc::clone(&client);
+                let hydration = Arc::clone(&hydration);
+                let notifier = Arc::clone(&self.notifier);
+                let config = self.config.clone();
+                let sem_c = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem_c.acquire_owned().await;
+                    let res = OnlineOnlyMountHandle::mount(
+                        root, app_paths, store, client, hydration, notifier, config,
+                    )
+                    .await;
+                    (rid, res)
+                });
+            }
+
+            let mut first_err: Option<FuseMountError> = None;
+            let mut mounted_batch = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((rid, Ok(handle))) => mounted_batch.push((rid, handle)),
+                    Ok((_rid, Err(err))) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(join_err) => {
+                        if first_err.is_none() {
+                            first_err =
+                                Some(FuseMountError::Io(io::Error::other(join_err.to_string())));
+                        }
+                    }
+                }
+            }
+            if !mounted_batch.is_empty() {
+                let mut guard = self.mounts.lock().await;
+                for (rid, handle) in mounted_batch {
+                    guard.insert(rid, handle);
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -4462,25 +4489,11 @@ impl OnlineOnlyMountManager {
     }
 
     pub async fn unmount_all(&self) {
-        let mut all: Vec<OnlineOnlyMountHandle> = {
+        let all: Vec<OnlineOnlyMountHandle> = {
             let mut guard = self.mounts.lock().await;
             guard.drain().map(|(_, h)| h).collect()
         };
-        // Unmount deepest mountpoints first during daemon shutdown / recovery.
-        all.sort_by(|a, b| {
-            let ka = (
-                a.mountpoint().components().count(),
-                a.mountpoint().as_os_str().len(),
-            );
-            let kb = (
-                b.mountpoint().components().count(),
-                b.mountpoint().as_os_str().len(),
-            );
-            kb.cmp(&ka).then_with(|| b.root_id().cmp(&a.root_id()))
-        });
-        for h in all {
-            let _ = h.unmount().await;
-        }
+        unmount_handles_parallel_deepest_first(all).await;
     }
 
     pub async fn invalidate_root(&self, root_id: i64) {
@@ -4537,6 +4550,27 @@ impl OnlineOnlyMountManager {
             Err(errno) => Err(errno),
         };
         Some(res)
+    }
+}
+
+async fn unmount_handles_parallel_deepest_first(handles: Vec<OnlineOnlyMountHandle>) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut by_depth: std::collections::BTreeMap<usize, Vec<OnlineOnlyMountHandle>> =
+        std::collections::BTreeMap::new();
+    for h in handles {
+        let depth = h.mountpoint().components().count();
+        by_depth.entry(depth).or_default().push(h);
+    }
+    for (_depth, tier) in by_depth.into_iter().rev() {
+        let mut join_set = tokio::task::JoinSet::new();
+        for h in tier {
+            join_set.spawn(async move {
+                let _ = h.unmount().await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
     }
 }
 
