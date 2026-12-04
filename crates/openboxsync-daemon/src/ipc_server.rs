@@ -171,6 +171,9 @@ fn is_cancel_safe_read_only_request(req: &IpcRequest) -> bool {
             | IpcRequest::ListBoxFolder { .. }
             | IpcRequest::GetBadgesStatus
             | IpcRequest::RecentActivity { .. }
+            | IpcRequest::GetIgnoreRules
+            | IpcRequest::TestIgnorePath { .. }
+            | IpcRequest::AnalyzeNoisyFolders { .. }
     )
 }
 

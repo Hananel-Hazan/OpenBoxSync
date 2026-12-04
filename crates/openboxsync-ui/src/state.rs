@@ -20,7 +20,8 @@ use openboxsync_core::db::{
 use openboxsync_core::ignore::is_builtin_local_ignored_name;
 use openboxsync_core::ipc::{
     BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonStatus,
-    HydrationStatusDto, PathBadgeEntry, RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS,
+    HydrationStatusDto, IgnorePathTestResultDto, IgnoreRulesSnapshotDto, NoisyFolderAdvisorDto,
+    PathBadgeEntry, RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS,
 };
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::startup::{
@@ -1100,6 +1101,119 @@ impl HydrationUiForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IgnorePatternBuilderKind {
+    #[default]
+    Extension,
+    FolderName,
+    FileName,
+    CustomGlob,
+    KeepNegation,
+}
+
+impl IgnorePatternBuilderKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Extension => "File Extension",
+            Self::FolderName => "Folder Name",
+            Self::FileName => "Exact Filename",
+            Self::CustomGlob => "Custom Wildcard",
+            Self::KeepNegation => "Keep Exception (!)",
+        }
+    }
+
+    pub fn hint_placeholder(self) -> &'static str {
+        match self {
+            Self::Extension => "e.g. pyc, tmp, or log",
+            Self::FolderName => "e.g. __pycache__ or bin/Release",
+            Self::FileName => "e.g. .env.local or Makefile.user",
+            Self::CustomGlob => "e.g. *.ckpt or /Outputs/**/*.bin",
+            Self::KeepNegation => "e.g. important.log or keep.tmp",
+        }
+    }
+}
+
+/// Formats a user's structured builder input into a canonical `.gitignore`-style pattern.
+pub fn format_ignore_builder_pattern(
+    kind: IgnorePatternBuilderKind,
+    raw_input: &str,
+) -> Option<String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    match kind {
+        IgnorePatternBuilderKind::Extension => {
+            let ext = trimmed.trim_start_matches("*.").trim_start_matches('.');
+            if ext.is_empty() || ext.contains('/') {
+                None
+            } else {
+                Some(format!("*.{ext}"))
+            }
+        }
+        IgnorePatternBuilderKind::FolderName => {
+            let folder = trimmed.trim_end_matches('/');
+            if folder.is_empty() {
+                None
+            } else {
+                Some(format!("{folder}/"))
+            }
+        }
+        IgnorePatternBuilderKind::FileName | IgnorePatternBuilderKind::CustomGlob => {
+            Some(trimmed.to_string())
+        }
+        IgnorePatternBuilderKind::KeepNegation => {
+            let body = trimmed.trim_start_matches('!');
+            if body.is_empty() {
+                None
+            } else {
+                Some(format!("!{body}"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IgnoreRulesUiState {
+    pub snapshot: Option<IgnoreRulesSnapshotDto>,
+    pub busy: bool,
+    pub builder_kind: IgnorePatternBuilderKind,
+    pub scope_root_id: Option<i64>,
+    pub pattern_input: String,
+    pub last_previewed_draft: Option<(Option<i64>, String)>,
+    pub test_sample_path: String,
+    pub test_is_dir: bool,
+    pub test_root_id: Option<i64>,
+    pub last_test_result: Option<IgnorePathTestResultDto>,
+    pub test_in_flight: bool,
+    pub test_error: Option<String>,
+    pub advisor: Option<NoisyFolderAdvisorDto>,
+    pub advisor_in_flight: bool,
+    pub advisor_root_id: Option<i64>,
+    pub advisor_expanded: bool,
+    pub boxignore_editor_root_id: Option<i64>,
+    pub boxignore_editor_text: String,
+    pub boxignore_editor_dirty: bool,
+}
+
+impl IgnoreRulesUiState {
+    pub fn apply_snapshot(&mut self, snap: IgnoreRulesSnapshotDto) {
+        if let Some(ed_rid) = self.boxignore_editor_root_id {
+            if !self.boxignore_editor_dirty {
+                if let Some(root_dto) = snap.per_root_rules.iter().find(|r| r.root_id == ed_rid) {
+                    self.boxignore_editor_text =
+                        root_dto.root_boxignore_content.clone().unwrap_or_default();
+                }
+            }
+        }
+        self.snapshot = Some(snap);
+    }
+
+    pub fn formatted_draft_pattern(&self) -> Option<String> {
+        format_ignore_builder_pattern(self.builder_kind, &self.pattern_input)
+    }
+}
+
 const MAX_ACTION_QUEUE_HISTORY: usize = 100;
 
 /// Canonical queue deduplication & row-lookup key for a local filesystem path.
@@ -1467,6 +1581,7 @@ pub struct UiAppState {
     pub system_info: Option<SystemCheckInfo>,
     pub hydration_status: Option<HydrationStatusDto>,
     pub hydration_form: HydrationUiForm,
+    pub ignore_ui: IgnoreRulesUiState,
     pub badges_status: Option<BadgesStatusDto>,
     pub path_badges: HashMap<String, PathBadgeEntry>,
     pub conflicts: Vec<ConflictSummary>,
@@ -1531,6 +1646,7 @@ impl UiAppState {
             system_info: None,
             hydration_status: None,
             hydration_form,
+            ignore_ui: IgnoreRulesUiState::default(),
             badges_status: None,
             path_badges: HashMap::new(),
             conflicts: Vec::new(),
@@ -3851,5 +3967,45 @@ mod tests {
         assert!(app.should_suppress_hydration_error_banner(
             "daemon socket not available at /tmp/run.sock: Connection refused"
         ));
+    }
+
+    #[test]
+    fn test_ignore_pattern_builder_formatting_and_boxignore_editor_sync() {
+        assert_eq!(
+            format_ignore_builder_pattern(IgnorePatternBuilderKind::Extension, "pyc").as_deref(),
+            Some("*.pyc")
+        );
+        assert_eq!(
+            format_ignore_builder_pattern(IgnorePatternBuilderKind::Extension, ".log").as_deref(),
+            Some("*.log")
+        );
+        assert_eq!(
+            format_ignore_builder_pattern(IgnorePatternBuilderKind::Extension, "*.tmp").as_deref(),
+            Some("*.tmp")
+        );
+        assert_eq!(
+            format_ignore_builder_pattern(IgnorePatternBuilderKind::Extension, "a/b"),
+            None
+        );
+        assert_eq!(
+            format_ignore_builder_pattern(IgnorePatternBuilderKind::FolderName, "__pycache__")
+                .as_deref(),
+            Some("__pycache__/")
+        );
+        assert_eq!(
+            format_ignore_builder_pattern(IgnorePatternBuilderKind::FolderName, "bin/Release/")
+                .as_deref(),
+            Some("bin/Release/")
+        );
+        assert_eq!(
+            format_ignore_builder_pattern(IgnorePatternBuilderKind::KeepNegation, "important.log")
+                .as_deref(),
+            Some("!important.log")
+        );
+        assert_eq!(
+            format_ignore_builder_pattern(IgnorePatternBuilderKind::KeepNegation, "!keep.tmp")
+                .as_deref(),
+            Some("!keep.tmp")
+        );
     }
 }

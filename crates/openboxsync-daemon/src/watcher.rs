@@ -1,7 +1,10 @@
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use openboxsync_core::db::{ExclusionRule, SyncMode, SyncRoot};
-use openboxsync_core::ignore::{is_builtin_local_ignored_name, IgnoreFilter, BOXIGNORE_FILENAME};
+use openboxsync_core::ignore::{
+    classify_boxignore_diff, is_builtin_local_ignored_name, BoxignoreDiffKind, GlobalIgnoreConfig,
+    IgnoreFilter, BOXIGNORE_FILENAME,
+};
 use openboxsync_core::startup::{
     effective_sync_root_path, is_strict_subpath, is_virtual_fuse_fstype, normalize_lexical_path,
     relative_subpath_str, MountTable,
@@ -26,18 +29,31 @@ pub struct WatchTrigger {
     pub root_id: i64,
     pub sample_paths: Vec<PathBuf>,
     /// Coalesced relative dirty prefixes inside the sync root (e.g. `["docs/sub"]`).
-    /// Empty when `full_root_scan` is `true` (or when only `shallow_root_scan` is needed).
+    /// Empty when `full_root_scan` is `true` (or when only `shallow_root_scan` / `boxignore_dirs` is set).
     pub dirty_prefixes: Vec<String>,
     /// Subset of `dirty_prefixes` whose events were strictly direct-child file changes (no folder
     /// tree creation/rename), allowing non-recursive directory checks without walking child trees.
     pub shallow_dirs: Vec<String>,
+    /// Relative directory paths (`""` for root, `"sub"` for `sub/.boxignore`) whose `.boxignore`
+    /// file was created, edited, or deleted — handled via zero-crawl local untracking when tightened.
+    pub boxignore_dirs: Vec<String>,
     /// True when top-level `<sync_root>/` direct children should be diffed non-recursively
     /// (e.g. root-level moves/renames or root directory events) without walking untouched
     /// sibling subdirectories.
     pub shallow_root_scan: bool,
     /// True when the daemon must fall back to a full-root scan (subdirectory path-cap overflow,
-    /// `.boxignore` edit, non-UTF8 path, or kernel rescan flag).
+    /// non-UTF8 path, or kernel rescan flag).
     pub full_root_scan: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoxignoreWatchOutcome {
+    pub any_rule_changed: bool,
+    pub relaxed_dirs: Vec<String>,
+    pub old_root_filter: Option<IgnoreFilter>,
+    pub new_root_filter: Option<IgnoreFilter>,
+    pub unwatched_dirs: usize,
+    pub newly_watched_dirs: usize,
 }
 
 #[derive(Debug)]
@@ -45,6 +61,7 @@ struct RawWatchChange {
     root_id: i64,
     path: PathBuf,
     dirty_prefix: Option<String>,
+    boxignore_dir: Option<String>,
     shallow_dir: bool,
     shallow_root: bool,
     force_full: bool,
@@ -62,6 +79,8 @@ struct WatchedRootState {
     root_dir: PathBuf,
     root_dev: Option<u64>,
     ignore_filter: IgnoreFilter,
+    /// Last observed contents of `.boxignore` files keyed by relative directory (`""` for root).
+    boxignore_cache: HashMap<String, String>,
     /// Normalized paths of nested non-watched sync roots (e.g. carved-out `OnlineOnly` mounts)
     /// skipped lexically BEFORE any VFS syscall.
     skip_paths: Vec<PathBuf>,
@@ -235,6 +254,7 @@ impl ActiveFolderWatcher {
                             root_id: *root_id,
                             path: root_dir.clone(),
                             dirty_prefix: None,
+                            boxignore_dir: None,
                             shallow_dir: false,
                             shallow_root: false,
                             force_full: true,
@@ -322,17 +342,19 @@ impl ActiveFolderWatcher {
                         EventKind::Create(CreateKind::Folder)
                             | EventKind::Remove(RemoveKind::Folder)
                     );
-                let (dirty_prefix, shallow_dir, shallow_root, force_full) = classify_watch_path(
-                    &root_dir,
-                    &path,
-                    &event.kind,
-                    is_known_or_folder_event,
-                    need_rescan,
-                );
+                let (dirty_prefix, boxignore_dir, shallow_dir, shallow_root, force_full) =
+                    classify_watch_path(
+                        &root_dir,
+                        &path,
+                        &event.kind,
+                        is_known_or_folder_event,
+                        need_rescan,
+                    );
                 let _ = raw_tx_for_cb.send(RawWatchChange {
                     root_id,
                     path,
                     dirty_prefix,
+                    boxignore_dir,
                     shallow_dir,
                     shallow_root,
                     force_full,
@@ -380,6 +402,19 @@ impl ActiveFolderWatcher {
     pub fn sync_roots_with_exclusions(
         &mut self,
         roots: &[SyncRoot],
+        exclusions_by_root: &HashMap<i64, Vec<ExclusionRule>>,
+    ) -> Result<(), notify::Error> {
+        self.sync_roots_with_global_and_exclusions(
+            roots,
+            &GlobalIgnoreConfig::default(),
+            exclusions_by_root,
+        )
+    }
+
+    pub fn sync_roots_with_global_and_exclusions(
+        &mut self,
+        roots: &[SyncRoot],
+        global_ignore: &GlobalIgnoreConfig,
         exclusions_by_root: &HashMap<i64, Vec<ExclusionRule>>,
     ) -> Result<(), notify::Error> {
         let _ops_guard = self
@@ -430,7 +465,12 @@ impl ActiveFolderWatcher {
                 .get(&root.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let ignore_filter = IgnoreFilter::load_from_root(&watch_dir, rules);
+            let ignore_filter =
+                IgnoreFilter::load_from_root_with_global(&watch_dir, global_ignore, rules);
+            let mut boxignore_cache = HashMap::new();
+            if let Ok(bi_txt) = fs::read_to_string(watch_dir.join(BOXIGNORE_FILENAME)) {
+                boxignore_cache.insert(String::new(), bi_txt);
+            }
 
             // Collect nested other sync root paths (especially carved-out OnlineOnly mounts) so
             // they are skipped lexically even before/after FUSE mount transitions.
@@ -451,6 +491,7 @@ impl ActiveFolderWatcher {
                     root_dir: watch_dir,
                     root_dev,
                     ignore_filter,
+                    boxignore_cache,
                     skip_paths,
                     watched_dirs,
                 },
@@ -559,6 +600,21 @@ impl ActiveFolderWatcher {
         roots: &[SyncRoot],
         exclusions: &[ExclusionRule],
     ) -> usize {
+        self.update_root_exclusions_and_unwatch_with_global(
+            root_id,
+            roots,
+            &GlobalIgnoreConfig::default(),
+            exclusions,
+        )
+    }
+
+    pub fn update_root_exclusions_and_unwatch_with_global(
+        &mut self,
+        root_id: i64,
+        roots: &[SyncRoot],
+        global_ignore: &GlobalIgnoreConfig,
+        exclusions: &[ExclusionRule],
+    ) -> usize {
         let _ops_guard = self
             .watch_ops_lock
             .lock()
@@ -567,7 +623,8 @@ impl ActiveFolderWatcher {
             return 0;
         };
         let raw_dir = effective_sync_root_path(root);
-        let new_ignore = IgnoreFilter::load_from_root(raw_dir, exclusions);
+        let new_ignore =
+            IgnoreFilter::load_from_root_with_global(raw_dir, global_ignore, exclusions);
 
         let to_unwatch: Vec<PathBuf> = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -611,11 +668,28 @@ impl ActiveFolderWatcher {
 
     /// Incrementally updates `ignore_filter` and nested-mount `skip_paths` for a single watched
     /// `ActiveTwoWay` root and attaches `NonRecursive` watches strictly under `subtree_rel`
-    /// (without re-walking untouched sibling directories).
+    /// (`""` = root) without re-walking untouched sibling directories when `subtree_rel` is non-empty.
     pub fn update_root_exclusions_and_watch_subtree(
         &mut self,
         root_id: i64,
         roots: &[SyncRoot],
+        exclusions: &[ExclusionRule],
+        subtree_rel: &str,
+    ) -> usize {
+        self.update_root_exclusions_and_watch_subtree_with_global(
+            root_id,
+            roots,
+            &GlobalIgnoreConfig::default(),
+            exclusions,
+            subtree_rel,
+        )
+    }
+
+    pub fn update_root_exclusions_and_watch_subtree_with_global(
+        &mut self,
+        root_id: i64,
+        roots: &[SyncRoot],
+        global_ignore: &GlobalIgnoreConfig,
         exclusions: &[ExclusionRule],
         subtree_rel: &str,
     ) -> usize {
@@ -627,7 +701,8 @@ impl ActiveFolderWatcher {
             return 0;
         };
         let raw_dir = effective_sync_root_path(root);
-        let new_ignore = IgnoreFilter::load_from_root(raw_dir, exclusions);
+        let new_ignore =
+            IgnoreFilter::load_from_root_with_global(raw_dir, global_ignore, exclusions);
 
         let (root_dir, root_dev, skip_paths, already_watched, stale_to_unwatch) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -662,10 +737,11 @@ impl ActiveFolderWatcher {
         }
 
         let trimmed_rel = subtree_rel.trim_matches('/');
-        if trimmed_rel.is_empty() {
-            return 0;
-        }
-        let target_dir = normalize_lexical_path(&root_dir.join(trimmed_rel));
+        let target_dir = if trimmed_rel.is_empty() {
+            root_dir.clone()
+        } else {
+            normalize_lexical_path(&root_dir.join(trimmed_rel))
+        };
         let live_mounts = MountTable::from_proc_mountinfo().ok();
         let discovered = collect_watchable_dirs(
             &target_dir,
@@ -720,6 +796,198 @@ impl ActiveFolderWatcher {
             "incrementally attached inotify watches to included subtree"
         );
         added.len()
+    }
+
+    /// Evaluates `.boxignore` edits in `boxignore_dirs` against the cached `.boxignore` snapshot
+    /// for `root_id`, detaching `inotify` watches on newly ignored directories with `0` disk walks
+    /// when rules were strictly tightened, and re-watching only relaxed subtrees when relaxed.
+    pub fn apply_boxignore_changes(
+        &mut self,
+        root_id: i64,
+        roots: &[SyncRoot],
+        global_ignore: &GlobalIgnoreConfig,
+        exclusions: &[ExclusionRule],
+        boxignore_dirs: &[String],
+    ) -> BoxignoreWatchOutcome {
+        let _ops_guard = self
+            .watch_ops_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(root) = roots.iter().find(|r| r.id == root_id) else {
+            return BoxignoreWatchOutcome {
+                any_rule_changed: false,
+                relaxed_dirs: Vec::new(),
+                old_root_filter: None,
+                new_root_filter: None,
+                unwatched_dirs: 0,
+                newly_watched_dirs: 0,
+            };
+        };
+        let raw_dir = effective_sync_root_path(root);
+        let new_ignore =
+            IgnoreFilter::load_from_root_with_global(raw_dir, global_ignore, exclusions);
+
+        let mut any_rule_changed = false;
+        let mut relaxed_dirs: Vec<String> = Vec::new();
+        let mut disk_contents: Vec<(String, Option<String>)> =
+            Vec::with_capacity(boxignore_dirs.len());
+        for dir_rel in boxignore_dirs {
+            let norm = dir_rel.trim_matches('/').to_string();
+            let bi_path = if norm.is_empty() {
+                raw_dir.join(BOXIGNORE_FILENAME)
+            } else {
+                raw_dir.join(&norm).join(BOXIGNORE_FILENAME)
+            };
+            disk_contents.push((norm, fs::read_to_string(bi_path).ok()));
+        }
+
+        let (old_root_filter, root_dir, root_dev, skip_paths, already_watched, stale_to_unwatch) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(st) = guard.roots.get_mut(&root_id) else {
+                return BoxignoreWatchOutcome {
+                    any_rule_changed: true,
+                    relaxed_dirs: boxignore_dirs
+                        .iter()
+                        .map(|d| d.trim_matches('/').to_string())
+                        .collect(),
+                    old_root_filter: None,
+                    new_root_filter: Some(new_ignore),
+                    unwatched_dirs: 0,
+                    newly_watched_dirs: 0,
+                };
+            };
+
+            let old_filter = st.ignore_filter.clone();
+            for (norm_dir, new_txt) in disk_contents {
+                let old_txt = st.boxignore_cache.get(&norm_dir).map(String::as_str);
+                match classify_boxignore_diff(&norm_dir, old_txt, new_txt.as_deref()) {
+                    BoxignoreDiffKind::Unchanged => {}
+                    BoxignoreDiffKind::StrictlyTightened => {
+                        any_rule_changed = true;
+                    }
+                    BoxignoreDiffKind::RelaxedOrReordered => {
+                        any_rule_changed = true;
+                        relaxed_dirs.push(norm_dir.clone());
+                    }
+                }
+                match new_txt {
+                    Some(txt) => {
+                        st.boxignore_cache.insert(norm_dir, txt);
+                    }
+                    None => {
+                        st.boxignore_cache.remove(&norm_dir);
+                    }
+                }
+            }
+
+            // Build effective watcher ignore including any cached subdirectory `.boxignore` files.
+            let mut effective_ignore = new_ignore.clone();
+            let mut sub_keys: Vec<String> = st
+                .boxignore_cache
+                .keys()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect();
+            sub_keys.sort();
+            for sk in sub_keys {
+                if let Some(txt) = st.boxignore_cache.get(&sk) {
+                    effective_ignore.add_boxignore_file(&sk, txt);
+                }
+            }
+
+            st.ignore_filter = effective_ignore;
+            st.skip_paths = compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots);
+            let stale: Vec<PathBuf> = st
+                .watched_dirs
+                .iter()
+                .filter(|d| **d != st.root_dir && st.is_path_excluded_lexical(d))
+                .cloned()
+                .collect();
+            for old_dir in &stale {
+                st.watched_dirs.remove(old_dir);
+            }
+            (
+                Some(old_filter),
+                st.root_dir.clone(),
+                st.root_dev,
+                st.skip_paths.clone(),
+                st.watched_dirs.clone(),
+                stale,
+            )
+        };
+
+        let unwatched_dirs = stale_to_unwatch.len();
+        if !stale_to_unwatch.is_empty() {
+            let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            for old_dir in &stale_to_unwatch {
+                let _ = w_guard.unwatch(old_dir);
+            }
+        }
+
+        relaxed_dirs.sort();
+        relaxed_dirs.dedup();
+        if relaxed_dirs.iter().any(String::is_empty) {
+            relaxed_dirs = vec![String::new()];
+        }
+
+        let mut newly_watched_dirs = 0usize;
+        if !relaxed_dirs.is_empty() {
+            let live_mounts = MountTable::from_proc_mountinfo().ok();
+            let mut candidate_dirs: HashSet<PathBuf> = HashSet::new();
+            for r_dir in &relaxed_dirs {
+                let target_dir = if r_dir.is_empty() {
+                    root_dir.clone()
+                } else {
+                    normalize_lexical_path(&root_dir.join(r_dir))
+                };
+                for d in collect_watchable_dirs(
+                    &target_dir,
+                    &root_dir,
+                    root_dev,
+                    &new_ignore,
+                    &skip_paths,
+                    live_mounts.as_ref(),
+                ) {
+                    if !already_watched.contains(&d) {
+                        candidate_dirs.insert(d);
+                    }
+                }
+            }
+
+            if !candidate_dirs.is_empty() {
+                let mut added = Vec::new();
+                {
+                    let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                    for dir in candidate_dirs {
+                        if w_guard.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                            added.push(dir);
+                        }
+                    }
+                }
+                if !added.is_empty() {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(st) = guard.roots.get_mut(&root_id) {
+                        if st.root_dir == root_dir {
+                            for dir in &added {
+                                if !st.is_path_excluded_lexical(dir) {
+                                    st.watched_dirs.insert(dir.clone());
+                                }
+                            }
+                        }
+                    }
+                    newly_watched_dirs = added.len();
+                }
+            }
+        }
+
+        BoxignoreWatchOutcome {
+            any_rule_changed,
+            relaxed_dirs,
+            old_root_filter,
+            new_root_filter: Some(new_ignore),
+            unwatched_dirs,
+            newly_watched_dirs,
+        }
     }
 
     pub fn watched_root_ids(&self) -> Vec<i64> {
@@ -1083,6 +1351,7 @@ fn process_dynamic_watch_cmd(
                             root_id,
                             path,
                             dirty_prefix,
+                            boxignore_dir: None,
                             shallow_dir: false,
                             shallow_root: false,
                             force_full,
@@ -1213,59 +1482,62 @@ fn is_relevant_event_kind(kind: &EventKind) -> bool {
     !matches!(kind, EventKind::Access(_) | EventKind::Other)
 }
 
-/// Classifies an `inotify` path into `(dirty_prefix, shallow_dir, shallow_root, force_full)`
+/// Classifies an `inotify` path into `(dirty_prefix, boxignore_dir, shallow_dir, shallow_root, force_full)`
 /// using in-memory `is_known_or_folder_event` (zero VFS `symlink_metadata` syscalls in callback).
 /// Root-directory events and top-level renames set `shallow_root = true`; direct file changes
 /// inside watched subdirectories set `shallow_dir = true` (avoiding deep walks of untouched child
-/// folders), while `.boxignore` edits, non-UTF8 paths, and `need_rescan` set `force_full = true`.
+/// folders); `.boxignore` edits emit `boxignore_dir` for zero-crawl local evaluation; while
+/// non-UTF8 paths and `need_rescan` set `force_full = true`.
 fn classify_watch_path(
     root_dir: &Path,
     path: &Path,
     kind: &EventKind,
     is_known_or_folder_event: bool,
     need_rescan: bool,
-) -> (Option<String>, bool, bool, bool) {
+) -> (Option<String>, Option<String>, bool, bool, bool) {
     if need_rescan || matches!(kind, EventKind::Any) {
-        return (None, false, false, true);
+        return (None, None, false, false, true);
     }
 
     let Ok(rel_path) = path.strip_prefix(root_dir) else {
-        return (None, false, false, true);
+        return (None, None, false, false, true);
     };
     if rel_path.as_os_str().is_empty() {
-        return (None, false, true, false);
+        return (None, None, false, true, false);
     }
 
     let mut segments = Vec::new();
     for comp in rel_path.components() {
         let Some(s) = comp.as_os_str().to_str() else {
-            return (None, false, false, true);
+            return (None, None, false, false, true);
         };
-        if s == BOXIGNORE_FILENAME {
-            return (None, false, false, true);
-        }
         segments.push(s);
     }
     if segments.is_empty() {
-        return (None, false, true, false);
+        return (None, None, false, true, false);
+    }
+
+    if segments.last() == Some(&BOXIGNORE_FILENAME) {
+        let bi_dir = segments[..segments.len() - 1].join("/");
+        return (None, Some(bi_dir), false, false, false);
     }
 
     let is_rename = matches!(kind, EventKind::Modify(ModifyKind::Name(_)));
     let rel_norm = segments.join("/");
     if is_rename && segments.len() == 1 {
-        return (Some(rel_norm), false, true, false);
+        return (Some(rel_norm), None, false, true, false);
     }
 
     if segments.len() == 1 {
         // Direct child of root (non-rename): scope to this exact top-level item or directory.
-        (Some(rel_norm), false, false, false)
+        (Some(rel_norm), None, false, false, false)
     } else if is_known_or_folder_event {
-        (Some(rel_norm), false, false, false)
+        (Some(rel_norm), None, false, false, false)
     } else {
         // File (or removed/moved child) inside a watched subdirectory: mark its parent directory
         // as a shallow dirty directory so untouched child subdirectories are never walked.
         let parent_prefix = segments[..segments.len() - 1].join("/");
-        (Some(parent_prefix), true, false, false)
+        (Some(parent_prefix), None, true, false, false)
     }
 }
 
@@ -1305,6 +1577,7 @@ async fn run_debouncer_loop(
         paths: HashSet<PathBuf>,
         prefixes: HashSet<String>,
         deep_prefixes: HashSet<String>,
+        boxignore_dirs: HashSet<String>,
         shallow_root_scan: bool,
         full_root_scan: bool,
     }
@@ -1317,10 +1590,18 @@ async fn run_debouncer_loop(
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         match entry {
             Some(e) => {
+                let mut prefixes = e.prefixes.clone();
+                for bd in &e.boxignore_dirs {
+                    if bd.is_empty() {
+                        prefixes.insert(BOXIGNORE_FILENAME.to_string());
+                    } else {
+                        prefixes.insert(format!("{bd}/{BOXIGNORE_FILENAME}"));
+                    }
+                }
                 guard.insert(
                     root_id,
                     PendingWatchSummary {
-                        prefixes: e.prefixes.clone(),
+                        prefixes,
                         shallow_root_scan: e.shallow_root_scan,
                         full_root_scan: e.full_root_scan,
                     },
@@ -1336,6 +1617,10 @@ async fn run_debouncer_loop(
         entry.deadline = Instant::now() + settle_debounce;
         if entry.paths.len() < MAX_DIRTY_PREFIXES_PER_TRIGGER {
             entry.paths.insert(change.path);
+        }
+        if let Some(bi_dir) = change.boxignore_dir {
+            entry.boxignore_dirs.insert(bi_dir);
+            return;
         }
         if entry.full_root_scan || change.force_full {
             entry.full_root_scan = true;
@@ -1396,6 +1681,7 @@ async fn run_debouncer_loop(
                     paths: HashSet::new(),
                     prefixes: HashSet::new(),
                     deep_prefixes: HashSet::new(),
+                    boxignore_dirs: HashSet::new(),
                     shallow_root_scan: false,
                     full_root_scan: false,
                 };
@@ -1415,6 +1701,7 @@ async fn run_debouncer_loop(
                             paths: HashSet::new(),
                             prefixes: HashSet::new(),
                             deep_prefixes: HashSet::new(),
+                            boxignore_dirs: HashSet::new(),
                             shallow_root_scan: false,
                             full_root_scan: false,
                         });
@@ -1434,12 +1721,18 @@ async fn run_debouncer_loop(
                                 sync_shared_summary(&shared_dirty, root_id, None);
                                 let mut sample_paths: Vec<PathBuf> = item.paths.into_iter().collect();
                                 sample_paths.sort();
+                                let mut boxignore_dirs: Vec<String> =
+                                    item.boxignore_dirs.into_iter().collect();
+                                boxignore_dirs.sort();
                                 let (dirty_prefixes, shallow_dirs, shallow_root_scan, full_root_scan) =
                                     if item.full_root_scan {
                                         (Vec::new(), Vec::new(), false, true)
                                     } else {
                                         let coalesced = coalesce_dirty_prefixes(item.prefixes);
-                                        if coalesced.is_empty() && !item.shallow_root_scan {
+                                        if coalesced.is_empty()
+                                            && !item.shallow_root_scan
+                                            && boxignore_dirs.is_empty()
+                                        {
                                             (Vec::new(), Vec::new(), false, true)
                                         } else {
                                             let deep_set = item.deep_prefixes;
@@ -1465,6 +1758,7 @@ async fn run_debouncer_loop(
                                     sample_paths,
                                     dirty_prefixes,
                                     shallow_dirs,
+                                    boxignore_dirs,
                                     shallow_root_scan,
                                     full_root_scan,
                                 });
@@ -1559,15 +1853,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(rx.try_recv().is_err());
 
-        // Wait past suppression window, then edit `.boxignore` -> must trigger full_root_scan fallback!
+        // Wait past suppression window, then edit `.boxignore` -> must emit targeted `boxignore_dirs`
+        // without forcing a deep `full_root_scan` crawl!
         tokio::time::sleep(Duration::from_millis(250)).await;
         fs::write(active_dir.join(".boxignore"), b"*.tmp\n").unwrap();
         let boxignore_trigger = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("expected boxignore trigger")
             .expect("channel open");
-        assert!(boxignore_trigger.full_root_scan);
+        assert!(!boxignore_trigger.full_root_scan);
         assert!(boxignore_trigger.dirty_prefixes.is_empty());
+        assert_eq!(boxignore_trigger.boxignore_dirs, vec![String::new()]);
 
         // Root-level rename must set `shallow_root_scan` without forcing a deep `full_root_scan`.
         let top_a = active_dir.join("top_a.txt");

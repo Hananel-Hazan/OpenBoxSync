@@ -930,15 +930,9 @@ impl OnlineOnlyFs {
     }
 
     fn load_ignore_filter(&self) -> IgnoreFilter {
-        let rules = self
-            .store
-            .list_exclusion_rules(self.root.id)
-            .unwrap_or_default();
-        let mut filter = IgnoreFilter::from_exclusion_rules(&rules);
-        if let Some(ref content) = self.initial_root_boxignore {
-            filter.add_boxignore_file("", content);
-        }
-        filter
+        self.store
+            .load_online_root_ignore_filter(self.root.id, self.initial_root_boxignore.as_deref())
+            .unwrap_or_default()
     }
 
     fn register_request_cancel(&self, unique: u64) -> watch::Receiver<bool> {

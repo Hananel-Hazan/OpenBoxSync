@@ -165,6 +165,21 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
                 {
                     bridge.scan_now(None);
                 }
+                if ui
+                    .button("Ignored Files & Folder Advisor...")
+                    .on_hover_text(
+                        "Configure ignored file patterns, toggle build/cache presets, or scan for heavy/noisy folders to ignore or make Online-Only (0 B).",
+                    )
+                    .clicked()
+                {
+                    state.active_tab = ActiveTab::Settings;
+                    state.ignore_ui.advisor_expanded = true;
+                    if state.daemon_status.is_some() {
+                        bridge.refresh_ignore_rules();
+                        state.ignore_ui.advisor_in_flight = true;
+                        bridge.analyze_noisy_folders(state.ignore_ui.advisor_root_id, 20);
+                    }
+                }
             });
 
             ui.add_space(density.row_gap());

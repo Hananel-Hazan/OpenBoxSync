@@ -197,6 +197,7 @@ impl OpenBoxSyncUiApp {
                         self.bridge.refresh_system_info();
                         self.bridge.refresh_hydration_status();
                         self.bridge.refresh_badges_status();
+                        self.bridge.refresh_ignore_rules();
                         self.bridge.refresh_conflicts();
                         self.bridge.refresh_activity();
                     }
@@ -563,6 +564,68 @@ impl OpenBoxSyncUiApp {
                 UiEvent::SelfUpdateCompleted(Err(err)) => {
                     self.state.self_update_in_flight = false;
                     self.state.banner = Some((true, format!("Upgrade failed: {err}")));
+                }
+                UiEvent::IgnoreRulesLoaded(Ok(snap)) => {
+                    self.state.ignore_ui.busy = false;
+                    self.state.ignore_ui.apply_snapshot(snap);
+                }
+                UiEvent::IgnoreRulesLoaded(Err(_)) => {
+                    self.state.ignore_ui.busy = false;
+                }
+                UiEvent::IgnoreRulesUpdated(Ok(res)) => {
+                    self.state.ignore_ui.busy = false;
+                    self.state.ignore_ui.boxignore_editor_dirty = false;
+                    self.state.ignore_ui.pattern_input.clear();
+                    self.state.ignore_ui.last_previewed_draft = None;
+                    self.state.ignore_ui.apply_snapshot(res.snapshot);
+                    if let Some(status) = res.status {
+                        self.state.folder_cache.sync_root_assignments(&status.roots);
+                        self.state.sync_mount_point_tree_state(&status.roots);
+                        self.state.daemon_status = Some(status);
+                    }
+                    self.state.banner = Some((false, res.message));
+                    if self.state.ignore_ui.advisor.is_some() {
+                        self.state.ignore_ui.advisor_in_flight = true;
+                        self.bridge
+                            .analyze_noisy_folders(self.state.ignore_ui.advisor_root_id, 20);
+                    }
+                    if !self.state.ignore_ui.test_sample_path.trim().is_empty() {
+                        self.state.ignore_ui.test_in_flight = true;
+                        self.bridge.test_ignore_path(
+                            self.state.ignore_ui.test_root_id,
+                            self.state.ignore_ui.test_sample_path.clone(),
+                            self.state.ignore_ui.test_is_dir,
+                            None,
+                            None,
+                        );
+                    }
+                    self.bridge.refresh_activity();
+                    let visible = self.state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        self.bridge.query_path_badges(visible);
+                    }
+                }
+                UiEvent::IgnoreRulesUpdated(Err(err)) => {
+                    self.state.ignore_ui.busy = false;
+                    self.state.banner =
+                        Some((true, format!("Could not update ignore rules: {err}")));
+                }
+                UiEvent::IgnorePathTested(Ok(res)) => {
+                    self.state.ignore_ui.test_in_flight = false;
+                    self.state.ignore_ui.test_error = None;
+                    self.state.ignore_ui.last_test_result = Some(*res);
+                }
+                UiEvent::IgnorePathTested(Err(err)) => {
+                    self.state.ignore_ui.test_in_flight = false;
+                    self.state.ignore_ui.test_error = Some(err);
+                }
+                UiEvent::NoisyFoldersAnalyzed(Ok(dto)) => {
+                    self.state.ignore_ui.advisor_in_flight = false;
+                    self.state.ignore_ui.advisor = Some(dto);
+                }
+                UiEvent::NoisyFoldersAnalyzed(Err(err)) => {
+                    self.state.ignore_ui.advisor_in_flight = false;
+                    self.state.banner = Some((true, format!("Folder advisor failed: {err}")));
                 }
             }
         }

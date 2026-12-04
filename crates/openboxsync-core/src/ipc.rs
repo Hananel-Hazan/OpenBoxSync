@@ -1,6 +1,14 @@
 pub use crate::adopt::{AdoptionJobKind, AdoptionJobPhase, AdoptionJobProgress};
 use crate::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
-use crate::db::{ActivityEntry, StateStore, SyncMode, SyncRoot, TransferDirection};
+use crate::db::{
+    ActivityEntry, DbError, ExclusionRule, ExclusionRuleType, NoisyFolderCandidate, StateStore,
+    SyncMode, SyncRoot, TrackedIgnorePreview, TransferDirection,
+};
+use crate::ignore::{
+    normalize_rel_path, validate_user_ignore_pattern, GlobalIgnoreRule, IgnoreFilter,
+    IgnorePathEvaluation, IgnorePresetId, IgnoreRuleLayer, BOXIGNORE_FILENAME,
+    PROTECTED_BUILTIN_PATTERNS,
+};
 use crate::queue::QueueMetricsSnapshot;
 use crate::reconciler::{ConflictResolutionChoice, DeselectDirtyPolicy};
 use crate::startup::{effective_sync_root_path, AuthHealth, RecoveryIssue};
@@ -869,6 +877,317 @@ pub struct BadgesStatusDto {
     pub targets: Vec<BadgeIntegrationTargetDto>,
 }
 
+fn default_advisor_limit() -> usize {
+    20
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnorePresetDto {
+    pub id: IgnorePresetId,
+    pub label: String,
+    pub description: String,
+    pub patterns: Vec<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootIgnoreRulesDto {
+    pub root_id: i64,
+    pub root_name: String,
+    pub effective_path: String,
+    pub sync_mode: SyncMode,
+    pub glob_rules: Vec<ExclusionRule>,
+    pub has_root_boxignore: bool,
+    #[serde(default)]
+    pub root_boxignore_content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreRulesSnapshotDto {
+    pub presets: Vec<IgnorePresetDto>,
+    pub global_rules: Vec<GlobalIgnoreRule>,
+    pub per_root_rules: Vec<RootIgnoreRulesDto>,
+    pub protected_builtin_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum IgnoreRuleMutation {
+    SetPreset {
+        preset: IgnorePresetId,
+        enabled: bool,
+    },
+    AddGlobalRule {
+        pattern: String,
+    },
+    RemoveGlobalRule {
+        id_or_pattern: String,
+    },
+    ReplaceGlobalRules {
+        patterns: Vec<String>,
+    },
+    AddRootRule {
+        root_id: i64,
+        pattern: String,
+    },
+    RemoveRootRule {
+        root_id: i64,
+        id_or_pattern: String,
+    },
+    SaveRootBoxignore {
+        root_id: i64,
+        content: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreRulesUpdateResultDto {
+    pub snapshot: IgnoreRulesSnapshotDto,
+    pub untracked_files: usize,
+    pub untracked_folders: usize,
+    pub untracked_bytes: u64,
+    pub unwatched_dirs: usize,
+    pub queued_rescans: usize,
+    pub message: String,
+    #[serde(default)]
+    pub status: Option<DaemonStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnorePathTestResultDto {
+    pub sample_path: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub root_id: Option<i64>,
+    #[serde(default)]
+    pub root_name: Option<String>,
+    pub current: IgnorePathEvaluation,
+    #[serde(default)]
+    pub draft_pattern: Option<String>,
+    #[serde(default)]
+    pub draft_evaluation: Option<IgnorePathEvaluation>,
+    #[serde(default)]
+    pub draft_tracked_preview: Option<TrackedIgnorePreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoisyFolderAdvisorDto {
+    #[serde(default)]
+    pub target_root_id: Option<i64>,
+    pub candidates: Vec<NoisyFolderCandidate>,
+}
+
+/// Builds a complete [`IgnoreRulesSnapshotDto`] from `StateStore` and root `.boxignore` files.
+pub fn build_ignore_rules_snapshot(store: &StateStore) -> Result<IgnoreRulesSnapshotDto, DbError> {
+    let global_cfg = store.load_global_ignore_config()?;
+    let enabled_set: std::collections::HashSet<IgnorePresetId> =
+        global_cfg.enabled_presets.iter().copied().collect();
+    let presets = IgnorePresetId::ALL
+        .iter()
+        .map(|&p| IgnorePresetDto {
+            id: p,
+            label: p.label().to_string(),
+            description: p.description().to_string(),
+            patterns: p.patterns().iter().map(|s| (*s).to_string()).collect(),
+            enabled: enabled_set.contains(&p),
+        })
+        .collect();
+
+    let roots = store.list_sync_roots()?;
+    let mut per_root_rules = Vec::with_capacity(roots.len());
+    for root in roots {
+        let eff_dir = effective_sync_root_path(&root);
+        let glob_rules: Vec<ExclusionRule> = store
+            .list_exclusion_rules(root.id)?
+            .into_iter()
+            .filter(|r| r.rule_type == ExclusionRuleType::Glob)
+            .collect();
+        let bi_content = if root.sync_mode != SyncMode::OnlineOnly {
+            std::fs::read_to_string(eff_dir.join(BOXIGNORE_FILENAME)).ok()
+        } else {
+            None
+        };
+        per_root_rules.push(RootIgnoreRulesDto {
+            root_id: root.id,
+            root_name: root.name.clone(),
+            effective_path: eff_dir.display().to_string(),
+            sync_mode: root.sync_mode,
+            glob_rules,
+            has_root_boxignore: bi_content.is_some(),
+            root_boxignore_content: bi_content,
+        });
+    }
+
+    Ok(IgnoreRulesSnapshotDto {
+        presets,
+        global_rules: global_cfg.custom_rules,
+        per_root_rules,
+        protected_builtin_patterns: PROTECTED_BUILTIN_PATTERNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    })
+}
+
+/// Evaluates `sample_path` (and an optional unsaved `draft_pattern`) against active SQLite +
+/// `.boxignore` rules and counts how many currently tracked items would become ignored.
+pub fn evaluate_ignore_path_test(
+    store: &StateStore,
+    root_id: Option<i64>,
+    sample_path: &str,
+    is_dir: bool,
+    draft_pattern: Option<&str>,
+    draft_root_id: Option<i64>,
+) -> Result<IgnorePathTestResultDto, String> {
+    let global_cfg = store
+        .load_global_ignore_config()
+        .map_err(|e| e.to_string())?;
+    let all_roots = store.list_sync_roots().map_err(|e| e.to_string())?;
+
+    let target_root: Option<&SyncRoot> = match root_id {
+        Some(rid) => Some(
+            all_roots
+                .iter()
+                .find(|r| r.id == rid)
+                .ok_or_else(|| format!("Sync root #{rid} not found"))?,
+        ),
+        None => None,
+    };
+
+    // Normalize sample_path: if the user pasted an absolute path inside `target_root` (or any root),
+    // strip the root directory prefix automatically so testing is effortless!
+    let mut inferred_root = target_root;
+    let mut norm_sample = normalize_rel_path(sample_path.trim());
+    let raw_trimmed = sample_path.trim();
+    if Path::new(raw_trimmed).is_absolute() {
+        let candidate_roots: Vec<&SyncRoot> = match target_root {
+            Some(r) => vec![r],
+            None => all_roots.iter().collect(),
+        };
+        if let Some((matched_r, rel)) = candidate_roots
+            .into_iter()
+            .filter_map(|r| {
+                let eff = effective_sync_root_path(r);
+                Path::new(raw_trimmed)
+                    .strip_prefix(eff)
+                    .ok()
+                    .and_then(|s| s.to_str())
+                    .map(|s| (r, normalize_rel_path(s)))
+            })
+            .max_by_key(|(r, _)| effective_sync_root_path(r).as_os_str().len())
+        {
+            inferred_root = Some(matched_r);
+            norm_sample = rel;
+        }
+    }
+    let effective_is_dir = is_dir || raw_trimmed.ends_with('/');
+
+    let build_filter_for_root = |r: Option<&SyncRoot>| -> Result<IgnoreFilter, String> {
+        match r {
+            Some(root) => {
+                let ex = store
+                    .list_exclusion_rules(root.id)
+                    .map_err(|e| e.to_string())?;
+                if root.sync_mode == SyncMode::OnlineOnly {
+                    Ok(IgnoreFilter::from_global_and_exclusion_rules(
+                        &global_cfg,
+                        &ex,
+                    ))
+                } else {
+                    let root_dir = effective_sync_root_path(root);
+                    let mut base =
+                        IgnoreFilter::load_from_root_with_global(root_dir, &global_cfg, &ex);
+                    // Honor any ancestor subdirectory `.boxignore` files along `norm_sample`.
+                    let mut accum = String::new();
+                    let parts: Vec<&str> =
+                        norm_sample.split('/').filter(|s| !s.is_empty()).collect();
+                    let dir_depth = if effective_is_dir {
+                        parts.len()
+                    } else {
+                        parts.len().saturating_sub(1)
+                    };
+                    for seg in parts.into_iter().take(dir_depth) {
+                        if !accum.is_empty() {
+                            accum.push('/');
+                        }
+                        accum.push_str(seg);
+                        if let Ok(txt) =
+                            std::fs::read_to_string(root_dir.join(&accum).join(BOXIGNORE_FILENAME))
+                        {
+                            base.add_boxignore_file(&accum, &txt);
+                        }
+                    }
+                    Ok(base)
+                }
+            }
+            None => Ok(IgnoreFilter::from_global_and_exclusion_rules(
+                &global_cfg,
+                &[],
+            )),
+        }
+    };
+
+    let base_filter = build_filter_for_root(inferred_root)?;
+    let current = base_filter.evaluate_local_detailed(&norm_sample, effective_is_dir);
+
+    let clean_draft = draft_pattern.map(str::trim).filter(|s| !s.is_empty());
+    let (draft_evaluation, draft_tracked_preview, validated_draft) = if let Some(dp) = clean_draft {
+        let validated = validate_user_ignore_pattern(dp).map_err(|e| e.to_string())?;
+        let draft_layer = if draft_root_id.is_some() {
+            IgnoreRuleLayer::RootGlobRule
+        } else {
+            IgnoreRuleLayer::GlobalRule
+        };
+
+        let mut draft_sample_filter = base_filter.clone();
+        if draft_root_id.is_none() || draft_root_id == inferred_root.map(|r| r.id) {
+            draft_sample_filter.add_custom_pattern(&validated, draft_layer.clone());
+        }
+        let draft_eval = if norm_sample.is_empty() {
+            None
+        } else {
+            Some(draft_sample_filter.evaluate_local_detailed(&norm_sample, effective_is_dir))
+        };
+
+        // Preview how many currently tracked items would become NEWLY ignored by `validated`.
+        let mut preview_roots: Vec<(i64, String, IgnoreFilter)> = Vec::new();
+        for r in &all_roots {
+            if !r.enabled || r.sync_mode == SyncMode::OnlineOnly {
+                continue;
+            }
+            if let Some(scope_rid) = draft_root_id {
+                if r.id != scope_rid {
+                    continue;
+                }
+            }
+            let ex = store
+                .list_exclusion_rules(r.id)
+                .map_err(|e| e.to_string())?;
+            let r_dir = effective_sync_root_path(r);
+            let mut f = IgnoreFilter::load_from_root_with_global(r_dir, &global_cfg, &ex);
+            f.add_custom_pattern(&validated, draft_layer.clone());
+            preview_roots.push((r.id, r.name.clone(), f));
+        }
+        let preview = store
+            .preview_matching_tracked_items(&preview_roots, 10)
+            .map_err(|e| e.to_string())?;
+        (draft_eval, Some(preview), Some(validated))
+    } else {
+        (None, None, None)
+    };
+
+    Ok(IgnorePathTestResultDto {
+        sample_path: norm_sample,
+        is_dir: effective_is_dir,
+        root_id: inferred_root.map(|r| r.id),
+        root_name: inferred_root.map(|r| r.name.clone()),
+        current,
+        draft_pattern: validated_draft,
+        draft_evaluation,
+        draft_tracked_preview,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -1052,6 +1371,28 @@ pub enum IpcRequest {
         #[serde(default)]
         appimage_path: Option<String>,
     },
+    GetIgnoreRules,
+    UpdateIgnoreRules {
+        mutation: IgnoreRuleMutation,
+    },
+    TestIgnorePath {
+        #[serde(default)]
+        root_id: Option<i64>,
+        #[serde(default)]
+        sample_path: String,
+        #[serde(default)]
+        is_dir: bool,
+        #[serde(default)]
+        draft_pattern: Option<String>,
+        #[serde(default)]
+        draft_root_id: Option<i64>,
+    },
+    AnalyzeNoisyFolders {
+        #[serde(default)]
+        root_id: Option<i64>,
+        #[serde(default = "default_advisor_limit")]
+        limit: usize,
+    },
     Quit,
 }
 
@@ -1164,6 +1505,10 @@ pub enum IpcPayload {
         appimage_path: String,
         restarting_daemon: bool,
     },
+    IgnoreRules(IgnoreRulesSnapshotDto),
+    IgnoreRulesUpdated(Box<IgnoreRulesUpdateResultDto>),
+    IgnorePathTested(Box<IgnorePathTestResultDto>),
+    NoisyFolders(NoisyFolderAdvisorDto),
 }
 
 /// Async client talking over `.AppImage.home/run.sock` using newline-delimited JSON.
@@ -1400,6 +1745,24 @@ mod tests {
             IpcRequest::ApplySelfUpdate {
                 relaunch_ui: true,
                 appimage_path: None,
+            },
+            IpcRequest::GetIgnoreRules,
+            IpcRequest::UpdateIgnoreRules {
+                mutation: IgnoreRuleMutation::SetPreset {
+                    preset: IgnorePresetId::PythonMlCaches,
+                    enabled: true,
+                },
+            },
+            IpcRequest::TestIgnorePath {
+                root_id: Some(1),
+                sample_path: "src/__pycache__/a.pyc".to_string(),
+                is_dir: false,
+                draft_pattern: Some("*.pyc".to_string()),
+                draft_root_id: None,
+            },
+            IpcRequest::AnalyzeNoisyFolders {
+                root_id: Some(1),
+                limit: 15,
             },
             IpcRequest::Quit,
         ];

@@ -7,6 +7,16 @@
 
 ---
 
+## [0.4.8] — 2026-12-04
+
+### Highlights
+- **Global & Per-Folder Ignore Rules + One-Click Preset Packs:** Added user-configurable ignore patterns in **Settings → Ignored Files & Noisy Folder Advisor** (with a quick shortcut in **My Folders**) and via `openboxsync ignore list|add|remove|preset|test`, including five curated preset packs (Python/ML caches, compiled build outputs, IDE metadata, logs/temp files, and optional `.git/` repositories) evaluated consistently across disk sync, In-Place Folder Adoption, and **Online-Only** FUSE mounts.
+- **Safe, Instant Untracking & Zero-Crawl `.boxignore` Edits:** Adding or tightening ignore rules — whether in **Settings**, via CLI, or by editing `.boxignore` — stops tracking newly ignored items locally and detaches `inotify` watches immediately with **zero Box deletions**, **zero local file deletions**, and **zero remote folder crawls** (while relaxing rules rescans only affected subtrees).
+- **Live Pattern Tester & Protected Safety Guards:** Added an interactive **Live Pattern Tester** (`openboxsync ignore test`) that shows which rule layer matched (including `!` keep overrides) and previews how many currently tracked files and folders match a draft pattern before saving, while locking internal OpenBoxSync safety markers and temporary files against accidental disabling.
+- **Sub-50ms Heavy / Noisy Folder Advisor:** Added an instant local advisor (`openboxsync analyze-root` and **Settings**) that spots large, high-file-count, or build/cache folders without extra disk or cloud scans and offers one-click **Ignore Globally**, **Ignore This Folder**, or **Make Online-Only (0 B)** actions.
+
+---
+
 ## [0.4.7] — 2026-12-04
 
 ### Highlights

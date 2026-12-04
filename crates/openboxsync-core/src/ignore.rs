@@ -1,27 +1,264 @@
 use crate::db::{ExclusionRule, ExclusionRuleType};
 use globset::{Glob, GlobMatcher};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use thiserror::Error;
 
 pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 
+/// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
+pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
+    ".openboxsync-root",
+    ".boxsync-root",
+    "*.boxpart",
+    ".obs-case-tmp-*",
+    ".obs-adopt-dl-*",
+    ".noindex",
+    ".DS_Store",
+    "desktop.ini",
+    "Thumbs.db",
+    "ehthumbs.db",
+    "$RECYCLE.BIN/",
+    "System Volume Information/",
+    "~$*.doc* / ~$*.xls* / ~$*.ppt* / ~$*.vsd*",
+    "*.swp / *.kate-swp / *~ / .~lock.* / .goutputstream-*",
+    "*.boxnote / Box web_link items",
+];
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum IgnorePatternError {
+    #[error("Ignore pattern cannot be empty or a comment line")]
+    EmptyOrComment,
+
+    #[error("Ignore pattern cannot contain control characters or newlines")]
+    InvalidCharacters,
+
+    #[error("Protected built-in safety pattern '{0}' cannot be disabled or overridden")]
+    ProtectedBuiltinCannotBeDisabled(String),
+
+    #[error("Invalid wildcard/glob syntax in '{pattern}': {reason}")]
+    InvalidGlob { pattern: String, reason: String },
+}
+
+/// Curated toggleable ignore preset packs (all disabled by default so existing sync behavior never
+/// changes without explicit user opt-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnorePresetId {
+    PythonMlCaches,
+    BuildOutputs,
+    IdeMetadata,
+    LogsAndTemp,
+    GitRepositories,
+}
+
+impl IgnorePresetId {
+    pub const ALL: &'static [Self] = &[
+        Self::PythonMlCaches,
+        Self::BuildOutputs,
+        Self::IdeMetadata,
+        Self::LogsAndTemp,
+        Self::GitRepositories,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PythonMlCaches => "python_ml_caches",
+            Self::BuildOutputs => "build_outputs",
+            Self::IdeMetadata => "ide_metadata",
+            Self::LogsAndTemp => "logs_and_temp",
+            Self::GitRepositories => "git_repositories",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "python_ml_caches" | "python" | "python-ml" | "ml" => Some(Self::PythonMlCaches),
+            "build_outputs" | "build" | "builds" | "compiled" => Some(Self::BuildOutputs),
+            "ide_metadata" | "ide" | "editor" => Some(Self::IdeMetadata),
+            "logs_and_temp" | "logs" | "temp" | "tmp" => Some(Self::LogsAndTemp),
+            "git_repositories" | "git" | ".git" => Some(Self::GitRepositories),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PythonMlCaches => "Python & ML Caches",
+            Self::BuildOutputs => "Compiled & Package Build Outputs",
+            Self::IdeMetadata => "IDE & Editor Workspace Metadata",
+            Self::LogsAndTemp => "Logs, Backups & Temp Files",
+            Self::GitRepositories => "Git Repository Internals (.git/)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::PythonMlCaches => {
+                "Skips Python bytecode, virtual environments, pytest/mypy/ruff caches, and Jupyter checkpoints."
+            }
+            Self::BuildOutputs => {
+                "Skips heavy dependency and build folders such as node_modules/, target/, build/, dist/, and object files."
+            }
+            Self::IdeMetadata => {
+                "Skips local IDE workspace state (.idea/, .vscode/, .vs/, .eclipse/, *.iml)."
+            }
+            Self::LogsAndTemp => {
+                "Skips transient log, backup, and scratch files (*.log, *.tmp, *.temp, *.bak, *.orig, core.*)."
+            }
+            Self::GitRepositories => {
+                "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
+            }
+        }
+    }
+
+    pub fn patterns(self) -> &'static [&'static str] {
+        match self {
+            Self::PythonMlCaches => &[
+                "__pycache__/",
+                ".pytest_cache/",
+                ".mypy_cache/",
+                ".ruff_cache/",
+                ".ipynb_checkpoints/",
+                ".tox/",
+                ".venv/",
+                "venv/",
+                "*.pyc",
+                "*.pyo",
+            ],
+            Self::BuildOutputs => &[
+                "node_modules/",
+                "target/",
+                "build/",
+                "dist/",
+                ".gradle/",
+                ".next/",
+                ".nuxt/",
+                ".cmake/",
+                "CMakeFiles/",
+                "*.o",
+                "*.obj",
+                "*.class",
+            ],
+            Self::IdeMetadata => &[
+                ".idea/",
+                ".vscode/",
+                ".vs/",
+                ".eclipse/",
+                ".settings/",
+                "*.iml",
+            ],
+            Self::LogsAndTemp => &["*.tmp", "*.temp", "*.bak", "*.orig", "*.log", "core.*"],
+            Self::GitRepositories => &[".git/"],
+        }
+    }
+}
+
+/// User-configured global ignore pattern persisted in SQLite `global_ignore_rules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalIgnoreRule {
+    pub id: i64,
+    pub pattern: String,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+/// Combined global ignore configuration (enabled preset packs + custom global rules).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalIgnoreConfig {
+    pub enabled_presets: Vec<IgnorePresetId>,
+    pub custom_rules: Vec<GlobalIgnoreRule>,
+}
+
+/// Describes which rule layer decided whether a tested path is ignored or kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnoreRuleLayer {
+    BuiltinSafety,
+    BuiltinEditorOrOs,
+    RemoteVirtualItem,
+    SelectiveSyncBoxId,
+    SelectiveSyncRelPath,
+    Preset(IgnorePresetId),
+    GlobalRule,
+    RootGlobRule,
+    Boxignore { dir_rel: String },
+}
+
+impl IgnoreRuleLayer {
+    pub fn friendly_label(&self) -> String {
+        match self {
+            Self::BuiltinSafety => "Protected Sync Safety Guard (always active)".to_string(),
+            Self::BuiltinEditorOrOs => {
+                "Built-in Editor / OS Temp Filter (always active)".to_string()
+            }
+            Self::RemoteVirtualItem => "Box Virtual Item Filter (.boxnote / web link)".to_string(),
+            Self::SelectiveSyncBoxId => "Skipped Folder / Item (Box ID)".to_string(),
+            Self::SelectiveSyncRelPath => "Skipped Folder / Path".to_string(),
+            Self::Preset(p) => format!("Preset: {}", p.label()),
+            Self::GlobalRule => "Global Ignore Rule".to_string(),
+            Self::RootGlobRule => "Folder Ignore Rule".to_string(),
+            Self::Boxignore { dir_rel } => {
+                if dir_rel.is_empty() {
+                    ".boxignore (root)".to_string()
+                } else {
+                    format!("{dir_rel}/.boxignore")
+                }
+            }
+        }
+    }
+}
+
+/// Detailed result of evaluating a sample relative path against an [`IgnoreFilter`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnorePathEvaluation {
+    pub ignored: bool,
+    pub matched_layer: Option<IgnoreRuleLayer>,
+    pub matched_pattern: Option<String>,
+    /// Populated when an ancestor directory rule (e.g. `build/`) caused a descendant file to be ignored.
+    pub matched_ancestor_dir: Option<String>,
+    /// True when the path matched an ignore rule earlier in precedence, then was explicitly kept by `!pattern`.
+    pub kept_by_negation: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxignoreDiffKind {
+    /// Only comments or blank lines changed; compiled rule semantics are 100% identical.
+    Unchanged,
+    /// Only new non-negated ignore patterns were inserted/appended while keeping existing rules in order.
+    StrictlyTightened,
+    /// At least one previous rule was removed, reordered, or a `!negation` rule was added.
+    RelaxedOrReordered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompiledRuleSig {
+    basename_only: bool,
+    dir_only: bool,
+    negated: bool,
+    final_pattern: String,
+}
+
 #[derive(Debug, Clone)]
-struct BoxIgnoreRule {
+struct CompiledPatternRule {
     matcher: GlobMatcher,
     basename_only: bool,
     dir_only: bool,
     negated: bool,
+    layer: IgnoreRuleLayer,
+    raw_pattern: String,
 }
 
-/// Evaluates built-in safety/editor/virtual ignores, `.boxignore` patterns, and SQLite `exclusion_rules`.
-/// Intentionally keeps `.git` synced unless explicitly listed in `.boxignore` or `exclusion_rules`.
+/// Evaluates built-in safety/editor/virtual ignores, toggleable preset packs, global SQLite rules,
+/// per-root SQLite `exclusion_rules` (`BoxItemId` / `RelPath` / `Glob`), and `.boxignore` files.
+/// Intentionally keeps `.git` synced unless explicitly enabled via preset, rule, or `.boxignore`.
 #[derive(Debug, Clone, Default)]
 pub struct IgnoreFilter {
-    boxignore_rules: Vec<BoxIgnoreRule>,
+    pattern_rules: Vec<CompiledPatternRule>,
     excluded_box_ids: HashSet<String>,
     excluded_rel_paths: HashSet<String>,
-    excluded_globs: Vec<GlobMatcher>,
 }
 
 impl IgnoreFilter {
@@ -29,9 +266,18 @@ impl IgnoreFilter {
         Self::default()
     }
 
-    /// Loads root `.boxignore` (if present) alongside SQLite `exclusion_rules`.
+    /// Loads root `.boxignore` (if present) alongside SQLite `exclusion_rules` (no global config).
     pub fn load_from_root(root_dir: &Path, exclusion_rules: &[ExclusionRule]) -> Self {
-        let mut filter = Self::from_exclusion_rules(exclusion_rules);
+        Self::load_from_root_with_global(root_dir, &GlobalIgnoreConfig::default(), exclusion_rules)
+    }
+
+    /// Loads global presets + global custom rules + per-root SQLite `exclusion_rules` + root `.boxignore`.
+    pub fn load_from_root_with_global(
+        root_dir: &Path,
+        global: &GlobalIgnoreConfig,
+        exclusion_rules: &[ExclusionRule],
+    ) -> Self {
+        let mut filter = Self::from_global_and_exclusion_rules(global, exclusion_rules);
         let boxignore_path = root_dir.join(BOXIGNORE_FILENAME);
         if let Ok(content) = fs::read_to_string(&boxignore_path) {
             filter.add_boxignore_file("", &content);
@@ -40,10 +286,45 @@ impl IgnoreFilter {
     }
 
     pub fn from_exclusion_rules(exclusion_rules: &[ExclusionRule]) -> Self {
+        Self::from_global_and_exclusion_rules(&GlobalIgnoreConfig::default(), exclusion_rules)
+    }
+
+    pub fn from_global_and_exclusion_rules(
+        global: &GlobalIgnoreConfig,
+        exclusion_rules: &[ExclusionRule],
+    ) -> Self {
         let mut excluded_box_ids = HashSet::new();
         let mut excluded_rel_paths = HashSet::new();
-        let mut excluded_globs = Vec::new();
+        let mut pattern_rules = Vec::new();
 
+        // 1. Enabled preset packs (in deterministic canonical preset order).
+        let enabled_set: HashSet<IgnorePresetId> = global.enabled_presets.iter().copied().collect();
+        for &preset in IgnorePresetId::ALL {
+            if enabled_set.contains(&preset) {
+                for &pat in preset.patterns() {
+                    if let Some(rule) = parse_pattern_rule("", pat, IgnoreRuleLayer::Preset(preset))
+                    {
+                        pattern_rules.push(rule);
+                    }
+                }
+            }
+        }
+
+        // 2. User-configured global ignore rules (in user creation/ID order).
+        for rule in &global.custom_rules {
+            if !rule.enabled {
+                continue;
+            }
+            let trimmed = rule.pattern.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(compiled) = parse_pattern_rule("", trimmed, IgnoreRuleLayer::GlobalRule) {
+                pattern_rules.push(compiled);
+            }
+        }
+
+        // 3. Per-root SQLite `exclusion_rules` (`BoxItemId`, `RelPath`, and `.gitignore`-compatible `Glob`).
         for rule in exclusion_rules {
             match rule.rule_type {
                 ExclusionRuleType::BoxItemId => {
@@ -56,18 +337,46 @@ impl IgnoreFilter {
                     }
                 }
                 ExclusionRuleType::Glob => {
-                    if let Some(matcher) = compile_glob_matcher(&rule.pattern) {
-                        excluded_globs.push(matcher);
+                    let trimmed = rule.pattern.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if let Some(compiled) =
+                        parse_pattern_rule("", trimmed, IgnoreRuleLayer::RootGlobRule)
+                    {
+                        pattern_rules.push(compiled);
+                    } else if let Some(matcher) = compile_glob_matcher(trimmed) {
+                        pattern_rules.push(CompiledPatternRule {
+                            matcher,
+                            basename_only: !trimmed.contains('/'),
+                            dir_only: false,
+                            negated: false,
+                            layer: IgnoreRuleLayer::RootGlobRule,
+                            raw_pattern: trimmed.to_string(),
+                        });
                     }
                 }
             }
         }
 
         Self {
-            boxignore_rules: Vec::new(),
+            pattern_rules,
             excluded_box_ids,
             excluded_rel_paths,
-            excluded_globs,
+        }
+    }
+
+    /// Appends a single ad-hoc pattern rule (useful for draft live pattern previews).
+    pub fn add_custom_pattern(&mut self, raw_pattern: &str, layer: IgnoreRuleLayer) -> bool {
+        let trimmed = raw_pattern.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        if let Some(compiled) = parse_pattern_rule("", trimmed, layer) {
+            self.pattern_rules.push(compiled);
+            true
+        } else {
+            false
         }
     }
 
@@ -79,16 +388,20 @@ impl IgnoreFilter {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            if let Some(rule) = parse_boxignore_line(&prefix, trimmed) {
-                self.boxignore_rules.push(rule);
+            let layer = IgnoreRuleLayer::Boxignore {
+                dir_rel: prefix.clone(),
+            };
+            if let Some(rule) = parse_pattern_rule(&prefix, trimmed, layer) {
+                self.pattern_rules.push(rule);
             }
         }
     }
 
-    /// Returns true if a local path is matched by built-in ignored names or SQLite
-    /// `exclusion_rules` (`RelPath`/`Glob`), without requiring `is_dir` or issuing any VFS `stat`.
+    /// Returns true if a local path is matched unconditionally regardless of whether it is a file
+    /// or directory, without requiring `is_dir` or issuing any VFS `stat`.
     /// Callers scanning a disk root can invoke this BEFORE `symlink_metadata()` so excluded
-    /// nested `fuse.openboxsync` mountpoints are skipped with zero FUSE re-entrancy.
+    /// nested `fuse.openboxsync` mountpoints and unconditional file/glob rules are skipped with
+    /// zero FUSE re-entrancy and zero extra `lstat` syscalls.
     pub fn matches_builtin_or_db_exclusion_local(&self, rel_path: &str) -> bool {
         let norm = normalize_rel_path(rel_path);
         if norm.is_empty() {
@@ -97,11 +410,22 @@ impl IgnoreFilter {
         if norm.split('/').any(is_builtin_local_ignored_name) {
             return true;
         }
-        let name = rel_basename(&norm);
-        self.matches_db_exclusions(None, &norm, name)
+        if self.matches_rel_path_exclusion(&norm) {
+            return true;
+        }
+        if !self.pattern_rules.is_empty() {
+            let name = rel_basename(&norm);
+            if self.matches_pattern_rules(&norm, name, false)
+                && self.matches_pattern_rules(&norm, name, true)
+            {
+                return true;
+            }
+        }
+        false
     }
 
-    /// Returns true if a local path should never be synced (built-in temp/lock, `.boxignore`, or SQLite rules).
+    /// Returns true if a local path should never be synced (built-in temp/lock, presets, global
+    /// rules, per-root SQLite rules, or `.boxignore`).
     pub fn should_ignore_local(&self, rel_path: &str, is_dir: bool) -> bool {
         let norm = normalize_rel_path(rel_path);
         if norm.is_empty() {
@@ -110,11 +434,11 @@ impl IgnoreFilter {
         if norm.split('/').any(is_builtin_local_ignored_name) {
             return true;
         }
-        let name = rel_basename(&norm);
-        if self.matches_db_exclusions(None, &norm, name) {
+        if self.matches_rel_path_exclusion(&norm) {
             return true;
         }
-        self.matches_boxignore(&norm, name, is_dir)
+        let name = rel_basename(&norm);
+        self.matches_pattern_rules(&norm, name, is_dir)
     }
 
     /// Returns true if a remote Box item should never be downloaded or persisted in SQLite.
@@ -133,39 +457,155 @@ impl IgnoreFilter {
         {
             return true;
         }
-        if self.matches_db_exclusions(Some(box_id), &norm, name) {
+        if self.excluded_box_ids.contains(box_id) || self.matches_rel_path_exclusion(&norm) {
             return true;
         }
-        self.matches_boxignore(&norm, name, item_type == "folder")
+        self.matches_pattern_rules(&norm, name, item_type == "folder")
     }
 
-    fn matches_db_exclusions(&self, box_id: Option<&str>, norm_rel: &str, name: &str) -> bool {
-        if let Some(bid) = box_id {
-            if self.excluded_box_ids.contains(bid) {
-                return true;
+    /// Evaluates `rel_path` with full rule provenance for the UI/CLI Live Pattern Tester.
+    pub fn evaluate_local_detailed(&self, rel_path: &str, is_dir: bool) -> IgnorePathEvaluation {
+        let norm = normalize_rel_path(rel_path);
+        if norm.is_empty() {
+            return IgnorePathEvaluation {
+                ignored: false,
+                matched_layer: None,
+                matched_pattern: None,
+                matched_ancestor_dir: None,
+                kept_by_negation: false,
+            };
+        }
+
+        for seg in norm.split('/') {
+            if is_critical_internal_safety_name(seg) {
+                return IgnorePathEvaluation {
+                    ignored: true,
+                    matched_layer: Some(IgnoreRuleLayer::BuiltinSafety),
+                    matched_pattern: Some(seg.to_string()),
+                    matched_ancestor_dir: if seg != rel_basename(&norm) {
+                        Some(seg.to_string())
+                    } else {
+                        None
+                    },
+                    kept_by_negation: false,
+                };
+            }
+            if is_builtin_local_ignored_name(seg) {
+                return IgnorePathEvaluation {
+                    ignored: true,
+                    matched_layer: Some(IgnoreRuleLayer::BuiltinEditorOrOs),
+                    matched_pattern: Some(seg.to_string()),
+                    matched_ancestor_dir: if seg != rel_basename(&norm) {
+                        Some(seg.to_string())
+                    } else {
+                        None
+                    },
+                    kept_by_negation: false,
+                };
             }
         }
-        if !self.excluded_rel_paths.is_empty() {
-            if self.excluded_rel_paths.contains(norm_rel) {
-                return true;
-            }
-            for (idx, byte) in norm_rel.bytes().enumerate() {
-                if byte == b'/' && self.excluded_rel_paths.contains(&norm_rel[..idx]) {
-                    return true;
+
+        if !is_dir && is_remote_virtual_item("file", rel_basename(&norm)) {
+            return IgnorePathEvaluation {
+                ignored: true,
+                matched_layer: Some(IgnoreRuleLayer::RemoteVirtualItem),
+                matched_pattern: Some("*.boxnote".to_string()),
+                matched_ancestor_dir: None,
+                kept_by_negation: false,
+            };
+        }
+
+        if self.excluded_rel_paths.contains(&norm) {
+            return IgnorePathEvaluation {
+                ignored: true,
+                matched_layer: Some(IgnoreRuleLayer::SelectiveSyncRelPath),
+                matched_pattern: Some(norm),
+                matched_ancestor_dir: None,
+                kept_by_negation: false,
+            };
+        }
+        for (idx, byte) in norm.bytes().enumerate() {
+            if byte == b'/' {
+                let anc = &norm[..idx];
+                if self.excluded_rel_paths.contains(anc) {
+                    return IgnorePathEvaluation {
+                        ignored: true,
+                        matched_layer: Some(IgnoreRuleLayer::SelectiveSyncRelPath),
+                        matched_pattern: Some(anc.to_string()),
+                        matched_ancestor_dir: Some(anc.to_string()),
+                        kept_by_negation: false,
+                    };
                 }
             }
         }
-        for matcher in &self.excluded_globs {
-            if matcher.is_match(norm_rel) || matcher.is_match(name) {
+
+        // Check ancestor directory segments first (matching Git/.boxignore directory semantics).
+        for (idx, byte) in norm.bytes().enumerate() {
+            if byte == b'/' {
+                let anc = &norm[..idx];
+                let anc_name = rel_basename(anc);
+                let (anc_ignored, anc_rule, _) =
+                    self.eval_single_target_detailed(anc, anc_name, true);
+                if anc_ignored {
+                    return IgnorePathEvaluation {
+                        ignored: true,
+                        matched_layer: anc_rule.map(|r| r.layer.clone()),
+                        matched_pattern: anc_rule.map(|r| r.raw_pattern.clone()),
+                        matched_ancestor_dir: Some(anc.to_string()),
+                        kept_by_negation: false,
+                    };
+                }
+            }
+        }
+
+        let name = rel_basename(&norm);
+        let (ignored, winning_rule, saw_prior_ignore) =
+            self.eval_single_target_detailed(&norm, name, is_dir);
+        IgnorePathEvaluation {
+            ignored,
+            matched_layer: winning_rule.map(|r| r.layer.clone()),
+            matched_pattern: winning_rule.map(|r| r.raw_pattern.clone()),
+            matched_ancestor_dir: None,
+            kept_by_negation: !ignored && saw_prior_ignore && winning_rule.is_some(),
+        }
+    }
+
+    fn matches_rel_path_exclusion(&self, norm_rel: &str) -> bool {
+        if self.excluded_rel_paths.is_empty() {
+            return false;
+        }
+        if self.excluded_rel_paths.contains(norm_rel) {
+            return true;
+        }
+        for (idx, byte) in norm_rel.bytes().enumerate() {
+            if byte == b'/' && self.excluded_rel_paths.contains(&norm_rel[..idx]) {
                 return true;
             }
         }
         false
     }
 
-    fn matches_boxignore(&self, norm_rel: &str, name: &str, is_dir: bool) -> bool {
+    fn matches_pattern_rules(&self, norm_rel: &str, name: &str, is_dir: bool) -> bool {
+        if self.pattern_rules.is_empty() {
+            return false;
+        }
+        // If any ancestor directory of `norm_rel` is ignored as a directory, all of its
+        // descendants are ignored too (even when `norm_rel` itself is a regular file).
+        for (idx, byte) in norm_rel.bytes().enumerate() {
+            if byte == b'/' {
+                let anc = &norm_rel[..idx];
+                let anc_name = rel_basename(anc);
+                if self.eval_single_target(anc, anc_name, true) {
+                    return true;
+                }
+            }
+        }
+        self.eval_single_target(norm_rel, name, is_dir)
+    }
+
+    fn eval_single_target(&self, norm_rel: &str, name: &str, is_dir: bool) -> bool {
         let mut ignored = false;
-        for rule in &self.boxignore_rules {
+        for rule in &self.pattern_rules {
             if rule.dir_only && !is_dir {
                 continue;
             }
@@ -176,25 +616,188 @@ impl IgnoreFilter {
         }
         ignored
     }
+
+    fn eval_single_target_detailed<'a>(
+        &'a self,
+        norm_rel: &str,
+        name: &str,
+        is_dir: bool,
+    ) -> (bool, Option<&'a CompiledPatternRule>, bool) {
+        let mut ignored = false;
+        let mut saw_ignore = false;
+        let mut winning: Option<&'a CompiledPatternRule> = None;
+        for rule in &self.pattern_rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let target = if rule.basename_only { name } else { norm_rel };
+            if rule.matcher.is_match(target) {
+                ignored = !rule.negated;
+                if ignored {
+                    saw_ignore = true;
+                }
+                winning = Some(rule);
+            }
+        }
+        (ignored, winning, saw_ignore)
+    }
 }
 
-/// Built-in editor temp/lock files, Windows/Office metadata clutter, and internal
-/// OpenBoxSync / legacy BoxSync files. `.git` is intentionally NOT ignored.
-pub fn is_builtin_local_ignored_name(name: &str) -> bool {
-    name == ".DS_Store"
-        || name == ".openboxsync-root"
+/// Validates a user-entered ignore pattern before saving it to SQLite, ensuring valid glob syntax
+/// and strictly preventing `!negation` from attempting to disable built-in safety rules.
+pub fn validate_user_ignore_pattern(raw: &str) -> Result<String, IgnorePatternError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Err(IgnorePatternError::EmptyOrComment);
+    }
+    if trimmed.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
+        return Err(IgnorePatternError::InvalidCharacters);
+    }
+
+    if let Some(neg_rest) = trimmed.strip_prefix('!') {
+        let candidate = neg_rest.trim_matches('/');
+        if candidate.is_empty() {
+            return Err(IgnorePatternError::EmptyOrComment);
+        }
+        let base = rel_basename(candidate);
+        let probe_names = [
+            base,
+            ".openboxsync-root",
+            "..openboxsync-root.tmp.1",
+            ".boxsync-root",
+            "..boxsync-root.tmp.1",
+            ".noindex",
+            "part.boxpart",
+            ".obs-case-tmp-1",
+            ".obs-adopt-dl-1",
+        ];
+        if is_critical_internal_safety_name(base) || is_builtin_local_ignored_name(base) {
+            return Err(IgnorePatternError::ProtectedBuiltinCannotBeDisabled(
+                base.to_string(),
+            ));
+        }
+        if let Ok(g) = Glob::new(candidate) {
+            let m = g.compile_matcher();
+            for &protected in &probe_names[1..] {
+                // Only block broad catch-all negations if they target internal markers specifically;
+                // `!keep.tmp` won't match `.openboxsync-root` or `part.boxpart`, whereas `!*.boxpart`
+                // or `!.openboxsync*` will match and be rejected cleanly.
+                if candidate != "*" && candidate != "**" && m.is_match(protected) {
+                    return Err(IgnorePatternError::ProtectedBuiltinCannotBeDisabled(
+                        protected.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let sig = compile_rule_signature("", trimmed)?;
+    Glob::new(&sig.final_pattern).map_err(|e| IgnorePatternError::InvalidGlob {
+        pattern: trimmed.to_string(),
+        reason: e.to_string(),
+    })?;
+    Ok(trimmed.to_string())
+}
+
+/// Classifies whether updating `.boxignore` at `dir_rel_path` from `old_content` to `new_content`
+/// leaves rules unchanged, strictly tightens ignores (allowing `O(SQLite)` untracking with `0`
+/// disk/cloud folder crawls), or relaxes/reorders rules.
+pub fn classify_boxignore_diff(
+    dir_rel_path: &str,
+    old_content: Option<&str>,
+    new_content: Option<&str>,
+) -> BoxignoreDiffKind {
+    let prefix = normalize_rel_path(dir_rel_path);
+    let old_sigs = parse_boxignore_signatures(&prefix, old_content.unwrap_or(""));
+    let new_sigs = parse_boxignore_signatures(&prefix, new_content.unwrap_or(""));
+
+    if old_sigs == new_sigs {
+        return BoxignoreDiffKind::Unchanged;
+    }
+
+    // Check if `old_sigs` is an ordered subsequence of `new_sigs` and every newly inserted rule
+    // is non-negated (`!`-free). Under `.gitignore` evaluation order, this guarantees that for
+    // every path `P`, `old.ignores(P) ==> new.ignores(P)`.
+    let mut old_idx = 0usize;
+    for new_rule in &new_sigs {
+        if old_idx < old_sigs.len() && *new_rule == old_sigs[old_idx] {
+            old_idx += 1;
+        } else if new_rule.negated {
+            return BoxignoreDiffKind::RelaxedOrReordered;
+        }
+    }
+
+    if old_idx == old_sigs.len() {
+        BoxignoreDiffKind::StrictlyTightened
+    } else {
+        BoxignoreDiffKind::RelaxedOrReordered
+    }
+}
+
+/// Extracts a concrete relative folder/path prefix when a pattern is anchored to a literal
+/// directory prefix (e.g. `/Dept/Logs/*.txt` -> `Some("Dept/Logs")`, `Archive/Build/` -> `Some("Archive/Build")`,
+/// `*.pyc` -> `None`), allowing targeted subtree reconciliation when a specific path rule is removed.
+pub fn extract_concrete_pattern_prefix(raw_pattern: &str) -> Option<String> {
+    let mut pat = raw_pattern.trim();
+    if let Some(rest) = pat.strip_prefix('!') {
+        pat = rest;
+    }
+    let dir_only = pat.ends_with('/');
+    pat = pat.trim_matches('/');
+    if pat.is_empty() {
+        return None;
+    }
+    let has_slash = pat.contains('/');
+    let anchored = raw_pattern.trim_start_matches('!').starts_with('/');
+    if !has_slash && !anchored {
+        return None;
+    }
+
+    let mut clean_segments = Vec::new();
+    let segments: Vec<&str> = pat.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.is_empty() || has_glob_meta(seg) {
+            break;
+        }
+        let is_last = idx + 1 == segments.len();
+        if !is_last || dir_only || anchored || has_slash {
+            clean_segments.push(*seg);
+        }
+    }
+    if clean_segments.is_empty() {
+        None
+    } else {
+        Some(clean_segments.join("/"))
+    }
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
+}
+
+/// Critical internal OpenBoxSync / FUSE / transfer marker files that must never be synced or disabled.
+pub fn is_critical_internal_safety_name(name: &str) -> bool {
+    name == ".openboxsync-root"
         || name.starts_with("..openboxsync-root.tmp.")
         || name == ".boxsync-root"
         || name.starts_with("..boxsync-root.tmp.")
         || name == ".noindex"
         || name.starts_with(".obs-case-tmp-")
         || name.starts_with(".obs-adopt-dl-")
+        || name.ends_with(".boxpart")
+}
+
+/// Built-in editor temp/lock files, Windows/Office metadata clutter, and internal
+/// OpenBoxSync / legacy BoxSync files. `.git` is intentionally NOT ignored unless opted in.
+pub fn is_builtin_local_ignored_name(name: &str) -> bool {
+    is_critical_internal_safety_name(name)
+        || name == ".DS_Store"
         || name.starts_with(".goutputstream-")
         || name.ends_with(".kate-swp")
         || name.ends_with(".swp")
         || name.ends_with('~')
         || name.starts_with(".~lock.")
-        || name.ends_with(".boxpart")
         || is_windows_os_artifact_name(name)
         || is_msoffice_owner_lock_name(name)
 }
@@ -230,6 +833,37 @@ pub fn is_remote_virtual_item(item_type: &str, name: &str) -> bool {
     item_type == "web_link" || name.to_ascii_lowercase().ends_with(".boxnote")
 }
 
+/// Returns true when `folder_name` is a well-known developer build, cache, virtual-env, IDE, or
+/// VCS directory that commonly causes high file counts and avoidable cloud sync churn, returning
+/// `(reason_label, suggested_pattern)`.
+pub fn classify_known_noisy_folder_name(folder_name: &str) -> Option<(&'static str, &'static str)> {
+    match folder_name {
+        "__pycache__" => Some(("Python bytecode cache", "__pycache__/")),
+        ".pytest_cache" => Some(("Pytest cache folder", ".pytest_cache/")),
+        ".mypy_cache" => Some(("Mypy type-checker cache", ".mypy_cache/")),
+        ".ruff_cache" => Some(("Ruff linter cache", ".ruff_cache/")),
+        ".ipynb_checkpoints" => Some(("Jupyter notebook checkpoints", ".ipynb_checkpoints/")),
+        ".tox" => Some(("Python tox test environments", ".tox/")),
+        ".venv" => Some(("Python virtual environment", ".venv/")),
+        "venv" => Some(("Python virtual environment", "venv/")),
+        "node_modules" => Some(("Node.js package dependencies", "node_modules/")),
+        "target" => Some(("Compiled Rust/Maven build output", "target/")),
+        "build" => Some(("Compiled build output folder", "build/")),
+        "dist" => Some(("Bundled distribution output", "dist/")),
+        ".gradle" => Some(("Gradle build cache", ".gradle/")),
+        ".next" => Some(("Next.js build cache", ".next/")),
+        ".nuxt" => Some(("Nuxt build cache", ".nuxt/")),
+        ".cmake" | "CMakeFiles" => Some(("CMake build metadata", "CMakeFiles/")),
+        ".idea" => Some(("JetBrains IDE workspace metadata", ".idea/")),
+        ".vscode" => Some(("VS Code workspace metadata", ".vscode/")),
+        ".vs" => Some(("Visual Studio workspace cache", ".vs/")),
+        ".git" => Some(("Git repository internals", ".git/")),
+        "wandb" => Some(("Weights & Biases run logs", "wandb/")),
+        "lightning_logs" => Some(("PyTorch Lightning run logs", "lightning_logs/")),
+        _ => None,
+    }
+}
+
 pub fn normalize_rel_path(rel: &str) -> String {
     rel.trim_matches('/').to_string()
 }
@@ -242,7 +876,23 @@ fn compile_glob_matcher(pattern: &str) -> Option<GlobMatcher> {
     Glob::new(pattern).ok().map(|g| g.compile_matcher())
 }
 
-fn parse_boxignore_line(prefix: &str, raw: &str) -> Option<BoxIgnoreRule> {
+fn parse_boxignore_signatures(prefix: &str, content: &str) -> Vec<CompiledRuleSig> {
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Ok(sig) = compile_rule_signature(prefix, trimmed) {
+            if Glob::new(&sig.final_pattern).is_ok() {
+                out.push(sig);
+            }
+        }
+    }
+    out
+}
+
+fn compile_rule_signature(prefix: &str, raw: &str) -> Result<CompiledRuleSig, IgnorePatternError> {
     let mut pat = raw.to_string();
     let negated = if let Some(rest) = pat.strip_prefix('!') {
         pat = rest.to_string();
@@ -264,7 +914,7 @@ fn parse_boxignore_line(prefix: &str, raw: &str) -> Option<BoxIgnoreRule> {
     let anchored = pat.starts_with('/');
     let clean = pat.trim_start_matches('/').to_string();
     if clean.is_empty() {
-        return None;
+        return Err(IgnorePatternError::EmptyOrComment);
     }
 
     let has_slash = clean.contains('/');
@@ -280,12 +930,28 @@ fn parse_boxignore_line(prefix: &str, raw: &str) -> Option<BoxIgnoreRule> {
         (false, format!("{prefix}/**/{clean}"))
     };
 
-    let matcher = compile_glob_matcher(&final_pattern)?;
-    Some(BoxIgnoreRule {
-        matcher,
+    Ok(CompiledRuleSig {
         basename_only,
         dir_only,
         negated,
+        final_pattern,
+    })
+}
+
+fn parse_pattern_rule(
+    prefix: &str,
+    raw: &str,
+    layer: IgnoreRuleLayer,
+) -> Option<CompiledPatternRule> {
+    let sig = compile_rule_signature(prefix, raw).ok()?;
+    let matcher = compile_glob_matcher(&sig.final_pattern)?;
+    Some(CompiledPatternRule {
+        matcher,
+        basename_only: sig.basename_only,
+        dir_only: sig.dir_only,
+        negated: sig.negated,
+        layer,
+        raw_pattern: raw.to_string(),
     })
 }
 
@@ -322,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn test_boxignore_negation_dir_only_and_git_opt_in() {
+    fn test_boxignore_negation_dir_only_descendants_and_git_opt_in() {
         let mut filter = IgnoreFilter::empty();
         filter.add_boxignore_file(
             "",
@@ -339,7 +1005,115 @@ build/
         assert!(!filter.should_ignore_local("keep.tmp", false));
         assert!(filter.should_ignore_local("build", true));
         assert!(!filter.should_ignore_local("build", false));
+        // Descendant files under an ignored `dir_only` folder must also evaluate as ignored!
+        assert!(filter.should_ignore_local("build/app.bin", false));
+        assert!(filter.should_ignore_remote("55", "file", "build/sub/out.o", "out.o"));
         assert!(filter.should_ignore_local(".git", true));
+        assert!(filter.should_ignore_local(".git/HEAD", false));
+    }
+
+    #[test]
+    fn test_presets_global_rules_per_root_overrides_and_protected_safety() {
+        let global = GlobalIgnoreConfig {
+            enabled_presets: vec![IgnorePresetId::PythonMlCaches, IgnorePresetId::LogsAndTemp],
+            custom_rules: vec![GlobalIgnoreRule {
+                id: 1,
+                pattern: "*.secret".to_string(),
+                enabled: true,
+                created_at: String::new(),
+            }],
+        };
+        let root_rules = vec![
+            ExclusionRule {
+                id: 10,
+                sync_root_id: 1,
+                rule_type: ExclusionRuleType::Glob,
+                pattern: "!important.log".to_string(),
+                created_at: String::new(),
+            },
+            ExclusionRule {
+                id: 11,
+                sync_root_id: 1,
+                rule_type: ExclusionRuleType::Glob,
+                pattern: "bin/Release/".to_string(),
+                created_at: String::new(),
+            },
+        ];
+
+        let mut filter = IgnoreFilter::from_global_and_exclusion_rules(&global, &root_rules);
+        // Attempt to negate critical safety files in `.boxignore` — must NEVER succeed!
+        filter.add_boxignore_file(
+            "",
+            "
+!.openboxsync-root
+!*.boxpart
+!.noindex
+!override.secret
+",
+        );
+
+        // Critical safety files stay ignored despite `!` in `.boxignore`.
+        assert!(filter.should_ignore_local(".openboxsync-root", false));
+        assert!(filter.should_ignore_local("chunk.boxpart", false));
+        assert!(filter.should_ignore_local(".noindex", false));
+        assert!(matches!(
+            validate_user_ignore_pattern("!.openboxsync-root"),
+            Err(IgnorePatternError::ProtectedBuiltinCannotBeDisabled(_))
+        ));
+        assert!(matches!(
+            validate_user_ignore_pattern("!*.boxpart"),
+            Err(IgnorePatternError::ProtectedBuiltinCannotBeDisabled(_))
+        ));
+
+        // Preset + global rules + per-root `!important.log` + `.boxignore` `!override.secret`.
+        assert!(filter.should_ignore_local("src/__pycache__/mod.cpython-312.pyc", false));
+        assert!(filter.should_ignore_local("debug.log", false));
+        assert!(!filter.should_ignore_local("important.log", false));
+        assert!(filter.should_ignore_local("api.secret", false));
+        assert!(!filter.should_ignore_local("override.secret", false));
+        assert!(filter.should_ignore_local("bin/Release", true));
+        assert!(filter.should_ignore_local("bin/Release/tool.exe", false));
+
+        // Detailed provenance check for Live Pattern Tester.
+        let eval_kept = filter.evaluate_local_detailed("important.log", false);
+        assert!(!eval_kept.ignored);
+        assert!(eval_kept.kept_by_negation);
+        assert_eq!(eval_kept.matched_layer, Some(IgnoreRuleLayer::RootGlobRule));
+
+        let eval_anc = filter.evaluate_local_detailed("src/__pycache__/util.py", false);
+        assert!(eval_anc.ignored);
+        assert_eq!(
+            eval_anc.matched_layer,
+            Some(IgnoreRuleLayer::Preset(IgnorePresetId::PythonMlCaches))
+        );
+        assert_eq!(
+            eval_anc.matched_ancestor_dir.as_deref(),
+            Some("src/__pycache__")
+        );
+    }
+
+    #[test]
+    fn test_boxignore_diff_classification() {
+        assert_eq!(
+            classify_boxignore_diff("", Some("*.tmp\n"), Some("# comment\n*.tmp\n\n")),
+            BoxignoreDiffKind::Unchanged
+        );
+        assert_eq!(
+            classify_boxignore_diff("", Some("*.tmp\n"), Some("*.tmp\n*.pyc\nbuild/\n")),
+            BoxignoreDiffKind::StrictlyTightened
+        );
+        assert_eq!(
+            classify_boxignore_diff("", None, Some("*.pyc\nnode_modules/\n")),
+            BoxignoreDiffKind::StrictlyTightened
+        );
+        assert_eq!(
+            classify_boxignore_diff("", Some("*.tmp\n*.pyc\n"), Some("*.tmp\n")),
+            BoxignoreDiffKind::RelaxedOrReordered
+        );
+        assert_eq!(
+            classify_boxignore_diff("", Some("*.tmp\n"), Some("*.tmp\n!keep.tmp\n")),
+            BoxignoreDiffKind::RelaxedOrReordered
+        );
     }
 
     #[test]
@@ -371,7 +1145,6 @@ build/
     fn test_windows_os_artifacts_and_msoffice_owner_locks_ignored_case_insensitively() {
         let filter = IgnoreFilter::empty();
 
-        // Case-insensitive Windows OS artifacts (files and system folders + nested files)
         for path in [
             "desktop.ini",
             "Desktop.ini",
@@ -395,7 +1168,6 @@ build/
             );
         }
 
-        // Case-insensitive MS Office owner lock files (~$*.doc*, ~$*.xls*, ~$*.ppt*, ~$*.vsd*)
         for lock_path in [
             "~$Report.doc",
             "~$Report.docx",
@@ -419,11 +1191,9 @@ build/
             );
         }
 
-        // Internal temporary case-rename / adoption staging files
         assert!(filter.should_ignore_local("Docs/.obs-case-tmp-1234", false));
         assert!(filter.should_ignore_local("Docs/.obs-adopt-dl-1234", false));
 
-        // Real Office documents and unrelated ~$ files must NOT be ignored
         for kept_path in [
             "Report.doc",
             "Report.docx",

@@ -4,7 +4,7 @@ use crate::db::{
     NewActivityEntry, NewRejectedUpload, NewSyncRoot, StateStore, SyncMode, SyncRoot, SyncState,
     TrackedItem, UploadRejectionReason,
 };
-use crate::ignore::{normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME};
+use crate::ignore::{normalize_rel_path, GlobalIgnoreConfig, IgnoreFilter, BOXIGNORE_FILENAME};
 use crate::paths::AppPaths;
 use crate::queue::{TransferLane, TwoLaneExecutor};
 pub use crate::reconciler::CancelSignal;
@@ -856,10 +856,32 @@ impl AdoptionScanner {
         mount_table: &MountTable,
         options: AdoptionScanOptions,
     ) -> Result<AdoptionPreview, AdoptionError> {
-        Self::scan_with_progress(
+        Self::scan_with_global(
             client,
             local_dir,
             box_folder_id,
+            &GlobalIgnoreConfig::default(),
+            existing_exclusions,
+            mount_table,
+            options,
+        )
+        .await
+    }
+
+    pub async fn scan_with_global(
+        client: &BoxApiClient,
+        local_dir: &Path,
+        box_folder_id: &str,
+        global_ignore: &GlobalIgnoreConfig,
+        existing_exclusions: &[ExclusionRule],
+        mount_table: &MountTable,
+        options: AdoptionScanOptions,
+    ) -> Result<AdoptionPreview, AdoptionError> {
+        Self::scan_with_progress_and_global(
+            client,
+            local_dir,
+            box_folder_id,
+            global_ignore,
             existing_exclusions,
             mount_table,
             options,
@@ -874,6 +896,35 @@ impl AdoptionScanner {
         client: &BoxApiClient,
         local_dir: &Path,
         box_folder_id: &str,
+        existing_exclusions: &[ExclusionRule],
+        mount_table: &MountTable,
+        options: AdoptionScanOptions,
+        cancel: Option<CancelSignal>,
+        on_progress: F,
+    ) -> Result<AdoptionPreview, AdoptionError>
+    where
+        F: Fn(AdoptionJobProgress) + Send + Sync + 'static,
+    {
+        Self::scan_with_progress_and_global(
+            client,
+            local_dir,
+            box_folder_id,
+            &GlobalIgnoreConfig::default(),
+            existing_exclusions,
+            mount_table,
+            options,
+            cancel,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scan_with_progress_and_global<F>(
+        client: &BoxApiClient,
+        local_dir: &Path,
+        box_folder_id: &str,
+        global_ignore: &GlobalIgnoreConfig,
         existing_exclusions: &[ExclusionRule],
         mount_table: &MountTable,
         options: AdoptionScanOptions,
@@ -928,14 +979,18 @@ impl AdoptionScanner {
 
         let trust_posix_inodes = mount_table.supports_reliable_posix_inodes(local_dir);
         let local_dir_owned = local_dir.to_path_buf();
+        let global_ignore_owned = global_ignore.clone();
         let existing_exclusions_owned = existing_exclusions.to_vec();
         let cancel_local = cancel.clone();
         let on_progress_local = Arc::clone(&on_progress);
         let shared_local = Arc::clone(&shared_progress);
 
         let (local_scan, remote_ignore) = tokio::task::spawn_blocking(move || {
-            let base_ignore =
-                IgnoreFilter::load_from_root(&local_dir_owned, &existing_exclusions_owned);
+            let base_ignore = IgnoreFilter::load_from_root_with_global(
+                &local_dir_owned,
+                &global_ignore_owned,
+                &existing_exclusions_owned,
+            );
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let local_scan = scan_local_subtree_checked_with_progress(
                 &local_dir_owned,
@@ -2157,8 +2212,7 @@ pub fn compute_subfolder_disk_summaries(
     if !root_dir.is_dir() {
         return Ok(Vec::new());
     }
-    let exclusions = store.list_exclusion_rules(root.id)?;
-    let ignore = IgnoreFilter::load_from_root(root_dir, &exclusions);
+    let ignore = store.load_root_ignore_filter(root.id, root_dir)?;
     let local_scan = scan_local_tree_checked(root_dir, &ignore, None, true)?;
     let tracked = store.list_tracked_items_for_root(root.id)?;
 

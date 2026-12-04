@@ -15,10 +15,13 @@ use openboxsync_core::badges::{
     BadgesInstallOptions,
 };
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
-use openboxsync_core::db::{StateStore, SyncMode, TransferDirection};
+use openboxsync_core::db::{ExclusionRuleType, StateStore, SyncMode, TransferDirection};
+use openboxsync_core::ignore::{validate_user_ignore_pattern, IgnorePresetId};
 use openboxsync_core::ipc::{
-    is_socket_alive, AdoptionJobState, BadgesStatusDto, DaemonStatus, HydrationStatusDto,
-    IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry, RecoveryAction,
+    build_ignore_rules_snapshot, evaluate_ignore_path_test, is_socket_alive, AdoptionJobState,
+    BadgesStatusDto, DaemonStatus, HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation,
+    IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest,
+    IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, RecoveryAction,
 };
 use openboxsync_core::logging::init_daemon_logging;
 use openboxsync_core::paths::{
@@ -26,7 +29,8 @@ use openboxsync_core::paths::{
     DetachedDaemonLaunch, RealUserHome,
 };
 use openboxsync_core::startup::{
-    validate_cache_path_not_in_sync_roots, StartupEnvironment, StartupMode, StartupValidator,
+    effective_sync_root_path, normalize_lexical_path, validate_cache_path_not_in_sync_roots,
+    StartupEnvironment, StartupMode, StartupValidator,
 };
 use openboxsync_core::transfers::format_human_bytes;
 use openboxsync_core::updater::{
@@ -149,10 +153,129 @@ enum Commands {
     RenameRoot(RenameRootArgs),
     /// Review or resolve a tripped mass-deletion circuit breaker (`approve`, `restore`, or `skip`)
     CircuitBreaker(CircuitBreakerArgs),
+    /// Manage global and per-folder ignore patterns, presets, and live path testing
+    Ignore(IgnoreCommandArgs),
+    /// Inspect heavy, high-file-count, or build/cache subfolders tracked locally in under 50 ms
+    AnalyzeRoot(AnalyzeRootArgs),
     /// Check GitHub Releases for a newer OpenBoxSync AppImage or perform a SHA-256-verified in-place self-upgrade
     Update(UpdateCommandArgs),
     /// Stop the running daemon cleanly over Unix socket IPC
     Quit(OutputArgs),
+}
+
+#[derive(Args, Debug)]
+struct IgnoreCommandArgs {
+    #[command(subcommand)]
+    action: IgnoreSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum IgnoreSubcommand {
+    /// List active ignore presets, global rules, per-folder rules, and root .boxignore status
+    List(IgnoreListArgs),
+    /// Add a global or per-folder ignore rule (untracking newly ignored items non-destructively)
+    Add(IgnoreAddArgs),
+    /// Remove a global or per-folder ignore rule by ID or pattern
+    Remove(IgnoreRemoveArgs),
+    /// List or toggle curated ignore preset packs (`python_ml_caches`, `build_outputs`, `ide_metadata`, `logs_and_temp`, `git_repositories`)
+    Preset(IgnorePresetArgs),
+    /// Test whether a sample path is ignored (and optionally preview a draft pattern before saving)
+    Test(IgnoreTestArgs),
+}
+
+#[derive(Args, Debug)]
+struct IgnoreListArgs {
+    /// Filter output to a specific sync root ID
+    #[arg(long)]
+    root_id: Option<i64>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct IgnoreAddArgs {
+    /// Ignore pattern (e.g. `*.pyc`, `build/`, `/Logs/*.txt`, `!keep.log`)
+    #[arg(allow_hyphen_values = true)]
+    pattern: String,
+
+    /// Apply only to a specific sync root ID (global across all folders when omitted)
+    #[arg(long)]
+    root_id: Option<i64>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct IgnoreRemoveArgs {
+    /// Rule ID or exact pattern string to remove
+    #[arg(allow_hyphen_values = true)]
+    id_or_pattern: String,
+
+    /// Remove from a specific sync root ID (removes a global rule when omitted)
+    #[arg(long)]
+    root_id: Option<i64>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct IgnorePresetArgs {
+    /// Preset ID or alias (`python`, `build`, `ide`, `logs`, `git`); omit to list all presets
+    preset: Option<String>,
+
+    /// Enable the specified preset pack
+    #[arg(long, conflicts_with = "disable")]
+    enable: bool,
+
+    /// Disable the specified preset pack
+    #[arg(long, conflicts_with = "enable")]
+    disable: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct IgnoreTestArgs {
+    /// Relative or absolute file/folder path to test
+    sample_path: String,
+
+    /// Evaluate within a specific sync root ID
+    #[arg(long)]
+    root_id: Option<i64>,
+
+    /// Treat the tested path as a directory (also auto-detected when path ends with `/`)
+    #[arg(long)]
+    dir: bool,
+
+    /// Optional candidate pattern to preview before saving (counts matching tracked items too)
+    #[arg(long, allow_hyphen_values = true)]
+    pattern: Option<String>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct AnalyzeRootArgs {
+    /// Optional sync root ID or local folder path (analyzes all enabled local roots when omitted)
+    root: Option<String>,
+
+    /// Maximum number of heavy/noisy subfolders to display
+    #[arg(long, default_value_t = 20)]
+    limit: usize,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -632,6 +755,8 @@ async fn main() -> Result<()> {
         Some(Commands::IncludeSubtree(args)) => run_include_subtree_command(&paths, args).await,
         Some(Commands::RenameRoot(args)) => run_rename_root_command(&paths, args).await,
         Some(Commands::CircuitBreaker(args)) => run_circuit_breaker_command(&paths, args).await,
+        Some(Commands::Ignore(args)) => run_ignore_command(&paths, args).await,
+        Some(Commands::AnalyzeRoot(args)) => run_analyze_root_command(&paths, args).await,
         Some(Commands::Update(args)) => run_update_command(&paths, args).await,
         Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
         None => run_daemon_entrypoint(paths, &cli).await,
@@ -2344,6 +2469,502 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
     }
 }
 
+async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result<()> {
+    let sock = paths.socket_path();
+    let daemon_live = is_socket_alive(&sock).await;
+
+    match args.action {
+        IgnoreSubcommand::List(list_args) => {
+            let mut snap = if daemon_live {
+                match IpcClient::send(&sock, &IpcRequest::GetIgnoreRules).await? {
+                    IpcResponse::Ok(IpcPayload::IgnoreRules(s)) => s,
+                    IpcResponse::Error { code, message } => {
+                        bail!("daemon error [{code}]: {message}");
+                    }
+                    other => bail!("unexpected IPC response: {other:?}"),
+                }
+            } else {
+                paths.ensure_dirs()?;
+                let store = StateStore::open(&paths.db_path())?;
+                build_ignore_rules_snapshot(&store)?
+            };
+            if let Some(rid) = list_args.root_id {
+                snap.per_root_rules.retain(|r| r.root_id == rid);
+            }
+            if list_args.json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                print_ignore_rules_snapshot(&snap, list_args.root_id);
+            }
+            Ok(())
+        }
+        IgnoreSubcommand::Add(add_args) => {
+            let mutation = match add_args.root_id {
+                Some(rid) => IgnoreRuleMutation::AddRootRule {
+                    root_id: rid,
+                    pattern: add_args.pattern,
+                },
+                None => IgnoreRuleMutation::AddGlobalRule {
+                    pattern: add_args.pattern,
+                },
+            };
+            run_ignore_mutation(paths, &sock, daemon_live, mutation, add_args.json).await
+        }
+        IgnoreSubcommand::Remove(rem_args) => {
+            let mutation = match rem_args.root_id {
+                Some(rid) => IgnoreRuleMutation::RemoveRootRule {
+                    root_id: rid,
+                    id_or_pattern: rem_args.id_or_pattern,
+                },
+                None => IgnoreRuleMutation::RemoveGlobalRule {
+                    id_or_pattern: rem_args.id_or_pattern,
+                },
+            };
+            run_ignore_mutation(paths, &sock, daemon_live, mutation, rem_args.json).await
+        }
+        IgnoreSubcommand::Preset(p_args) => {
+            let Some(ref raw_preset) = p_args.preset else {
+                let snap = if daemon_live {
+                    match IpcClient::send(&sock, &IpcRequest::GetIgnoreRules).await? {
+                        IpcResponse::Ok(IpcPayload::IgnoreRules(s)) => s,
+                        IpcResponse::Error { code, message } => {
+                            bail!("daemon error [{code}]: {message}");
+                        }
+                        other => bail!("unexpected IPC response: {other:?}"),
+                    }
+                } else {
+                    paths.ensure_dirs()?;
+                    let store = StateStore::open(&paths.db_path())?;
+                    build_ignore_rules_snapshot(&store)?
+                };
+                if p_args.json {
+                    println!("{}", serde_json::to_string_pretty(&snap.presets)?);
+                } else {
+                    println!("OpenBoxSync Ignore Presets:");
+                    for p in &snap.presets {
+                        println!(
+                            "  - [{}] {} ({}) — {}",
+                            if p.enabled { "enabled " } else { "disabled" },
+                            p.id.as_str(),
+                            p.label,
+                            p.description
+                        );
+                        println!("      Patterns: {}", p.patterns.join(", "));
+                    }
+                }
+                return Ok(());
+            };
+
+            let preset = IgnorePresetId::parse(raw_preset).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown ignore preset '{raw_preset}'. Valid presets: python_ml_caches, build_outputs, ide_metadata, logs_and_temp, git_repositories"
+                )
+            })?;
+            if !p_args.enable && !p_args.disable {
+                bail!(
+                    "Specify either --enable or --disable when naming a preset (`{}`)",
+                    preset.as_str()
+                );
+            }
+            let mutation = IgnoreRuleMutation::SetPreset {
+                preset,
+                enabled: p_args.enable,
+            };
+            run_ignore_mutation(paths, &sock, daemon_live, mutation, p_args.json).await
+        }
+        IgnoreSubcommand::Test(t_args) => {
+            let res = if daemon_live {
+                match IpcClient::send(
+                    &sock,
+                    &IpcRequest::TestIgnorePath {
+                        root_id: t_args.root_id,
+                        sample_path: t_args.sample_path,
+                        is_dir: t_args.dir,
+                        draft_pattern: t_args.pattern,
+                        draft_root_id: t_args.root_id,
+                    },
+                )
+                .await?
+                {
+                    IpcResponse::Ok(IpcPayload::IgnorePathTested(r)) => *r,
+                    IpcResponse::Error { code, message } => {
+                        bail!("daemon error [{code}]: {message}");
+                    }
+                    other => bail!("unexpected IPC response: {other:?}"),
+                }
+            } else {
+                paths.ensure_dirs()?;
+                let store = StateStore::open(&paths.db_path())?;
+                evaluate_ignore_path_test(
+                    &store,
+                    t_args.root_id,
+                    &t_args.sample_path,
+                    t_args.dir,
+                    t_args.pattern.as_deref(),
+                    t_args.root_id,
+                )
+                .map_err(|m| anyhow::anyhow!(m))?
+            };
+            if t_args.json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print_ignore_test_result(&res);
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_ignore_mutation(
+    paths: &AppPaths,
+    sock: &std::path::Path,
+    daemon_live: bool,
+    mutation: IgnoreRuleMutation,
+    as_json: bool,
+) -> Result<()> {
+    let out = if daemon_live {
+        match IpcClient::send(sock, &IpcRequest::UpdateIgnoreRules { mutation }).await? {
+            IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(res)) => *res,
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            other => bail!("unexpected IPC response: {other:?}"),
+        }
+    } else {
+        paths.ensure_dirs()?;
+        let store = StateStore::open(&paths.db_path())?;
+        apply_offline_ignore_mutation(&store, mutation)?
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("{}", out.message);
+        if out.untracked_files + out.untracked_folders > 0 {
+            println!(
+                "  Untracked locally: {} file(s), {} folder(s) ({})",
+                out.untracked_files,
+                out.untracked_folders,
+                format_human_bytes(out.untracked_bytes)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply_offline_ignore_mutation(
+    store: &StateStore,
+    mutation: IgnoreRuleMutation,
+) -> Result<IgnoreRulesUpdateResultDto> {
+    let mut target_root_id: Option<i64> = None;
+    let summary = match mutation {
+        IgnoreRuleMutation::SetPreset { preset, enabled } => {
+            store.set_ignore_preset_enabled(preset, enabled)?;
+            format!(
+                "{} ignore preset '{}'",
+                if enabled { "Enabled" } else { "Disabled" },
+                preset.label()
+            )
+        }
+        IgnoreRuleMutation::AddGlobalRule { pattern } => {
+            let clean = validate_user_ignore_pattern(&pattern)?;
+            store.add_global_ignore_rule(&clean)?;
+            format!("Added global ignore rule '{clean}'")
+        }
+        IgnoreRuleMutation::RemoveGlobalRule { id_or_pattern } => {
+            let existing = store.list_global_ignore_rules()?;
+            let trimmed = id_or_pattern.trim();
+            let matched = existing
+                .into_iter()
+                .find(|r| trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed)
+                .ok_or_else(|| anyhow::anyhow!("Global ignore rule '{trimmed}' not found"))?;
+            store.remove_global_ignore_rule(matched.id)?;
+            format!("Removed global ignore rule '{}'", matched.pattern)
+        }
+        IgnoreRuleMutation::ReplaceGlobalRules { patterns } => {
+            let mut cleaned = Vec::new();
+            for p in patterns {
+                let t = p.trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    cleaned.push(validate_user_ignore_pattern(t)?);
+                }
+            }
+            store.replace_global_ignore_rules(&cleaned)?;
+            format!("Updated {} global ignore rule(s)", cleaned.len())
+        }
+        IgnoreRuleMutation::AddRootRule { root_id, pattern } => {
+            if store.get_sync_root(root_id)?.is_none() {
+                bail!("Sync root #{root_id} not found");
+            }
+            let clean = validate_user_ignore_pattern(&pattern)?;
+            store.add_exclusion_rule(root_id, ExclusionRuleType::Glob, &clean)?;
+            target_root_id = Some(root_id);
+            format!("Added ignore rule '{clean}' to root #{root_id}")
+        }
+        IgnoreRuleMutation::RemoveRootRule {
+            root_id,
+            id_or_pattern,
+        } => {
+            let trimmed = id_or_pattern.trim();
+            let matched = store
+                .list_exclusion_rules(root_id)?
+                .into_iter()
+                .filter(|r| r.rule_type == ExclusionRuleType::Glob)
+                .find(|r| trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Folder ignore rule '{trimmed}' not found on root #{root_id}")
+                })?;
+            store.remove_exclusion_rule(matched.id)?;
+            target_root_id = Some(root_id);
+            format!(
+                "Removed ignore rule '{}' from root #{root_id}",
+                matched.pattern
+            )
+        }
+        IgnoreRuleMutation::SaveRootBoxignore { root_id, content } => {
+            let root = store
+                .get_sync_root(root_id)?
+                .ok_or_else(|| anyhow::anyhow!("Sync root #{root_id} not found"))?;
+            for raw_line in content.lines() {
+                let trimmed = raw_line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    validate_user_ignore_pattern(trimmed)?;
+                }
+            }
+            let eff = effective_sync_root_path(&root);
+            openboxsync_core::paths::write_file_atomic_preserve_dir(
+                &eff.join(".boxignore"),
+                content.as_bytes(),
+                0o644,
+            )?;
+            target_root_id = Some(root_id);
+            format!("Saved .boxignore in '{}'", root.name)
+        }
+    };
+
+    let mut untracked_files = 0usize;
+    let mut untracked_folders = 0usize;
+    let mut untracked_bytes = 0u64;
+    for r in store.list_sync_roots()? {
+        if r.enabled
+            && r.sync_mode != SyncMode::OnlineOnly
+            && target_root_id.is_none_or(|tid| tid == r.id)
+        {
+            let rep =
+                store.untrack_ignored_items_for_root(r.id, effective_sync_root_path(&r), &[])?;
+            untracked_files += rep.untracked_files;
+            untracked_folders += rep.untracked_folders;
+            untracked_bytes = untracked_bytes.saturating_add(rep.untracked_bytes);
+        }
+    }
+
+    let snapshot = build_ignore_rules_snapshot(store)?;
+    Ok(IgnoreRulesUpdateResultDto {
+        snapshot,
+        untracked_files,
+        untracked_folders,
+        untracked_bytes,
+        unwatched_dirs: 0,
+        queued_rescans: 0,
+        message: summary,
+        status: None,
+    })
+}
+
+async fn run_analyze_root_command(paths: &AppPaths, args: AnalyzeRootArgs) -> Result<()> {
+    let sock = paths.socket_path();
+    let daemon_live = is_socket_alive(&sock).await;
+
+    let target_root_id: Option<i64> = match args.root.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if let Ok(id) = trimmed.parse::<i64>() {
+                Some(id)
+            } else {
+                paths.ensure_dirs()?;
+                let store = StateStore::open(&paths.db_path())?;
+                let target_norm = normalize_lexical_path(std::path::Path::new(trimmed));
+                let matched = store
+                    .list_sync_roots()?
+                    .into_iter()
+                    .find(|r| {
+                        r.name == trimmed
+                            || normalize_lexical_path(effective_sync_root_path(r)) == target_norm
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("No configured sync root matches '{trimmed}'")
+                    })?;
+                Some(matched.id)
+            }
+        }
+    };
+
+    let dto = if daemon_live {
+        match IpcClient::send(
+            &sock,
+            &IpcRequest::AnalyzeNoisyFolders {
+                root_id: target_root_id,
+                limit: args.limit,
+            },
+        )
+        .await?
+        {
+            IpcResponse::Ok(IpcPayload::NoisyFolders(d)) => d,
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            other => bail!("unexpected IPC response: {other:?}"),
+        }
+    } else {
+        paths.ensure_dirs()?;
+        let store = StateStore::open(&paths.db_path())?;
+        let candidates = store.analyze_noisy_folders(target_root_id, args.limit.clamp(1, 100))?;
+        NoisyFolderAdvisorDto {
+            target_root_id,
+            candidates,
+        }
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&dto)?);
+    } else {
+        print_noisy_folder_advisor(&dto);
+    }
+    Ok(())
+}
+
+fn print_ignore_rules_snapshot(snap: &IgnoreRulesSnapshotDto, root_filter: Option<i64>) {
+    println!("OpenBoxSync Ignore Rules ({UNOFFICIAL_NOTICE})");
+    if root_filter.is_none() {
+        println!("\n  Preset Packs:");
+        for p in &snap.presets {
+            println!(
+                "    - [{}] {} ({})",
+                if p.enabled { "enabled " } else { "disabled" },
+                p.label,
+                p.id.as_str()
+            );
+        }
+        println!("\n  Global Rules ({}):", snap.global_rules.len());
+        if snap.global_rules.is_empty() {
+            println!("    (none)");
+        } else {
+            for r in &snap.global_rules {
+                println!("    - [#{}] {}", r.id, r.pattern);
+            }
+        }
+    }
+    println!("\n  Per-Folder Rules:");
+    for root in &snap.per_root_rules {
+        println!(
+            "    Root #{} '{}' ({}):",
+            root.root_id, root.root_name, root.effective_path
+        );
+        if root.glob_rules.is_empty() && !root.has_root_boxignore {
+            println!("      (no custom per-folder rules)");
+        } else {
+            for g in &root.glob_rules {
+                println!("      - [#{}] {}", g.id, g.pattern);
+            }
+            if root.has_root_boxignore {
+                let line_count = root
+                    .root_boxignore_content
+                    .as_deref()
+                    .map(|c| {
+                        c.lines()
+                            .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                println!("      - .boxignore file present ({line_count} active rule line(s))");
+            }
+        }
+    }
+}
+
+fn print_ignore_test_result(res: &IgnorePathTestResultDto) {
+    let kind = if res.is_dir { "folder" } else { "file" };
+    println!("Path Test: '{}' ({kind})", res.sample_path);
+    if let Some(ref rname) = res.root_name {
+        println!("  Sync Folder:   {rname}");
+    }
+    println!(
+        "  Current State: {}",
+        if res.current.ignored {
+            "IGNORED"
+        } else if res.current.kept_by_negation {
+            "SYNCED (kept via !negation override)"
+        } else {
+            "SYNCED"
+        }
+    );
+    if let Some(ref layer) = res.current.matched_layer {
+        let pat = res
+            .current
+            .matched_pattern
+            .as_deref()
+            .map(|p| format!(" (`{p}`)"))
+            .unwrap_or_default();
+        let via = res
+            .current
+            .matched_ancestor_dir
+            .as_deref()
+            .map(|a| format!(" via folder `{a}`"))
+            .unwrap_or_default();
+        println!("  Matched Rule:  {}{pat}{via}", layer.friendly_label());
+    }
+    if let Some(ref dp) = res.draft_pattern {
+        println!("\n  Draft Pattern Preview (`{dp}`):");
+        if let Some(ref de) = res.draft_evaluation {
+            println!(
+                "    Sample Path: {}",
+                if de.ignored { "IGNORED" } else { "SYNCED" }
+            );
+        }
+        if let Some(ref prev) = res.draft_tracked_preview {
+            println!(
+                "    Tracked Items Matched: {} file(s), {} folder(s) ({})",
+                prev.matched_files,
+                prev.matched_folders,
+                format_human_bytes(prev.matched_bytes)
+            );
+            for sp in &prev.sample_paths {
+                println!("      - {sp}");
+            }
+        }
+    }
+}
+
+fn print_noisy_folder_advisor(dto: &NoisyFolderAdvisorDto) {
+    println!("OpenBoxSync Heavy & Noisy Folder Advisor ({UNOFFICIAL_NOTICE})");
+    if dto.candidates.is_empty() {
+        println!("  No heavy or noisy tracked subfolders detected.");
+        return;
+    }
+    for c in &dto.candidates {
+        println!(
+            "  - [{}] {}: {} ({} files, {} subfolders, {})",
+            c.root_name,
+            c.rel_path,
+            c.reason,
+            c.file_count,
+            c.folder_count,
+            format_human_bytes(c.total_bytes)
+        );
+        if let Some(ref gp) = c.suggested_global_pattern {
+            println!("      Suggested ignore rule: openboxsync ignore add '{gp}'");
+        } else {
+            println!(
+                "      Suggested folder ignore: openboxsync ignore add '{}' --root-id {}",
+                c.suggested_root_pattern, c.sync_root_id
+            );
+        }
+        if c.can_make_online_only {
+            println!(
+                "      Or free disk space (0 B): openboxsync make-online-only '{}'",
+                c.full_local_path
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2465,6 +3086,55 @@ mod tests {
         };
         assert!(upd_args.check);
         assert_eq!(upd_args.skip_version.as_deref(), Some("0.5.0"));
+
+        let p_ig_add = Cli::try_parse_from([
+            "openboxsync",
+            "ignore",
+            "add",
+            "!important.log",
+            "--root-id",
+            "3",
+        ])
+        .unwrap();
+        assert!(matches!(p_ig_add.command, Some(Commands::Ignore(_))));
+
+        let p_ig_preset = Cli::try_parse_from([
+            "openboxsync",
+            "ignore",
+            "preset",
+            "python",
+            "--enable",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(p_ig_preset.command, Some(Commands::Ignore(_))));
+
+        let p_ig_test = Cli::try_parse_from([
+            "openboxsync",
+            "ignore",
+            "test",
+            "src/__pycache__/a.pyc",
+            "--pattern",
+            "*.pyc",
+        ])
+        .unwrap();
+        assert!(matches!(p_ig_test.command, Some(Commands::Ignore(_))));
+
+        let p_adv = Cli::try_parse_from([
+            "openboxsync",
+            "analyze-root",
+            "3",
+            "--limit",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::AnalyzeRoot(adv_args)) = p_adv.command else {
+            panic!("expected AnalyzeRoot subcommand");
+        };
+        assert_eq!(adv_args.root.as_deref(), Some("3"));
+        assert_eq!(adv_args.limit, 10);
+        assert!(adv_args.json);
     }
 
     #[test]

@@ -101,15 +101,55 @@ These work even when the daemon is not running (and respect `--home <DIR>` / `OP
 
 ---
 
-## 6. Ignore Rules & `.boxignore`
+## 6. Ignore Rules, Presets, `.boxignore` & Noisy Folder Advisor
 
-- **Built-in ignores (always skipped):**
-  - Editor temporary & lock files: `*.swp`, `*~`, `.~lock.*`, `.goutputstream-*`, `*.kate-swp`, `.DS_Store`
-  - Windows OS & Microsoft Office metadata/owner-lock files (matched case-insensitively): `desktop.ini`, `thumbs.db`, `ehthumbs.db`, `$recycle.bin`, `system volume information`, `~$*.doc*`, `~$*.xls*`, `~$*.ppt*`, `~$*.vsd*`
-  - OpenBoxSync internal transfer, marker & indexer-hint files: `*.boxpart`, `.openboxsync-root`, `..openboxsync-root.tmp.*`, legacy `.boxsync-root`, `..boxsync-root.tmp.*`, `.noindex`
-  - Box cloud-only virtual items: `web_link`, `.boxnote`
-- **`.git` directories:** Synced by default unless you explicitly ignore them in `.boxignore`.
-- **`.boxignore`:** Place a `.boxignore` file at the root of any synced folder using `.gitignore`-style globs, directory suffixes, and negation rules:
+OpenBoxSync evaluates ignore rules identically across local disk sync (`ActiveTwoWay` / `LowFreqClone`), In-Place Folder Adoption (`adopt`), and `OnlineOnly` FUSE mounts in layered order (later layers can refine or override earlier user layers with `!pattern`):
+
+1. **Protected built-in safety rules (always active, cannot be negated):**
+   - OpenBoxSync internal transfer, marker & indexer-hint files: `*.boxpart`, `.openboxsync-root`, `..openboxsync-root.tmp.*`, legacy `.boxsync-root`, `..boxsync-root.tmp.*`, `.obs-case-tmp-*`, `.obs-adopt-dl-*`, `.noindex`
+   - Editor temporary & lock files: `*.swp`, `*~`, `.~lock.*`, `.goutputstream-*`, `*.kate-swp`, `.DS_Store`
+   - Windows OS & Microsoft Office metadata/owner-lock files (matched case-insensitively): `desktop.ini`, `thumbs.db`, `ehthumbs.db`, `$recycle.bin`, `system volume information`, `~$*.doc*`, `~$*.xls*`, `~$*.ppt*`, `~$*.vsd*`
+   - Box cloud-only virtual items: `web_link`, `.boxnote`
+2. **Toggleable global preset packs (off by default — enable in `Settings → Ignored Files` or via CLI):**
+   - `python_ml_caches` (`python`): `__pycache__/`, `*.py[cod]`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.ipynb_checkpoints/`, `.venv/`, `venv/`
+   - `build_outputs` (`build`): `target/`, `node_modules/`, `dist/`, `build/`, `out/`, `bin/Debug/`, `bin/Release/`, `obj/`, `*.o`, `*.so`, `*.class`
+   - `ide_metadata` (`ide`): `.idea/`, `.vscode/`, `.vs/`, `*.iml`, `.project`, `.classpath`, `.settings/`
+   - `logs_and_temp` (`logs`): `*.log`, `*.tmp`, `*.temp`, `*.bak`, `*.orig`, `tmp/`, `logs/`
+   - `git_repositories` (`git`): `.git/` *(synced by default unless enabled or added to `.boxignore`)*
+3. **Custom global ignore rules** (`openboxsync ignore add <PATTERN>`)
+4. **Per-folder ignore rules** (`openboxsync ignore add <PATTERN> --root-id <ID>`)
+5. **`.boxignore` files** inside synced folders
+
+> **Safe, non-destructive untracking:** Adding a new ignore rule or preset (or adding rules to `.boxignore`) stops syncing matching items immediately **without deleting files on your PC or on Box** and without crawling remote Box folders.
+
+### CLI Ignore & Folder Advisor Commands
+
+```bash
+# Inspect active presets, global rules, per-folder rules, and .boxignore files
+./OpenBoxSync-x86_64.AppImage ignore list [--root-id <ID>] [--json]
+
+# Enable or disable curated ignore preset packs
+./OpenBoxSync-x86_64.AppImage ignore preset
+./OpenBoxSync-x86_64.AppImage ignore preset python_ml_caches --enable
+./OpenBoxSync-x86_64.AppImage ignore preset build_outputs --disable
+
+# Add or remove global or per-folder ignore patterns (including `!` keep overrides)
+./OpenBoxSync-x86_64.AppImage ignore add "*.pyc"
+./OpenBoxSync-x86_64.AppImage ignore add "build/"
+./OpenBoxSync-x86_64.AppImage ignore add "!important.log" --root-id 1
+./OpenBoxSync-x86_64.AppImage ignore remove "build/"
+
+# Test whether a path is ignored and preview matching tracked items before saving
+./OpenBoxSync-x86_64.AppImage ignore test "ProjectA/build/app.bin" --root-id 1
+./OpenBoxSync-x86_64.AppImage ignore test "logs/app.log" --root-id 1 --pattern "*.log"
+
+# Scan local SQLite in < 50 ms to spot heavy, high-file-count, or cache/build subfolders
+./OpenBoxSync-x86_64.AppImage analyze-root [<ROOT_ID_OR_PATH>] [--limit 20] [--json]
+```
+
+### `.boxignore` File Example
+
+Place a `.boxignore` file inside any synced folder using `.gitignore`-style globs, directory suffixes, anchored paths, and `!` negation rules:
 
 ```gitignore
 # Ignore build outputs and local virtualenvs

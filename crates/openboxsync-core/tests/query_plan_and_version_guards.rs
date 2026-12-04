@@ -154,6 +154,23 @@ fn test_critical_sqlite_queries_never_degrade_to_full_table_scan() {
              WHERE sync_root_id = 1 AND rel_path >= 'Dept/' AND rel_path < 'Dept0'
              ORDER BY rel_path ASC;",
         ),
+        (
+            "untrack_ignored_items_scan_by_root",
+            "SELECT box_id, item_type, rel_path, size
+             FROM tracked_items
+             WHERE sync_root_id = 1
+             ORDER BY rel_path ASC;",
+        ),
+        (
+            "untrack_ignored_delete_by_pk",
+            "DELETE FROM tracked_items WHERE box_id = 'f_001' AND sync_root_id = 1;",
+        ),
+        (
+            "noisy_folder_advisor_by_root",
+            "SELECT item_type, rel_path, size
+             FROM tracked_items
+             WHERE sync_root_id = 1;",
+        ),
     ];
 
     for (label, sql) in hot_queries {
@@ -288,6 +305,15 @@ fn test_25k_item_scale_badge_batch_prefix_lookup_and_folder_relocate_budgets() {
     assert!(
         reloc_ms < 100,
         "relocate_tracked_folder_subtree regressed ({reloc_ms} ms)"
+    );
+
+    // 5. Noisy/heavy folder advisor over 25,250 items (sub-50 ms target; allow 100 ms under parallel debug test load)
+    let t_adv = Instant::now();
+    let _cands = store.analyze_noisy_folders(Some(root.id), 20).unwrap();
+    let adv_ms = t_adv.elapsed().as_millis();
+    assert!(
+        adv_ms < 100,
+        "analyze_noisy_folders on 25,250 items regressed ({adv_ms} ms)"
     );
 }
 

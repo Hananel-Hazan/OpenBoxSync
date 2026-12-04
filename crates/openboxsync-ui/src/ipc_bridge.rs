@@ -16,9 +16,10 @@ use openboxsync_core::box_api::DEFAULT_BOX_UPLOAD_BASE_URL;
 use openboxsync_core::db::{ActivityEntry, SyncMode};
 use openboxsync_core::ipc::{
     AdoptionJobState, BadgesStatusDto, BoxFolderListing, ConflictResolutionDto, ConflictSummary,
-    DaemonStatus, DeselectDirtyPolicyDto, HydrationStatusDto, IpcClient, IpcPayload, IpcRequest,
-    IpcResponse, PathBadgeEntry, RecoveryAction, RootStatusSummary, SystemCheckInfo,
-    UpdateStatusDto,
+    DaemonStatus, DeselectDirtyPolicyDto, HydrationStatusDto, IgnorePathTestResultDto,
+    IgnoreRuleMutation, IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload,
+    IpcRequest, IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, RecoveryAction,
+    RootStatusSummary, SystemCheckInfo, UpdateStatusDto,
 };
 use openboxsync_core::paths::{
     open_url_on_host, sanitize_host_command_env, spawn_detached_daemon, AppPaths,
@@ -212,6 +213,10 @@ pub enum UiEvent {
     DaemonStopped(Result<String, String>),
     UpdateStatusRefreshed(Result<(UpdateStatusDto, bool), String>),
     SelfUpdateCompleted(Result<(String, String, String, bool), String>),
+    IgnoreRulesLoaded(Result<IgnoreRulesSnapshotDto, String>),
+    IgnoreRulesUpdated(Result<Box<IgnoreRulesUpdateResultDto>, String>),
+    IgnorePathTested(Result<Box<IgnorePathTestResultDto>, String>),
+    NoisyFoldersAnalyzed(Result<NoisyFolderAdvisorDto, String>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -470,6 +475,7 @@ impl IpcBridge {
         self.refresh_system_info();
         self.refresh_hydration_status();
         self.refresh_badges_status();
+        self.refresh_ignore_rules();
         self.refresh_conflicts();
         self.refresh_activity();
     }
@@ -1464,6 +1470,60 @@ impl IpcBridge {
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
             }
+        });
+    }
+
+    pub fn refresh_ignore_rules(&self) {
+        self.spawn_ipc(IpcRequest::GetIgnoreRules, |res| {
+            UiEvent::IgnoreRulesLoaded(res.and_then(|p| match p {
+                IpcPayload::IgnoreRules(snap) => Ok(snap),
+                other => Err(format!("unexpected ignore_rules payload: {other:?}")),
+            }))
+        });
+    }
+
+    pub fn update_ignore_rules(&self, mutation: IgnoreRuleMutation) {
+        self.spawn_ipc(IpcRequest::UpdateIgnoreRules { mutation }, |res| {
+            UiEvent::IgnoreRulesUpdated(res.and_then(|p| match p {
+                IpcPayload::IgnoreRulesUpdated(out) => Ok(out),
+                other => Err(format!(
+                    "unexpected ignore_rules_updated payload: {other:?}"
+                )),
+            }))
+        });
+    }
+
+    pub fn test_ignore_path(
+        &self,
+        root_id: Option<i64>,
+        sample_path: String,
+        is_dir: bool,
+        draft_pattern: Option<String>,
+        draft_root_id: Option<i64>,
+    ) {
+        self.spawn_ipc(
+            IpcRequest::TestIgnorePath {
+                root_id,
+                sample_path,
+                is_dir,
+                draft_pattern,
+                draft_root_id,
+            },
+            |res| {
+                UiEvent::IgnorePathTested(res.and_then(|p| match p {
+                    IpcPayload::IgnorePathTested(out) => Ok(out),
+                    other => Err(format!("unexpected ignore_path_tested payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
+    pub fn analyze_noisy_folders(&self, root_id: Option<i64>, limit: usize) {
+        self.spawn_ipc(IpcRequest::AnalyzeNoisyFolders { root_id, limit }, |res| {
+            UiEvent::NoisyFoldersAnalyzed(res.and_then(|p| match p {
+                IpcPayload::NoisyFolders(dto) => Ok(dto),
+                other => Err(format!("unexpected noisy_folders payload: {other:?}")),
+            }))
         });
     }
 }

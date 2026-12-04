@@ -2414,8 +2414,9 @@ impl StartupValidator {
             if let Ok(Some(r)) = store.get_sync_root(rid) {
                 if r.sync_mode != SyncMode::OnlineOnly {
                     let eff = effective_sync_root_path(&r).to_path_buf();
-                    let rules = store.list_exclusion_rules(r.id).unwrap_or_default();
-                    let ig = crate::ignore::IgnoreFilter::load_from_root(&eff, &rules);
+                    let ig = store
+                        .load_root_ignore_filter(r.id, &eff)
+                        .unwrap_or_default();
                     root_ignores.push((eff, ig));
                 }
             }

@@ -36,25 +36,30 @@ use openboxsync_core::hydration::{
     RemoteFileSpec,
 };
 use openboxsync_core::ignore::{
-    is_builtin_local_ignored_name, normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME,
+    classify_boxignore_diff, extract_concrete_pattern_prefix, is_builtin_local_ignored_name,
+    normalize_rel_path, validate_user_ignore_pattern, BoxignoreDiffKind, IgnoreFilter,
+    BOXIGNORE_FILENAME,
 };
 use openboxsync_core::ipc::{
-    clear_circuit_breaker_report, collect_active_and_recent_transfers,
-    collect_undismissed_move_rejections, dismiss_move_rejection,
+    build_ignore_rules_snapshot, clear_circuit_breaker_report, collect_active_and_recent_transfers,
+    collect_undismissed_move_rejections, dismiss_move_rejection, evaluate_ignore_path_test,
     find_move_rejection_by_activity_id, is_move_rejection_activity_entry,
     load_circuit_breaker_report, AdoptionJobState, BadgesStatusDto, BoxFolderItemDto,
-    BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, HydrationStatusDto, IpcPayload,
-    IpcRequest, IpcResponse, PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction,
-    RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
+    BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, HydrationStatusDto,
+    IgnorePathTestResultDto, IgnoreRuleMutation, IgnoreRulesSnapshotDto,
+    IgnoreRulesUpdateResultDto, IpcPayload, IpcRequest, IpcResponse, NoisyFolderAdvisorDto,
+    PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary,
+    SystemCheckInfo, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
 };
 use openboxsync_core::paths::{
-    open_url_on_host, spawn_detached_daemon_with_target, AppPaths, DaemonLaunchExecutable,
-    DetachedDaemonLaunch,
+    open_url_on_host, spawn_detached_daemon_with_target, write_file_atomic_preserve_dir, AppPaths,
+    DaemonLaunchExecutable, DetachedDaemonLaunch,
 };
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
-    is_low_freq_scan_due, unlink_local_path, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
-    RemoteEventsCycleOutcome, SyncEngine, SyncProgressCallback, SyncRunReport,
+    find_newly_unignored_local_prefixes, is_low_freq_scan_due, unlink_local_path,
+    DeselectDirtyPolicy, ReconcileError, ReconcilePolicy, RemoteEventsCycleOutcome, SyncEngine,
+    SyncProgressCallback, SyncRunReport,
 };
 use openboxsync_core::startup::{
     capture_mount_and_device, detect_unmounted_roots, effective_sync_root_path,
@@ -1136,9 +1141,14 @@ impl DaemonController {
         let watcher = Arc::clone(&self.watcher);
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(roots) = store.list_sync_roots() {
+                let global_ignore = store.load_global_ignore_config().unwrap_or_default();
                 let exclusions_by_root = load_exclusions_by_root(&store, &roots);
                 let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(err) = guard.sync_roots_with_exclusions(&roots, &exclusions_by_root) {
+                if let Err(err) = guard.sync_roots_with_global_and_exclusions(
+                    &roots,
+                    &global_ignore,
+                    &exclusions_by_root,
+                ) {
                     tracing::warn!(error = %err, "failed to update inotify folder watches");
                 }
             }
@@ -1151,9 +1161,15 @@ impl DaemonController {
         let watcher = Arc::clone(&self.watcher);
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(roots) = store.list_sync_roots() {
+                let global_ignore = store.load_global_ignore_config().unwrap_or_default();
                 let exclusions = store.list_exclusion_rules(root_id).unwrap_or_default();
                 let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = guard.update_root_exclusions_and_unwatch(root_id, &roots, &exclusions);
+                let _ = guard.update_root_exclusions_and_unwatch_with_global(
+                    root_id,
+                    &roots,
+                    &global_ignore,
+                    &exclusions,
+                );
             }
         })
         .await;
@@ -1165,11 +1181,13 @@ impl DaemonController {
         let subtree_owned = subtree_rel.to_string();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(roots) = store.list_sync_roots() {
+                let global_ignore = store.load_global_ignore_config().unwrap_or_default();
                 let exclusions = store.list_exclusion_rules(root_id).unwrap_or_default();
                 let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = guard.update_root_exclusions_and_watch_subtree(
+                let _ = guard.update_root_exclusions_and_watch_subtree_with_global(
                     root_id,
                     &roots,
+                    &global_ignore,
                     &exclusions,
                     &subtree_owned,
                 );
@@ -2224,6 +2242,53 @@ impl DaemonController {
                     message,
                 },
             },
+            IpcRequest::GetIgnoreRules => match self.get_ignore_rules().await {
+                Ok(snap) => IpcResponse::Ok(IpcPayload::IgnoreRules(snap)),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::UpdateIgnoreRules { mutation } => {
+                match self.update_ignore_rules(mutation).await {
+                    Ok(res) => IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(Box::new(res))),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::TestIgnorePath {
+                root_id,
+                sample_path,
+                is_dir,
+                draft_pattern,
+                draft_root_id,
+            } => match self
+                .test_ignore_path(
+                    root_id,
+                    &sample_path,
+                    is_dir,
+                    draft_pattern.as_deref(),
+                    draft_root_id,
+                )
+                .await
+            {
+                Ok(res) => IpcResponse::Ok(IpcPayload::IgnorePathTested(Box::new(res))),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::AnalyzeNoisyFolders { root_id, limit } => {
+                match self.analyze_noisy_folders(root_id, limit).await {
+                    Ok(dto) => IpcResponse::Ok(IpcPayload::NoisyFolders(dto)),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
             IpcRequest::Quit => {
                 let status = self.build_status().await;
                 let _ = self.shutdown_tx.send(true);
@@ -4660,14 +4725,16 @@ impl DaemonController {
             sample_count = trigger.sample_paths.len(),
             dirty_prefixes = ?trigger.dirty_prefixes,
             shallow_dirs = ?trigger.shallow_dirs,
+            boxignore_dirs = ?trigger.boxignore_dirs,
             shallow_root_scan = trigger.shallow_root_scan,
             full_root_scan = trigger.full_root_scan,
             "debounced inotify change detected; queuing durable LocalWatchSync"
         );
-        if let Err(err) = self.ops.enqueue_local_watch_sync_with_shallow(
+        if let Err(err) = self.ops.enqueue_local_watch_sync_with_boxignore(
             root.id,
             trigger.dirty_prefixes,
             trigger.shallow_dirs,
+            trigger.boxignore_dirs,
             trigger.shallow_root_scan,
             trigger.full_root_scan,
             Some(&root.name),
@@ -4682,6 +4749,7 @@ impl DaemonController {
         root_id: i64,
         dirty_prefixes: &[String],
         shallow_dirs: &[String],
+        boxignore_dirs: &[String],
         shallow_root_scan: bool,
         full_root_scan: bool,
         cancel: &CancelSignal,
@@ -4698,35 +4766,167 @@ impl DaemonController {
         }
 
         self.set_syncing_phase(true).await;
-        // Local inotify changes NEVER trigger a full remote Box folder crawl; when
-        // `full_root_scan` is set (e.g., `.boxignore` edit or path-cap overflow), refresh
-        // `.boxignore`-aware inotify watches first and run our local-first full-disk delta diff,
-        // while `shallow_dirs` + `shallow_root_scan` diff single modified directories
-        // non-recursively alongside any deep `dirty_prefixes`.
-        let reconcile_res = if full_root_scan || (dirty_prefixes.is_empty() && !shallow_root_scan) {
-            self.sync_watcher_from_store_async().await;
-            engine
-                .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
-                .await
-        } else {
-            let shallow_set: std::collections::HashSet<&str> =
-                shallow_dirs.iter().map(String::as_str).collect();
-            let deep_prefixes: Vec<String> = dirty_prefixes
-                .iter()
-                .filter(|p| !shallow_set.contains(p.as_str()))
-                .cloned()
-                .collect();
-            engine
-                .reconcile_local_scoped_with_shallow_dirs(
-                    &root,
-                    &deep_prefixes,
-                    shallow_dirs,
-                    shallow_root_scan,
-                    Some(cancel),
-                    Some(progress),
-                )
-                .await
-        };
+
+        let mut merged_dirty_prefixes: Vec<String> = dirty_prefixes.to_vec();
+        let merged_shallow_dirs: Vec<String> = shallow_dirs.to_vec();
+        let mut merged_shallow_root = shallow_root_scan;
+
+        // Zero-crawl `.boxignore` handling: when `.boxignore` is edited without `full_root_scan`,
+        // compare old vs new rules in `ActiveFolderWatcher`:
+        // - If strictly tightened (or only comments changed), untrack newly ignored SQLite rows,
+        //   detach inotify watches on newly ignored directories, and upload `.boxignore` itself
+        //   with `0` `GET /folders/*/items` calls and `0` disk folder crawls!
+        // - If relaxed, discover ONLY newly un-ignored local prefixes and scope reconciliation
+        //   strictly to them without crawling unrelated synced folders.
+        if !boxignore_dirs.is_empty() && !full_root_scan {
+            let store_bi = Arc::clone(&self.store);
+            let watcher_bi = Arc::clone(&self.watcher);
+            let bi_dirs_vec = boxignore_dirs.to_vec();
+            let root_for_bi = root.clone();
+            let bi_watch_outcome = tokio::task::spawn_blocking(move || {
+                let roots = store_bi.list_sync_roots().unwrap_or_default();
+                let global = store_bi.load_global_ignore_config().unwrap_or_default();
+                let exclusions = store_bi.list_exclusion_rules(root_id).unwrap_or_default();
+                let outcome = {
+                    let mut guard = watcher_bi.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.apply_boxignore_changes(
+                        root_id,
+                        &roots,
+                        &global,
+                        &exclusions,
+                        &bi_dirs_vec,
+                    )
+                };
+
+                let mut relaxed_local_prefixes = Vec::new();
+                let mut relaxed_shallow_root = false;
+                if !outcome.relaxed_dirs.is_empty() {
+                    if let (Some(ref old_f), Some(ref new_f)) =
+                        (&outcome.old_root_filter, &outcome.new_root_filter)
+                    {
+                        let root_dir = effective_sync_root_path(&root_for_bi);
+                        let nested_online: Vec<String> =
+                            nested_online_only_children(&roots, &root_for_bi)
+                                .into_iter()
+                                .filter_map(|c| {
+                                    relative_subpath_str(root_dir, effective_sync_root_path(&c))
+                                })
+                                .collect();
+                        for r_dir in &outcome.relaxed_dirs {
+                            if let Ok((pfxs, sr)) = find_newly_unignored_local_prefixes(
+                                root_dir,
+                                r_dir,
+                                old_f,
+                                new_f,
+                                &nested_online,
+                            ) {
+                                relaxed_local_prefixes.extend(pfxs);
+                                relaxed_shallow_root |= sr;
+                            }
+                        }
+                    }
+                }
+                (outcome, relaxed_local_prefixes, relaxed_shallow_root)
+            })
+            .await;
+
+            if let Ok((outcome, relaxed_prefixes, relaxed_sr)) = bi_watch_outcome {
+                if outcome.relaxed_dirs.is_empty() {
+                    // Pure tightening or comment-only edit: run zero-folder-crawl `.boxignore` sync!
+                    match engine
+                        .sync_boxignore_tightened_only(
+                            &root,
+                            boxignore_dirs,
+                            Some(cancel),
+                            Some(progress),
+                        )
+                        .await
+                    {
+                        Ok((untrack_rep, bi_rep)) => {
+                            if untrack_rep.untracked_files + untrack_rep.untracked_folders > 0 {
+                                let _ = self.store.log_activity(&NewActivityEntry {
+                                    level: ActivityLevel::Info,
+                                    category: "ignore_rules_updated".to_string(),
+                                    sync_root_id: Some(root.id),
+                                    box_id: None,
+                                    rel_path: Some(BOXIGNORE_FILENAME.to_string()),
+                                    message: format!(
+                                        "Updated .boxignore in '{}': untracked {} file(s) and {} folder(s) locally (kept all files on disk and Box)",
+                                        root.name, untrack_rep.untracked_files, untrack_rep.untracked_folders
+                                    ),
+                                    details_json: None,
+                                });
+                            }
+                            self.process_sync_report(root.id, bi_rep).await;
+                        }
+                        Err(ReconcileError::Cancelled) => {
+                            self.clear_syncing_phase_without_error().await;
+                            return CoordinatedOutcome::PreemptedOrCancelled;
+                        }
+                        Err(err) => {
+                            tracing::error!(root_id = root.id, error = %err, "tightened .boxignore sync failed");
+                            return CoordinatedOutcome::BackgroundTransientError(err.to_string());
+                        }
+                    }
+
+                    if merged_dirty_prefixes.is_empty() && !merged_shallow_root {
+                        self.finish_sync_cycle().await;
+                        return CoordinatedOutcome::BackgroundCompleted;
+                    }
+                } else {
+                    // `.boxignore` was relaxed: untrack any newly-added rules first, then reconcile
+                    // ONLY `.boxignore` itself + newly un-ignored prefixes!
+                    let store_ut = Arc::clone(&self.store);
+                    let r_dir_ut = effective_sync_root_path(&root).to_path_buf();
+                    let bi_ut = boxignore_dirs.to_vec();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store_ut.untrack_ignored_items_for_root(root_id, &r_dir_ut, &bi_ut)
+                    })
+                    .await;
+
+                    for bd in boxignore_dirs {
+                        if bd.is_empty() {
+                            merged_shallow_root = true;
+                        } else {
+                            merged_dirty_prefixes.push(format!("{bd}/{BOXIGNORE_FILENAME}"));
+                        }
+                    }
+                    merged_dirty_prefixes.extend(relaxed_prefixes);
+                    merged_shallow_root |= relaxed_sr;
+
+                    if merged_dirty_prefixes.is_empty() && !merged_shallow_root {
+                        self.finish_sync_cycle().await;
+                        return CoordinatedOutcome::BackgroundCompleted;
+                    }
+                }
+            }
+        }
+
+        let reconcile_res =
+            if full_root_scan || (merged_dirty_prefixes.is_empty() && !merged_shallow_root) {
+                self.sync_watcher_from_store_async().await;
+                engine
+                    .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
+                    .await
+            } else {
+                let shallow_set: std::collections::HashSet<&str> =
+                    merged_shallow_dirs.iter().map(String::as_str).collect();
+                let deep_prefixes: Vec<String> = merged_dirty_prefixes
+                    .iter()
+                    .filter(|p| !shallow_set.contains(p.as_str()))
+                    .cloned()
+                    .collect();
+                engine
+                    .reconcile_local_scoped_with_shallow_dirs(
+                        &root,
+                        &deep_prefixes,
+                        &merged_shallow_dirs,
+                        merged_shallow_root,
+                        Some(cancel),
+                        Some(progress),
+                    )
+                    .await
+            };
         match reconcile_res {
             Ok(rep) => {
                 self.process_sync_report(root.id, rep).await;
@@ -5226,6 +5426,7 @@ impl DaemonController {
                 root_id,
                 dirty_prefixes,
                 shallow_dirs,
+                boxignore_dirs,
                 shallow_root_scan,
                 full_root_scan,
             } => {
@@ -5233,6 +5434,7 @@ impl DaemonController {
                     root_id,
                     &dirty_prefixes,
                     &shallow_dirs,
+                    &boxignore_dirs,
                     shallow_root_scan,
                     full_root_scan,
                     cancel,
@@ -6718,11 +6920,12 @@ impl DaemonController {
                     HashMap::with_capacity(online_ids_for_ignore.len());
                 for r in &roots_for_blocking {
                     if online_ids_for_ignore.contains(&r.id) {
-                        let exclusions = store_for_blocking
-                            .list_exclusion_rules(r.id)
-                            .unwrap_or_default();
-                        online_ignores
-                            .insert(r.id, IgnoreFilter::from_exclusion_rules(&exclusions));
+                        online_ignores.insert(
+                            r.id,
+                            store_for_blocking
+                                .load_online_root_ignore_filter(r.id, None)
+                                .unwrap_or_default(),
+                        );
                     }
                 }
 
@@ -6746,12 +6949,14 @@ impl DaemonController {
                     if !disk_ids_for_blocking.contains(&r.id) {
                         continue;
                     }
-                    let exclusions = store_for_blocking
-                        .list_exclusion_rules(r.id)
-                        .unwrap_or_default();
                     let root_dir = effective_sync_root_path(r);
                     let lex_root_dir = openboxsync_core::startup::normalize_lexical_path(root_dir);
-                    disk_ignores.insert(r.id, IgnoreFilter::load_from_root(root_dir, &exclusions));
+                    disk_ignores.insert(
+                        r.id,
+                        store_for_blocking
+                            .load_root_ignore_filter(r.id, root_dir)
+                            .unwrap_or_default(),
+                    );
 
                     let nested_children: Vec<(i64, String)> = prepared_roots
                         .iter()
@@ -7687,6 +7892,7 @@ impl DaemonController {
             "starting background adoption dry-run scan"
         );
 
+        let global_ignore = self.store.load_global_ignore_config().unwrap_or_default();
         let ctrl = Arc::clone(self);
         let job_id_bg = job_id.clone();
         let fid_bg = trimmed_fid.to_string();
@@ -7695,10 +7901,11 @@ impl DaemonController {
         tokio::spawn(async move {
             let started = Instant::now();
             let progress_cb = Arc::clone(&progress_bg);
-            let res = AdoptionScanner::scan_with_progress(
+            let res = AdoptionScanner::scan_with_progress_and_global(
                 &engine.client,
                 &target_dir,
                 &fid_bg,
+                &global_ignore,
                 &scan_exclusions,
                 &mount_table,
                 options,
@@ -8095,10 +8302,12 @@ impl DaemonController {
             exclude_absent_top_folders = options.exclude_absent_top_folders,
             "starting adoption dry-run scan"
         );
-        let preview = AdoptionScanner::scan(
+        let global_ignore = self.store.load_global_ignore_config().unwrap_or_default();
+        let preview = AdoptionScanner::scan_with_global(
             &engine.client,
             target_dir,
             trimmed_fid,
+            &global_ignore,
             &scan_exclusions,
             &mount_table,
             options,
@@ -8264,11 +8473,13 @@ impl DaemonController {
             match cached {
                 Some(p) => p,
                 None => {
+                    let global_ignore = self.store.load_global_ignore_config().unwrap_or_default();
                     let slot_scan = progress_slot.clone();
-                    AdoptionScanner::scan_with_progress(
+                    AdoptionScanner::scan_with_progress_and_global(
                         &engine.client,
                         &effective_path,
                         trimmed_fid,
+                        &global_ignore,
                         &scan_exclusions,
                         &mount_table,
                         options,
@@ -9874,15 +10085,501 @@ impl DaemonController {
     }
 
     fn load_root_ignore_filter(&self, root: &SyncRoot) -> IgnoreFilter {
-        let rules = self.store.list_exclusion_rules(root.id).unwrap_or_default();
-        let mut filter = IgnoreFilter::from_exclusion_rules(&rules);
-        if root.sync_mode != SyncMode::OnlineOnly {
+        if root.sync_mode == SyncMode::OnlineOnly {
+            self.store
+                .load_online_root_ignore_filter(root.id, None)
+                .unwrap_or_default()
+        } else {
             let root_dir = effective_sync_root_path(root);
-            if let Ok(content) = std::fs::read_to_string(root_dir.join(BOXIGNORE_FILENAME)) {
-                filter.add_boxignore_file("", &content);
+            self.store
+                .load_root_ignore_filter(root.id, root_dir)
+                .unwrap_or_default()
+        }
+    }
+
+    async fn get_ignore_rules(&self) -> Result<IgnoreRulesSnapshotDto, (&'static str, String)> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || build_ignore_rules_snapshot(&store))
+            .await
+            .map_err(|e| ("internal_error", e.to_string()))?
+            .map_err(|e| ("db_error", e.to_string()))
+    }
+
+    async fn test_ignore_path(
+        &self,
+        root_id: Option<i64>,
+        sample_path: &str,
+        is_dir: bool,
+        draft_pattern: Option<&str>,
+        draft_root_id: Option<i64>,
+    ) -> Result<IgnorePathTestResultDto, (&'static str, String)> {
+        let store = Arc::clone(&self.store);
+        let sample = sample_path.to_string();
+        let draft = draft_pattern.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            evaluate_ignore_path_test(
+                &store,
+                root_id,
+                &sample,
+                is_dir,
+                draft.as_deref(),
+                draft_root_id,
+            )
+        })
+        .await
+        .map_err(|e| ("internal_error", e.to_string()))?
+        .map_err(|msg| ("invalid_pattern", msg))
+    }
+
+    async fn analyze_noisy_folders(
+        &self,
+        root_id: Option<i64>,
+        limit: usize,
+    ) -> Result<NoisyFolderAdvisorDto, (&'static str, String)> {
+        let store = Arc::clone(&self.store);
+        let capped = limit.clamp(1, 100);
+        let candidates =
+            tokio::task::spawn_blocking(move || store.analyze_noisy_folders(root_id, capped))
+                .await
+                .map_err(|e| ("internal_error", e.to_string()))?
+                .map_err(|e| ("db_error", e.to_string()))?;
+        Ok(NoisyFolderAdvisorDto {
+            target_root_id: root_id,
+            candidates,
+        })
+    }
+
+    async fn update_ignore_rules(
+        &self,
+        mutation: IgnoreRuleMutation,
+    ) -> Result<IgnoreRulesUpdateResultDto, (&'static str, String)> {
+        struct IgnoreMutationWork {
+            snapshot: IgnoreRulesSnapshotDto,
+            untracked_files: usize,
+            untracked_folders: usize,
+            untracked_bytes: u64,
+            unwatched_dirs: usize,
+            rescans_to_enqueue: Vec<(i64, String, Vec<String>, bool)>,
+            boxignore_upload_root: Option<(i64, String)>,
+            action_summary: String,
+        }
+
+        let store = Arc::clone(&self.store);
+        let watcher = Arc::clone(&self.watcher);
+
+        let IgnoreMutationWork {
+            snapshot,
+            untracked_files,
+            untracked_folders,
+            untracked_bytes,
+            unwatched_dirs,
+            rescans_to_enqueue,
+            boxignore_upload_root,
+            action_summary,
+        } = tokio::task::spawn_blocking(
+            move || -> Result<IgnoreMutationWork, (&'static str, String)> {
+                let all_roots = store
+                    .list_sync_roots()
+                    .map_err(|e| ("db_error", e.to_string()))?;
+
+                let target_root_id: Option<i64> = match &mutation {
+                    IgnoreRuleMutation::AddRootRule { root_id, .. }
+                    | IgnoreRuleMutation::RemoveRootRule { root_id, .. }
+                    | IgnoreRuleMutation::SaveRootBoxignore { root_id, .. } => Some(*root_id),
+                    _ => None,
+                };
+                if let Some(rid) = target_root_id {
+                    if !all_roots.iter().any(|r| r.id == rid) {
+                        return Err(("not_found", format!("Sync root #{rid} not found")));
+                    }
+                }
+
+                // Snapshot pre-mutation filters for affected disk roots so relaxing rules can
+                // pinpoint newly un-ignored local paths without crawling unrelated subtrees.
+                let mut old_filters: HashMap<i64, IgnoreFilter> = HashMap::new();
+                for r in &all_roots {
+                    if r.enabled
+                        && r.sync_mode != SyncMode::OnlineOnly
+                        && target_root_id.is_none_or(|tid| tid == r.id)
+                    {
+                        let r_dir = effective_sync_root_path(r);
+                        if let Ok(f) = store.load_root_ignore_filter(r.id, r_dir) {
+                            old_filters.insert(r.id, f);
+                        }
+                    }
+                }
+
+                let mut is_relaxing = false;
+                let mut concrete_prefix: Option<String> = None;
+                let mut boxignore_upload_root: Option<(i64, String)> = None;
+
+                let action_summary = match mutation {
+                    IgnoreRuleMutation::SetPreset { preset, enabled } => {
+                        store
+                            .set_ignore_preset_enabled(preset, enabled)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        is_relaxing = !enabled;
+                        format!(
+                            "{} ignore preset '{}'",
+                            if enabled { "Enabled" } else { "Disabled" },
+                            preset.label()
+                        )
+                    }
+                    IgnoreRuleMutation::AddGlobalRule { pattern } => {
+                        let clean = validate_user_ignore_pattern(&pattern)
+                            .map_err(|e| ("invalid_pattern", e.to_string()))?;
+                        store
+                            .add_global_ignore_rule(&clean)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        if clean.starts_with('!') {
+                            is_relaxing = true;
+                            concrete_prefix = extract_concrete_pattern_prefix(&clean);
+                        }
+                        format!("Added global ignore rule '{clean}'")
+                    }
+                    IgnoreRuleMutation::RemoveGlobalRule { id_or_pattern } => {
+                        let existing = store
+                            .list_global_ignore_rules()
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        let trimmed = id_or_pattern.trim();
+                        let matched = existing
+                            .iter()
+                            .find(|r| {
+                                trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed
+                            })
+                            .cloned()
+                            .ok_or_else(|| {
+                                (
+                                    "not_found",
+                                    format!("Global ignore rule '{trimmed}' not found"),
+                                )
+                            })?;
+                        store
+                            .remove_global_ignore_rule(matched.id)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        if !matched.pattern.starts_with('!') {
+                            is_relaxing = true;
+                            concrete_prefix = extract_concrete_pattern_prefix(&matched.pattern);
+                        }
+                        format!("Removed global ignore rule '{}'", matched.pattern)
+                    }
+                    IgnoreRuleMutation::ReplaceGlobalRules { patterns } => {
+                        let mut cleaned = Vec::with_capacity(patterns.len());
+                        for pat in &patterns {
+                            let trimmed = pat.trim();
+                            if trimmed.is_empty() || trimmed.starts_with('#') {
+                                continue;
+                            }
+                            let v = validate_user_ignore_pattern(trimmed)
+                                .map_err(|e| ("invalid_pattern", e.to_string()))?;
+                            cleaned.push(v);
+                        }
+                        store
+                            .replace_global_ignore_rules(&cleaned)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        is_relaxing = true;
+                        format!("Updated {} global ignore rule(s)", cleaned.len())
+                    }
+                    IgnoreRuleMutation::AddRootRule { root_id, pattern } => {
+                        let clean = validate_user_ignore_pattern(&pattern)
+                            .map_err(|e| ("invalid_pattern", e.to_string()))?;
+                        store
+                            .add_exclusion_rule(root_id, ExclusionRuleType::Glob, &clean)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        if clean.starts_with('!') {
+                            is_relaxing = true;
+                            concrete_prefix = extract_concrete_pattern_prefix(&clean);
+                        }
+                        let r_name = all_roots
+                            .iter()
+                            .find(|r| r.id == root_id)
+                            .map(|r| r.name.as_str())
+                            .unwrap_or("folder");
+                        format!("Added ignore rule '{clean}' to '{r_name}'")
+                    }
+                    IgnoreRuleMutation::RemoveRootRule {
+                        root_id,
+                        id_or_pattern,
+                    } => {
+                        let existing = store
+                            .list_exclusion_rules(root_id)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        let trimmed = id_or_pattern.trim();
+                        let matched = existing
+                            .into_iter()
+                            .filter(|r| r.rule_type == ExclusionRuleType::Glob)
+                            .find(|r| {
+                                trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed
+                            })
+                            .ok_or_else(|| {
+                                (
+                                    "not_found",
+                                    format!(
+                                        "Folder ignore rule '{trimmed}' not found on root #{root_id}"
+                                    ),
+                                )
+                            })?;
+                        store
+                            .remove_exclusion_rule(matched.id)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        if !matched.pattern.starts_with('!') {
+                            is_relaxing = true;
+                            concrete_prefix = extract_concrete_pattern_prefix(&matched.pattern);
+                        }
+                        let r_name = all_roots
+                            .iter()
+                            .find(|r| r.id == root_id)
+                            .map(|r| r.name.as_str())
+                            .unwrap_or("folder");
+                        format!("Removed ignore rule '{}' from '{r_name}'", matched.pattern)
+                    }
+                    IgnoreRuleMutation::SaveRootBoxignore { root_id, content } => {
+                        let root = all_roots
+                            .iter()
+                            .find(|r| r.id == root_id)
+                            .ok_or(("not_found", format!("Sync root #{root_id} not found")))?;
+                        if root.sync_mode == SyncMode::OnlineOnly {
+                            return Err((
+                                "unsupported_mode",
+                                "Online-Only mounts use global or per-folder ignore rules in Settings instead of a local .boxignore file".to_string(),
+                            ));
+                        }
+                        for raw_line in content.lines() {
+                            let trimmed = raw_line.trim();
+                            if trimmed.is_empty() || trimmed.starts_with('#') {
+                                continue;
+                            }
+                            validate_user_ignore_pattern(trimmed)
+                                .map_err(|e| ("invalid_pattern", e.to_string()))?;
+                        }
+                        let root_dir = effective_sync_root_path(root);
+                        let bi_path = root_dir.join(BOXIGNORE_FILENAME);
+                        let old_txt = std::fs::read_to_string(&bi_path).ok();
+                        let diff =
+                            classify_boxignore_diff("", old_txt.as_deref(), Some(content.as_str()));
+                        is_relaxing = matches!(diff, BoxignoreDiffKind::RelaxedOrReordered);
+
+                        {
+                            let guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.suppress_root(root_id, Duration::from_millis(800));
+                        }
+                        write_file_atomic_preserve_dir(&bi_path, content.as_bytes(), 0o644)
+                            .map_err(|e| ("io_error", e.to_string()))?;
+                        boxignore_upload_root = Some((root.id, root.name.clone()));
+                        format!("Saved .boxignore in '{}'", root.name)
+                    }
+                };
+
+                let new_global = store
+                    .load_global_ignore_config()
+                    .map_err(|e| ("db_error", e.to_string()))?;
+                let mut total_untracked_files = 0usize;
+                let mut total_untracked_folders = 0usize;
+                let mut total_untracked_bytes = 0u64;
+                let mut total_unwatched_dirs = 0usize;
+                let mut rescans: Vec<(i64, String, Vec<String>, bool)> = Vec::new();
+
+                for r in &all_roots {
+                    if !r.enabled
+                        || r.sync_mode == SyncMode::OnlineOnly
+                        || target_root_id.is_some_and(|tid| tid != r.id)
+                    {
+                        continue;
+                    }
+                    let root_dir = effective_sync_root_path(r);
+                    let rep = store
+                        .untrack_ignored_items_for_root(r.id, root_dir, &[])
+                        .map_err(|e| ("db_error", e.to_string()))?;
+                    total_untracked_files += rep.untracked_files;
+                    total_untracked_folders += rep.untracked_folders;
+                    total_untracked_bytes =
+                        total_untracked_bytes.saturating_add(rep.untracked_bytes);
+
+                    let exclusions = store
+                        .list_exclusion_rules(r.id)
+                        .map_err(|e| ("db_error", e.to_string()))?;
+
+                    if r.sync_mode == SyncMode::ActiveTwoWay {
+                        let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some((bi_rid, _)) = &boxignore_upload_root {
+                            if *bi_rid == r.id {
+                                let bi_out = guard.apply_boxignore_changes(
+                                    r.id,
+                                    &all_roots,
+                                    &new_global,
+                                    &exclusions,
+                                    &[String::new()],
+                                );
+                                total_unwatched_dirs += bi_out.unwatched_dirs;
+                            } else {
+                                total_unwatched_dirs += guard
+                                    .update_root_exclusions_and_unwatch_with_global(
+                                        r.id,
+                                        &all_roots,
+                                        &new_global,
+                                        &exclusions,
+                                    );
+                            }
+                        } else {
+                            total_unwatched_dirs += guard
+                                .update_root_exclusions_and_unwatch_with_global(
+                                    r.id,
+                                    &all_roots,
+                                    &new_global,
+                                    &exclusions,
+                                );
+                        }
+                    }
+
+                    if is_relaxing {
+                        let new_filter = IgnoreFilter::load_from_root_with_global(
+                            root_dir,
+                            &new_global,
+                            &exclusions,
+                        );
+                        let mut affected_prefixes: Vec<String> = Vec::new();
+                        let mut shallow_root = false;
+                        if let Some(ref cpfx) = concrete_prefix {
+                            affected_prefixes.push(cpfx.clone());
+                        }
+                        if let Some(old_filter) = old_filters.get(&r.id) {
+                            let nested_online: Vec<String> =
+                                nested_online_only_children(&all_roots, r)
+                                    .into_iter()
+                                    .filter_map(|c| {
+                                        relative_subpath_str(
+                                            root_dir,
+                                            effective_sync_root_path(&c),
+                                        )
+                                    })
+                                    .collect();
+                            if let Ok((pfxs, sr)) = find_newly_unignored_local_prefixes(
+                                root_dir,
+                                "",
+                                old_filter,
+                                &new_filter,
+                                &nested_online,
+                            ) {
+                                affected_prefixes.extend(pfxs);
+                                shallow_root |= sr;
+                            }
+                        }
+                        affected_prefixes.sort();
+                        affected_prefixes.dedup();
+
+                        if r.sync_mode == SyncMode::ActiveTwoWay {
+                            let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                            if affected_prefixes.is_empty() {
+                                let _ = guard.update_root_exclusions_and_watch_subtree_with_global(
+                                    r.id,
+                                    &all_roots,
+                                    &new_global,
+                                    &exclusions,
+                                    "",
+                                );
+                            } else {
+                                for pfx in &affected_prefixes {
+                                    let _ = guard
+                                        .update_root_exclusions_and_watch_subtree_with_global(
+                                            r.id,
+                                            &all_roots,
+                                            &new_global,
+                                            &exclusions,
+                                            pfx,
+                                        );
+                                }
+                            }
+                        }
+
+                        if !affected_prefixes.is_empty() || shallow_root {
+                            rescans.push((r.id, r.name.clone(), affected_prefixes, shallow_root));
+                        }
+                    }
+                }
+
+                let snap =
+                    build_ignore_rules_snapshot(&store).map_err(|e| ("db_error", e.to_string()))?;
+                Ok(IgnoreMutationWork {
+                    snapshot: snap,
+                    untracked_files: total_untracked_files,
+                    untracked_folders: total_untracked_folders,
+                    untracked_bytes: total_untracked_bytes,
+                    unwatched_dirs: total_unwatched_dirs,
+                    rescans_to_enqueue: rescans,
+                    boxignore_upload_root,
+                    action_summary,
+                })
+            },
+        )
+        .await
+        .map_err(|e| ("internal_error", e.to_string()))??;
+
+        let mut queued_rescans = 0usize;
+        if self.ensure_sync_allowed().await.is_ok() {
+            if let Some((bi_rid, bi_rname)) = boxignore_upload_root {
+                if self
+                    .ops
+                    .enqueue_local_watch_sync_with_boxignore(
+                        bi_rid,
+                        Vec::new(),
+                        Vec::new(),
+                        vec![String::new()],
+                        false,
+                        false,
+                        Some(&bi_rname),
+                    )
+                    .is_ok()
+                {
+                    queued_rescans += 1;
+                }
+            }
+            for (rid, rname, prefixes, shallow_root) in rescans_to_enqueue {
+                if self
+                    .ops
+                    .enqueue_local_watch_sync_with_shallow(
+                        rid,
+                        prefixes,
+                        Vec::new(),
+                        shallow_root,
+                        false,
+                        Some(&rname),
+                    )
+                    .is_ok()
+                {
+                    queued_rescans += 1;
+                }
             }
         }
-        filter
+
+        let mut message = action_summary;
+        if untracked_files + untracked_folders > 0 {
+            message.push_str(&format!(
+                " — untracked {} file(s) and {} folder(s) locally (no files deleted)",
+                untracked_files, untracked_folders
+            ));
+        }
+
+        let _ = self.store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: "ignore_rules_updated".to_string(),
+            sync_root_id: None,
+            box_id: None,
+            rel_path: None,
+            message: message.clone(),
+            details_json: None,
+        });
+
+        let status = self.build_status().await;
+        Ok(IgnoreRulesUpdateResultDto {
+            snapshot,
+            untracked_files,
+            untracked_folders,
+            untracked_bytes,
+            unwatched_dirs,
+            queued_rescans,
+            message,
+            status: Some(status),
+        })
     }
 }
 

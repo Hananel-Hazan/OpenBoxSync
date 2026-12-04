@@ -2,10 +2,11 @@ use crate::box_api::{BoxApiClient, BoxApiError, BoxEntry, BoxEvent};
 use crate::db::{
     format_utc, ActivityLevel, DbError, DeselectReport, ExclusionRuleType, FolderSubtreeRelocation,
     ItemType, NewActivityEntry, NewRejectedUpload, RejectedUpload, StateStore, SyncMode, SyncRoot,
-    SyncState, TrackedItem, UploadRejectionReason,
+    SyncState, TrackedItem, UntrackIgnoredReport, UploadRejectionReason,
 };
 use crate::ignore::{
-    is_builtin_local_ignored_name, normalize_rel_path, IgnoreFilter, BOXIGNORE_FILENAME,
+    is_builtin_local_ignored_name, normalize_rel_path, GlobalIgnoreConfig, IgnoreFilter,
+    BOXIGNORE_FILENAME,
 };
 use crate::ipc::{save_circuit_breaker_report, CircuitBreakerFolderSummary, CircuitBreakerReport};
 use crate::queue::{TransferLane, TwoLaneExecutor};
@@ -2384,8 +2385,7 @@ impl SyncEngine {
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
 
-        let exclusions = self.store.list_exclusion_rules(root.id)?;
-        let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
 
         emit_progress(
             progress,
@@ -2565,8 +2565,7 @@ impl SyncEngine {
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
 
-        let exclusions = self.store.list_exclusion_rules(root.id)?;
-        let base_ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
         let all_baseline = self.store.list_tracked_items_for_root(root.id)?;
         let tracked_rels: HashSet<String> =
             all_baseline.iter().map(|b| b.rel_path.clone()).collect();
@@ -3117,6 +3116,213 @@ impl SyncEngine {
         }
     }
 
+    /// Handles a strictly tightened `.boxignore` edit (or rule addition) with `0` Box folder-listing
+    /// API calls (`GET /folders/*/items`) and `0` local/remote file deletions:
+    ///   1. Non-destructively untracks newly ignored rows from SQLite (`PRAGMA incremental_vacuum`).
+    ///   2. Syncs ONLY the modified or newly created `.boxignore` file(s) themselves (`GET /files/{id}`
+    ///      + `POST /files/{id}/content` if already tracked, or `POST /files/content` if newly created).
+    pub async fn sync_boxignore_tightened_only(
+        &self,
+        root: &SyncRoot,
+        boxignore_dirs: &[String],
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<(UntrackIgnoredReport, SyncRunReport), ReconcileError> {
+        if root.sync_mode == SyncMode::OnlineOnly {
+            return Ok((
+                UntrackIgnoredReport {
+                    sync_root_id: root.id,
+                    ..Default::default()
+                },
+                SyncRunReport::empty_completed(),
+            ));
+        }
+        check_cancelled(cancel)?;
+
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        verify_root_marker(&root_dir, &root.root_marker_uuid)?;
+        let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+
+        emit_progress(
+            progress,
+            format!("Applying updated ignore rules in '{}'", root.name),
+            None,
+            None,
+        );
+
+        let store_for_untrack = std::sync::Arc::clone(&self.store);
+        let root_id = root.id;
+        let untrack_root_dir = root_dir.clone();
+        let extra_dirs: Vec<String> = boxignore_dirs.to_vec();
+        let untrack_report = tokio::task::spawn_blocking(move || {
+            store_for_untrack.untrack_ignored_items_for_root(
+                root_id,
+                &untrack_root_dir,
+                &extra_dirs,
+            )
+        })
+        .await
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+        check_cancelled(cancel)?;
+
+        let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
+        let mut scoped_baseline: Vec<TrackedItem> = Vec::new();
+        let mut scoped_local: Vec<LocalSnapshotEntry> = Vec::new();
+        let mut remote_entries: Vec<RemoteSnapshotEntry> = Vec::new();
+        let mut direct_new_uploads: Vec<SyncAction> = Vec::new();
+
+        let mut unique_dirs: Vec<String> = boxignore_dirs
+            .iter()
+            .map(|d| normalize_rel_path(d))
+            .collect();
+        unique_dirs.sort();
+        unique_dirs.dedup();
+
+        for dir_rel in &unique_dirs {
+            check_cancelled(cancel)?;
+            let bi_rel = if dir_rel.is_empty() {
+                BOXIGNORE_FILENAME.to_string()
+            } else {
+                format!("{dir_rel}/{BOXIGNORE_FILENAME}")
+            };
+
+            let dir_ignore = ignore_for_rel_prefix(&root_dir, dir_rel, &base_ignore);
+            if dir_ignore.should_ignore_local(&bi_rel, false) {
+                continue;
+            }
+
+            let full_bi_path = root_dir.join(&bi_rel);
+            let local_snap_opt = if let Ok(meta) = fs::symlink_metadata(&full_bi_path) {
+                if meta.is_file() && !meta.file_type().is_symlink() {
+                    snapshot_single_local_with_inodes(&full_bi_path, &bi_rel, trust_inodes).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            match (
+                self.store.get_tracked_item_by_rel_path(root.id, &bi_rel)?,
+                local_snap_opt,
+            ) {
+                (Some(tracked), Some(loc)) => {
+                    let unchanged = tracked.item_type == ItemType::File
+                        && matches!(
+                            tracked.sync_state,
+                            SyncState::Synced | SyncState::ConflictPendingUser
+                        )
+                        && tracked.size == loc.size as i64
+                        && tracked.local_mtime_ns == Some(loc.mtime_ns);
+                    if unchanged {
+                        continue;
+                    }
+                    scoped_baseline.push(tracked.clone());
+                    scoped_local.push(loc);
+                    match await_cancellable_api(cancel, self.client.get_file_info(&tracked.box_id))
+                        .await
+                    {
+                        Ok(entry) => {
+                            if entry.item_status.as_deref().is_none_or(|s| s == "active") {
+                                remote_entries.push(remote_snapshot_from_entry(
+                                    &entry,
+                                    &bi_rel,
+                                    entry.size.unwrap_or(0),
+                                    entry.sha1.clone(),
+                                ));
+                            }
+                        }
+                        Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                (None, Some(loc)) => {
+                    // Brand-new `.boxignore` file: upload directly via `POST /files/content`
+                    // (`execute_plan_with_hooks` already handles `409 Conflict` if `.boxignore`
+                    // already existed remotely, issuing `0` `GET /folders/*/items` calls).
+                    direct_new_uploads.push(SyncAction::UploadNewFile {
+                        rel_path: bi_rel,
+                        name: BOXIGNORE_FILENAME.to_string(),
+                        local: loc,
+                    });
+                }
+                (Some(tracked), None) => {
+                    scoped_baseline.push(tracked.clone());
+                    match await_cancellable_api(cancel, self.client.get_file_info(&tracked.box_id))
+                        .await
+                    {
+                        Ok(entry) => {
+                            if entry.item_status.as_deref().is_none_or(|s| s == "active") {
+                                remote_entries.push(remote_snapshot_from_entry(
+                                    &entry,
+                                    &bi_rel,
+                                    entry.size.unwrap_or(0),
+                                    entry.sha1.clone(),
+                                ));
+                            }
+                        }
+                        Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        if scoped_baseline.is_empty() && direct_new_uploads.is_empty() {
+            return Ok((untrack_report, SyncRunReport::empty_completed()));
+        }
+
+        let mut planned_actions = direct_new_uploads;
+        let mut all_local_for_filter = scoped_local.clone();
+        for a in &planned_actions {
+            if let SyncAction::UploadNewFile { local, .. } = a {
+                all_local_for_filter.push(local.clone());
+            }
+        }
+
+        if !scoped_baseline.is_empty() {
+            let mut sha1_cache: HashMap<String, Option<String>> = HashMap::new();
+            let outcome = reconcile_three_way_with_inode_policy(
+                root.id,
+                &scoped_baseline,
+                Some(&scoped_local),
+                &remote_entries,
+                &self.policy,
+                trust_inodes,
+                |rel_path| {
+                    sha1_cache
+                        .entry(rel_path.to_string())
+                        .or_insert_with(|| compute_sha1_hex_sync(&root_dir.join(rel_path)).ok())
+                        .clone()
+                },
+            );
+            if let ReconcileOutcome::Planned { actions } = outcome {
+                planned_actions.extend(actions);
+            }
+        }
+
+        let rejected = self.store.list_rejected_uploads_for_root(root.id)?;
+        let filtered_actions = self.filter_unchanged_rejected_actions(
+            root.id,
+            &all_local_for_filter,
+            &rejected,
+            planned_actions,
+        )?;
+        let sync_report = self
+            .execute_plan_with_hooks(
+                root,
+                &root_dir,
+                trust_inodes,
+                0,
+                filtered_actions,
+                cancel,
+                progress,
+            )
+            .await?;
+        Ok((untrack_report, sync_report))
+    }
+
     /// Incrementally reconciles ONLY the specified dirty local relative prefixes inside `root`
     /// without listing or scanning untouched sibling subfolders.
     ///
@@ -3220,8 +3426,7 @@ impl SyncEngine {
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
 
-        let exclusions = self.store.list_exclusion_rules(root.id)?;
-        let base_ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
 
         emit_progress(
             progress,
@@ -4045,8 +4250,7 @@ impl SyncEngine {
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
 
-        let exclusions = self.store.list_exclusion_rules(root.id)?;
-        let base_ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
         let pfx_ignore = ignore_for_rel_prefix(&root_dir, &trimmed, &base_ignore);
 
         // 1. Load SQLite baseline strictly under `trimmed`.
@@ -4612,9 +4816,8 @@ impl SyncEngine {
         // so remote events inside excluded/skipped folders NEVER trigger full-root crawls.
         let mut root_ignores: Vec<IgnoreFilter> = Vec::with_capacity(roots.len());
         for root in roots {
-            let exclusions = self.store.list_exclusion_rules(root.id)?;
             let root_dir = effective_sync_root_path(root);
-            root_ignores.push(IgnoreFilter::load_from_root(root_dir, &exclusions));
+            root_ignores.push(self.store.load_root_ignore_filter(root.id, root_dir)?);
         }
 
         for ev in events {
@@ -4962,8 +5165,7 @@ impl SyncEngine {
         verify_root_marker(&root_dir, &root.root_marker_uuid)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
 
-        let exclusions = self.store.list_exclusion_rules(root.id)?;
-        let base_ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
 
         let mut baseline_by_id: HashMap<String, TrackedItem> = HashMap::new();
         let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
@@ -7194,6 +7396,7 @@ impl SyncEngine {
                     ));
                 }
             } else if meta.is_dir() {
+                let global_ignore = self.store.load_global_ignore_config()?;
                 let exclusions: Vec<_> = self
                     .store
                     .list_exclusion_rules(root.id)?
@@ -7203,7 +7406,11 @@ impl SyncEngine {
                             && normalize_rel_path(&r.pattern) == trimmed)
                     })
                     .collect();
-                let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+                let ignore = IgnoreFilter::load_from_root_with_global(
+                    &root_dir,
+                    &global_ignore,
+                    &exclusions,
+                );
                 let scan_out = scan_local_subtree_checked(
                     &root_dir,
                     &trimmed,
@@ -7309,8 +7516,7 @@ impl SyncEngine {
             let known_tracked_rels: HashSet<String> =
                 tracked.iter().map(|t| t.rel_path.clone()).collect();
 
-            let exclusions = self.store.list_exclusion_rules(root.id)?;
-            let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+            let ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
             let scan_out =
                 scan_local_tree_checked(&root_dir, &ignore, Some(&known_tracked_rels), true)?;
             let mut dirty_files: Vec<(String, Option<&TrackedItem>)> = Vec::new();
@@ -7491,7 +7697,9 @@ impl SyncEngine {
             });
         }
 
-        let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+        let global_ignore = self.store.load_global_ignore_config()?;
+        let ignore =
+            IgnoreFilter::load_from_root_with_global(&root_dir, &global_ignore, &exclusions);
         let scan_out =
             scan_local_tree_checked(&root_dir, &ignore, Some(&known_tracked_rels), true)?;
         for l in scan_out.entries {
@@ -7523,6 +7731,7 @@ impl SyncEngine {
                 &root_dir,
                 "",
                 &nested_online_rels,
+                &global_ignore,
                 &glob_exclusions,
                 true,
             )? {
@@ -7718,7 +7927,12 @@ impl SyncEngine {
                         created_at: String::new(),
                     });
                 }
-                let ignore = IgnoreFilter::load_from_root(&root_dir, &exclusions);
+                let global_ignore = self.store.load_global_ignore_config()?;
+                let ignore = IgnoreFilter::load_from_root_with_global(
+                    &root_dir,
+                    &global_ignore,
+                    &exclusions,
+                );
                 let scan_out = scan_local_subtree_checked(
                     &root_dir,
                     &trimmed,
@@ -7761,6 +7975,7 @@ impl SyncEngine {
                         &root_dir,
                         &trimmed,
                         &nested_online_rels,
+                        &global_ignore,
                         &glob_exclusions,
                         false,
                     )? {
@@ -8896,6 +9111,7 @@ fn collect_non_builtin_ignored_local_paths(
     root_dir: &Path,
     rel_prefix: &str,
     nested_online_rels: &[String],
+    global_ignore: &GlobalIgnoreConfig,
     glob_exclusions: &[crate::db::ExclusionRule],
     preserve_root_boxignore: bool,
 ) -> io::Result<Vec<String>> {
@@ -8908,8 +9124,9 @@ fn collect_non_builtin_ignored_local_paths(
         return Ok(Vec::new());
     }
 
-    // Load `.boxignore` and `Glob` exclusion rules from root and any ancestor directories above `rel_prefix`.
-    let mut boxignore_only = IgnoreFilter::load_from_root(root_dir, glob_exclusions);
+    // Load global presets/rules, per-root `Glob` exclusion rules, and `.boxignore` from root and any ancestor directories above `rel_prefix`.
+    let mut boxignore_only =
+        IgnoreFilter::load_from_root_with_global(root_dir, global_ignore, glob_exclusions);
     if !rel_prefix.is_empty() {
         let mut cur_rel = String::new();
         for seg in rel_prefix.split('/').filter(|s| !s.is_empty()) {
@@ -8997,6 +9214,101 @@ fn collect_non_builtin_ignored_local_paths(
     }
 
     Ok(found)
+}
+
+/// Discovers coalesced local relative prefixes inside `scope_dir_rel` (`""` for root) that were
+/// previously ignored by `old_base_ignore` and are now included by `new_base_ignore`, skipping
+/// symlinks, built-in junk, nested `OnlineOnly` mounts, and directories still ignored by `new_base_ignore`.
+pub fn find_newly_unignored_local_prefixes(
+    root_dir: &Path,
+    scope_dir_rel: &str,
+    old_base_ignore: &IgnoreFilter,
+    new_base_ignore: &IgnoreFilter,
+    nested_online_rels: &[String],
+) -> io::Result<(Vec<String>, bool)> {
+    let norm_scope = normalize_rel_path(scope_dir_rel);
+    let start_dir = if norm_scope.is_empty() {
+        root_dir.to_path_buf()
+    } else {
+        root_dir.join(&norm_scope)
+    };
+    if !start_dir.is_dir() {
+        return Ok((Vec::new(), false));
+    }
+
+    let is_under_nested_online = |rel: &str| -> bool {
+        nested_online_rels.iter().any(|p| {
+            rel == p.as_str()
+                || rel
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+
+    let old_start = ignore_for_rel_prefix(root_dir, &norm_scope, old_base_ignore);
+    let new_start = ignore_for_rel_prefix(root_dir, &norm_scope, new_base_ignore);
+
+    let mut newly_included: Vec<String> = Vec::new();
+    let mut shallow_root = false;
+    let mut stack = vec![(start_dir, norm_scope, old_start, new_start)];
+
+    while let Some((dir, cur_rel, mut old_f, mut new_f)) = stack.pop() {
+        if !cur_rel.is_empty() {
+            let sub_bi = dir.join(BOXIGNORE_FILENAME);
+            if let Ok(content) = fs::read_to_string(&sub_bi) {
+                old_f.add_boxignore_file(&cur_rel, &content);
+                new_f.add_boxignore_file(&cur_rel, &content);
+            }
+        }
+        let rd = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for entry in rd {
+            let entry = entry?;
+            let fname_os = entry.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            if is_builtin_local_ignored_name(fname) {
+                continue;
+            }
+            let child_rel = if cur_rel.is_empty() {
+                fname.to_string()
+            } else {
+                format!("{cur_rel}/{fname}")
+            };
+            if is_under_nested_online(&child_rel) {
+                continue;
+            }
+            let (is_symlink, is_dir, is_file) = match entry.file_type() {
+                Ok(ft) => (ft.is_symlink(), ft.is_dir(), ft.is_file()),
+                Err(_) => match fs::symlink_metadata(entry.path()) {
+                    Ok(m) => (m.file_type().is_symlink(), m.is_dir(), m.is_file()),
+                    Err(_) => continue,
+                },
+            };
+            if is_symlink || (!is_dir && !is_file) {
+                continue;
+            }
+            if new_f.should_ignore_local(&child_rel, is_dir) {
+                continue;
+            }
+            if old_f.should_ignore_local(&child_rel, is_dir) {
+                if cur_rel.is_empty() && !is_dir {
+                    shallow_root = true;
+                }
+                newly_included.push(child_rel);
+                continue;
+            }
+            if is_dir {
+                stack.push((entry.path(), child_rel, old_f.clone(), new_f.clone()));
+            }
+        }
+    }
+
+    let coalesced = coalesce_rel_prefixes(&newly_included).unwrap_or_default();
+    Ok((coalesced, shallow_root))
 }
 
 pub(crate) fn remote_snapshot_from_entry(

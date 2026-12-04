@@ -44,6 +44,8 @@ pub enum DurableOpPayload {
         #[serde(default)]
         shallow_dirs: Vec<String>,
         #[serde(default)]
+        boxignore_dirs: Vec<String>,
+        #[serde(default)]
         shallow_root_scan: bool,
         #[serde(default)]
         full_root_scan: bool,
@@ -387,10 +389,33 @@ impl OperationCoordinator {
         full_root_scan: bool,
         root_name: Option<&str>,
     ) -> Result<PendingOperation, String> {
+        self.enqueue_local_watch_sync_with_boxignore(
+            root_id,
+            dirty_prefixes,
+            shallow_dirs,
+            Vec::new(),
+            shallow_root_scan,
+            full_root_scan,
+            root_name,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_local_watch_sync_with_boxignore(
+        &self,
+        root_id: i64,
+        dirty_prefixes: Vec<String>,
+        shallow_dirs: Vec<String>,
+        boxignore_dirs: Vec<String>,
+        shallow_root_scan: bool,
+        full_root_scan: bool,
+        root_name: Option<&str>,
+    ) -> Result<PendingOperation, String> {
         let payload = DurableOpPayload::LocalWatchSync {
             root_id,
             dirty_prefixes,
             shallow_dirs,
+            boxignore_dirs,
             shallow_root_scan,
             full_root_scan,
         };
@@ -759,13 +784,25 @@ fn accumulate_watch_summary_from_payload(
     if let DurableOpPayload::LocalWatchSync {
         root_id,
         dirty_prefixes,
+        boxignore_dirs,
         shallow_root_scan,
         full_root_scan,
         ..
     } = payload
     {
+        let mut prefixes: HashSet<String> = dirty_prefixes.into_iter().collect();
+        for bd in boxignore_dirs {
+            if bd.is_empty() {
+                prefixes.insert(openboxsync_core::ignore::BOXIGNORE_FILENAME.to_string());
+            } else {
+                prefixes.insert(format!(
+                    "{bd}/{}",
+                    openboxsync_core::ignore::BOXIGNORE_FILENAME
+                ));
+            }
+        }
         let incoming = PendingWatchSummary {
-            prefixes: dirty_prefixes.into_iter().collect(),
+            prefixes,
             shallow_root_scan,
             full_root_scan,
         };
@@ -782,22 +819,29 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
                 root_id,
                 dirty_prefixes: p1,
                 shallow_dirs: sd1,
+                boxignore_dirs: bi1,
                 shallow_root_scan: s1,
                 full_root_scan: f1,
             }),
             Some(DurableOpPayload::LocalWatchSync {
                 dirty_prefixes: p2,
                 shallow_dirs: sd2,
+                boxignore_dirs: bi2,
                 shallow_root_scan: s2,
                 full_root_scan: f2,
                 ..
             }),
         ) => {
+            let mut merged_bi: Vec<String> = bi1.into_iter().chain(bi2).collect();
+            merged_bi.sort();
+            merged_bi.dedup();
+
             if f1 || f2 {
                 DurableOpPayload::LocalWatchSync {
                     root_id,
                     dirty_prefixes: Vec::new(),
                     shallow_dirs: Vec::new(),
+                    boxignore_dirs: merged_bi,
                     shallow_root_scan: false,
                     full_root_scan: true,
                 }
@@ -825,11 +869,14 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
                         shallow = true;
                     }
                 }
-                if merged.len() > MAX_MERGED_WATCH_PREFIXES || (merged.is_empty() && !shallow) {
+                if merged.len() > MAX_MERGED_WATCH_PREFIXES
+                    || (merged.is_empty() && !shallow && merged_bi.is_empty())
+                {
                     DurableOpPayload::LocalWatchSync {
                         root_id,
                         dirty_prefixes: Vec::new(),
                         shallow_dirs: Vec::new(),
+                        boxignore_dirs: merged_bi,
                         shallow_root_scan: false,
                         full_root_scan: true,
                     }
@@ -852,6 +899,7 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
                         root_id,
                         dirty_prefixes: merged,
                         shallow_dirs,
+                        boxignore_dirs: merged_bi,
                         shallow_root_scan: shallow,
                         full_root_scan: false,
                     }
