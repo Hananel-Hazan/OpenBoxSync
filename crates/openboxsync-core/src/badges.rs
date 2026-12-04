@@ -35,8 +35,9 @@ const EMBLEM_ONLINE_ONLY_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg"
 "##;
 
 const EMBLEM_OFFLINE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <circle cx="16" cy="16" r="15" fill="#16a34a"/>
-  <path d="M9.5 16.5l4.3 4.3 8.8-9.2" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="16" cy="16" r="15" fill="#15803d"/>
+  <path d="M9.6 20.4h9.4a4.2 4.2 0 0 0 .5-8.35 5.6 5.6 0 0 0-10.7-1.15A4.1 4.1 0 0 0 9.6 20.4z" fill="#ffffff" fill-opacity="0.26"/>
+  <path d="M10.2 16.8l4.1 4.1 8.4-8.8" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
 "##;
 
@@ -96,6 +97,8 @@ pub struct BadgesInstallOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BadgesRuntimeConfig {
     pub version: u32,
+    #[serde(default)]
+    pub app_version: String,
     pub socket_path: String,
     pub exec_path: String,
     pub state_root: String,
@@ -719,6 +722,7 @@ pub fn install_file_manager_badges(
     // 6. Runtime discovery config (`~/.config/openboxsync/badges.json`)
     let runtime_cfg = BadgesRuntimeConfig {
         version: 1,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         socket_path: app_paths.socket_path().to_string_lossy().into_owned(),
         exec_path: exec_path.to_string_lossy().into_owned(),
         state_root: app_paths.root().to_string_lossy().into_owned(),
@@ -889,6 +893,7 @@ pub fn heal_file_manager_badges(
         if let Ok(existing) = serde_json::from_str::<BadgesRuntimeConfig>(&raw) {
             if existing.exec_path == exec_path.to_string_lossy()
                 && existing.socket_path == app_paths.socket_path().to_string_lossy()
+                && existing.app_version == env!("CARGO_PKG_VERSION")
                 && kde_service_menu_path(real_home).is_file()
             {
                 return Ok(false);
@@ -1234,6 +1239,32 @@ mod tests {
         // Moving AppImage triggers self-heal when enabled
         let moved_exec = tmp.path().join("Moved-OpenBoxSync-x86_64.AppImage");
         fs::write(&moved_exec, b"#!/bin/sh\n").unwrap();
+        assert!(heal_file_manager_badges(
+            Some(&store),
+            &app_paths,
+            &real_home,
+            true,
+            Some(&moved_exec)
+        )
+        .unwrap());
+
+        // Same version + same exec_path is a fast no-op on subsequent startups
+        assert!(!heal_file_manager_badges(
+            Some(&store),
+            &app_paths,
+            &real_home,
+            true,
+            Some(&moved_exec)
+        )
+        .unwrap());
+
+        // Older `app_version` in `badges.json` (simulating an in-place AppImage self-upgrade)
+        // triggers automatic refresh of installed emblems and plugins!
+        let cfg_file = badges_config_path(&real_home);
+        let mut stale_cfg: BadgesRuntimeConfig =
+            serde_json::from_str(&fs::read_to_string(&cfg_file).unwrap()).unwrap();
+        stale_cfg.app_version = "0.3.0".to_string();
+        fs::write(&cfg_file, serde_json::to_vec_pretty(&stale_cfg).unwrap()).unwrap();
         assert!(heal_file_manager_badges(
             Some(&store),
             &app_paths,

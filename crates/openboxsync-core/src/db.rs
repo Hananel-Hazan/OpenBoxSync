@@ -614,6 +614,18 @@ pub struct FolderSubtreeRelocation<'a> {
     pub local_ino: Option<i64>,
 }
 
+/// Pre-fetched SQLite state for evaluating an entire batch of `QueryPathBadges` paths on one
+/// `ActiveTwoWay` or `LowFreqClone` sync root inside a single SQLite mutex acquisition.
+#[derive(Debug, Default)]
+pub struct DiskRootBadgeBatchSnapshot {
+    pub active_transfer_rels: Vec<String>,
+    pub non_synced_items: Vec<(String, SyncState)>,
+    pub rejected_uploads: Vec<(String, String)>,
+    pub exact_tracked: std::collections::HashMap<String, TrackedItem>,
+    pub has_file_under: std::collections::HashMap<String, bool>,
+    pub small_subtrees: std::collections::HashMap<String, Option<Vec<TrackedItem>>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeselectReport {
     pub deleted_items: usize,
@@ -674,6 +686,14 @@ impl StateStore {
 
         migrate_v1_sync_roots_if_needed(&mut conn)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute_batch(
+            "INSERT INTO tracked_root_counts (sync_root_id, item_count)
+             SELECT s.id, (SELECT COUNT(*) FROM tracked_items t WHERE t.sync_root_id = s.id)
+             FROM sync_roots s
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM tracked_root_counts c WHERE c.sync_root_id = s.id
+             );",
+        )?;
 
         let store = Self {
             conn: Mutex::new(conn),
@@ -1206,11 +1226,13 @@ impl StateStore {
 
     pub fn count_tracked_items_for_root(&self, sync_root_id: i64) -> Result<i64, DbError> {
         let conn = self.lock_conn();
-        Ok(conn.query_row(
-            "SELECT COUNT(*) FROM tracked_items WHERE sync_root_id = ?1;",
-            [sync_root_id],
-            |r| r.get(0),
-        )?)
+        let mut stmt = conn.prepare_cached(
+            "SELECT COALESCE(
+                 (SELECT item_count FROM tracked_root_counts WHERE sync_root_id = ?1),
+                 (SELECT COUNT(*) FROM tracked_items WHERE sync_root_id = ?1)
+             );",
+        )?;
+        Ok(stmt.query_row([sync_root_id], |r| r.get(0))?)
     }
 
     pub fn list_tracked_items_for_root(
@@ -1218,7 +1240,7 @@ impl StateStore {
         sync_root_id: i64,
     ) -> Result<Vec<TrackedItem>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                     sync_state, last_synced_at, updated_at
@@ -1243,6 +1265,9 @@ impl StateStore {
     }
 
     /// Queries tracked items matching `rel_path_prefix` or any descendant under `rel_path_prefix/`.
+    ///
+    /// Uses two separate index seeks on `UNIQUE(sync_root_id, rel_path)` rather than `OR + ORDER BY`
+    /// (which would force SQLite to scan all rows of `sync_root_id` linearly).
     pub fn list_tracked_items_by_prefix(
         &self,
         sync_root_id: i64,
@@ -1252,18 +1277,33 @@ impl StateStore {
             return self.list_tracked_items_for_root(sync_root_id);
         };
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
-                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
-             FROM tracked_items
-             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
-             ORDER BY rel_path ASC;",
-        )?;
-        let mut rows = stmt.query(params![sync_root_id, trimmed, lower, upper])?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(row_to_tracked_item(row)?);
+        {
+            let mut exact_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?;
+            let mut rows = exact_stmt.query(params![sync_root_id, trimmed])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+            }
+        }
+        {
+            let mut range_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                 ORDER BY rel_path ASC;",
+            )?;
+            let mut rows = range_stmt.query(params![sync_root_id, lower, upper])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+            }
         }
         Ok(out)
     }
@@ -1279,37 +1319,8 @@ impl StateStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let limit_i64 = limit.min(i64::MAX as usize) as i64;
         let conn = self.lock_conn();
-        let mut out = Vec::with_capacity(limit.min(512));
-        if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
-            let mut stmt = conn.prepare(
-                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
-                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
-                 FROM tracked_items
-                 WHERE sync_root_id = ?1 AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
-                 LIMIT ?5;",
-            )?;
-            let mut rows = stmt.query(params![sync_root_id, trimmed, lower, upper, limit_i64])?;
-            while let Some(row) = rows.next()? {
-                out.push(row_to_tracked_item(row)?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
-                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
-                 FROM tracked_items
-                 WHERE sync_root_id = ?1
-                 LIMIT ?2;",
-            )?;
-            let mut rows = stmt.query(params![sync_root_id, limit_i64])?;
-            while let Some(row) = rows.next()? {
-                out.push(row_to_tracked_item(row)?);
-            }
-        }
-        Ok(out)
+        query_tracked_items_by_prefix_bounded_conn(&conn, sync_root_id, rel_path_prefix, limit)
     }
 
     /// Returns `true` if any tracked item in `sync_root_id` under `rel_path_prefix` has one of
@@ -1377,25 +1388,117 @@ impl StateStore {
         rel_path_prefix: &str,
     ) -> Result<bool, DbError> {
         let conn = self.lock_conn();
-        if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
-            let mut stmt = conn.prepare(
-                "SELECT 1 FROM tracked_items
-                 WHERE sync_root_id = ?1
-                   AND item_type = 'file'
-                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
-                 LIMIT 1;",
-            )?;
-            let mut rows = stmt.query(params![sync_root_id, trimmed, lower, upper])?;
-            Ok(rows.next()?.is_some())
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT 1 FROM tracked_items
-                 WHERE sync_root_id = ?1 AND item_type = 'file'
-                 LIMIT 1;",
+        has_tracked_file_under_prefix_conn(&conn, sync_root_id, rel_path_prefix)
+    }
+
+    /// Loads all SQLite metadata needed to evaluate a batch of `QueryPathBadges` paths on
+    /// `sync_root_id` in **one single mutex lock** using cached B-tree index statements.
+    pub fn load_disk_root_badge_batch(
+        &self,
+        sync_root_id: i64,
+        exact_rel_paths: &[String],
+        has_file_prefixes: &[String],
+        small_subtree_prefixes: &[String],
+        small_subtree_limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<DiskRootBadgeBatchSnapshot, DbError> {
+        let conn = self.lock_conn();
+        let mut snap = DiskRootBadgeBatchSnapshot::default();
+
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT rel_path, expires_at FROM transfer_sessions WHERE sync_root_id = ?1;",
             )?;
             let mut rows = stmt.query([sync_root_id])?;
-            Ok(rows.next()?.is_some())
+            while let Some(row) = rows.next()? {
+                let rel: String = row.get(0)?;
+                let exp: String = row.get(1)?;
+                let is_active = DateTime::parse_from_rfc3339(&exp)
+                    .map(|dt| dt.with_timezone(&Utc) > now)
+                    .unwrap_or(false);
+                if is_active {
+                    snap.active_transfer_rels.push(rel);
+                }
+            }
         }
+
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT rel_path, sync_state
+                 FROM tracked_items
+                 WHERE sync_state IN ('pending_upload', 'pending_download', 'conflict_pending_user', 'error')
+                   AND +sync_root_id = ?1;",
+            )?;
+            let mut rows = stmt.query([sync_root_id])?;
+            while let Some(row) = rows.next()? {
+                let rel: String = row.get(0)?;
+                let st_raw: String = row.get(1)?;
+                snap.non_synced_items
+                    .push((rel, SyncState::parse(&st_raw)?));
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT rel_path, message
+                 FROM rejected_uploads
+                 WHERE sync_root_id = ?1
+                 ORDER BY rel_path ASC;",
+            )?;
+            let mut rows = stmt.query([sync_root_id])?;
+            while let Some(row) = rows.next()? {
+                snap.rejected_uploads.push((row.get(0)?, row.get(1)?));
+            }
+        }
+
+        if !exact_rel_paths.is_empty() {
+            let mut stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?;
+            snap.exact_tracked.reserve(exact_rel_paths.len());
+            for rel in exact_rel_paths {
+                if rel.is_empty() || snap.exact_tracked.contains_key(rel) {
+                    continue;
+                }
+                let mut rows = stmt.query(params![sync_root_id, rel])?;
+                if let Some(row) = rows.next()? {
+                    snap.exact_tracked
+                        .insert(rel.clone(), row_to_tracked_item(row)?);
+                }
+            }
+        }
+
+        for pfx in has_file_prefixes {
+            if snap.has_file_under.contains_key(pfx) {
+                continue;
+            }
+            let has = has_tracked_file_under_prefix_conn(&conn, sync_root_id, pfx)?;
+            snap.has_file_under.insert(pfx.clone(), has);
+        }
+
+        for pfx in small_subtree_prefixes {
+            if snap.small_subtrees.contains_key(pfx) {
+                continue;
+            }
+            let rows = query_tracked_items_by_prefix_bounded_conn(
+                &conn,
+                sync_root_id,
+                pfx,
+                small_subtree_limit + 1,
+            )?;
+            let val = if rows.len() <= small_subtree_limit {
+                Some(rows)
+            } else {
+                None
+            };
+            snap.small_subtrees.insert(pfx.clone(), val);
+        }
+
+        Ok(snap)
     }
 
     /// Lists only tracked folder rows for `sync_root_id` (used to build parent Box folder maps
@@ -1405,7 +1508,7 @@ impl StateStore {
         sync_root_id: i64,
     ) -> Result<Vec<TrackedItem>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                     sync_state, last_synced_at, updated_at
@@ -1422,7 +1525,8 @@ impl StateStore {
     }
 
     /// Lists direct tracked children of a folder (`parent_box_id` / `parent_rel_path`),
-    /// using the `parent_box_id` index while also matching legacy rows whose `parent_box_id` is NULL.
+    /// using `idx_tracked_items_parent` + `idx_tracked_items_null_parent` without scanning
+    /// unrelated rows in `sync_root_id`.
     pub fn list_direct_tracked_children(
         &self,
         sync_root_id: i64,
@@ -1432,55 +1536,67 @@ impl StateStore {
         let trimmed = parent_rel_path.trim_matches('/');
         let conn = self.lock_conn();
         let mut out = Vec::new();
-        if trimmed.is_empty() {
-            let mut stmt = conn.prepare(
+        {
+            let mut stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                         sync_state, last_synced_at, updated_at
                  FROM tracked_items
-                 WHERE sync_root_id = ?1
-                   AND (parent_box_id = ?2 OR (parent_box_id IS NULL AND rel_path NOT LIKE '%/%'))
-                 ORDER BY rel_path ASC;",
+                 WHERE parent_box_id = ?1 AND sync_root_id = ?2;",
             )?;
-            let mut rows = stmt.query(params![sync_root_id, parent_box_id])?;
-            while let Some(row) = rows.next()? {
-                out.push(row_to_tracked_item(row)?);
-            }
-        } else {
-            let child_like = format!("{}/%", escape_like(trimmed));
-            let grandchild_like = format!("{}/%/%", escape_like(trimmed));
-            let mut stmt = conn.prepare(
-                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
-                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
-                 FROM tracked_items
-                 WHERE sync_root_id = ?1
-                   AND (
-                       parent_box_id = ?2
-                       OR (
-                           parent_box_id IS NULL
-                           AND rel_path LIKE ?3 ESCAPE '\\'
-                           AND rel_path NOT LIKE ?4 ESCAPE '\\'
-                       )
-                   )
-                 ORDER BY rel_path ASC;",
-            )?;
-            let mut rows = stmt.query(params![
-                sync_root_id,
-                parent_box_id,
-                child_like,
-                grandchild_like
-            ])?;
+            let mut rows = stmt.query(params![parent_box_id, sync_root_id])?;
             while let Some(row) = rows.next()? {
                 out.push(row_to_tracked_item(row)?);
             }
         }
+
+        // Legacy fallback strictly on the sparse `WHERE parent_box_id IS NULL` partial index.
+        if let Some((_, lower, upper)) = rel_path_prefix_bounds(trimmed) {
+            let mut null_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1
+                   AND parent_box_id IS NULL
+                   AND rel_path >= ?2
+                   AND rel_path < ?3;",
+            )?;
+            let mut rows = null_stmt.query(params![sync_root_id, lower, upper])?;
+            while let Some(row) = rows.next()? {
+                let item = row_to_tracked_item(row)?;
+                if let Some(rest) = item.rel_path.strip_prefix(trimmed) {
+                    if let Some(child_tail) = rest.strip_prefix('/') {
+                        if !child_tail.is_empty() && !child_tail.contains('/') {
+                            out.push(item);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut null_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND parent_box_id IS NULL;",
+            )?;
+            let mut rows = null_stmt.query([sync_root_id])?;
+            while let Some(row) = rows.next()? {
+                let item = row_to_tracked_item(row)?;
+                if !item.rel_path.contains('/') {
+                    out.push(item);
+                }
+            }
+        }
+
+        out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(out)
     }
 
     pub fn get_tracked_item_by_box_id(&self, box_id: &str) -> Result<Option<TrackedItem>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                     sync_state, last_synced_at, updated_at
@@ -1501,7 +1617,7 @@ impl StateStore {
         rel_path: &str,
     ) -> Result<Option<TrackedItem>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                     sync_state, last_synced_at, updated_at
@@ -1523,7 +1639,7 @@ impl StateStore {
         ino: i64,
     ) -> Result<Option<TrackedItem>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                     sync_state, last_synced_at, updated_at
@@ -1545,12 +1661,12 @@ impl StateStore {
         size: i64,
     ) -> Result<Vec<TrackedItem>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                     sync_state, last_synced_at, updated_at
              FROM tracked_items
-             WHERE sync_root_id = ?1 AND item_type = 'file' AND size = ?2
+             WHERE sync_root_id = ?1 AND size = ?2 AND item_type = 'file'
              ORDER BY rel_path ASC;",
         )?;
         let mut rows = stmt.query(params![sync_root_id, size])?;
@@ -1968,24 +2084,36 @@ impl StateStore {
         rel_path_prefix: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
-        let trimmed = rel_path_prefix.trim_matches('/');
         let conn = self.lock_conn();
         let mut out = Vec::new();
-        if trimmed.is_empty() {
-            let mut stmt =
-                conn.prepare("SELECT expires_at FROM transfer_sessions WHERE sync_root_id = ?1;")?;
-            let mut rows = stmt.query([sync_root_id])?;
-            while let Some(row) = rows.next()? {
-                out.push(row.get::<_, String>(0)?);
+        if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT expires_at
+                     FROM transfer_sessions
+                     WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                )?;
+                let mut rows = stmt.query(params![sync_root_id, trimmed])?;
+                while let Some(row) = rows.next()? {
+                    out.push(row.get::<_, String>(0)?);
+                }
+            }
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT expires_at
+                     FROM transfer_sessions
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                )?;
+                let mut rows = stmt.query(params![sync_root_id, lower, upper])?;
+                while let Some(row) = rows.next()? {
+                    out.push(row.get::<_, String>(0)?);
+                }
             }
         } else {
-            let like_pattern = format!("{}/%", escape_like(trimmed));
-            let mut stmt = conn.prepare(
-                "SELECT expires_at
-                 FROM transfer_sessions
-                 WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
+            let mut stmt = conn.prepare_cached(
+                "SELECT expires_at FROM transfer_sessions WHERE sync_root_id = ?1;",
             )?;
-            let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
+            let mut rows = stmt.query([sync_root_id])?;
             while let Some(row) = rows.next()? {
                 out.push(row.get::<_, String>(0)?);
             }
@@ -2204,23 +2332,35 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<RejectedUpload>, DbError> {
-        let trimmed = rel_path_prefix.trim_matches('/');
-        if trimmed.is_empty() {
+        let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_rejected_uploads_for_root(sync_root_id);
-        }
-        let like_pattern = format!("{}/%", escape_like(trimmed));
+        };
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
-                    signature, message, created_at, updated_at
-             FROM rejected_uploads
-             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
-             ORDER BY rel_path ASC;",
-        )?;
-        let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(row_to_rejected_upload(row)?);
+        {
+            let mut exact_stmt = conn.prepare_cached(
+                "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                        signature, message, created_at, updated_at
+                 FROM rejected_uploads
+                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?;
+            let mut rows = exact_stmt.query(params![sync_root_id, trimmed])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_rejected_upload(row)?);
+            }
+        }
+        {
+            let mut range_stmt = conn.prepare_cached(
+                "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                        signature, message, created_at, updated_at
+                 FROM rejected_uploads
+                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                 ORDER BY rel_path ASC;",
+            )?;
+            let mut rows = range_stmt.query(params![sync_root_id, lower, upper])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_rejected_upload(row)?);
+            }
         }
         Ok(out)
     }
@@ -2308,49 +2448,78 @@ impl StateStore {
     }
 
     /// Removes all tracked items and transfer sessions under `rel_path_prefix` for a sync root,
-    /// then runs `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`.
+    /// then runs `PRAGMA incremental_vacuum` + passive WAL checkpoint (avoiding full-DB blocking
+    /// `TRUNCATE` fsync stalls on rapid multi-folder clicks while still freeing SQLite pages).
     pub fn deselect_subtree(
         &self,
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<DeselectReport, DbError> {
-        let trimmed = rel_path_prefix.trim_matches('/');
-        let like_pattern = if trimmed.is_empty() {
-            "%".to_string()
-        } else {
-            format!("{}/%", escape_like(trimmed))
-        };
-
         let mut conn = self.lock_conn();
         let (deleted_items, deleted_sessions) = {
             let tx = conn.transaction()?;
-            let deleted_items = if trimmed.is_empty() {
+            if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
+                let mut del_items = tx.execute(
+                    "DELETE FROM tracked_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![sync_root_id, trimmed],
+                )?;
+                del_items += tx.execute(
+                    "DELETE FROM tracked_items
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, lower, upper],
+                )?;
+
+                let mut del_sessions = tx.execute(
+                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![sync_root_id, trimmed],
+                )?;
+                del_sessions += tx.execute(
+                    "DELETE FROM transfer_sessions
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, lower, upper],
+                )?;
+
                 tx.execute(
+                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![sync_root_id, trimmed],
+                )?;
+                tx.execute(
+                    "DELETE FROM rejected_uploads
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, lower, upper],
+                )?;
+
+                tx.execute(
+                    "DELETE FROM pinned_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![sync_root_id, trimmed],
+                )?;
+                tx.execute(
+                    "DELETE FROM pinned_items
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, lower, upper],
+                )?;
+
+                tx.execute(
+                    "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![sync_root_id, trimmed],
+                )?;
+                tx.execute(
+                    "DELETE FROM dirty_staging_files
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, lower, upper],
+                )?;
+
+                tx.commit()?;
+                (del_items, del_sessions)
+            } else {
+                let del_items = tx.execute(
                     "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
                     [sync_root_id],
-                )?
-            } else {
-                tx.execute(
-                    "DELETE FROM tracked_items
-                     WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
-                    params![sync_root_id, trimmed, like_pattern],
-                )?
-            };
-
-            let deleted_sessions = if trimmed.is_empty() {
-                tx.execute(
+                )?;
+                let del_sessions = tx.execute(
                     "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
                     [sync_root_id],
-                )?
-            } else {
-                tx.execute(
-                    "DELETE FROM transfer_sessions
-                     WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
-                    params![sync_root_id, trimmed, like_pattern],
-                )?
-            };
-
-            if trimmed.is_empty() {
+                )?;
                 tx.execute(
                     "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
                     [sync_root_id],
@@ -2363,31 +2532,19 @@ impl StateStore {
                     "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1;",
                     [sync_root_id],
                 )?;
-            } else {
-                tx.execute(
-                    "DELETE FROM rejected_uploads
-                     WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
-                    params![sync_root_id, trimmed, like_pattern],
-                )?;
-                tx.execute(
-                    "DELETE FROM pinned_items
-                     WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
-                    params![sync_root_id, trimmed, like_pattern],
-                )?;
-                tx.execute(
-                    "DELETE FROM dirty_staging_files
-                     WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
-                    params![sync_root_id, trimmed, like_pattern],
-                )?;
+                tx.commit()?;
+                (del_items, del_sessions)
             }
-
-            tx.commit()?;
-            (deleted_items, deleted_sessions)
         };
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
-        let reclaimed_pages = reclaim_space_conn(&conn)?;
+        let reclaimed_pages =
+            if deleted_items > 0 || deleted_sessions > 0 || freed_pages_before_vacuum > 0 {
+                reclaim_space_conn(&conn)?
+            } else {
+                0
+            };
 
         Ok(DeselectReport {
             deleted_items,
@@ -2768,19 +2925,23 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<usize, DbError> {
-        let trimmed = rel_path_prefix.trim_matches('/');
         let conn = self.lock_conn();
-        let changed = if trimmed.is_empty() {
+        let changed = if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix)
+        {
+            let mut n = conn.execute(
+                "DELETE FROM pinned_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                params![sync_root_id, trimmed],
+            )?;
+            n += conn.execute(
+                "DELETE FROM pinned_items
+                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                params![sync_root_id, lower, upper],
+            )?;
+            n
+        } else {
             conn.execute(
                 "DELETE FROM pinned_items WHERE sync_root_id = ?1;",
                 [sync_root_id],
-            )?
-        } else {
-            let like_pattern = format!("{}/%", escape_like(trimmed));
-            conn.execute(
-                "DELETE FROM pinned_items
-                 WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\');",
-                params![sync_root_id, trimmed, like_pattern],
             )?
         };
         Ok(changed)
@@ -2791,23 +2952,36 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<PinnedItem>, DbError> {
-        let trimmed = rel_path_prefix.trim_matches('/');
-        if trimmed.is_empty() {
+        let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_pinned_items_for_root(sync_root_id);
-        }
-        let like_pattern = format!("{}/%", escape_like(trimmed));
+        };
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
-                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
-             FROM pinned_items
-             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
-             ORDER BY rel_path ASC, id ASC;",
-        )?;
-        let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(row_to_pinned_item(row)?);
+        {
+            let mut exact_stmt = conn.prepare_cached(
+                "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                        expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+                 FROM pinned_items
+                 WHERE sync_root_id = ?1 AND rel_path = ?2
+                 ORDER BY id ASC;",
+            )?;
+            let mut rows = exact_stmt.query(params![sync_root_id, trimmed])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_pinned_item(row)?);
+            }
+        }
+        {
+            let mut range_stmt = conn.prepare_cached(
+                "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                        expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+                 FROM pinned_items
+                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                 ORDER BY rel_path ASC, id ASC;",
+            )?;
+            let mut rows = range_stmt.query(params![sync_root_id, lower, upper])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_pinned_item(row)?);
+            }
         }
         Ok(out)
     }
@@ -3206,24 +3380,37 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<DirtyStagingFile>, DbError> {
-        let trimmed = rel_path_prefix.trim_matches('/');
-        if trimmed.is_empty() {
+        let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_dirty_staging_for_root(sync_root_id);
-        }
-        let like_pattern = format!("{}/%", escape_like(trimmed));
+        };
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
-                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
-                    rejection_reason, last_error, created_at, updated_at
-             FROM dirty_staging_files
-             WHERE sync_root_id = ?1 AND (rel_path = ?2 OR rel_path LIKE ?3 ESCAPE '\\')
-             ORDER BY rel_path ASC, id ASC;",
-        )?;
-        let mut rows = stmt.query(params![sync_root_id, trimmed, like_pattern])?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(row_to_dirty_staging_file(row)?);
+        {
+            let mut exact_stmt = conn.prepare_cached(
+                "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                        content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                        rejection_reason, last_error, created_at, updated_at
+                 FROM dirty_staging_files
+                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?;
+            let mut rows = exact_stmt.query(params![sync_root_id, trimmed])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_dirty_staging_file(row)?);
+            }
+        }
+        {
+            let mut range_stmt = conn.prepare_cached(
+                "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                        content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                        rejection_reason, last_error, created_at, updated_at
+                 FROM dirty_staging_files
+                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                 ORDER BY rel_path ASC, id ASC;",
+            )?;
+            let mut rows = range_stmt.query(params![sync_root_id, lower, upper])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_dirty_staging_file(row)?);
+            }
         }
         Ok(out)
     }
@@ -3776,18 +3963,105 @@ fn rel_path_prefix_bounds(rel_path_prefix: &str) -> Option<(&str, String, String
     }
 }
 
-fn escape_like(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
+fn query_tracked_items_by_prefix_bounded_conn(
+    conn: &Connection,
+    sync_root_id: i64,
+    rel_path_prefix: &str,
+    limit: usize,
+) -> Result<Vec<TrackedItem>, DbError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(limit.min(512));
+    if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
+        {
+            let mut exact_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?;
+            let mut rows = exact_stmt.query(params![sync_root_id, trimmed])?;
+            while out.len() < limit {
+                let Some(row) = rows.next()? else { break };
+                out.push(row_to_tracked_item(row)?);
             }
-            _ => out.push(ch),
+        }
+        if out.len() < limit {
+            let rem_i64 = (limit - out.len()).min(i64::MAX as usize) as i64;
+            let mut range_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                 ORDER BY rel_path ASC
+                 LIMIT ?4;",
+            )?;
+            let mut rows = range_stmt.query(params![sync_root_id, lower, upper, rem_i64])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+            }
+        }
+    } else {
+        let limit_i64 = limit.min(i64::MAX as usize) as i64;
+        let mut stmt = conn.prepare_cached(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = ?1
+             ORDER BY rel_path ASC
+             LIMIT ?2;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, limit_i64])?;
+        while let Some(row) = rows.next()? {
+            out.push(row_to_tracked_item(row)?);
         }
     }
-    out
+    Ok(out)
+}
+
+fn has_tracked_file_under_prefix_conn(
+    conn: &Connection,
+    sync_root_id: i64,
+    rel_path_prefix: &str,
+) -> Result<bool, DbError> {
+    if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
+        {
+            let mut exact_stmt = conn.prepare_cached(
+                "SELECT 1 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND rel_path = ?2 AND item_type = 'file'
+                 LIMIT 1;",
+            )?;
+            if exact_stmt
+                .query(params![sync_root_id, trimmed])?
+                .next()?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        let mut range_stmt = conn.prepare_cached(
+            "SELECT 1 FROM tracked_items
+             WHERE sync_root_id = ?1
+               AND item_type = 'file'
+               AND rel_path >= ?2
+               AND rel_path < ?3
+             LIMIT 1;",
+        )?;
+        let mut rows = range_stmt.query(params![sync_root_id, lower, upper])?;
+        Ok(rows.next()?.is_some())
+    } else {
+        let mut stmt = conn.prepare_cached(
+            "SELECT 1 FROM tracked_items
+             WHERE sync_root_id = ?1 AND item_type = 'file'
+             LIMIT 1;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        Ok(rows.next()?.is_some())
+    }
 }
 
 fn reclaim_space_conn(conn: &Connection) -> Result<i64, DbError> {
@@ -3805,7 +4079,7 @@ fn reclaim_space_conn(conn: &Connection) -> Result<i64, DbError> {
 }
 
 fn upsert_tracked_item_conn(conn: &Connection, item: &TrackedItem) -> Result<(), DbError> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO tracked_items (
             box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
             size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -3827,25 +4101,25 @@ fn upsert_tracked_item_conn(conn: &Connection, item: &TrackedItem) -> Result<(),
             sync_state = excluded.sync_state,
             last_synced_at = excluded.last_synced_at,
             updated_at = excluded.updated_at;",
-        params![
-            item.box_id,
-            item.sync_root_id,
-            item.parent_box_id,
-            item.item_type.as_str(),
-            item.rel_path,
-            item.name,
-            item.size,
-            item.sha1,
-            item.etag,
-            item.remote_modified_at,
-            item.local_mtime_ns,
-            item.local_dev,
-            item.local_ino,
-            item.sync_state.as_str(),
-            item.last_synced_at,
-            item.updated_at,
-        ],
     )?;
+    stmt.execute(params![
+        item.box_id,
+        item.sync_root_id,
+        item.parent_box_id,
+        item.item_type.as_str(),
+        item.rel_path,
+        item.name,
+        item.size,
+        item.sha1,
+        item.etag,
+        item.remote_modified_at,
+        item.local_mtime_ns,
+        item.local_dev,
+        item.local_ino,
+        item.sync_state.as_str(),
+        item.last_synced_at,
+        item.updated_at,
+    ])?;
     Ok(())
 }
 
@@ -4048,6 +4322,42 @@ CREATE INDEX IF NOT EXISTS idx_tracked_items_root ON tracked_items(sync_root_id)
 CREATE INDEX IF NOT EXISTS idx_tracked_items_parent ON tracked_items(parent_box_id);
 CREATE INDEX IF NOT EXISTS idx_tracked_items_dev_ino ON tracked_items(local_dev, local_ino);
 CREATE INDEX IF NOT EXISTS idx_tracked_items_state ON tracked_items(sync_state);
+CREATE INDEX IF NOT EXISTS idx_tracked_items_root_size ON tracked_items(sync_root_id, size);
+CREATE INDEX IF NOT EXISTS idx_tracked_items_root_type ON tracked_items(sync_root_id, item_type, rel_path);
+CREATE INDEX IF NOT EXISTS idx_tracked_items_null_parent ON tracked_items(sync_root_id, rel_path) WHERE parent_box_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS tracked_root_counts (
+    sync_root_id INTEGER PRIMARY KEY REFERENCES sync_roots(id) ON DELETE CASCADE,
+    item_count   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_tracked_counts_ins
+AFTER INSERT ON tracked_items
+BEGIN
+    INSERT INTO tracked_root_counts (sync_root_id, item_count)
+    VALUES (NEW.sync_root_id, 1)
+    ON CONFLICT(sync_root_id) DO UPDATE SET item_count = item_count + 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tracked_counts_del
+AFTER DELETE ON tracked_items
+BEGIN
+    UPDATE tracked_root_counts
+    SET item_count = MAX(0, item_count - 1)
+    WHERE sync_root_id = OLD.sync_root_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tracked_counts_upd_root
+AFTER UPDATE OF sync_root_id ON tracked_items
+WHEN OLD.sync_root_id != NEW.sync_root_id
+BEGIN
+    UPDATE tracked_root_counts
+    SET item_count = MAX(0, item_count - 1)
+    WHERE sync_root_id = OLD.sync_root_id;
+    INSERT INTO tracked_root_counts (sync_root_id, item_count)
+    VALUES (NEW.sync_root_id, 1)
+    ON CONFLICT(sync_root_id) DO UPDATE SET item_count = item_count + 1;
+END;
 
 CREATE TABLE IF NOT EXISTS transfer_sessions (
     session_id           TEXT PRIMARY KEY NOT NULL,
@@ -4066,6 +4376,7 @@ CREATE TABLE IF NOT EXISTS transfer_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root ON transfer_sessions(sync_root_id);
+CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root_rel ON transfer_sessions(sync_root_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_transfer_sessions_expires ON transfer_sessions(expires_at);
 
 CREATE TABLE IF NOT EXISTS rejected_uploads (
@@ -5569,5 +5880,124 @@ mod tests {
             nested_file.rel_path,
             "ארכיון_חדש/פרויקט_2026/פנימי/תת/מסמך.pdf"
         );
+    }
+
+    #[test]
+    fn test_tracked_root_counts_triggers_and_disk_badge_batch_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("counts_and_batch.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Box").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "u-cnt".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 0);
+
+        let now = Utc::now();
+        let now_s = format_utc(now);
+        let items = vec![
+            TrackedItem {
+                box_id: "fld-a".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "Alpha_100%".to_string(),
+                name: "Alpha_100%".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("e1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            },
+            TrackedItem {
+                box_id: "f-a1".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld-a".to_string()),
+                item_type: ItemType::File,
+                rel_path: "Alpha_100%/doc.txt".to_string(),
+                name: "doc.txt".to_string(),
+                size: 128,
+                sha1: Some("aaaa".to_string()),
+                etag: Some("e2".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(42),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            },
+            TrackedItem {
+                box_id: "f-b1".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::File,
+                rel_path: "Alpha_100X/other.txt".to_string(),
+                name: "other.txt".to_string(),
+                size: 256,
+                sha1: Some("bbbb".to_string()),
+                etag: Some("e3".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(99),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::PendingUpload,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            },
+        ];
+        store.bulk_upsert_tracked_items(&items).unwrap();
+        assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 3);
+
+        // Updating an existing row via ON CONFLICT DO UPDATE must NOT double-increment item_count.
+        store.upsert_tracked_item(&items[1]).unwrap();
+        assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 3);
+
+        let snap = store
+            .load_disk_root_badge_batch(
+                root.id,
+                &[
+                    "Alpha_100%".to_string(),
+                    "Alpha_100%/doc.txt".to_string(),
+                    "missing.txt".to_string(),
+                ],
+                &["Alpha_100%".to_string()],
+                &["Alpha_100%".to_string()],
+                256,
+                now,
+            )
+            .unwrap();
+        assert_eq!(snap.exact_tracked.len(), 2);
+        assert_eq!(snap.non_synced_items.len(), 1);
+        assert_eq!(snap.non_synced_items[0].0, "Alpha_100X/other.txt");
+        assert_eq!(snap.has_file_under.get("Alpha_100%"), Some(&true));
+        assert_eq!(
+            snap.small_subtrees
+                .get("Alpha_100%")
+                .and_then(|o| o.as_ref())
+                .map(Vec::len),
+            Some(2)
+        );
+
+        // Deselecting `Alpha_100%` must NOT delete sibling `Alpha_100X/other.txt` and must decrement count to 1.
+        let rep = store.deselect_subtree(root.id, "Alpha_100%").unwrap();
+        assert_eq!(rep.deleted_items, 2);
+        assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 1);
+
+        store.delete_tracked_item("f-b1").unwrap();
+        assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 0);
     }
 }

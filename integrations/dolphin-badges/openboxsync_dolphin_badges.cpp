@@ -27,10 +27,11 @@ namespace {
 constexpr int kMaxCacheEntries = 8192;
 constexpr int kMaxBatchPaths = 512;
 constexpr int kMaxLiveWatchPaths = 512;
-constexpr qint64 kCacheTtlMs = 2000;
+constexpr qint64 kSteadyCacheTtlMs = 15000;
+constexpr qint64 kSyncingCacheTtlMs = 2000;
 constexpr int kCoalesceDelayMs = 30;
 constexpr int kLiveRefreshIntervalMs = 2000;
-constexpr int kSocketTimeoutMs = 450;
+constexpr int kSocketTimeoutMs = 1500;
 constexpr size_t kMaxIpcReplyBytes = 1024 * 1024;
 constexpr const char *kStatusXattr = "user.openboxsync.status";
 } // namespace
@@ -131,7 +132,8 @@ void OpenBoxSyncOverlayPlugin::enqueuePeriodicRefresh()
     {
         QMutexLocker locker(&m_cacheMutex);
         for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
-            if (it->inSyncRoot && !it->urls.isEmpty()) {
+            // Only re-poll items that are actively syncing so an idle Dolphin window consumes 0% CPU.
+            if (it->inSyncRoot && it->isSyncing && !it->urls.isEmpty()) {
                 batch.emplace_back(it.key(), it->urls.values());
                 if (static_cast<int>(batch.size()) >= kMaxLiveWatchPaths) {
                     break;
@@ -199,9 +201,9 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
             }
         }
 
-        const qint64 expiresAt = QDateTime::currentMSecsSinceEpoch() + kCacheTtlMs;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         QVector<QPair<QUrl, QStringList>> changedSignals;
-        bool hasSyncRootEntries = false;
+        bool hasActiveSyncingEntries = false;
 
         {
             QMutexLocker locker(&m_cacheMutex);
@@ -210,6 +212,9 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
             }
             for (const QString &p : uniquePaths) {
                 const BatchItemResult itemRes = statuses.value(p);
+                const bool itemSyncing = (itemRes.status == QLatin1String("syncing"));
+                const qint64 expiresAt =
+                    nowMs + (itemSyncing ? kSyncingCacheTtlMs : kSteadyCacheTtlMs);
                 const QStringList nextOverlays = statusToOverlays(itemRes.status, m_realHome);
                 const CacheEntry prevEntry = m_cache.value(p);
                 QSet<QUrl> mergedUrls = prevEntry.urls;
@@ -224,6 +229,7 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
                         nextOverlays,
                         expiresAt,
                         itemRes.inSyncRoot,
+                        itemSyncing,
                         itemRes.inSyncRoot ? mergedUrls : QSet<QUrl>{},
                     });
 
@@ -235,8 +241,8 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
             }
 
             for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
-                if (it->inSyncRoot && !it->urls.isEmpty()) {
-                    hasSyncRootEntries = true;
+                if (it->inSyncRoot && it->isSyncing && !it->urls.isEmpty()) {
+                    hasActiveSyncingEntries = true;
                     break;
                 }
             }
@@ -245,8 +251,8 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
         if (!m_shuttingDown.load()) {
             QMetaObject::invokeMethod(
                 this,
-                [this, changedSignals, hasSyncRootEntries]() {
-                    applyBatchResultsOnUiThread(changedSignals, hasSyncRootEntries);
+                [this, changedSignals, hasActiveSyncingEntries]() {
+                    applyBatchResultsOnUiThread(changedSignals, hasActiveSyncingEntries);
                 },
                 Qt::QueuedConnection);
         }

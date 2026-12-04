@@ -1291,12 +1291,12 @@ fn render_inline_badge_pill(ui: &mut egui::Ui, palette: ThemePalette, badge: &Pa
         PathBadgeStatus::PartialOffline => (
             "⛅ Mixed",
             Tone::Warning,
-            "Contains both offline files and Online-Only files.",
+            "Contains both local synced copies and Online-Only cloud files.",
         ),
         PathBadgeStatus::Offline => {
             if badge.sync_mode == Some(SyncMode::OnlineOnly) && badge.pinned {
                 (
-                    "✔ Pinned Offline",
+                    "📌 Pinned Offline",
                     Tone::Success,
                     "Saved offline on this computer and kept available without internet.",
                 )
@@ -1308,21 +1308,31 @@ fn render_inline_badge_pill(ui: &mut egui::Ui, palette: ThemePalette, badge: &Pa
                 )
             } else {
                 (
-                    "✔ Synced",
+                    "✔ Local Copy",
                     Tone::Success,
-                    "Synced and available offline on this computer.",
+                    "Synced to Box cloud and saved as a local copy on this computer.",
                 )
             }
         }
         PathBadgeStatus::OnlineOnly => (
             "☁ Online-Only",
             Tone::Neutral,
-            "Uses 0 B on disk until opened.",
+            "In Box cloud only — uses 0 B on disk until opened.",
         ),
         PathBadgeStatus::Ignored | PathBadgeStatus::Untracked => return,
     };
 
     status_pill(ui, palette, tone, text).on_hover_text(tip);
+}
+
+fn render_fallback_enclosing_sync_pill(ui: &mut egui::Ui, palette: ThemePalette, mode: SyncMode) {
+    if mode == SyncMode::OnlineOnly {
+        status_pill(ui, palette, Tone::Neutral, "☁ Online-Only")
+            .on_hover_text("In Box cloud only — uses 0 B on disk until opened.");
+    } else {
+        status_pill(ui, palette, Tone::Success, "✔ Local Copy")
+            .on_hover_text("Synced to Box cloud and saved as a local copy on this computer.");
+    }
 }
 
 /// Renders the Box cloud tree with default compact height (used by Setup Wizard Step 3).
@@ -1618,6 +1628,10 @@ fn render_file_row(
         if !row_busy {
             if let Some(ref b) = badge_opt {
                 render_inline_badge_pill(ui, palette, b);
+            } else if !ancestor_excluded && !directly_excluded {
+                if let Some(enc) = enclosing_root {
+                    render_fallback_enclosing_sync_pill(ui, palette, enc.sync_mode);
+                }
             }
         }
 
@@ -2053,6 +2067,9 @@ fn render_child_folder_row(
                                 });
                             }
                         } else {
+                            if badge_opt.is_none() {
+                                render_fallback_enclosing_sync_pill(ui, palette, enc.sync_mode);
+                            }
                             muted_text(ui, palette, format!("(in {})", bidi_display(enc.root_name)));
 
                             if enc.sync_mode == SyncMode::OnlineOnly {

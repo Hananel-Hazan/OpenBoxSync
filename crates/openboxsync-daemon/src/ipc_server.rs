@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -135,7 +135,18 @@ where
     }
 
     let response = match serde_json::from_slice::<IpcRequest>(&req_buf) {
-        Ok(req) => handler(req).await,
+        Ok(req) => {
+            if is_cancel_safe_read_only_request(&req) {
+                tokio::select! {
+                    resp = handler(req) => resp,
+                    _ = wait_for_client_disconnect(&mut buf_reader) => {
+                        return Ok(());
+                    }
+                }
+            } else {
+                handler(req).await
+            }
+        }
         Err(err) => IpcResponse::Error {
             code: "invalid_json".to_string(),
             message: err.to_string(),
@@ -143,6 +154,33 @@ where
     };
 
     write_response(&mut writer, &response).await
+}
+
+fn is_cancel_safe_read_only_request(req: &IpcRequest) -> bool {
+    matches!(
+        req,
+        IpcRequest::Ping
+            | IpcRequest::Status
+            | IpcRequest::SystemInfo
+            | IpcRequest::QueryPathBadges { .. }
+            | IpcRequest::GetHydrationStatus
+            | IpcRequest::ListConflicts
+            | IpcRequest::ListBoxFolder { .. }
+            | IpcRequest::GetBadgesStatus
+            | IpcRequest::RecentActivity { .. }
+    )
+}
+
+async fn wait_for_client_disconnect<R: AsyncBufReadExt + Unpin>(reader: &mut R) {
+    loop {
+        match reader.fill_buf().await {
+            Ok([]) | Err(_) => return,
+            Ok(buf) => {
+                let len = buf.len();
+                reader.consume(len);
+            }
+        }
+    }
 }
 
 async fn write_response<W: AsyncWriteExt + Unpin>(

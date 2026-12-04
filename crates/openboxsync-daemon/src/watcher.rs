@@ -89,6 +89,38 @@ impl WatchedRootState {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct PendingWatchSummary {
+    pub prefixes: HashSet<String>,
+    pub shallow_root_scan: bool,
+    pub full_root_scan: bool,
+}
+
+impl PendingWatchSummary {
+    pub fn overlaps_rel_path(&self, rel_path: &str) -> bool {
+        if self.full_root_scan {
+            return true;
+        }
+        let norm = rel_path.trim_matches('/');
+        if norm.is_empty() {
+            return self.shallow_root_scan || !self.prefixes.is_empty();
+        }
+        if self.shallow_root_scan && !norm.contains('/') {
+            return true;
+        }
+        self.prefixes.iter().any(|p| {
+            let p_norm = p.trim_matches('/');
+            p_norm == norm
+                || norm
+                    .strip_prefix(p_norm)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || p_norm
+                    .strip_prefix(norm)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct WatcherState {
     roots: HashMap<i64, WatchedRootState>,
@@ -103,6 +135,7 @@ pub struct ActiveFolderWatcher {
     watch_ops_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<WatcherState>>,
     suppress_until: Arc<Mutex<HashMap<i64, Instant>>>,
+    pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>>,
     debouncer_task: JoinHandle<()>,
     dynamic_watch_task: JoinHandle<()>,
 }
@@ -114,6 +147,8 @@ impl ActiveFolderWatcher {
     ) -> Result<Self, notify::Error> {
         let state: Arc<Mutex<WatcherState>> = Arc::new(Mutex::new(WatcherState::default()));
         let suppress_until: Arc<Mutex<HashMap<i64, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let watch_ops_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
 
@@ -256,6 +291,7 @@ impl ActiveFolderWatcher {
             raw_rx,
             trigger_tx,
             settle_debounce.max(Duration::from_millis(50)),
+            Arc::clone(&pending_dirty),
         ));
         let dynamic_watch_task = tokio::spawn(run_dynamic_watch_loop(
             dyn_rx,
@@ -271,6 +307,7 @@ impl ActiveFolderWatcher {
             watch_ops_lock,
             state,
             suppress_until,
+            pending_dirty,
             debouncer_task,
             dynamic_watch_task,
         })
@@ -641,6 +678,14 @@ impl ActiveFolderWatcher {
     pub fn is_watching_root(&self, root_id: i64) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.roots.contains_key(&root_id)
+    }
+
+    /// Returns a snapshot of currently debouncing `inotify` dirty prefixes per root (zero syscalls).
+    pub fn pending_dirty_snapshot(&self) -> HashMap<i64, PendingWatchSummary> {
+        self.pending_dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Returns the sorted list of directory paths currently holding `NonRecursive` `inotify`
@@ -1198,6 +1243,7 @@ async fn run_debouncer_loop(
     mut raw_rx: mpsc::UnboundedReceiver<RawWatchChange>,
     trigger_tx: mpsc::UnboundedSender<WatchTrigger>,
     settle_debounce: Duration,
+    shared_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>>,
 ) {
     struct PendingRoot {
         deadline: Instant,
@@ -1205,6 +1251,29 @@ async fn run_debouncer_loop(
         prefixes: HashSet<String>,
         shallow_root_scan: bool,
         full_root_scan: bool,
+    }
+
+    fn sync_shared_summary(
+        shared: &Mutex<HashMap<i64, PendingWatchSummary>>,
+        root_id: i64,
+        entry: Option<&PendingRoot>,
+    ) {
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        match entry {
+            Some(e) => {
+                guard.insert(
+                    root_id,
+                    PendingWatchSummary {
+                        prefixes: e.prefixes.clone(),
+                        shallow_root_scan: e.shallow_root_scan,
+                        full_root_scan: e.full_root_scan,
+                    },
+                );
+            }
+            None => {
+                guard.remove(&root_id);
+            }
+        }
     }
 
     fn record_change(entry: &mut PendingRoot, change: RawWatchChange, settle_debounce: Duration) {
@@ -1268,6 +1337,7 @@ async fn run_debouncer_loop(
                     full_root_scan: false,
                 };
                 record_change(&mut entry, change, settle_debounce);
+                sync_shared_summary(&shared_dirty, root_id, Some(&entry));
                 pending.insert(root_id, entry);
             }
             Some(deadline) => {
@@ -1276,7 +1346,8 @@ async fn run_debouncer_loop(
                         let Some(change) = maybe_item else {
                             break;
                         };
-                        let entry = pending.entry(change.root_id).or_insert_with(|| PendingRoot {
+                        let root_id = change.root_id;
+                        let entry = pending.entry(root_id).or_insert_with(|| PendingRoot {
                             deadline: Instant::now() + settle_debounce,
                             paths: HashSet::new(),
                             prefixes: HashSet::new(),
@@ -1284,6 +1355,7 @@ async fn run_debouncer_loop(
                             full_root_scan: false,
                         });
                         record_change(entry, change, settle_debounce);
+                        sync_shared_summary(&shared_dirty, root_id, Some(entry));
                     }
                     _ = sleep_until(deadline) => {
                         let now = Instant::now();
@@ -1295,6 +1367,7 @@ async fn run_debouncer_loop(
 
                         for root_id in ready_ids {
                             if let Some(item) = pending.remove(&root_id) {
+                                sync_shared_summary(&shared_dirty, root_id, None);
                                 let mut sample_paths: Vec<PathBuf> = item.paths.into_iter().collect();
                                 sample_paths.sort();
                                 let (dirty_prefixes, shallow_root_scan, full_root_scan) =

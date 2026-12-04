@@ -41,6 +41,7 @@ private:
         QStringList overlays;
         qint64 expiresAtMs = 0;
         bool inSyncRoot = false;
+        bool isSyncing = false;
         QSet<QUrl> urls;
     };
 

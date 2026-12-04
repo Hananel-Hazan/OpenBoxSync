@@ -1,0 +1,72 @@
+# OpenBoxSync Release Notes
+
+[← Back to README](README.md) · [Roadmap](ROADMAP.md) · [Architecture](ARCHITECTURE.md) · [Installation](docs/INSTALLATION.md)
+
+> **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.  
+> **Provided "AS IS" without warranty** under `AGPL-3.0-or-later` (see [`LICENSE`](LICENSE)).
+
+---
+
+## [0.4.6] — 2026-12-03
+
+### Highlights
+- **New "✔ Local Copy" Cloud-Sync Indicator:** Every locally stored synced file and folder in **My Folders** now clearly shows a **"✔ Local Copy"** status pill (*"Synced to Box cloud and saved as a local copy on this computer"*) — even inside large directories with more than 256 items — alongside **"📌 Pinned Offline"** and **"☁ Online-Only (0 B)"**.
+- **Refreshed File-Manager Synced Emblem & Automatic Upgrade Refresh:** Upgraded the local-copy file-manager overlay badge (`emblem-openboxsync-offline.svg`) to a crisp green cloud-check icon distinct from blue cloud-only items, and added automatic version tracking so in-place AppImage upgrades seamlessly refresh installed `Dolphin`, `Nautilus`, `Nemo`, `Caja`, and `Thunar` badge plugins and icons.
+- **0% Idle CPU & Sub-5ms Badge Lookups on Large / Encrypted Drives:**
+  - Fixed a SQLite prefix-query scan issue that linearly scanned large `tracked_items` tables on every badge or folder check, speeding up folder prefix lookups by **over 2,000×** (`< 0.05 ms` vs. `~22 ms`) and adding `O(1)` trigger-maintained per-root item counts.
+  - Replaced per-path disk walks and repeated `/proc/self/mountinfo` + `canonicalize` symlink scans across nested **Online-Only** mounts with zero-syscall lexical root matching, one batched database snapshot per sync root, and live in-memory `inotify` dirty-prefix tracking (`0` extra per-file disk reads on actively watched folders), cutting 256-item badge batches on multi-mount encrypted drives from `~20 s` down to **a few milliseconds**.
+  - Updated the KDE Dolphin overlay plugin and the `--ui` window so background polling stops completely (`0.0%` CPU) once items finish syncing or when the app window is unfocused/minimized, and added instant socket-disconnect cancellation so timed-out client requests never pile up in the daemon.
+- **50%+ Fewer Disk Operations on Sync & Folder Actions:** Eliminated duplicate and triplicate folder scans when skipping folders or switching subfolders to **Online-Only**, pre-filtered ignored and special entries from directory stream types before calling `stat`, skipped redundant directory `lstat` calls on non-POSIX filesystems, and deferred creation-timestamp queries strictly to rare case-collision checks.
+- **Desktop Task Manager ("Applications" Tab) Visibility:** Detached desktop daemon launches now register an XDG `app-openboxsync` user scope (with automatic fallback when `systemd --user` is unavailable) alongside `StartupWMClass=openboxsync`, so KDE Plasma System Monitor and Mission Center display **OpenBoxSync** directly on the **Applications** page rather than hiding it under Background Processes.
+
+---
+
+## [0.4.5] — 2026-12-03
+
+- **`O(1)` Single-Call Folder Rename & Move:** Renaming or moving a tracked folder subtree (even across non-POSIX `NTFS`/`exFAT`/`fuseblk` drives) now executes a single Box folder update call plus one atomic database prefix rewrite instead of re-creating folders and moving child files one by one.
+- **Fast Top-Level Root Moves & Echo Suppression:** Moving files at the top level of a sync root now performs a fast shallow directory check instead of rescanning all subdirectories, with pre-write `inotify` suppression to prevent self-triggered rescans.
+- **Clear Guidance When Box Blocks Shared-Item Moves (`HTTP 403`):** Moving collaborator-owned shared items that Box restricts now triggers an immediate desktop notification and an in-app banner with a one-click **Keep a Separate Copy in Target Folder** option.
+- **Verified In-Place AppImage Self-Updater:** Optional `48h` GitHub Release check (never auto-installing silently) with **Upgrade & Restart** in **Settings** / tray and `openboxsync update` in the CLI, verifying `SHA-256` checksums and ELF64/AppImage v2 headers before atomically swapping the binary and restarting cleanly.
+
+---
+
+## [0.4.4] — 2026-12-03
+
+- **Lossless Event-Stream Pagination:** Drains large bursts of Box `/2.0/events` changes incrementally without unmounting unaffected **Online-Only** folders or falling back to full-account crawls.
+- **Automatic Crash / Power-Loss Integrity Check:** Detects unclean daemon exits on startup, runs a full database `integrity_check`, cleans up stale mounts/sockets, and resumes safely.
+- **Unified One-Click Launch & Root Guard:** Opening OpenBoxSync from the Application Menu automatically starts the background daemon if needed (with a manual **Start Background Sync** button when stopped), reuses the running daemon when double-clicking the AppImage directly, and blocks accidental `sudo`/root launches that would mis-own user files.
+
+---
+
+## [0.4.3] — 2026-12-02
+
+- **Interactive Bulk-Deletion Review Panel:** When `> 50` local files are deleted at once, **Overview** and **Safety & Log** now show affected folders, total size, and sample files with three clear choices: **Confirm & Delete from Box Too** (using single-call recursive folder deletion where safe), **Restore Missing Files from Box**, or **Keep on Box (Skip on This PC)**.
+- **High-Descriptor & Badge Concurrency Hardening:** Raised daemon file-descriptor limits, bounded concurrent IPC/badge workers, and eliminated remote `ITEM_TRASH` full-crawl escalations after confirmed bulk deletes.
+
+---
+
+## [0.4.2] — 2026-12-02
+
+- **Durable Preemptive Operation Queue:** Interactive user clicks (`Make Online-Only`, `Skip`, `Restore Local`) now preempt heavy background scans in under a second instead of returning busy errors, backed by a crash-safe persistent operation queue and live progress cards in **Overview**.
+- **Local-First Delta Scans & Adaptive `429` Pacing:** Local disk diffs verify only changed items against Box and automatically step down crawl concurrency during Box rate-limit bursts.
+
+---
+
+## [0.4.1] — 2026-12-02
+
+- **Unified My Folders Tree & Queued Status Actions:** Combined folder management and cloud browsing into a single **My Folders** view with filter chips (*All Items*, *Local*, *Online-Only*, *Skipped*), inline per-row action queues, and a **`+ Add Mount Point`** picker.
+
+---
+
+## [0.4.0] — 2026-11-30
+
+- **In-Place Folder Adoption Wizard (`0 B` Linking):** Read-only pre-flight scan and 3-step GUI/CLI adoption workflow pairing identical, case-renamed, and moved files via size-gated `SHA-1` without re-uploading or re-downloading, with smart timestamp-anomaly detection and four resolution presets.
+- **Subfolder `Online-Only (0 B)` Carve-Outs:** Convert individual heavy subfolders inside a local sync root into `0 B` on-demand virtual mounts while keeping sibling folders natively offline on disk, with mount-safe `inotify` watching and live remote rename healing.
+
+---
+
+## Earlier Releases
+
+- **`[0.3.1]`** — Passive system-tray auto-tuck (`Status::Passive` with **Pin Icon to Panel** override) and `4×4`-supersampled HiDPI 3D kraft-cardboard icons.
+- **`[0.3.0]`** — Pure-Rust `/dev/fuse` **Online-Only** sync mode, `0 B`-when-idle chunked LRU hydration cache, thumbnailer/indexer anti-storm guard, atomic-save file ID preservation, and opt-in file-manager badges (`Dolphin`, `Nautilus`, `Nemo`, `Caja`, `Thunar`).
+- **`[0.2.0]`** — Initial multi-arch (`x86_64` & `aarch64`) AppImage release with split-process zero-GUI-bloat daemon, `.AppImage.home` portable mode, BYOA OAuth 2.0 + `@box/cli` auth, 500K-scale WAL SQLite engine, two-lane chunked delta transfers, and deletion/conflict/read-only safety guardrails.

@@ -157,6 +157,9 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository for release notes
+        uses: actions/checkout@v4
+
       - name: Download built AppImages
         uses: actions/download-artifact@v4
         with:
@@ -177,6 +180,35 @@ jobs:
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
+      - name: Assemble GitHub Release body from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          python3 - "$TAG_VER" <<'PY' > dist/RELEASE_BODY.md
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8") if pathlib.Path("CHANGELOG.md").exists() else ""
+          pattern = re.compile(rf"(?ms)^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^---\s*$|^## \[|\Z)")
+          m = pattern.search(changelog)
+          notes = m.group(1).strip() if m else ""
+          parts = [
+              '> **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.',
+              '> **Provided "AS IS" without warranty of any kind** under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**.',
+              "",
+          ]
+          if notes:
+              parts.extend([f"## What's New in v{ver}", "", notes, ""])
+          parts.extend([
+              "### Downloads & Verification (`Ubuntu 22.04 LTS` / `glibc >= 2.35` baseline)",
+              "- **`OpenBoxSync-x86_64.AppImage`** — 64-bit Intel / AMD (`x86_64` / `amd64`)",
+              "- **`OpenBoxSync-aarch64.AppImage`** — 64-bit ARM (`aarch64` / `arm64`)",
+              "- **`SHA256SUMS.txt`** — SHA-256 checksums (`sha256sum -c SHA256SUMS.txt --ignore-missing`)",
+              "",
+          ])
+          print("\n".join(parts))
+          PY
+
       - name: Upload combined release bundle workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -193,15 +225,8 @@ jobs:
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: dist/RELEASE_BODY.md
           files: |
             dist/OpenBoxSync-x86_64.AppImage
             dist/OpenBoxSync-aarch64.AppImage
             dist/SHA256SUMS.txt
-          body: |
-            > **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.
-            > **Provided "AS IS" without warranty of any kind** under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**.
-
-            ### Downloads & Verification (`Ubuntu 22.04 LTS` / `glibc >= 2.35` baseline)
-            - **`OpenBoxSync-x86_64.AppImage`** — 64-bit Intel / AMD (`x86_64` / `amd64`)
-            - **`OpenBoxSync-aarch64.AppImage`** — 64-bit ARM (`aarch64` / `arm64`)
-            - **`SHA256SUMS.txt`** — SHA-256 checksums (`sha256sum -c SHA256SUMS.txt --ignore-missing`)

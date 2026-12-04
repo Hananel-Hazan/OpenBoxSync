@@ -6,4 +6,5 @@ Exec=openboxsync --ui
 Icon=openboxsync
 Terminal=false
 Categories=Network;FileTransfer;Utility;
+StartupWMClass=openboxsync
 StartupNotify=true

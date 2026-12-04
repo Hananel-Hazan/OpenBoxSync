@@ -822,49 +822,154 @@ pub fn spawn_detached_daemon(launch: &DetachedDaemonLaunch) -> io::Result<u32> {
 
 /// Spawns `target` detached in its own session (`setsid()` on Unix), optionally opening `--ui`
 /// immediately after startup (used after a confirmed in-place AppImage self-upgrade).
+///
+/// When launching an installed `.AppImage` inside a Linux desktop session (`DISPLAY` or
+/// `WAYLAND_DISPLAY` present) where `systemd-run` is available, wraps the detached launch in an
+/// XDG `app-openboxsync-*.scope` user unit so KDE Plasma System Monitor and Mission Center display
+/// **OpenBoxSync** on their **Applications** page (falling back seamlessly to bare `setsid()`).
 pub fn spawn_detached_daemon_with_target(
     target: &DaemonLaunchExecutable,
     launch: &DetachedDaemonLaunch,
     relaunch_ui_on_startup: bool,
 ) -> io::Result<u32> {
     let real_home = RealUserHome::resolve().ok();
-    let mut cmd = if relaunch_ui_on_startup {
-        let mut c = Command::new(&target.program);
-        if target.is_appimage {
-            if let Some(ref rh) = real_home {
-                sanitize_host_command_env_from_vars(
-                    &mut c,
-                    env::vars_os(),
-                    rh,
-                    Some(&launch.state_root),
-                );
-            } else {
-                for key in APPIMAGE_STRIP_ENV_KEYS {
-                    c.env_remove(key);
-                }
-            }
+
+    #[cfg(target_os = "linux")]
+    if target.is_appimage && should_wrap_in_xdg_systemd_app_scope() {
+        if let Ok(pid) =
+            spawn_via_systemd_app_scope(target, launch, relaunch_ui_on_startup, real_home.as_ref())
+        {
+            return Ok(pid);
         }
-        c.arg("--home")
-            .arg(&launch.state_root)
-            .arg("--api-base-url")
-            .arg(&launch.api_base_url)
-            .arg("--upload-base-url")
-            .arg(&launch.upload_base_url);
-        if launch.no_tray {
-            c.arg("--no-tray");
-        }
-        if launch.no_notifications {
-            c.arg("--no-notifications");
-        }
-        c.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        c
-    } else {
-        build_detached_daemon_command_with(target, launch, env::vars_os(), real_home.as_ref())
-    };
+    }
+
+    let mut cmd = build_daemon_spawn_command(
+        target,
+        launch,
+        relaunch_ui_on_startup,
+        env::vars_os(),
+        real_home.as_ref(),
+    );
 
     #[cfg(unix)]
+    // SAFETY: `libc::setsid()` is async-signal-safe and called inside `pre_exec` immediately after `fork`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+fn build_daemon_spawn_command<I, K, V>(
+    target: &DaemonLaunchExecutable,
+    launch: &DetachedDaemonLaunch,
+    relaunch_ui_on_startup: bool,
+    env_vars: I,
+    real_home: Option<&RealUserHome>,
+) -> Command
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    if !relaunch_ui_on_startup {
+        return build_detached_daemon_command_with(target, launch, env_vars, real_home);
+    }
+    let mut c = Command::new(&target.program);
+    if target.is_appimage {
+        if let Some(rh) = real_home {
+            sanitize_host_command_env_from_vars(&mut c, env_vars, rh, Some(&launch.state_root));
+        } else {
+            for key in APPIMAGE_STRIP_ENV_KEYS {
+                c.env_remove(key);
+            }
+        }
+    }
+    c.arg("--home")
+        .arg(&launch.state_root)
+        .arg("--api-base-url")
+        .arg(&launch.api_base_url)
+        .arg("--upload-base-url")
+        .arg(&launch.upload_base_url);
+    if launch.no_tray {
+        c.arg("--no-tray");
+    }
+    if launch.no_notifications {
+        c.arg("--no-notifications");
+    }
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c
+}
+
+#[cfg(target_os = "linux")]
+fn should_wrap_in_xdg_systemd_app_scope() -> bool {
+    let has_display = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_dbus = env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+    has_display && has_dbus
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_via_systemd_app_scope(
+    target: &DaemonLaunchExecutable,
+    launch: &DetachedDaemonLaunch,
+    relaunch_ui_on_startup: bool,
+    real_home: Option<&RealUserHome>,
+) -> io::Result<u32> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let unit_name = format!("app-openboxsync-{}-{nonce}", std::process::id());
+
+    let mut cmd = Command::new("systemd-run");
+    if let Some(rh) = real_home {
+        sanitize_host_command_env_from_vars(&mut cmd, env::vars_os(), rh, Some(&launch.state_root));
+    } else {
+        for key in APPIMAGE_STRIP_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.arg("--user")
+        .arg("--scope")
+        .arg("--quiet")
+        .arg("--collect")
+        .arg(format!("--unit={unit_name}"))
+        .arg("--")
+        .arg(&target.program)
+        .arg("--home")
+        .arg(&launch.state_root);
+    if !relaunch_ui_on_startup {
+        cmd.arg("--no-ui-on-startup");
+    }
+    cmd.arg("--api-base-url")
+        .arg(&launch.api_base_url)
+        .arg("--upload-base-url")
+        .arg(&launch.upload_base_url);
+    if launch.no_tray {
+        cmd.arg("--no-tray");
+    }
+    if launch.no_notifications {
+        cmd.arg("--no-notifications");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
     // SAFETY: `libc::setsid()` is async-signal-safe and called inside `pre_exec` immediately after `fork`.
     unsafe {
         cmd.pre_exec(|| {

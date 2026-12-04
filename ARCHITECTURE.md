@@ -119,10 +119,11 @@ OpenBoxSync uses a strict split-process design so that background syncing never 
 
 ## 7. Opt-In Cross-Desktop File & Directory Badges
 
-1. **Recursive Status Roll-Up Precedence:**
+1. **Recursive Status Roll-Up Precedence & Batched Evaluation:**
    - File and folder badge queries (`QueryPathBadges` over `run.sock`, capped at 512 paths per batch, plus `user.openboxsync.status` and `user.openboxsync.pin` extended attributes on `OnlineOnly` mounts) evaluate both `OnlineOnly` and `ActiveTwoWay` / `LowFreqClone` roots using deterministic roll-up precedence: `Syncing` > `Error` > `PartialOffline` (mixed `Offline` + `OnlineOnly` children) / `Offline` > `OnlineOnly`.
+   - Disk-root badge batches run inside a single SQLite mutex snapshot per root paired with in-memory `inotify` pending-dirty prefix tracking (zero per-child disk `stat` walks on actively watched `ActiveTwoWay` roots) and abort immediately if a client socket disconnects mid-request.
 2. **Strictly Opt-In & Zero-Leftover Uninstall:**
-   - Nothing is written to file-manager plugin directories unless the user explicitly enables badges (`openboxsync badges install` or the `--ui` toggle).
-   - **KDE Plasma 6 Dolphin:** Uses a C++17 `KF6` `KOverlayIconPlugin` (`openboxsync-dolphin-badges.so`) that batches non-blocking `query_path_badges` socket calls on a background worker thread (falling back to `lgetxattr`) alongside an executable KDE Service Menu (`~/.local/share/kio/servicemenus/openboxsync.desktop`).
+   - Nothing is written to file-manager plugin directories unless the user explicitly enables badges (`openboxsync badges install` or the `--ui` toggle). When enabled, daemon startup refreshes installed badge plugins and SVG emblems automatically whenever the executable path, socket path, or application version changes.
+   - **KDE Plasma 6 Dolphin:** Uses a C++17 `KF6` `KOverlayIconPlugin` (`openboxsync-dolphin-badges.so`) that batches non-blocking `query_path_badges` socket calls on a background worker thread (polling live updates strictly for in-flight `syncing` items so idle CPU stays at `0%`, and falling back to `lgetxattr`) alongside an executable KDE Service Menu (`~/.local/share/kio/servicemenus/openboxsync.desktop`).
    - **GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`) & XFCE (`Thunar`):** Uses a stdlib-only Python client (`openboxsync_badges.py`) implementing GObject `InfoProvider` + `MenuProvider`, `gio` `metadata::emblems` helpers, and reversible XML-id-tagged `<action>` blocks in `~/.config/Thunar/uca.xml` (preserving any pre-existing user custom actions).
    - `openboxsync badges uninstall` removes 100% of managed plugins, emblems, Python `__pycache__` artifacts, `QT_PLUGIN_PATH` user environment snippets, and empty directories created inside `RealUserHome`.

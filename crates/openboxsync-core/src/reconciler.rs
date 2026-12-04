@@ -817,8 +817,6 @@ fn scan_local_direct_children_checked(
 
 struct RawDirChild {
     full_path: PathBuf,
-    created_ns: Option<i64>,
-    raw_ino: Option<i64>,
     snap: LocalSnapshotEntry,
 }
 
@@ -860,6 +858,39 @@ fn read_and_filter_dir_children(
             continue;
         }
         let full_path = child.path();
+
+        // Fast `d_type` pre-filter from `readdir`: skips symlinks, special files, and `.boxignore`d
+        // items (and avoids `lstat` on non-POSIX-inode directories like NTFS-3G / VeraCrypt).
+        if let Ok(ft) = child.file_type() {
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            if !is_dir && !ft.is_file() {
+                continue;
+            }
+            if dir_ignore.should_ignore_local(&rel_path, is_dir) {
+                continue;
+            }
+            if is_dir && !trust_posix_inodes {
+                let case_key = name.to_lowercase();
+                by_case_key.entry(case_key).or_default().push(RawDirChild {
+                    full_path,
+                    snap: LocalSnapshotEntry {
+                        rel_path,
+                        name,
+                        item_type: ItemType::Folder,
+                        size: 0,
+                        mtime_ns: 0,
+                        dev: None,
+                        ino: None,
+                        sha1: None,
+                    },
+                });
+                continue;
+            }
+        }
+
         let meta = match fs::symlink_metadata(&full_path) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -877,23 +908,11 @@ fn read_and_filter_dir_children(
         }
 
         let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-        let created_ns = meta
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
-        #[cfg(unix)]
-        let raw_ino = Some(meta.ino() as i64).filter(|&i| i > 0);
-        #[cfg(not(unix))]
-        let raw_ino: Option<i64> = None;
-
         let (dev, ino) = extract_dev_ino(&meta, trust_posix_inodes);
         let case_key = name.to_lowercase();
 
         by_case_key.entry(case_key).or_default().push(RawDirChild {
             full_path,
-            created_ns,
-            raw_ino,
             snap: LocalSnapshotEntry {
                 rel_path,
                 name,
@@ -921,28 +940,47 @@ fn read_and_filter_dir_children(
             continue;
         }
 
+        // Only fetch extra `statx` `created()` / raw `ino` tie-breaker metadata on rare case collisions!
+        let mut decorated: Vec<(RawDirChild, Option<i64>, Option<i64>)> = group
+            .into_iter()
+            .map(|mut c| {
+                let meta_opt = fs::symlink_metadata(&c.full_path).ok();
+                if c.snap.mtime_ns == 0 {
+                    if let Some(ref m) = meta_opt {
+                        c.snap.mtime_ns = metadata_mtime_ns(m).unwrap_or(0);
+                    }
+                }
+                let created_ns = meta_opt
+                    .as_ref()
+                    .and_then(|m| m.created().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+                #[cfg(unix)]
+                let raw_ino = meta_opt.as_ref().map(|m| m.ino() as i64).filter(|&i| i > 0);
+                #[cfg(not(unix))]
+                let raw_ino: Option<i64> = None;
+                (c, created_ns, raw_ino)
+            })
+            .collect();
+
         // Order candidates so already-tracked items ALWAYS win over untracked newcomers;
         // among untracked items, earlier creation/modification time (then inode, then name) wins.
-        group.sort_by(|a, b| {
+        decorated.sort_by(|(a, a_created, a_ino), (b, b_created, b_ino)| {
             let a_tracked = tracked_rel_paths.is_some_and(|set| set.contains(&a.snap.rel_path));
             let b_tracked = tracked_rel_paths.is_some_and(|set| set.contains(&b.snap.rel_path));
             (!a_tracked)
                 .cmp(&(!b_tracked))
                 .then_with(|| {
-                    a.created_ns
+                    a_created
                         .unwrap_or(a.snap.mtime_ns)
-                        .cmp(&b.created_ns.unwrap_or(b.snap.mtime_ns))
+                        .cmp(&b_created.unwrap_or(b.snap.mtime_ns))
                 })
                 .then_with(|| a.snap.mtime_ns.cmp(&b.snap.mtime_ns))
-                .then_with(|| {
-                    a.raw_ino
-                        .unwrap_or(i64::MAX)
-                        .cmp(&b.raw_ino.unwrap_or(i64::MAX))
-                })
+                .then_with(|| a_ino.unwrap_or(i64::MAX).cmp(&b_ino.unwrap_or(i64::MAX)))
                 .then_with(|| a.snap.name.cmp(&b.snap.name))
         });
 
-        let mut iter = group.into_iter();
+        let mut iter = decorated.into_iter().map(|(c, _, _)| c);
         let winner = iter.next().unwrap();
         let kept_rel_path = winner.snap.rel_path.clone();
         let kept_name = winner.snap.name.clone();
@@ -6957,10 +6995,13 @@ impl SyncEngine {
                         continue;
                     }
                     let full_path = root_dir.join(&l.rel_path);
-                    let fmeta = fs::symlink_metadata(&full_path)?;
                     let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
-                    if is_path_dirty_for_deselect(&full_path, &fmeta, base_opt)
-                        && seen_dirty.insert(l.rel_path.clone())
+                    if is_snapshot_dirty_for_deselect(
+                        &full_path,
+                        l.size,
+                        Some(l.mtime_ns),
+                        base_opt,
+                    ) && seen_dirty.insert(l.rel_path.clone())
                     {
                         dirty_files.push((l.rel_path, base_opt));
                     }
@@ -7057,9 +7098,8 @@ impl SyncEngine {
                     continue;
                 }
                 let full_path = root_dir.join(&l.rel_path);
-                let meta = fs::symlink_metadata(&full_path)?;
                 let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
-                if is_path_dirty_for_deselect(&full_path, &meta, base_opt)
+                if is_snapshot_dirty_for_deselect(&full_path, l.size, Some(l.mtime_ns), base_opt)
                     && seen_dirty.insert(l.rel_path.clone())
                 {
                     dirty_files.push((l.rel_path, base_opt));
@@ -7237,9 +7277,8 @@ impl SyncEngine {
                 continue;
             }
             let full_path = root_dir.join(&l.rel_path);
-            let meta = fs::symlink_metadata(&full_path)?;
             let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
-            if is_path_dirty_for_deselect(&full_path, &meta, base_opt)
+            if is_snapshot_dirty_for_deselect(&full_path, l.size, Some(l.mtime_ns), base_opt)
                 && seen_dirty.insert(l.rel_path.clone())
             {
                 dirty_paths.push(l.rel_path);
@@ -7470,10 +7509,13 @@ impl SyncEngine {
                         continue;
                     }
                     let full_path = root_dir.join(&l.rel_path);
-                    let fmeta = fs::symlink_metadata(&full_path)?;
                     let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
-                    if is_path_dirty_for_deselect(&full_path, &fmeta, base_opt)
-                        && seen_dirty.insert(l.rel_path.clone())
+                    if is_snapshot_dirty_for_deselect(
+                        &full_path,
+                        l.size,
+                        Some(l.mtime_ns),
+                        base_opt,
+                    ) && seen_dirty.insert(l.rel_path.clone())
                     {
                         dirty_paths.push(l.rel_path);
                     }
@@ -8710,15 +8752,17 @@ fn collect_non_builtin_ignored_local_paths(
                 continue;
             }
             let child_path = entry.path();
-            let meta = match fs::symlink_metadata(&child_path) {
-                Ok(m) => m,
-                Err(_) => continue,
+            let (is_symlink, is_dir) = match entry.file_type() {
+                Ok(ft) => (ft.is_symlink(), ft.is_dir()),
+                Err(_) => match fs::symlink_metadata(&child_path) {
+                    Ok(m) => (m.file_type().is_symlink(), m.is_dir()),
+                    Err(_) => continue,
+                },
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink {
                 found.push(child_rel);
                 continue;
             }
-            let is_dir = meta.is_dir();
             if filter.should_ignore_local(&child_rel, is_dir) {
                 // Non-builtin ignored file or directory (e.g. `.boxignore`d `.env` or user folder).
                 found.push(child_rel);
@@ -8764,16 +8808,24 @@ fn is_path_dirty_for_deselect(
     meta: &fs::Metadata,
     baseline: Option<&TrackedItem>,
 ) -> bool {
+    is_snapshot_dirty_for_deselect(full_path, meta.len(), metadata_mtime_ns(meta), baseline)
+}
+
+fn is_snapshot_dirty_for_deselect(
+    full_path: &Path,
+    size: u64,
+    mtime_ns: Option<i64>,
+    baseline: Option<&TrackedItem>,
+) -> bool {
     let Some(b) = baseline else {
         return true;
     };
     if b.sync_state != SyncState::Synced {
         return true;
-    }
-    if meta.len() as i64 != b.size {
+    };
+    if size as i64 != b.size {
         return true;
     }
-    let mtime_ns = metadata_mtime_ns(meta);
     if b.local_mtime_ns == mtime_ns {
         return false;
     }

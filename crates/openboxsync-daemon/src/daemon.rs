@@ -58,7 +58,7 @@ use openboxsync_core::reconciler::{
 };
 use openboxsync_core::startup::{
     capture_mount_and_device, detect_unmounted_roots, effective_sync_root_path,
-    find_enclosing_disk_root, format_waiting_mount_points, is_path_inside, is_strict_subpath,
+    find_enclosing_disk_root, format_waiting_mount_points, is_path_inside,
     is_waiting_for_drive_only, move_sync_root_local_dir, nested_online_only_children,
     normalize_lexical_path, probe_fuse_available, read_root_marker,
     refresh_healthy_roots_for_new_machine, relative_subpath_str, relink_or_recreate_root_marker,
@@ -6493,6 +6493,9 @@ impl DaemonController {
         &self,
         paths: &[String],
     ) -> Result<Vec<PathBadgeEntry>, (&'static str, String)> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
         if paths.len() > MAX_BADGE_QUERY_PATHS {
             return Err((
                 "batch_too_large",
@@ -6522,55 +6525,423 @@ impl DaemonController {
         let engine = self.current_engine().await;
         let hyd = self.current_hydration().await;
 
-        // Preload `IgnoreFilter` at most once per referenced root off Tokio async worker threads
-        // (avoids reading `.boxignore` and SQLite exclusions 256x per batch).
-        let mut needed_root_ids = std::collections::HashSet::new();
+        let (watched_root_ids, watcher_dirty_by_root) = {
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: std::collections::HashSet<i64> =
+                guard.watched_root_ids().into_iter().collect();
+            (ids, guard.pending_dirty_snapshot())
+        };
+
+        enum BatchSlot {
+            Resolved(PathBadgeEntry),
+            PendingUnmatched(PathBuf),
+            PendingOnlineOnly { root: SyncRoot, rel_path: String },
+            PendingDisk { root: SyncRoot, norm_rel: String },
+        }
+
+        let prepared_roots = build_prepared_badge_roots(&roots);
+        let mut slots: Vec<BatchSlot> = Vec::with_capacity(paths.len());
+        let mut needed_online_root_ids: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
+        let mut disk_root_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
         for raw in paths {
-            if let Some((root, _)) = match_path_to_sync_root(Path::new(raw.trim()), &roots) {
-                needed_root_ids.insert(root.id);
+            let trimmed = raw.trim();
+            let target_path = Path::new(trimmed);
+            // Zero-syscall lexical match on the async worker; symlink-outside-root fallback runs
+            // strictly inside `spawn_blocking` below with cached root prefixes.
+            let Some((root, rel_path)) =
+                match_path_to_prepared_roots_lexical(target_path, &prepared_roots)
+            else {
+                slots.push(BatchSlot::PendingUnmatched(target_path.to_path_buf()));
+                continue;
+            };
+
+            if !rel_path.is_empty()
+                && matches!(
+                    rel_path.as_str(),
+                    ROOT_MARKER_FILENAME | LEGACY_ROOT_MARKER_FILENAME | ".noindex"
+                )
+            {
+                slots.push(BatchSlot::Resolved(PathBadgeEntry {
+                    path: raw.clone(),
+                    status: PathBadgeStatus::Ignored,
+                    pinned: false,
+                    sync_mode: Some(root.sync_mode),
+                    sync_root_id: Some(root.id),
+                    is_dir: false,
+                    detail: None,
+                }));
+                continue;
+            }
+
+            if root.sync_mode == SyncMode::OnlineOnly {
+                needed_online_root_ids.insert(root.id);
+                slots.push(BatchSlot::PendingOnlineOnly { root, rel_path });
+            } else {
+                disk_root_ids.insert(root.id);
+                let norm_rel = rel_path.trim_matches('/').to_string();
+                slots.push(BatchSlot::PendingDisk { root, norm_rel });
             }
         }
-        let roots_to_load: Vec<SyncRoot> = roots
-            .iter()
-            .filter(|r| needed_root_ids.contains(&r.id))
-            .cloned()
-            .collect();
-        let store_for_ignore = Arc::clone(&self.store);
-        let ignore_cache: HashMap<i64, IgnoreFilter> = tokio::task::spawn_blocking(move || {
-            let mut map = HashMap::with_capacity(roots_to_load.len());
-            for r in &roots_to_load {
-                let exclusions = store_for_ignore
-                    .list_exclusion_rules(r.id)
-                    .unwrap_or_default();
-                let filter = if r.sync_mode == SyncMode::OnlineOnly {
-                    IgnoreFilter::from_exclusion_rules(&exclusions)
-                } else {
-                    IgnoreFilter::load_from_root(effective_sync_root_path(r), &exclusions)
-                };
-                map.insert(r.id, filter);
+
+        // Execute ALL blocking disk + SQLite badge probes inside ONE single `spawn_blocking` pass
+        // with one SQLite batch query per disk root (avoiding 512x `spawn_blocking` + 3,500x lock
+        // contention + 39,000x `/proc/self/mountinfo` / `canonicalize` / NTFS `stat` syscalls).
+        let store_for_blocking = Arc::clone(&self.store);
+        let roots_for_blocking = roots.clone();
+        let mut online_ids_for_ignore = needed_online_root_ids;
+        let mut disk_ids_for_blocking = disk_root_ids;
+        let paths_owned: Vec<String> = paths.to_vec();
+
+        let mut unmatched_tasks: Vec<(usize, PathBuf)> = Vec::new();
+        let mut disk_tasks: Vec<(usize, SyncRoot, String)> = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            match slot {
+                BatchSlot::PendingUnmatched(p) => unmatched_tasks.push((idx, p.clone())),
+                BatchSlot::PendingDisk { root, norm_rel } => {
+                    disk_tasks.push((idx, root.clone(), norm_rel.clone()))
+                }
+                _ => {}
             }
-            map
-        })
-        .await
-        .unwrap_or_default();
+        }
+
+        let (online_ignore_cache, outside_results, symlink_online_tasks, disk_results) =
+            tokio::task::spawn_blocking(move || {
+                let mut outside_out: Vec<(usize, PathBadgeEntry)> = Vec::new();
+                let mut symlink_online_out: Vec<(usize, SyncRoot, String)> = Vec::new();
+
+                if !unmatched_tasks.is_empty() {
+                    let fuse_mounts = openboxsync_core::startup::active_openboxsync_fuse_mounts();
+                    let resolved_roots: Vec<(SyncRoot, PathBuf, usize)> = prepared_roots
+                        .iter()
+                        .map(|pr| {
+                            let eff = effective_sync_root_path(&pr.root);
+                            let res =
+                                openboxsync_core::startup::resolve_existing_prefix_with_fuse_mounts(
+                                    eff,
+                                    &fuse_mounts,
+                                );
+                            (pr.root.clone(), res, pr.eff_depth)
+                        })
+                        .collect();
+                    let mut parent_canon_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+
+                    for (idx, path_buf) in unmatched_tasks {
+                        let res_target = resolve_target_with_parent_cache(
+                            &path_buf,
+                            &fuse_mounts,
+                            &mut parent_canon_cache,
+                        );
+                        if let Some((root, rel_path)) =
+                            match_resolved_path_to_roots(&res_target, &resolved_roots)
+                        {
+                            if !rel_path.is_empty()
+                                && matches!(
+                                    rel_path.as_str(),
+                                    ROOT_MARKER_FILENAME | LEGACY_ROOT_MARKER_FILENAME | ".noindex"
+                                )
+                            {
+                                outside_out.push((
+                                    idx,
+                                    PathBadgeEntry {
+                                        path: paths_owned[idx].clone(),
+                                        status: PathBadgeStatus::Ignored,
+                                        pinned: false,
+                                        sync_mode: Some(root.sync_mode),
+                                        sync_root_id: Some(root.id),
+                                        is_dir: false,
+                                        detail: None,
+                                    },
+                                ));
+                            } else if root.sync_mode == SyncMode::OnlineOnly {
+                                online_ids_for_ignore.insert(root.id);
+                                symlink_online_out.push((idx, root, rel_path));
+                            } else {
+                                disk_ids_for_blocking.insert(root.id);
+                                disk_tasks.push((
+                                    idx,
+                                    root,
+                                    rel_path.trim_matches('/').to_string(),
+                                ));
+                            }
+                        } else {
+                            let is_dir = std::fs::symlink_metadata(&path_buf)
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false);
+                            outside_out.push((
+                                idx,
+                                PathBadgeEntry {
+                                    path: paths_owned[idx].clone(),
+                                    status: PathBadgeStatus::Untracked,
+                                    pinned: false,
+                                    sync_mode: None,
+                                    sync_root_id: None,
+                                    is_dir,
+                                    detail: None,
+                                },
+                            ));
+                        }
+                    }
+                }
+
+                let mut online_ignores: HashMap<i64, IgnoreFilter> =
+                    HashMap::with_capacity(online_ids_for_ignore.len());
+                for r in &roots_for_blocking {
+                    if online_ids_for_ignore.contains(&r.id) {
+                        let exclusions = store_for_blocking
+                            .list_exclusion_rules(r.id)
+                            .unwrap_or_default();
+                        online_ignores
+                            .insert(r.id, IgnoreFilter::from_exclusion_rules(&exclusions));
+                    }
+                }
+
+                if disk_tasks.is_empty() {
+                    return (online_ignores, outside_out, symlink_online_out, Vec::new());
+                }
+
+                let now = Utc::now();
+                const SMALL_SUBTREE_BADGE_LIMIT: usize = 256;
+
+                let mut disk_ignores: HashMap<i64, IgnoreFilter> =
+                    HashMap::with_capacity(disk_ids_for_blocking.len());
+                let mut nested_online_by_disk: HashMap<i64, Vec<(i64, String)>> =
+                    HashMap::with_capacity(disk_ids_for_blocking.len());
+                let mut root_batches: HashMap<
+                    i64,
+                    openboxsync_core::db::DiskRootBadgeBatchSnapshot,
+                > = HashMap::with_capacity(disk_ids_for_blocking.len());
+
+                for r in &roots_for_blocking {
+                    if !disk_ids_for_blocking.contains(&r.id) {
+                        continue;
+                    }
+                    let exclusions = store_for_blocking
+                        .list_exclusion_rules(r.id)
+                        .unwrap_or_default();
+                    let root_dir = effective_sync_root_path(r);
+                    let lex_root_dir = openboxsync_core::startup::normalize_lexical_path(root_dir);
+                    disk_ignores.insert(r.id, IgnoreFilter::load_from_root(root_dir, &exclusions));
+
+                    let nested_children: Vec<(i64, String)> = prepared_roots
+                        .iter()
+                        .filter_map(|pr| {
+                            if pr.root.id == r.id || pr.root.sync_mode != SyncMode::OnlineOnly {
+                                return None;
+                            }
+                            if pr.lex_eff == lex_root_dir {
+                                return None;
+                            }
+                            let stripped = pr.lex_eff.strip_prefix(&lex_root_dir).ok()?;
+                            let rel = stripped_components_to_rel_path(stripped);
+                            if rel.is_empty() {
+                                None
+                            } else {
+                                Some((pr.root.id, rel))
+                            }
+                        })
+                        .collect();
+
+                    let is_watched = watched_root_ids.contains(&r.id);
+                    let mut exact_rels: Vec<String> = Vec::new();
+                    let mut has_file_pfxs: Vec<String> = Vec::new();
+                    let mut small_subtree_pfxs: Vec<String> = Vec::new();
+
+                    for (_, task_root, norm_rel) in &disk_tasks {
+                        if task_root.id != r.id {
+                            continue;
+                        }
+                        if !norm_rel.is_empty() {
+                            exact_rels.push(norm_rel.clone());
+                        }
+                        let encloses_online = nested_children.iter().any(|(_, child_rel)| {
+                            norm_rel.is_empty()
+                                || (child_rel != norm_rel
+                                    && rel_matches_or_under_badge_prefix(child_rel, norm_rel))
+                        });
+                        if encloses_online {
+                            has_file_pfxs.push(norm_rel.clone());
+                        }
+                        if !is_watched {
+                            small_subtree_pfxs.push(norm_rel.clone());
+                        }
+                    }
+
+                    nested_online_by_disk.insert(r.id, nested_children);
+
+                    if let Ok(snap) = store_for_blocking.load_disk_root_badge_batch(
+                        r.id,
+                        &exact_rels,
+                        &has_file_pfxs,
+                        &small_subtree_pfxs,
+                        SMALL_SUBTREE_BADGE_LIMIT,
+                        now,
+                    ) {
+                        root_batches.insert(r.id, snap);
+                    }
+                }
+
+                let empty_nested: Vec<(i64, String)> = Vec::new();
+                let mut disk_out: Vec<(usize, DiskSlotResult)> =
+                    Vec::with_capacity(disk_tasks.len());
+                for (idx, root_owned, norm_rel_owned) in disk_tasks {
+                    let raw_owned = paths_owned[idx].clone();
+                    let Some(ignore_ref) = disk_ignores.get(&root_owned.id) else {
+                        disk_out.push((
+                            idx,
+                            DiskSlotResult::Final(PathBadgeEntry {
+                                path: raw_owned,
+                                status: PathBadgeStatus::Offline,
+                                pinned: true,
+                                sync_mode: Some(root_owned.sync_mode),
+                                sync_root_id: Some(root_owned.id),
+                                is_dir: true,
+                                detail: None,
+                            }),
+                        ));
+                        continue;
+                    };
+                    let empty_snap = openboxsync_core::db::DiskRootBadgeBatchSnapshot::default();
+                    let snap = root_batches.get(&root_owned.id).unwrap_or(&empty_snap);
+                    let nested_children = nested_online_by_disk
+                        .get(&root_owned.id)
+                        .unwrap_or(&empty_nested);
+                    let is_watched = watched_root_ids.contains(&root_owned.id);
+                    let watcher_dirty = watcher_dirty_by_root
+                        .get(&root_owned.id)
+                        .is_some_and(|w| w.overlaps_rel_path(&norm_rel_owned));
+
+                    let res = evaluate_disk_badge_slot_sync(
+                        raw_owned,
+                        &root_owned,
+                        &norm_rel_owned,
+                        ignore_ref,
+                        nested_children,
+                        is_watched,
+                        watcher_dirty,
+                        snap,
+                    );
+                    disk_out.push((idx, res));
+                }
+
+                (online_ignores, outside_out, symlink_online_out, disk_out)
+            })
+            .await
+            .map_err(|e| ("badge_worker_failed", e.to_string()))?;
+
+        for (idx, root, rel_path) in symlink_online_tasks {
+            slots[idx] = BatchSlot::PendingOnlineOnly { root, rel_path };
+        }
+
+        let mut final_entries: Vec<Option<PathBadgeEntry>> = vec![None; paths.len()];
+        for (idx, entry) in outside_results {
+            final_entries[idx] = Some(entry);
+        }
 
         let mut nested_online_cache: HashMap<i64, (PathBadgeStatus, Option<String>)> =
             HashMap::new();
-        let mut out = Vec::with_capacity(paths.len());
-        for raw in paths {
-            out.push(
-                self.query_single_path_badge_cached(
-                    raw,
-                    &roots,
-                    engine.as_deref(),
-                    hyd.as_deref(),
-                    &ignore_cache,
-                    &mut nested_online_cache,
-                )
-                .await,
-            );
+        for (idx, disk_res) in disk_results {
+            let entry = match disk_res {
+                DiskSlotResult::Final(e) => e,
+                DiskSlotResult::ContinueAfterNested {
+                    raw_path,
+                    root,
+                    has_local_error,
+                    first_rej_message,
+                    has_untracked_direct_child,
+                    has_local_offline_files,
+                    nested_online_ids,
+                } => {
+                    self.finish_disk_badge_with_nested_online(
+                        &raw_path,
+                        &root,
+                        has_local_error,
+                        first_rej_message,
+                        has_untracked_direct_child,
+                        has_local_offline_files,
+                        nested_online_ids,
+                        &roots,
+                        engine.as_deref(),
+                        hyd.as_deref(),
+                        &mut nested_online_cache,
+                    )
+                    .await
+                }
+            };
+            final_entries[idx] = Some(entry);
         }
-        Ok(out)
+
+        for (idx, slot) in slots.into_iter().enumerate() {
+            match slot {
+                BatchSlot::Resolved(e) => final_entries[idx] = Some(e),
+                BatchSlot::PendingOnlineOnly { root, rel_path } => {
+                    let raw = &paths[idx];
+                    let entry = if let Some(mount_res) = self
+                        .mount_manager
+                        .query_rel_path_badge(root.id, &rel_path)
+                        .await
+                    {
+                        match mount_res {
+                            Ok((status, pinned, is_dir, detail)) => PathBadgeEntry {
+                                path: raw.clone(),
+                                status,
+                                pinned,
+                                sync_mode: Some(root.sync_mode),
+                                sync_root_id: Some(root.id),
+                                is_dir,
+                                detail,
+                            },
+                            Err(_) => PathBadgeEntry {
+                                path: raw.clone(),
+                                status: PathBadgeStatus::Untracked,
+                                pinned: false,
+                                sync_mode: Some(root.sync_mode),
+                                sync_root_id: Some(root.id),
+                                is_dir: false,
+                                detail: None,
+                            },
+                        }
+                    } else {
+                        let owned_ignore;
+                        let ignore = match online_ignore_cache.get(&root.id) {
+                            Some(cached) => cached,
+                            None => {
+                                owned_ignore = self.load_root_ignore_filter(&root);
+                                &owned_ignore
+                            }
+                        };
+                        self.query_online_only_badge_headless(
+                            raw,
+                            &root,
+                            &rel_path,
+                            ignore,
+                            engine.as_deref(),
+                            hyd.as_deref(),
+                        )
+                        .await
+                    };
+                    final_entries[idx] = Some(entry);
+                }
+                BatchSlot::PendingUnmatched(_) | BatchSlot::PendingDisk { .. } => {}
+            }
+        }
+
+        Ok(final_entries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                opt.unwrap_or_else(|| PathBadgeEntry {
+                    path: paths[idx].clone(),
+                    status: PathBadgeStatus::Untracked,
+                    pinned: false,
+                    sync_mode: None,
+                    sync_root_id: None,
+                    is_dir: false,
+                    detail: None,
+                })
+            })
+            .collect())
     }
 
     async fn query_single_path_badge(
@@ -6580,121 +6951,62 @@ impl DaemonController {
         engine: &SyncEngine,
         hyd: &HydrationCacheManager,
     ) -> PathBadgeEntry {
-        let ignore_cache = HashMap::new();
-        let mut nested_online_cache = HashMap::new();
-        self.query_single_path_badge_cached(
-            raw_path,
-            roots,
-            Some(engine),
-            Some(hyd),
-            &ignore_cache,
-            &mut nested_online_cache,
-        )
-        .await
-    }
-
-    async fn query_single_path_badge_cached(
-        &self,
-        raw_path: &str,
-        roots: &[SyncRoot],
-        engine: Option<&SyncEngine>,
-        hyd: Option<&HydrationCacheManager>,
-        ignore_cache: &HashMap<i64, IgnoreFilter>,
-        nested_online_cache: &mut HashMap<i64, (PathBadgeStatus, Option<String>)>,
-    ) -> PathBadgeEntry {
         let trimmed = raw_path.trim();
         let target_path = Path::new(trimmed);
-        let Some((root, rel_path)) = match_path_to_sync_root(target_path, roots) else {
-            let owned = target_path.to_path_buf();
-            let is_dir = tokio::task::spawn_blocking(move || {
-                std::fs::symlink_metadata(&owned)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false)
-            })
+        if let Some((root, rel_path)) = match_path_to_sync_root(target_path, roots) {
+            if root.sync_mode == SyncMode::OnlineOnly {
+                if let Some(mount_res) = self
+                    .mount_manager
+                    .query_rel_path_badge(root.id, &rel_path)
+                    .await
+                {
+                    return match mount_res {
+                        Ok((status, pinned, is_dir, detail)) => PathBadgeEntry {
+                            path: raw_path.to_string(),
+                            status,
+                            pinned,
+                            sync_mode: Some(root.sync_mode),
+                            sync_root_id: Some(root.id),
+                            is_dir,
+                            detail,
+                        },
+                        Err(_) => PathBadgeEntry {
+                            path: raw_path.to_string(),
+                            status: PathBadgeStatus::Untracked,
+                            pinned: false,
+                            sync_mode: Some(root.sync_mode),
+                            sync_root_id: Some(root.id),
+                            is_dir: false,
+                            detail: None,
+                        },
+                    };
+                }
+                let ignore = self.load_root_ignore_filter(&root);
+                return self
+                    .query_online_only_badge_headless(
+                        raw_path,
+                        &root,
+                        &rel_path,
+                        &ignore,
+                        Some(engine),
+                        Some(hyd),
+                    )
+                    .await;
+            }
+        }
+        self.query_path_badges(&[raw_path.to_string()])
             .await
-            .unwrap_or(false);
-            return PathBadgeEntry {
+            .ok()
+            .and_then(|mut v| v.pop())
+            .unwrap_or(PathBadgeEntry {
                 path: raw_path.to_string(),
                 status: PathBadgeStatus::Untracked,
                 pinned: false,
                 sync_mode: None,
                 sync_root_id: None,
-                is_dir,
-                detail: None,
-            };
-        };
-
-        if !rel_path.is_empty()
-            && matches!(
-                rel_path.as_str(),
-                ROOT_MARKER_FILENAME | LEGACY_ROOT_MARKER_FILENAME | ".noindex"
-            )
-        {
-            return PathBadgeEntry {
-                path: raw_path.to_string(),
-                status: PathBadgeStatus::Ignored,
-                pinned: false,
-                sync_mode: Some(root.sync_mode),
-                sync_root_id: Some(root.id),
                 is_dir: false,
                 detail: None,
-            };
-        }
-
-        let owned_ignore;
-        let ignore = match ignore_cache.get(&root.id) {
-            Some(cached) => cached,
-            None => {
-                owned_ignore = self.load_root_ignore_filter(&root);
-                &owned_ignore
-            }
-        };
-
-        if root.sync_mode == SyncMode::OnlineOnly {
-            if let Some(mount_res) = self
-                .mount_manager
-                .query_rel_path_badge(root.id, &rel_path)
-                .await
-            {
-                return match mount_res {
-                    Ok((status, pinned, is_dir, detail)) => PathBadgeEntry {
-                        path: raw_path.to_string(),
-                        status,
-                        pinned,
-                        sync_mode: Some(root.sync_mode),
-                        sync_root_id: Some(root.id),
-                        is_dir,
-                        detail,
-                    },
-                    Err(_) => PathBadgeEntry {
-                        path: raw_path.to_string(),
-                        status: PathBadgeStatus::Untracked,
-                        pinned: false,
-                        sync_mode: Some(root.sync_mode),
-                        sync_root_id: Some(root.id),
-                        is_dir: false,
-                        detail: None,
-                    },
-                };
-            }
-
-            return self
-                .query_online_only_badge_headless(raw_path, &root, &rel_path, ignore, engine, hyd)
-                .await;
-        }
-
-        // `ActiveTwoWay` or `LowFreqClone` disk sync root:
-        self.query_disk_root_badge(
-            raw_path,
-            &root,
-            &rel_path,
-            ignore,
-            roots,
-            engine,
-            hyd,
-            nested_online_cache,
-        )
-        .await
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6989,364 +7301,20 @@ impl DaemonController {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn query_disk_root_badge(
+    async fn finish_disk_badge_with_nested_online(
         &self,
         raw_path: &str,
         root: &SyncRoot,
-        rel_path: &str,
-        ignore: &IgnoreFilter,
+        has_local_error: bool,
+        first_rej_message: Option<String>,
+        has_untracked_direct_child: bool,
+        has_local_offline_files: bool,
+        nested_online_ids: Vec<i64>,
         all_roots: &[SyncRoot],
         engine: Option<&SyncEngine>,
         hyd: Option<&HydrationCacheManager>,
         nested_online_cache: &mut HashMap<i64, (PathBadgeStatus, Option<String>)>,
     ) -> PathBadgeEntry {
-        enum DiskProbeOutcome {
-            Final(PathBadgeEntry),
-            ContinueAfterNested {
-                has_local_error: bool,
-                first_rej_message: Option<String>,
-                has_untracked_direct_child: bool,
-                has_local_offline_files: bool,
-                nested_online_ids: Vec<i64>,
-            },
-        }
-
-        let store = Arc::clone(&self.store);
-        let raw_owned = raw_path.to_string();
-        let root_owned = root.clone();
-        let norm_rel_owned = rel_path.trim_matches('/').to_string();
-        let ignore_owned = ignore.clone();
-        let all_roots_owned: Vec<SyncRoot> = all_roots.to_vec();
-
-        let probe = tokio::task::spawn_blocking(move || {
-            let norm_rel = norm_rel_owned.as_str();
-            let root_dir = effective_sync_root_path(&root_owned);
-            let full_path = if norm_rel.is_empty() {
-                root_dir.to_path_buf()
-            } else {
-                root_dir.join(norm_rel)
-            };
-
-            let disk_meta = std::fs::symlink_metadata(&full_path).ok();
-            let tracked_exact = if norm_rel.is_empty() {
-                None
-            } else {
-                store
-                    .get_tracked_item_by_rel_path(root_owned.id, norm_rel)
-                    .ok()
-                    .flatten()
-            };
-
-            let is_dir = if norm_rel.is_empty() {
-                true
-            } else if let Some(ref m) = disk_meta {
-                m.is_dir()
-            } else {
-                tracked_exact
-                    .as_ref()
-                    .is_some_and(|t| t.item_type == ItemType::Folder)
-            };
-
-            if !norm_rel.is_empty() && ignore_owned.should_ignore_local(norm_rel, is_dir) {
-                return DiskProbeOutcome::Final(PathBadgeEntry {
-                    path: raw_owned,
-                    status: PathBadgeStatus::Ignored,
-                    pinned: false,
-                    sync_mode: Some(root_owned.sync_mode),
-                    sync_root_id: Some(root_owned.id),
-                    is_dir,
-                    detail: None,
-                });
-            }
-
-            if !is_dir {
-                if disk_meta.is_none() && tracked_exact.is_none() {
-                    return DiskProbeOutcome::Final(PathBadgeEntry {
-                        path: raw_owned,
-                        status: PathBadgeStatus::Untracked,
-                        pinned: false,
-                        sync_mode: Some(root_owned.sync_mode),
-                        sync_root_id: Some(root_owned.id),
-                        is_dir: false,
-                        detail: None,
-                    });
-                }
-                if store
-                    .has_active_transfer_sessions_by_prefix(root_owned.id, norm_rel, Utc::now())
-                    .unwrap_or(false)
-                {
-                    return DiskProbeOutcome::Final(PathBadgeEntry {
-                        path: raw_owned,
-                        status: PathBadgeStatus::Syncing,
-                        pinned: true,
-                        sync_mode: Some(root_owned.sync_mode),
-                        sync_root_id: Some(root_owned.id),
-                        is_dir: false,
-                        detail: None,
-                    });
-                }
-                if let Ok(Some(rej)) = store.get_rejected_upload(root_owned.id, norm_rel) {
-                    return DiskProbeOutcome::Final(PathBadgeEntry {
-                        path: raw_owned,
-                        status: PathBadgeStatus::Error,
-                        pinned: true,
-                        sync_mode: Some(root_owned.sync_mode),
-                        sync_root_id: Some(root_owned.id),
-                        is_dir: false,
-                        detail: Some(rej.message),
-                    });
-                }
-                if let Some(tracked) = tracked_exact {
-                    let status = match tracked.sync_state {
-                        SyncState::PendingUpload | SyncState::PendingDownload => {
-                            PathBadgeStatus::Syncing
-                        }
-                        SyncState::ConflictPendingUser | SyncState::Error => PathBadgeStatus::Error,
-                        SyncState::Synced => match disk_meta {
-                            None => PathBadgeStatus::Syncing,
-                            Some(ref m) => {
-                                let size_diff = m.len() as i64 != tracked.size;
-                                let mtime_diff =
-                                    match (metadata_mtime_ns(m), tracked.local_mtime_ns) {
-                                        (Some(cur), Some(saved)) => cur != saved,
-                                        _ => false,
-                                    };
-                                if size_diff || mtime_diff {
-                                    PathBadgeStatus::Syncing
-                                } else {
-                                    PathBadgeStatus::Offline
-                                }
-                            }
-                        },
-                    };
-                    return DiskProbeOutcome::Final(PathBadgeEntry {
-                        path: raw_owned,
-                        status,
-                        pinned: true,
-                        sync_mode: Some(root_owned.sync_mode),
-                        sync_root_id: Some(root_owned.id),
-                        is_dir: false,
-                        detail: None,
-                    });
-                }
-                return DiskProbeOutcome::Final(PathBadgeEntry {
-                    path: raw_owned,
-                    status: PathBadgeStatus::Syncing,
-                    pinned: true,
-                    sync_mode: Some(root_owned.sync_mode),
-                    sync_root_id: Some(root_owned.id),
-                    is_dir: false,
-                    detail: None,
-                });
-            }
-
-            // Directory recursive roll-up on `ActiveTwoWay` / `LowFreqClone`:
-            if !norm_rel.is_empty() && disk_meta.is_none() && tracked_exact.is_none() {
-                return DiskProbeOutcome::Final(PathBadgeEntry {
-                    path: raw_owned,
-                    status: PathBadgeStatus::Untracked,
-                    pinned: false,
-                    sync_mode: Some(root_owned.sync_mode),
-                    sync_root_id: Some(root_owned.id),
-                    is_dir: true,
-                    detail: None,
-                });
-            }
-
-            if store
-                .has_active_transfer_sessions_by_prefix(root_owned.id, norm_rel, Utc::now())
-                .unwrap_or(false)
-            {
-                return DiskProbeOutcome::Final(PathBadgeEntry {
-                    path: raw_owned,
-                    status: PathBadgeStatus::Syncing,
-                    pinned: true,
-                    sync_mode: Some(root_owned.sync_mode),
-                    sync_root_id: Some(root_owned.id),
-                    is_dir: true,
-                    detail: None,
-                });
-            }
-
-            const SMALL_SUBTREE_BADGE_LIMIT: usize = 256;
-
-            if store
-                .has_tracked_states_under_prefix(
-                    root_owned.id,
-                    norm_rel,
-                    &[SyncState::PendingUpload, SyncState::PendingDownload],
-                )
-                .unwrap_or(false)
-            {
-                return DiskProbeOutcome::Final(PathBadgeEntry {
-                    path: raw_owned,
-                    status: PathBadgeStatus::Syncing,
-                    pinned: true,
-                    sync_mode: Some(root_owned.sync_mode),
-                    sync_root_id: Some(root_owned.id),
-                    is_dir: true,
-                    detail: None,
-                });
-            }
-
-            let small_subtree = match store.list_tracked_items_by_prefix_bounded(
-                root_owned.id,
-                norm_rel,
-                SMALL_SUBTREE_BADGE_LIMIT + 1,
-            ) {
-                Ok(rows) if rows.len() <= SMALL_SUBTREE_BADGE_LIMIT => Some(rows),
-                _ => None,
-            };
-
-            if let Some(ref tracked_under) = small_subtree {
-                for t in tracked_under
-                    .iter()
-                    .filter(|t| t.item_type == ItemType::File && t.sync_state == SyncState::Synced)
-                {
-                    let tp = root_dir.join(&t.rel_path);
-                    match std::fs::symlink_metadata(&tp) {
-                        Ok(m) => {
-                            let mtime_changed = match (metadata_mtime_ns(&m), t.local_mtime_ns) {
-                                (Some(cur), Some(saved)) => cur != saved,
-                                _ => false,
-                            };
-                            if m.len() as i64 != t.size || mtime_changed {
-                                return DiskProbeOutcome::Final(PathBadgeEntry {
-                                    path: raw_owned,
-                                    status: PathBadgeStatus::Syncing,
-                                    pinned: true,
-                                    sync_mode: Some(root_owned.sync_mode),
-                                    sync_root_id: Some(root_owned.id),
-                                    is_dir: true,
-                                    detail: None,
-                                });
-                            }
-                        }
-                        Err(_) => {
-                            return DiskProbeOutcome::Final(PathBadgeEntry {
-                                path: raw_owned,
-                                status: PathBadgeStatus::Syncing,
-                                pinned: true,
-                                sync_mode: Some(root_owned.sync_mode),
-                                sync_root_id: Some(root_owned.id),
-                                is_dir: true,
-                                detail: None,
-                            });
-                        }
-                    }
-                }
-            }
-
-            let nested_online_ids: Vec<i64> = all_roots_owned
-                .iter()
-                .filter(|r| {
-                    r.enabled
-                        && r.id != root_owned.id
-                        && r.sync_mode == SyncMode::OnlineOnly
-                        && is_strict_subpath(effective_sync_root_path(r), &full_path)
-                })
-                .map(|r| r.id)
-                .collect();
-
-            let has_local_error = store
-                .has_tracked_states_under_prefix(
-                    root_owned.id,
-                    norm_rel,
-                    &[SyncState::ConflictPendingUser, SyncState::Error],
-                )
-                .unwrap_or(false);
-            let first_rej_message = if has_local_error {
-                None
-            } else {
-                store
-                    .list_rejected_uploads_by_prefix(root_owned.id, norm_rel)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .next()
-                    .map(|r| r.message)
-            };
-
-            let mut has_untracked_direct_child = false;
-            if !has_local_error && first_rej_message.is_none() {
-                if let Some(ref tracked_under) = small_subtree {
-                    if full_path.is_dir() {
-                        if let Ok(rd) = std::fs::read_dir(&full_path) {
-                            for entry in rd.take(128).flatten() {
-                                let name = entry.file_name();
-                                let Some(name_str) = name.to_str() else {
-                                    continue;
-                                };
-                                let child_rel = if norm_rel.is_empty() {
-                                    name_str.to_string()
-                                } else {
-                                    format!("{norm_rel}/{name_str}")
-                                };
-                                if ignore_owned.matches_builtin_or_db_exclusion_local(&child_rel) {
-                                    continue;
-                                }
-                                let child_is_dir =
-                                    entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                                if ignore_owned.should_ignore_local(&child_rel, child_is_dir) {
-                                    continue;
-                                }
-                                if !tracked_under.iter().any(|t| t.rel_path == child_rel) {
-                                    has_untracked_direct_child = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let has_local_offline_files = if nested_online_ids.is_empty() {
-                true
-            } else {
-                match small_subtree {
-                    Some(ref tracked_under) => {
-                        tracked_under.iter().any(|t| t.item_type == ItemType::File)
-                    }
-                    None => store
-                        .has_tracked_file_under_prefix(root_owned.id, norm_rel)
-                        .unwrap_or(false),
-                }
-            };
-
-            DiskProbeOutcome::ContinueAfterNested {
-                has_local_error,
-                first_rej_message,
-                has_untracked_direct_child,
-                has_local_offline_files,
-                nested_online_ids,
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            DiskProbeOutcome::Final(PathBadgeEntry {
-                path: raw_path.to_string(),
-                status: PathBadgeStatus::Offline,
-                pinned: true,
-                sync_mode: Some(root.sync_mode),
-                sync_root_id: Some(root.id),
-                is_dir: true,
-                detail: None,
-            })
-        });
-
-        let DiskProbeOutcome::ContinueAfterNested {
-            has_local_error,
-            first_rej_message,
-            has_untracked_direct_child,
-            has_local_offline_files,
-            nested_online_ids,
-        } = probe
-        else {
-            if let DiskProbeOutcome::Final(entry) = probe {
-                return entry;
-            }
-            unreachable!();
-        };
-
         let mut nested_statuses: Vec<(PathBadgeStatus, Option<String>)> =
             Vec::with_capacity(nested_online_ids.len());
         for child_id in nested_online_ids {
@@ -9889,6 +9857,369 @@ impl DaemonController {
     }
 }
 
+enum DiskSlotResult {
+    Final(PathBadgeEntry),
+    ContinueAfterNested {
+        raw_path: String,
+        root: Box<SyncRoot>,
+        has_local_error: bool,
+        first_rej_message: Option<String>,
+        has_untracked_direct_child: bool,
+        has_local_offline_files: bool,
+        nested_online_ids: Vec<i64>,
+    },
+}
+
+fn rel_matches_or_under_badge_prefix(candidate: &str, prefix: &str) -> bool {
+    let p = prefix.trim_matches('/');
+    if p.is_empty() {
+        return true;
+    }
+    let c = candidate.trim_matches('/');
+    c == p || c.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_disk_badge_slot_sync(
+    raw_owned: String,
+    root_owned: &SyncRoot,
+    norm_rel: &str,
+    ignore_owned: &IgnoreFilter,
+    nested_online_children: &[(i64, String)],
+    is_watched_by_inotify: bool,
+    watcher_dirty: bool,
+    snap: &openboxsync_core::db::DiskRootBadgeBatchSnapshot,
+) -> DiskSlotResult {
+    let root_dir = effective_sync_root_path(root_owned);
+    let full_path = if norm_rel.is_empty() {
+        root_dir.to_path_buf()
+    } else {
+        root_dir.join(norm_rel)
+    };
+
+    let tracked_exact = if norm_rel.is_empty() {
+        None
+    } else {
+        snap.exact_tracked.get(norm_rel)
+    };
+
+    // Fast path for actively `inotify`-watched `ActiveTwoWay` roots: if `tracked_exact` is present
+    // in SQLite and `ActiveFolderWatcher` has zero pending debounced changes under `norm_rel`,
+    // skip synchronous FUSE/NTFS/VeraCrypt `symlink_metadata` syscalls completely.
+    let (disk_meta, is_dir) = if norm_rel.is_empty() {
+        (None, true)
+    } else if is_watched_by_inotify && !watcher_dirty {
+        if let Some(t) = tracked_exact {
+            (None, t.item_type == ItemType::Folder)
+        } else {
+            let m = std::fs::symlink_metadata(&full_path).ok();
+            let d = m.as_ref().is_some_and(|meta| meta.is_dir());
+            (m, d)
+        }
+    } else {
+        let m = std::fs::symlink_metadata(&full_path).ok();
+        let d = m
+            .as_ref()
+            .map(|meta| meta.is_dir())
+            .unwrap_or_else(|| tracked_exact.is_some_and(|t| t.item_type == ItemType::Folder));
+        (m, d)
+    };
+
+    if !norm_rel.is_empty() && ignore_owned.should_ignore_local(norm_rel, is_dir) {
+        return DiskSlotResult::Final(PathBadgeEntry {
+            path: raw_owned,
+            status: PathBadgeStatus::Ignored,
+            pinned: false,
+            sync_mode: Some(root_owned.sync_mode),
+            sync_root_id: Some(root_owned.id),
+            is_dir,
+            detail: None,
+        });
+    }
+
+    if !is_dir {
+        if tracked_exact.is_none() && disk_meta.is_none() {
+            return DiskSlotResult::Final(PathBadgeEntry {
+                path: raw_owned,
+                status: PathBadgeStatus::Untracked,
+                pinned: false,
+                sync_mode: Some(root_owned.sync_mode),
+                sync_root_id: Some(root_owned.id),
+                is_dir: false,
+                detail: None,
+            });
+        }
+        if watcher_dirty
+            || snap
+                .active_transfer_rels
+                .iter()
+                .any(|r| rel_matches_or_under_badge_prefix(r, norm_rel))
+        {
+            return DiskSlotResult::Final(PathBadgeEntry {
+                path: raw_owned,
+                status: PathBadgeStatus::Syncing,
+                pinned: true,
+                sync_mode: Some(root_owned.sync_mode),
+                sync_root_id: Some(root_owned.id),
+                is_dir: false,
+                detail: None,
+            });
+        }
+        if let Some((_, rej_msg)) = snap.rejected_uploads.iter().find(|(r, _)| r == norm_rel) {
+            return DiskSlotResult::Final(PathBadgeEntry {
+                path: raw_owned,
+                status: PathBadgeStatus::Error,
+                pinned: true,
+                sync_mode: Some(root_owned.sync_mode),
+                sync_root_id: Some(root_owned.id),
+                is_dir: false,
+                detail: Some(rej_msg.clone()),
+            });
+        }
+        if let Some(tracked) = tracked_exact {
+            let status = match tracked.sync_state {
+                SyncState::PendingUpload | SyncState::PendingDownload => PathBadgeStatus::Syncing,
+                SyncState::ConflictPendingUser | SyncState::Error => PathBadgeStatus::Error,
+                SyncState::Synced => {
+                    if is_watched_by_inotify && !watcher_dirty {
+                        PathBadgeStatus::Offline
+                    } else {
+                        match disk_meta {
+                            None => PathBadgeStatus::Syncing,
+                            Some(ref m) => {
+                                let size_diff = m.len() as i64 != tracked.size;
+                                let mtime_diff =
+                                    match (metadata_mtime_ns(m), tracked.local_mtime_ns) {
+                                        (Some(cur), Some(saved)) => cur != saved,
+                                        _ => false,
+                                    };
+                                if size_diff || mtime_diff {
+                                    PathBadgeStatus::Syncing
+                                } else {
+                                    PathBadgeStatus::Offline
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            return DiskSlotResult::Final(PathBadgeEntry {
+                path: raw_owned,
+                status,
+                pinned: true,
+                sync_mode: Some(root_owned.sync_mode),
+                sync_root_id: Some(root_owned.id),
+                is_dir: false,
+                detail: None,
+            });
+        }
+        return DiskSlotResult::Final(PathBadgeEntry {
+            path: raw_owned,
+            status: PathBadgeStatus::Syncing,
+            pinned: true,
+            sync_mode: Some(root_owned.sync_mode),
+            sync_root_id: Some(root_owned.id),
+            is_dir: false,
+            detail: None,
+        });
+    }
+
+    // Directory recursive roll-up on `ActiveTwoWay` / `LowFreqClone`:
+    if !norm_rel.is_empty() && tracked_exact.is_none() && disk_meta.is_none() {
+        return DiskSlotResult::Final(PathBadgeEntry {
+            path: raw_owned,
+            status: PathBadgeStatus::Untracked,
+            pinned: false,
+            sync_mode: Some(root_owned.sync_mode),
+            sync_root_id: Some(root_owned.id),
+            is_dir: true,
+            detail: None,
+        });
+    }
+
+    if watcher_dirty
+        || snap
+            .active_transfer_rels
+            .iter()
+            .any(|r| rel_matches_or_under_badge_prefix(r, norm_rel))
+        || snap.non_synced_items.iter().any(|(r, st)| {
+            matches!(st, SyncState::PendingUpload | SyncState::PendingDownload)
+                && rel_matches_or_under_badge_prefix(r, norm_rel)
+        })
+    {
+        return DiskSlotResult::Final(PathBadgeEntry {
+            path: raw_owned,
+            status: PathBadgeStatus::Syncing,
+            pinned: true,
+            sync_mode: Some(root_owned.sync_mode),
+            sync_root_id: Some(root_owned.id),
+            is_dir: true,
+            detail: None,
+        });
+    }
+
+    let small_subtree = if is_watched_by_inotify {
+        None
+    } else {
+        snap.small_subtrees
+            .get(norm_rel)
+            .and_then(|opt| opt.as_ref())
+    };
+
+    if let Some(tracked_under) = small_subtree {
+        for t in tracked_under
+            .iter()
+            .filter(|t| t.item_type == ItemType::File && t.sync_state == SyncState::Synced)
+        {
+            let tp = root_dir.join(&t.rel_path);
+            match std::fs::symlink_metadata(&tp) {
+                Ok(m) => {
+                    let mtime_changed = match (metadata_mtime_ns(&m), t.local_mtime_ns) {
+                        (Some(cur), Some(saved)) => cur != saved,
+                        _ => false,
+                    };
+                    if m.len() as i64 != t.size || mtime_changed {
+                        return DiskSlotResult::Final(PathBadgeEntry {
+                            path: raw_owned,
+                            status: PathBadgeStatus::Syncing,
+                            pinned: true,
+                            sync_mode: Some(root_owned.sync_mode),
+                            sync_root_id: Some(root_owned.id),
+                            is_dir: true,
+                            detail: None,
+                        });
+                    }
+                }
+                Err(_) => {
+                    return DiskSlotResult::Final(PathBadgeEntry {
+                        path: raw_owned,
+                        status: PathBadgeStatus::Syncing,
+                        pinned: true,
+                        sync_mode: Some(root_owned.sync_mode),
+                        sync_root_id: Some(root_owned.id),
+                        is_dir: true,
+                        detail: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let nested_online_ids: Vec<i64> = nested_online_children
+        .iter()
+        .filter(|(_, child_rel)| {
+            norm_rel.is_empty()
+                || (child_rel != norm_rel && rel_matches_or_under_badge_prefix(child_rel, norm_rel))
+        })
+        .map(|(child_id, _)| *child_id)
+        .collect();
+
+    let has_local_error = snap.non_synced_items.iter().any(|(r, st)| {
+        matches!(st, SyncState::ConflictPendingUser | SyncState::Error)
+            && rel_matches_or_under_badge_prefix(r, norm_rel)
+    });
+    let first_rej_message = if has_local_error {
+        None
+    } else {
+        snap.rejected_uploads
+            .iter()
+            .find(|(r, _)| rel_matches_or_under_badge_prefix(r, norm_rel))
+            .map(|(_, msg)| msg.clone())
+    };
+
+    let mut has_untracked_direct_child = false;
+    if !is_watched_by_inotify && !has_local_error && first_rej_message.is_none() {
+        if let Some(tracked_under) = small_subtree {
+            if full_path.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&full_path) {
+                    for entry in rd.take(128).flatten() {
+                        let name = entry.file_name();
+                        let Some(name_str) = name.to_str() else {
+                            continue;
+                        };
+                        let child_rel = if norm_rel.is_empty() {
+                            name_str.to_string()
+                        } else {
+                            format!("{norm_rel}/{name_str}")
+                        };
+                        if ignore_owned.matches_builtin_or_db_exclusion_local(&child_rel) {
+                            continue;
+                        }
+                        let child_is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                        if ignore_owned.should_ignore_local(&child_rel, child_is_dir) {
+                            continue;
+                        }
+                        if !tracked_under.iter().any(|t| t.rel_path == child_rel) {
+                            has_untracked_direct_child = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if nested_online_ids.is_empty() {
+        if has_local_error {
+            return DiskSlotResult::Final(PathBadgeEntry {
+                path: raw_owned,
+                status: PathBadgeStatus::Error,
+                pinned: true,
+                sync_mode: Some(root_owned.sync_mode),
+                sync_root_id: Some(root_owned.id),
+                is_dir: true,
+                detail: None,
+            });
+        }
+        if let Some(rej_msg) = first_rej_message {
+            return DiskSlotResult::Final(PathBadgeEntry {
+                path: raw_owned,
+                status: PathBadgeStatus::Error,
+                pinned: true,
+                sync_mode: Some(root_owned.sync_mode),
+                sync_root_id: Some(root_owned.id),
+                is_dir: true,
+                detail: Some(rej_msg),
+            });
+        }
+        if has_untracked_direct_child {
+            return DiskSlotResult::Final(PathBadgeEntry {
+                path: raw_owned,
+                status: PathBadgeStatus::Syncing,
+                pinned: true,
+                sync_mode: Some(root_owned.sync_mode),
+                sync_root_id: Some(root_owned.id),
+                is_dir: true,
+                detail: None,
+            });
+        }
+        return DiskSlotResult::Final(PathBadgeEntry {
+            path: raw_owned,
+            status: PathBadgeStatus::Offline,
+            pinned: true,
+            sync_mode: Some(root_owned.sync_mode),
+            sync_root_id: Some(root_owned.id),
+            is_dir: true,
+            detail: None,
+        });
+    }
+
+    let has_local_offline_files = match small_subtree {
+        Some(tracked_under) => tracked_under.iter().any(|t| t.item_type == ItemType::File),
+        None => snap.has_file_under.get(norm_rel).copied().unwrap_or(false),
+    };
+
+    DiskSlotResult::ContinueAfterNested {
+        raw_path: raw_owned,
+        root: Box::new(root_owned.clone()),
+        has_local_error,
+        first_rej_message,
+        has_untracked_direct_child,
+        has_local_offline_files,
+        nested_online_ids,
+    }
+}
+
 fn load_exclusions_by_root(
     store: &StateStore,
     roots: &[SyncRoot],
@@ -10020,74 +10351,146 @@ fn paths_equal_canon_or_lex(a: &Path, b: &Path) -> bool {
     resolve_existing_prefix(a) == resolve_existing_prefix(b)
 }
 
-fn match_path_to_sync_root(target: &Path, roots: &[SyncRoot]) -> Option<(SyncRoot, String)> {
-    use openboxsync_core::startup::{normalize_lexical_path, resolve_existing_prefix};
+struct PreparedBadgeRoot {
+    root: SyncRoot,
+    lex_eff: PathBuf,
+    eff_depth: usize,
+}
 
-    let lex_target = normalize_lexical_path(target);
-    let mut best: Option<((usize, bool, usize), SyncRoot, String)> = None;
+fn stripped_components_to_rel_path(stripped: &Path) -> String {
+    stripped
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => os.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
 
-    for root in roots.iter().filter(|r| r.enabled) {
-        let eff = effective_sync_root_path(root);
-        let lex_eff = normalize_lexical_path(eff);
-
-        // Fast zero-syscall lexical prefix check first (never touches `/dev/fuse`).
-        let rel_opt = if let Ok(stripped) = lex_target.strip_prefix(&lex_eff) {
-            Some(
-                stripped
-                    .components()
-                    .filter_map(|c| match c {
-                        std::path::Component::Normal(os) => os.to_str(),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("/"),
-            )
-        } else {
-            // Symlink-outside-mount fallback using FUSE-safe `resolve_existing_prefix`.
-            let res_target = resolve_existing_prefix(target);
-            let res_eff = resolve_existing_prefix(eff);
-            res_target.strip_prefix(&res_eff).ok().map(|s| {
-                s.components()
-                    .filter_map(|c| match c {
-                        std::path::Component::Normal(os) => os.to_str(),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-        };
-
-        let Some(rel) = rel_opt else {
-            continue;
-        };
-
-        let rel_components = if rel.is_empty() {
-            0
-        } else {
-            rel.split('/').count()
-        };
-        let is_online_only = root.sync_mode == SyncMode::OnlineOnly;
-        let eff_depth = lex_eff.components().count();
-        // Prefer the closest matching root (fewest relative components), breaking ties in favor of
-        // OnlineOnly carve-outs and then deeper lexical mount paths.
-        let better = match best.as_ref() {
-            None => true,
-            Some(((best_rel_comp, best_online, best_depth), _, _)) => {
-                rel_components < *best_rel_comp
-                    || (rel_components == *best_rel_comp
-                        && (is_online_only && !*best_online
-                            || (is_online_only == *best_online && eff_depth > *best_depth)))
+fn build_prepared_badge_roots(roots: &[SyncRoot]) -> Vec<PreparedBadgeRoot> {
+    use openboxsync_core::startup::normalize_lexical_path;
+    roots
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|root| {
+            let lex_eff = normalize_lexical_path(effective_sync_root_path(root));
+            let eff_depth = lex_eff.components().count();
+            PreparedBadgeRoot {
+                root: root.clone(),
+                lex_eff,
+                eff_depth,
             }
-        };
-        if better {
-            best = Some((
-                (rel_components, is_online_only, eff_depth),
-                root.clone(),
-                rel,
-            ));
+        })
+        .collect()
+}
+
+fn pick_closer_sync_root(
+    best: &mut Option<((usize, bool, usize), SyncRoot, String)>,
+    root: &SyncRoot,
+    rel: String,
+    eff_depth: usize,
+) {
+    let rel_components = if rel.is_empty() {
+        0
+    } else {
+        rel.split('/').count()
+    };
+    let is_online_only = root.sync_mode == SyncMode::OnlineOnly;
+    let better = match best.as_ref() {
+        None => true,
+        Some(((best_rel_comp, best_online, best_depth), _, _)) => {
+            rel_components < *best_rel_comp
+                || (rel_components == *best_rel_comp
+                    && (is_online_only && !*best_online
+                        || (is_online_only == *best_online && eff_depth > *best_depth)))
+        }
+    };
+    if better {
+        *best = Some((
+            (rel_components, is_online_only, eff_depth),
+            root.clone(),
+            rel,
+        ));
+    }
+}
+
+fn match_path_to_prepared_roots_lexical(
+    target: &Path,
+    prepared: &[PreparedBadgeRoot],
+) -> Option<(SyncRoot, String)> {
+    let lex_target = openboxsync_core::startup::normalize_lexical_path(target);
+    let mut best: Option<((usize, bool, usize), SyncRoot, String)> = None;
+    for pr in prepared {
+        if let Ok(stripped) = lex_target.strip_prefix(&pr.lex_eff) {
+            let rel = stripped_components_to_rel_path(stripped);
+            pick_closer_sync_root(&mut best, &pr.root, rel, pr.eff_depth);
         }
     }
     best.map(|(_, r, rel)| (r, rel))
+}
+
+fn match_resolved_path_to_roots(
+    res_target: &Path,
+    resolved_roots: &[(SyncRoot, PathBuf, usize)],
+) -> Option<(SyncRoot, String)> {
+    let mut best: Option<((usize, bool, usize), SyncRoot, String)> = None;
+    for (root, res_eff, eff_depth) in resolved_roots {
+        if let Ok(stripped) = res_target.strip_prefix(res_eff) {
+            let rel = stripped_components_to_rel_path(stripped);
+            pick_closer_sync_root(&mut best, root, rel, *eff_depth);
+        }
+    }
+    best.map(|(_, r, rel)| (r, rel))
+}
+
+fn resolve_target_with_parent_cache(
+    target: &Path,
+    fuse_mounts: &[PathBuf],
+    parent_cache: &mut HashMap<PathBuf, PathBuf>,
+) -> PathBuf {
+    use openboxsync_core::startup::{
+        normalize_lexical_path, resolve_existing_prefix_with_fuse_mounts,
+    };
+    let lex = normalize_lexical_path(target);
+    if fuse_mounts
+        .iter()
+        .any(|mp| lex == *mp || lex.starts_with(mp))
+    {
+        return lex;
+    }
+    if std::fs::symlink_metadata(&lex).is_ok_and(|m| !m.file_type().is_symlink()) {
+        if let (Some(parent), Some(name)) = (lex.parent(), lex.file_name()) {
+            let resolved_parent = parent_cache
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| resolve_existing_prefix_with_fuse_mounts(parent, fuse_mounts));
+            return resolved_parent.join(name);
+        }
+    }
+    resolve_existing_prefix_with_fuse_mounts(&lex, fuse_mounts)
+}
+
+fn match_path_to_sync_root(target: &Path, roots: &[SyncRoot]) -> Option<(SyncRoot, String)> {
+    use openboxsync_core::startup::{
+        active_openboxsync_fuse_mounts, resolve_existing_prefix_with_fuse_mounts,
+    };
+
+    let prepared = build_prepared_badge_roots(roots);
+    if let Some(found) = match_path_to_prepared_roots_lexical(target, &prepared) {
+        return Some(found);
+    }
+
+    let fuse_mounts = active_openboxsync_fuse_mounts();
+    let res_target = resolve_existing_prefix_with_fuse_mounts(target, &fuse_mounts);
+    let resolved_roots: Vec<(SyncRoot, PathBuf, usize)> = prepared
+        .into_iter()
+        .map(|pr| {
+            let eff = effective_sync_root_path(&pr.root);
+            let res = resolve_existing_prefix_with_fuse_mounts(eff, &fuse_mounts);
+            (pr.root, res, pr.eff_depth)
+        })
+        .collect();
+    match_resolved_path_to_roots(&res_target, &resolved_roots)
 }
 
 async fn resolve_remote_entry_by_rel_path(

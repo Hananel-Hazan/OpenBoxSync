@@ -143,8 +143,9 @@ pub fn is_strict_subpath(child: &Path, parent: &Path) -> bool {
     if lex_child.starts_with(&lex_parent) {
         return true;
     }
-    let res_child = resolve_existing_prefix(child);
-    let res_parent = resolve_existing_prefix(parent);
+    let fuse_mounts = active_openboxsync_fuse_mounts();
+    let res_child = resolve_existing_prefix_with_fuse_mounts(child, &fuse_mounts);
+    let res_parent = resolve_existing_prefix_with_fuse_mounts(parent, &fuse_mounts);
     res_child != res_parent && res_child.starts_with(&res_parent)
 }
 
@@ -1425,7 +1426,7 @@ fn unescape_mountinfo_field(raw: &str) -> PathBuf {
     }
 }
 
-fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
+pub fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
     let Ok(content) = fs::read_to_string("/proc/self/mountinfo") else {
         return Vec::new();
     };
@@ -1444,7 +1445,7 @@ fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
         .collect()
 }
 
-fn resolve_existing_prefix_raw(path: &Path, fuse_mounts: &[PathBuf]) -> PathBuf {
+pub fn resolve_existing_prefix_with_fuse_mounts(path: &Path, fuse_mounts: &[PathBuf]) -> PathBuf {
     let is_inside_fuse = |p: &Path| {
         let lp = normalize_lexical_path(p);
         fuse_mounts.iter().any(|mp| lp == *mp || lp.starts_with(mp))
@@ -1480,7 +1481,7 @@ fn resolve_existing_prefix_raw(path: &Path, fuse_mounts: &[PathBuf]) -> PathBuf 
 /// re-entrancy deadlocks when called on Tokio worker threads inside the daemon).
 pub fn resolve_existing_prefix(path: &Path) -> PathBuf {
     let fuse_mounts = active_openboxsync_fuse_mounts();
-    resolve_existing_prefix_raw(path, &fuse_mounts)
+    resolve_existing_prefix_with_fuse_mounts(path, &fuse_mounts)
 }
 
 pub fn normalize_lexical_path(path: &Path) -> PathBuf {

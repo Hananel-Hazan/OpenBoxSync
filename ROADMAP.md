@@ -1,14 +1,15 @@
 # OpenBoxSync Roadmap
 
-[← Back to README](README.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+[← Back to README](README.md) · [Release Notes](CHANGELOG.md) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
 
 > **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.  
 > **Provided "AS IS" without warranty** under `AGPL-3.0-or-later` (see [`LICENSE`](LICENSE)).
 
 ---
 
-## Released / Current Baseline — `v0.4.5` (Preemptive Operation Queue, `O(1)` Folder Moves & Verified Self-Updater)
+## Released / Current Baseline — `v0.4.6` ("Synced Local Copy" Badges, `0%` Idle CPU & Preemptive Sync)
 
+- [x] **"Synced Local Copy" Indicators, Sub-5ms Batched Badges & Zero-Idle-CPU Polling:** Compact **"✔ Local Copy"** indicator on locally stored synced files and folders in **My Folders** (including `> 256`-item directories) plus refreshed cloud-check file-manager emblems (`Dolphin`, `Nautilus`, `Nemo`, `Caja`, `Thunar`) with version-tracked automatic refresh on upgrades, `2,000×` faster indexed prefix lookups + single-lock SQLite batch badge snapshots, live `inotify` dirty-prefix tracking (`0` per-file disk `stat` walks on watched folders), instant client-disconnect cancellation, idle/unfocused poll suspension (`0.0%` idle CPU), `50%+` fewer disk syscalls during scans/deselects, and XDG `app-openboxsync` desktop process accounting for KDE System Monitor.
 - [x] **Unified My Folders Mount-Point Tree & Durable Preemptive Operation Coordinator:** Unified mount-point hierarchy with inline folder/file controls, SQLite-backed `pending_operations` queue (`1 = interactive` preempting background sync in `<1s`, `2 = incremental`, `3 = scheduled scan`), local-first disk delta reconciliation, adaptive `429` concurrency throttling, lossless `/2.0/events` batch pagination, unclean-shutdown `PRAGMA integrity_check` reassessment, and bulk-deletion circuit-breaker review actions (*Confirm & Delete*, *Restore from Box*, *Skip on This PC*).
 - [x] **`O(1)` Folder Rename/Move, Shallow Root Moves & Shared-File Move Guidance:** Single-API-call (`PUT /2.0/folders/{id}`) subtree folder rename/move coalescing + indexed SQLite prefix rewrite across both POSIX (`ext4`) and non-POSIX-inode (`fuseblk`/VeraCrypt/NTFS/exFAT) drives without touching descendant files, fast non-recursive shallow root-directory move scanning, pre-write `inotify` self-echo suppression, and immediate desktop notifications + UI callouts (with 1-click *Keep a Separate Copy in Target Folder*) when Box rejects moving collaborator-owned shared items (`HTTP 403`).
 - [x] **Periodic GitHub Update Check & Confirmed In-Place AppImage Self-Upgrade:** Low-frequency (`48h`) background check against GitHub Releases (toggleable in **Settings**, optional `"skip version"`, never auto-installing silently) offering a 1-click **Upgrade & Restart** (`openboxsync update`), verifying `SHA-256` checksums and ELF64/AppImage v2 headers on a sibling temp file before touching disk, atomically swapping `$APPIMAGE` (`0755`), cleanly unmounting `OnlineOnly` FUSE mounts on shutdown, and restarting the upgraded daemon and UI.

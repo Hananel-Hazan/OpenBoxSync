@@ -1073,24 +1073,54 @@ impl eframe::App for OpenBoxSyncUiApp {
         let has_active_actions = self.state.action_queue.has_active();
         let is_starting_daemon = self.state.is_daemon_starting();
         let is_disconnected = self.state.daemon_status.is_none();
-        let poll_interval = if has_active_transfers || has_active_actions || is_starting_daemon {
+        let is_busy_live = has_active_transfers || has_active_actions || is_starting_daemon;
+        let window_focused = ctx.input(|i| i.focused);
+        let window_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+
+        // When idle and the window is unfocused or minimized in the background, suspend periodic
+        // IPC polling completely (`0.0%` CPU); refresh immediately the instant the window gains focus.
+        let should_poll_now =
+            is_busy_live || is_disconnected || (!window_minimized && window_focused);
+        let poll_interval = if is_busy_live {
             Duration::from_secs(1)
         } else {
             Duration::from_secs(3)
         };
-        if self.last_poll.elapsed() >= poll_interval {
+        if should_poll_now && self.last_poll.elapsed() >= poll_interval {
             self.last_poll = Instant::now();
             self.bridge.refresh_status();
             if !is_disconnected {
-                self.bridge.refresh_hydration_status();
-                self.bridge.refresh_conflicts();
-                let visible = self.state.collect_visible_badge_query_paths();
-                if !visible.is_empty() {
-                    self.bridge.query_path_badges(visible);
+                if matches!(
+                    self.state.active_tab,
+                    ActiveTab::Overview | ActiveTab::Settings
+                ) {
+                    self.bridge.refresh_hydration_status();
+                }
+                let has_pending_conflicts = self
+                    .state
+                    .daemon_status
+                    .as_ref()
+                    .is_some_and(|s| s.pending_conflicts > 0);
+                if has_pending_conflicts
+                    || matches!(
+                        self.state.active_tab,
+                        ActiveTab::Conflicts | ActiveTab::Recovery
+                    )
+                {
+                    self.bridge.refresh_conflicts();
+                }
+                if matches!(
+                    self.state.active_tab,
+                    ActiveTab::Folders | ActiveTab::Setup | ActiveTab::Overview
+                ) {
+                    let visible = self.state.collect_visible_badge_query_paths();
+                    if !visible.is_empty() {
+                        self.bridge.query_path_badges(visible);
+                    }
                 }
             }
         }
-        if has_active_transfers || has_active_actions || is_starting_daemon {
+        if is_busy_live {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 

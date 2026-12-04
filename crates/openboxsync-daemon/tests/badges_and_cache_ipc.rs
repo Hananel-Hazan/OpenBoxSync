@@ -1351,3 +1351,177 @@ fn test_dolphin_kf6_overlay_plugin_cmake_build_and_exported_symbols() {
         "expected Qt6 plugin entrypoints in {syms}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edits() {
+    let server = MockServer::start().await;
+    mount_idle_events_mock(&server).await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let disk_root = tmp.path().join("FastBox");
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-fast-badges").unwrap();
+    let host_mt =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    let root = initialize_sync_root(
+        &store,
+        &host_mt,
+        "0",
+        "FastBox",
+        SyncMode::ActiveTwoWay,
+        &disk_root,
+        None,
+    )
+    .unwrap();
+
+    let now_s = "2026-12-03T12:00:00Z".to_string();
+    let mut seed_items = Vec::new();
+    let mut query_paths = Vec::with_capacity(256);
+    for d in 0..32 {
+        let dir_rel = format!("Folder_{d:02}");
+        let dir_full = disk_root.join(&dir_rel);
+        fs::create_dir_all(&dir_full).unwrap();
+        if query_paths.len() < 256 {
+            query_paths.push(dir_full.display().to_string());
+        }
+        seed_items.push(TrackedItem {
+            box_id: format!("fld_{d}"),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: dir_rel.clone(),
+            name: dir_rel.clone(),
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now_s.clone()),
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+        });
+        for f in 0..7 {
+            let file_rel = format!("{dir_rel}/file_{f}.txt");
+            let file_full = disk_root.join(&file_rel);
+            fs::write(&file_full, b"clean-synced-local-copy").unwrap();
+            let meta = fs::symlink_metadata(&file_full).unwrap();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|dur| dur.as_nanos() as i64);
+            if query_paths.len() < 256 {
+                query_paths.push(file_full.display().to_string());
+            }
+            seed_items.push(TrackedItem {
+                box_id: format!("file_{d}_{f}"),
+                sync_root_id: root.id,
+                parent_box_id: Some(format!("fld_{d}")),
+                item_type: ItemType::File,
+                rel_path: file_rel,
+                name: format!("file_{f}.txt"),
+                size: 23,
+                sha1: Some(sha1_hex(b"clean-synced-local-copy")),
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: mtime_ns,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            });
+        }
+    }
+    store.bulk_upsert_tracked_items(&seed_items).unwrap();
+    for m in 0..20 {
+        let oo_dir = disk_root.join(format!("Archive/Mount_{m:02}"));
+        let _ = initialize_sync_root(
+            &store,
+            &host_mt,
+            &format!("oo_fld_{m}"),
+            &format!("Mount_{m:02}"),
+            SyncMode::OnlineOnly,
+            &oo_dir,
+            None,
+        )
+        .unwrap();
+    }
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "machine-fast-badges");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.settle_debounce = Duration::from_secs(10);
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = paths.socket_path();
+
+    let t0 = std::time::Instant::now();
+    let IpcResponse::Ok(IpcPayload::PathBadges(b0)) = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: query_paths.clone(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected PathBadges");
+    };
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(b0.len(), 256);
+    assert!(
+        elapsed_ms < 450,
+        "256-path ActiveTwoWay badge batch must finish well under Dolphin's timeout (took {elapsed_ms} ms)"
+    );
+    assert!(b0.iter().all(|e| e.status == PathBadgeStatus::Offline));
+
+    // Modify `Folder_00/file_0.txt` locally: within the 10s `inotify` settle window, both the
+    // modified file's parent folder and root roll up to `Syncing` while `Folder_01` stays `Offline`!
+    let target_edit = disk_root.join("Folder_00/file_0.txt");
+    fs::write(&target_edit, b"updated-locally-debouncing").unwrap();
+    let fld0_s = disk_root.join("Folder_00").display().to_string();
+    let fld1_s = disk_root.join("Folder_01").display().to_string();
+    let file0_s = target_edit.display().to_string();
+
+    let mut saw_syncing = false;
+    for _ in 0..20 {
+        let IpcResponse::Ok(IpcPayload::PathBadges(check)) = IpcClient::send(
+            &sock,
+            &IpcRequest::QueryPathBadges {
+                paths: vec![file0_s.clone(), fld0_s.clone(), fld1_s.clone()],
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected PathBadges");
+        };
+        let cm = badge_map(check);
+        if cm[&fld0_s].status == PathBadgeStatus::Syncing
+            && cm[&file0_s].status == PathBadgeStatus::Syncing
+        {
+            assert_eq!(cm[&fld1_s].status, PathBadgeStatus::Offline);
+            saw_syncing = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_syncing,
+        "expected debouncing inotify edit to mark Folder_00 and file_0.txt Syncing"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
