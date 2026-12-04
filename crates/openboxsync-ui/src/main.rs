@@ -1079,13 +1079,12 @@ impl eframe::App for OpenBoxSyncUiApp {
 
         // When idle and the window is unfocused or minimized in the background, suspend periodic
         // IPC polling completely (`0.0%` CPU); refresh immediately the instant the window gains focus.
-        let should_poll_now =
-            is_busy_live || is_disconnected || (!window_minimized && window_focused);
-        let poll_interval = if is_busy_live {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(3)
-        };
+        let (should_poll_now, poll_interval, request_live_repaint) = compute_periodic_poll_decision(
+            is_busy_live,
+            is_disconnected,
+            window_focused,
+            window_minimized,
+        );
         if should_poll_now && self.last_poll.elapsed() >= poll_interval {
             self.last_poll = Instant::now();
             self.bridge.refresh_status();
@@ -1120,7 +1119,7 @@ impl eframe::App for OpenBoxSyncUiApp {
                 }
             }
         }
-        if is_busy_live {
+        if request_live_repaint {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
@@ -1779,4 +1778,58 @@ fn sample_window_open_box_icon(u: f32, v: f32) -> Option<[u8; 3]> {
     }
 
     color
+}
+
+fn compute_periodic_poll_decision(
+    is_busy_live: bool,
+    is_disconnected: bool,
+    window_focused: bool,
+    window_minimized: bool,
+) -> (bool, Duration, bool) {
+    let should_poll_now = is_busy_live || is_disconnected || (!window_minimized && window_focused);
+    let poll_interval = if is_busy_live {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(3)
+    };
+    (should_poll_now, poll_interval, is_busy_live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_periodic_poll_suspends_when_unfocused_or_minimized_and_idle() {
+        // Unfocused idle window: zero polling and zero self-repaint wakeups (0% CPU)
+        let (poll, _, repaint) = compute_periodic_poll_decision(false, false, false, false);
+        assert!(!poll);
+        assert!(!repaint);
+
+        // Minimized idle window (even if compositor reports focused=true): zero polling
+        let (poll_min, _, repaint_min) = compute_periodic_poll_decision(false, false, true, true);
+        assert!(!poll_min);
+        assert!(!repaint_min);
+
+        // Focused visible idle window: polls every 3s without 500ms busy repaint loop
+        let (poll_vis, interval_vis, repaint_vis) =
+            compute_periodic_poll_decision(false, false, true, false);
+        assert!(poll_vis);
+        assert_eq!(interval_vis, Duration::from_secs(3));
+        assert!(!repaint_vis);
+
+        // Active transfer / queued action: polls every 1s with live 500ms repaint even unfocused
+        let (poll_busy, interval_busy, repaint_busy) =
+            compute_periodic_poll_decision(true, false, false, true);
+        assert!(poll_busy);
+        assert_eq!(interval_busy, Duration::from_secs(1));
+        assert!(repaint_busy);
+
+        // Disconnected daemon: keeps probing every 3s so UI reconnects automatically once started
+        let (poll_disc, interval_disc, repaint_disc) =
+            compute_periodic_poll_decision(false, true, false, false);
+        assert!(poll_disc);
+        assert_eq!(interval_disc, Duration::from_secs(3));
+        assert!(!repaint_disc);
+    }
 }

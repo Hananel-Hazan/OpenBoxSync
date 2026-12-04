@@ -1522,6 +1522,46 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
         "expected debouncing inotify edit to mark Folder_00 and file_0.txt Syncing"
     );
 
+    // Simulate 16 abruptly timed-out/disconnected socket clients (e.g. file manager closing a tab
+    // mid-request) followed immediately by a full 500-path batch mixing tracked paths, nested
+    // Online-Only carve-outs, and outside paths: zero `daemon_busy` semaphore starvation!
+    let mut big_batch = query_paths.clone();
+    for extra in 0..(500 - big_batch.len()) {
+        big_batch.push(
+            tmp.path()
+                .join(format!("OutsideDir/untracked_{extra:03}.dat"))
+                .display()
+                .to_string(),
+        );
+    }
+    let mut raw_frame = serde_json::to_vec(&IpcRequest::QueryPathBadges {
+        paths: big_batch.clone(),
+    })
+    .unwrap();
+    raw_frame.push(b'\n');
+
+    for _ in 0..16 {
+        if let Ok(mut s) = tokio::net::UnixStream::connect(&sock).await {
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut s, &raw_frame).await;
+            drop(s);
+        }
+    }
+
+    let t_stress = std::time::Instant::now();
+    let IpcResponse::Ok(IpcPayload::PathBadges(b500)) =
+        IpcClient::send(&sock, &IpcRequest::QueryPathBadges { paths: big_batch })
+            .await
+            .unwrap()
+    else {
+        panic!("expected PathBadges after abrupt disconnect storm");
+    };
+    let stress_ms = t_stress.elapsed().as_millis();
+    assert_eq!(b500.len(), 500);
+    assert!(
+        stress_ms < 450,
+        "500-path mixed badge batch after disconnect storm must finish well under timeout (took {stress_ms} ms)"
+    );
+
     daemon.shutdown();
     daemon.wait().await;
 }

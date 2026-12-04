@@ -39,10 +39,14 @@ sudo apt-get update && sudo apt-get install -y \
 ## 2. Build, Lint, Test & Package
 
 ```bash
-# Run all unit, wiremock, and /dev/fuse integration suites across the workspace
-cargo test --workspace
+# One-command full test & lint runner (rustfmt + clippy -D warnings + all unit/integration/FUSE/SQLite-plan suites)
+./scripts/run-tests.sh
 
-# Enforce zero Clippy warnings across all targets
+# Optional: install a local git pre-push hook so every push runs fast verification automatically
+./scripts/run-tests.sh --install-git-hook
+
+# Or run individual steps directly:
+cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Build release binaries, enforce readelf -d + ldd zero-GUI/GPU/libfuse daemon link gates,

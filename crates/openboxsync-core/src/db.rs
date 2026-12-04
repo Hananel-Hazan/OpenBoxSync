@@ -765,6 +765,20 @@ impl StateStore {
         }
     }
 
+    /// Returns SQLite `EXPLAIN QUERY PLAN` detail strings for `sql`, enabling regression tests
+    /// to assert that hot-path queries always use B-tree index seeks rather than full-table scans.
+    pub fn explain_query_plan(&self, sql: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.lock_conn();
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&explain_sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(3))?;
+        let mut details = Vec::new();
+        for row in rows {
+            details.push(row?);
+        }
+        Ok(details)
+    }
+
     /// Runs full `PRAGMA integrity_check;` (validating B-trees, indexes, and constraints)
     /// and verifies every returned row is `"ok"`. Used automatically when recovering from an
     /// unclean previous daemon shutdown.

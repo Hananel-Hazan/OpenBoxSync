@@ -34,11 +34,13 @@ sudo apt-get update && sudo apt-get install -y \
   libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 ```
 
-Verify that all workspace unit and integration tests pass before making changes:
+Verify that formatting, static analysis, and all workspace unit and integration tests pass before making changes:
 
 ```shell
-cargo test --workspace
+./scripts/run-tests.sh
 ```
+
+*(Optional: run `./scripts/run-tests.sh --install-git-hook` once to install a local `.git/hooks/pre-push` check so broken changes can never be pushed accidentally.)*
 
 ---
 

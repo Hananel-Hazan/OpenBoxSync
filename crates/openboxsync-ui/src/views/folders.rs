@@ -1277,62 +1277,82 @@ fn render_add_mount_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &
     }
 }
 
-fn render_inline_badge_pill(ui: &mut egui::Ui, palette: ThemePalette, badge: &PathBadgeEntry) {
-    let (text, tone, tip) = match badge.status {
-        PathBadgeStatus::Syncing => ("↻ Syncing", Tone::Info, "Syncing changes with Box."),
-        PathBadgeStatus::Error => (
+pub(crate) fn describe_inline_badge_pill(
+    badge: &PathBadgeEntry,
+) -> Option<(&'static str, Tone, &str)> {
+    match badge.status {
+        PathBadgeStatus::Syncing => Some(("↻ Syncing", Tone::Info, "Syncing changes with Box.")),
+        PathBadgeStatus::Error => Some((
             "⚠ Attention",
             Tone::Danger,
             badge
                 .detail
                 .as_deref()
                 .unwrap_or("An upload or conflict needs your attention."),
-        ),
-        PathBadgeStatus::PartialOffline => (
+        )),
+        PathBadgeStatus::PartialOffline => Some((
             "⛅ Mixed",
             Tone::Warning,
             "Contains both local synced copies and Online-Only cloud files.",
-        ),
+        )),
         PathBadgeStatus::Offline => {
             if badge.sync_mode == Some(SyncMode::OnlineOnly) && badge.pinned {
-                (
+                Some((
                     "📌 Pinned Offline",
                     Tone::Success,
                     "Saved offline on this computer and kept available without internet.",
-                )
+                ))
             } else if badge.sync_mode == Some(SyncMode::OnlineOnly) {
-                (
+                Some((
                     "✔ Cached",
                     Tone::Success,
                     "Temporarily cached while open; frees space automatically when closed.",
-                )
+                ))
             } else {
-                (
+                Some((
                     "✔ Local Copy",
                     Tone::Success,
                     "Synced to Box cloud and saved as a local copy on this computer.",
-                )
+                ))
             }
         }
-        PathBadgeStatus::OnlineOnly => (
+        PathBadgeStatus::OnlineOnly => Some((
             "☁ Online-Only",
             Tone::Neutral,
             "In Box cloud only — uses 0 B on disk until opened.",
-        ),
-        PathBadgeStatus::Ignored | PathBadgeStatus::Untracked => return,
-    };
+        )),
+        PathBadgeStatus::Ignored | PathBadgeStatus::Untracked => None,
+    }
+}
 
+pub(crate) fn describe_fallback_enclosing_sync_pill(
+    mode: SyncMode,
+) -> (&'static str, Tone, &'static str) {
+    if mode == SyncMode::OnlineOnly {
+        (
+            "☁ Online-Only",
+            Tone::Neutral,
+            "In Box cloud only — uses 0 B on disk until opened.",
+        )
+    } else {
+        (
+            "✔ Local Copy",
+            Tone::Success,
+            "Synced to Box cloud and saved as a local copy on this computer.",
+        )
+    }
+}
+
+fn render_inline_badge_pill(ui: &mut egui::Ui, palette: ThemePalette, badge: &PathBadgeEntry) {
+    let Some((text, tone, tip)) = describe_inline_badge_pill(badge) else {
+        return;
+    };
     status_pill(ui, palette, tone, text).on_hover_text(tip);
 }
 
 fn render_fallback_enclosing_sync_pill(ui: &mut egui::Ui, palette: ThemePalette, mode: SyncMode) {
-    if mode == SyncMode::OnlineOnly {
-        status_pill(ui, palette, Tone::Neutral, "☁ Online-Only")
-            .on_hover_text("In Box cloud only — uses 0 B on disk until opened.");
-    } else {
-        status_pill(ui, palette, Tone::Success, "✔ Local Copy")
-            .on_hover_text("Synced to Box cloud and saved as a local copy on this computer.");
-    }
+    let (text, tone, tip) = describe_fallback_enclosing_sync_pill(mode);
+    status_pill(ui, palette, tone, text).on_hover_text(tip);
 }
 
 /// Renders the Box cloud tree with default compact height (used by Setup Wizard Step 3).
@@ -2786,5 +2806,114 @@ fn render_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcB
 
     if !keep_open || close_now {
         state.close_dirty_modal();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_badge(status: PathBadgeStatus, mode: Option<SyncMode>, pinned: bool) -> PathBadgeEntry {
+        PathBadgeEntry {
+            path: "/tmp/Box/sample.txt".to_string(),
+            status,
+            pinned,
+            sync_mode: mode,
+            sync_root_id: Some(1),
+            is_dir: false,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn test_local_copy_pinned_online_only_and_fallback_badge_pills() {
+        // Locally synced copies in ActiveTwoWay & LowFreqClone show "✔ Local Copy"
+        let active_local = make_badge(PathBadgeStatus::Offline, Some(SyncMode::ActiveTwoWay), true);
+        let (lbl, tone, tip) = describe_inline_badge_pill(&active_local).unwrap();
+        assert_eq!(lbl, "✔ Local Copy");
+        assert_eq!(tone, Tone::Success);
+        assert!(tip.contains("local copy"));
+
+        let clone_local = make_badge(PathBadgeStatus::Offline, Some(SyncMode::LowFreqClone), true);
+        assert_eq!(
+            describe_inline_badge_pill(&clone_local).unwrap().0,
+            "✔ Local Copy"
+        );
+
+        // OnlineOnly distinguishes Pinned Offline vs temporarily Cached vs 0 B Online-Only
+        let pinned_oo = make_badge(PathBadgeStatus::Offline, Some(SyncMode::OnlineOnly), true);
+        assert_eq!(
+            describe_inline_badge_pill(&pinned_oo).unwrap().0,
+            "📌 Pinned Offline"
+        );
+
+        let cached_oo = make_badge(PathBadgeStatus::Offline, Some(SyncMode::OnlineOnly), false);
+        assert_eq!(
+            describe_inline_badge_pill(&cached_oo).unwrap().0,
+            "✔ Cached"
+        );
+
+        let cloud_oo = make_badge(
+            PathBadgeStatus::OnlineOnly,
+            Some(SyncMode::OnlineOnly),
+            false,
+        );
+        assert_eq!(
+            describe_inline_badge_pill(&cloud_oo).unwrap().0,
+            "☁ Online-Only"
+        );
+
+        // Syncing, Mixed, Error (with custom detail), and Ignored/Untracked suppression
+        assert_eq!(
+            describe_inline_badge_pill(&make_badge(
+                PathBadgeStatus::Syncing,
+                Some(SyncMode::ActiveTwoWay),
+                true
+            ))
+            .unwrap()
+            .0,
+            "↻ Syncing"
+        );
+        assert_eq!(
+            describe_inline_badge_pill(&make_badge(
+                PathBadgeStatus::PartialOffline,
+                Some(SyncMode::ActiveTwoWay),
+                true
+            ))
+            .unwrap()
+            .0,
+            "⛅ Mixed"
+        );
+        let mut err_badge = make_badge(PathBadgeStatus::Error, Some(SyncMode::ActiveTwoWay), true);
+        err_badge.detail = Some("Read-only folder".to_string());
+        let (err_lbl, err_tone, err_tip) = describe_inline_badge_pill(&err_badge).unwrap();
+        assert_eq!(err_lbl, "⚠ Attention");
+        assert_eq!(err_tone, Tone::Danger);
+        assert_eq!(err_tip, "Read-only folder");
+
+        assert!(describe_inline_badge_pill(&make_badge(
+            PathBadgeStatus::Ignored,
+            Some(SyncMode::ActiveTwoWay),
+            false
+        ))
+        .is_none());
+        assert!(
+            describe_inline_badge_pill(&make_badge(PathBadgeStatus::Untracked, None, false))
+                .is_none()
+        );
+
+        // Fallback pills for >256-item folders before async badge batch arrives
+        assert_eq!(
+            describe_fallback_enclosing_sync_pill(SyncMode::ActiveTwoWay).0,
+            "✔ Local Copy"
+        );
+        assert_eq!(
+            describe_fallback_enclosing_sync_pill(SyncMode::LowFreqClone).0,
+            "✔ Local Copy"
+        );
+        assert_eq!(
+            describe_fallback_enclosing_sync_pill(SyncMode::OnlineOnly).0,
+            "☁ Online-Only"
+        );
     }
 }
