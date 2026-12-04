@@ -48,7 +48,7 @@ pub async fn bind_ipc_listener(socket_path: &Path) -> Result<UnixListener, IpcSe
 
 pub fn spawn_ipc_server<F, Fut>(
     listener: UnixListener,
-    socket_path: PathBuf,
+    _socket_path: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
     handler: F,
 ) -> JoinHandle<()>
@@ -103,7 +103,10 @@ where
             }
         }
 
-        let _ = fs::remove_file(&socket_path);
+        // Drop `listener` immediately so new `connect()` probes stop succeeding, while leaving
+        // `socket_path` on disk until `DaemonHandle::wait` finishes unmounting FUSE mounts and
+        // committing `mark_daemon_clean_shutdown` to SQLite.
+        drop(listener);
     })
 }
 

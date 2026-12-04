@@ -442,6 +442,7 @@ impl DaemonHandle {
         {
             tracing::warn!(error = %err, "failed to record clean daemon shutdown state");
         }
+        let _ = std::fs::remove_file(&self.socket_path);
 
         let pending_relaunch = self
             .controller
