@@ -1369,7 +1369,13 @@ pub fn fstype_has_reliable_file_ids(fstype: &str) -> bool {
         if lc.is_empty() {
             return true;
         }
-        matches!(lc.as_str(), "ntfs" | "refs")
+        if matches!(lc.as_str(), "ntfs" | "refs") {
+            return true;
+        }
+        if matches!(lc.as_str(), "fat32" | "udf" | "cdfs") {
+            return false;
+        }
+        fstype_has_reliable_posix_inodes(fstype)
     }
     #[cfg(not(windows))]
     {
@@ -1478,12 +1484,10 @@ impl MountTable {
 
     fn deepest_entry_for(&self, path: &Path) -> Option<&MountEntry> {
         let resolved = resolve_existing_prefix(path);
+        let lex = normalize_lexical_path(path);
         self.entries
             .iter()
-            .filter(|e| {
-                let norm_mp = normalize_lexical_path(&e.mount_point);
-                mount_point_matches_path(&resolved, &norm_mp)
-            })
+            .filter(|e| mount_entry_matches_path(&resolved, &lex, &e.mount_point))
             .max_by_key(|e| e.mount_point.as_os_str().len())
     }
 
@@ -1509,6 +1513,7 @@ impl MountTable {
     /// never triggers a false missing-physical-drive recovery lock.
     pub fn underlying_mount_point_for(&self, path: &Path) -> Option<&Path> {
         let resolved = resolve_existing_prefix(path);
+        let lex = normalize_lexical_path(path);
         self.entries
             .iter()
             .filter(|e| {
@@ -1516,11 +1521,7 @@ impl MountTable {
                     .fstype
                     .as_deref()
                     .is_some_and(|fs| fs.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE));
-                if is_our_fuse {
-                    return false;
-                }
-                let norm_mp = normalize_lexical_path(&e.mount_point);
-                mount_point_matches_path(&resolved, &norm_mp)
+                !is_our_fuse && mount_entry_matches_path(&resolved, &lex, &e.mount_point)
             })
             .max_by_key(|e| e.mount_point.as_os_str().len())
             .map(|e| e.mount_point.as_path())
@@ -1649,6 +1650,14 @@ pub fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
 }
 
 pub fn resolve_existing_prefix_with_fuse_mounts(path: &Path, fuse_mounts: &[PathBuf]) -> PathBuf {
+    // On Windows, a leading `/` or `\` without a drive prefix (such as POSIX fixture paths
+    // `/mnt/Drive/Box`) would cause `fs::canonicalize("/")` to inject the current working drive
+    // letter (`D:\...`). Keep prefix-less rooted paths lexical on Windows.
+    #[cfg(windows)]
+    if path.has_root() && !path.is_absolute() {
+        return normalize_lexical_path(path);
+    }
+
     let is_inside_fuse = |p: &Path| {
         let lp = normalize_lexical_path(p);
         fuse_mounts.iter().any(|mp| lp == *mp || lp.starts_with(mp))
@@ -1680,6 +1689,23 @@ pub fn resolve_existing_prefix_with_fuse_mounts(path: &Path, fuse_mounts: &[Path
     normalize_lexical_path(path)
 }
 
+fn mount_entry_matches_path(resolved: &Path, lex: &Path, mount_point: &Path) -> bool {
+    let norm_mp = normalize_lexical_path(mount_point);
+    let direct =
+        mount_point_matches_path(resolved, &norm_mp) || mount_point_matches_path(lex, &norm_mp);
+    #[cfg(windows)]
+    {
+        direct
+            || (norm_mp != Path::new("/")
+                && norm_mp != Path::new("\\")
+                && mount_point_matches_path(resolved, &resolve_existing_prefix(mount_point)))
+    }
+    #[cfg(not(windows))]
+    {
+        direct
+    }
+}
+
 fn mount_points_equal(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -1706,16 +1732,28 @@ fn mount_point_matches_path(path: &Path, mount_point: &Path) -> bool {
         let norm_mp = crate::platform::strip_windows_extended_prefix_path(mount_point);
         // Synthetic single-volume root `/` used by cross-platform unit/integration fixtures;
         // real Windows volumes from `MountTable::from_host()` always carry `X:\...` prefixes.
-        if (norm_mp == Path::new("/") || norm_mp == Path::new("\\")) && norm_path.is_absolute() {
+        if (norm_mp == Path::new("/") || norm_mp == Path::new("\\"))
+            && (norm_path.is_absolute() || norm_path.has_root())
+        {
             return true;
         }
         let path_comps: Vec<String> = norm_path
             .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .map(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+            })
             .collect();
         let mp_comps: Vec<String> = norm_mp
             .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .map(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+            })
             .collect();
         !mp_comps.is_empty()
             && path_comps.len() >= mp_comps.len()
