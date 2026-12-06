@@ -800,6 +800,9 @@ async fn test_403_413_and_507_new_uploads_suppress_retries_until_file_changes_an
     assert_eq!(store.count_rejected_uploads().unwrap(), 2);
 }
 
+// Windows NTFS is case-insensitive and cannot simultaneously hold `report.pdf` and `Report.pdf`
+// in the same directory; case-only sibling collision detection applies on case-sensitive Unix FS.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn test_case_only_sibling_collisions_skip_newcomer_for_tracked_untracked_and_scoped_scans() {
     let server = MockServer::start().await;
@@ -1248,6 +1251,9 @@ async fn test_exfat_mount_disables_synthetic_inode_moves_and_falls_back_safely_o
     assert_eq!(updated.local_ino, None);
 }
 
+// Windows NTFS is case-insensitive and cannot simultaneously hold `report.pdf` and `Report.pdf`
+// in the same directory; case-only sibling protection applies on case-sensitive Unix filesystems.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn test_deselect_strict_protects_case_colliding_siblings_and_respects_root_anchored_boxignore(
 ) {

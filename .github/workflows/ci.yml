@@ -222,6 +222,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --workspace
           $stage = Join-Path $env:RUNNER_TEMP ("obs-win-smoke-" + [guid]::NewGuid().ToString("N"))
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
