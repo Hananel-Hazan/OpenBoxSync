@@ -405,16 +405,21 @@ pub fn heal_systemd_user_service_if_enabled(
         return Ok(false);
     }
     let unit_path = real_home.systemd_user_service_path();
+    let existing = fs::read_to_string(&unit_path).unwrap_or_default();
+    let preserved_log_format = if existing.contains("--log-format json") {
+        LogFormat::Json
+    } else {
+        LogFormat::Compact
+    };
     let settings = store.transfer_runtime_settings().unwrap_or_default();
     let spec = SystemdServiceSpec {
         exec_path: exec_path.to_path_buf(),
         state_root: state_root.to_path_buf(),
-        log_format: LogFormat::Compact,
+        log_format: preserved_log_format,
         max_upload_kbps: (settings.max_upload_kbps > 0).then_some(settings.max_upload_kbps),
         max_download_kbps: (settings.max_download_kbps > 0).then_some(settings.max_download_kbps),
     };
     let desired = render_user_service_unit(&spec);
-    let existing = fs::read_to_string(&unit_path).unwrap_or_default();
     if existing == desired {
         return Ok(false);
     }

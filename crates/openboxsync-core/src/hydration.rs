@@ -28,11 +28,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{watch, Mutex as AsyncMutex, Notify, RwLock};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{watch, Mutex as AsyncMutex, RwLock};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -223,13 +224,15 @@ struct CachedBlockEntry {
     active_readers: usize,
 }
 
+type InFlightBlockTx = Arc<watch::Sender<Option<Result<Bytes, ()>>>>;
+
 #[derive(Debug, Default)]
 struct BlockPoolState {
     blocks: HashMap<BlockKey, CachedBlockEntry>,
     clean_bytes: u64,
     reserved_bytes: u64,
     next_seq: u64,
-    in_flight: HashMap<BlockKey, Arc<Notify>>,
+    in_flight: HashMap<BlockKey, InFlightBlockTx>,
 }
 
 /// Returns `true` when `caller_comm` matches a known Linux desktop thumbnailer or file indexer.
@@ -265,6 +268,8 @@ pub struct HydrationCacheManager {
     settings: RwLock<HydrationSettings>,
     pool: Mutex<BlockPoolState>,
     open_writers: Mutex<HashMap<(i64, String), usize>>,
+    dirty_mutation_seq: Mutex<HashMap<(i64, String), u64>>,
+    next_dirty_seq: AtomicU64,
     write_staging_lock: AsyncMutex<()>,
     migration_lock: RwLock<()>,
 }
@@ -305,6 +310,8 @@ impl HydrationCacheManager {
             settings: RwLock::new(settings),
             pool: Mutex::new(BlockPoolState::default()),
             open_writers: Mutex::new(HashMap::new()),
+            dirty_mutation_seq: Mutex::new(HashMap::new()),
+            next_dirty_seq: AtomicU64::new(1),
             write_staging_lock: AsyncMutex::new(()),
             migration_lock: RwLock::new(()),
         });
@@ -720,8 +727,8 @@ impl HydrationCacheManager {
             // Fast path: check if block is already on disk in the LRU pool, or wait if in-flight.
             enum LookupAction {
                 Hit(PathBuf),
-                Wait(Arc<Notify>),
-                Fetch(Arc<Notify>),
+                Wait(watch::Receiver<Option<Result<Bytes, ()>>>),
+                Fetch(InFlightBlockTx),
             }
 
             let action = {
@@ -739,36 +746,56 @@ impl HydrationCacheManager {
                         if let Some(stale) = pool.blocks.remove(&key) {
                             pool.clean_bytes = pool.clean_bytes.saturating_sub(stale.size_bytes);
                         }
-                        let notify = Arc::new(Notify::new());
-                        pool.in_flight.insert(key.clone(), Arc::clone(&notify));
-                        LookupAction::Fetch(notify)
+                        if let Some(existing_tx) = pool.in_flight.get(&key) {
+                            LookupAction::Wait(existing_tx.subscribe())
+                        } else {
+                            let (tx, _rx) = watch::channel(None);
+                            let tx = Arc::new(tx);
+                            pool.in_flight.insert(key.clone(), Arc::clone(&tx));
+                            LookupAction::Fetch(tx)
+                        }
                     }
-                } else if let Some(existing_notify) = pool.in_flight.get(&key) {
-                    LookupAction::Wait(Arc::clone(existing_notify))
+                } else if let Some(existing_tx) = pool.in_flight.get(&key) {
+                    LookupAction::Wait(existing_tx.subscribe())
                 } else {
-                    let notify = Arc::new(Notify::new());
-                    pool.in_flight.insert(key.clone(), Arc::clone(&notify));
-                    LookupAction::Fetch(notify)
+                    let (tx, _rx) = watch::channel(None);
+                    let tx = Arc::new(tx);
+                    pool.in_flight.insert(key.clone(), Arc::clone(&tx));
+                    LookupAction::Fetch(tx)
                 }
             };
 
             match action {
                 LookupAction::Hit(path) => {
+                    let _reader_guard = ActiveBlockReaderGuard {
+                        manager: self,
+                        key: key.clone(),
+                    };
                     let read_res = read_local_file_slice(&path, in_block_offset as u64, dst);
-                    {
-                        let mut pool = self.lock_pool();
-                        if let Some(entry) = pool.blocks.get_mut(&key) {
-                            entry.active_readers = entry.active_readers.saturating_sub(1);
-                            entry.last_accessed = Instant::now();
-                        }
-                    }
                     return read_res.map_err(HydrationError::Io);
                 }
-                LookupAction::Wait(notify) => {
-                    notify.notified().await;
+                LookupAction::Wait(mut rx) => {
+                    let waited = rx.wait_for(|v| v.is_some()).await;
+                    if let Ok(val) = waited {
+                        if let Some(Ok(ref data)) = *val {
+                            if in_block_offset >= data.len() {
+                                return Ok(0);
+                            }
+                            let avail = (data.len() - in_block_offset).min(dst.len());
+                            dst[..avail]
+                                .copy_from_slice(&data[in_block_offset..in_block_offset + avail]);
+                            return Ok(avail);
+                        }
+                    }
                     continue;
                 }
-                LookupAction::Fetch(notify) => {
+                LookupAction::Fetch(tx) => {
+                    let mut inflight_guard = InFlightBlockGuard {
+                        manager: self,
+                        key: key.clone(),
+                        tx,
+                        completed: false,
+                    };
                     let fetch_res = self
                         .fetch_and_populate_block(
                             spec,
@@ -778,19 +805,22 @@ impl HydrationCacheManager {
                             expected_len,
                         )
                         .await;
-                    {
-                        let mut pool = self.lock_pool();
-                        pool.in_flight.remove(&key);
+                    match fetch_res {
+                        Ok(data) => {
+                            inflight_guard.complete(Some(data.clone()));
+                            if in_block_offset >= data.len() {
+                                return Ok(0);
+                            }
+                            let avail = (data.len() - in_block_offset).min(dst.len());
+                            dst[..avail]
+                                .copy_from_slice(&data[in_block_offset..in_block_offset + avail]);
+                            return Ok(avail);
+                        }
+                        Err(err) => {
+                            inflight_guard.complete(None);
+                            return Err(err);
+                        }
                     }
-                    notify.notify_waiters();
-
-                    let data = fetch_res?;
-                    if in_block_offset >= data.len() {
-                        return Ok(0);
-                    }
-                    let avail = (data.len() - in_block_offset).min(dst.len());
-                    dst[..avail].copy_from_slice(&data[in_block_offset..in_block_offset + avail]);
-                    return Ok(avail);
                 }
             }
         }
@@ -804,60 +834,103 @@ impl HydrationCacheManager {
         block_end_inclusive: u64,
         expected_len: usize,
     ) -> Result<Bytes, HydrationError> {
-        let resp = self
+        let max_attempts = self
             .client
-            .download_file_byte_range(
-                &spec.box_file_id,
-                block_start,
-                block_end_inclusive,
-                spec.etag.as_deref(),
-            )
-            .await?;
+            .config()
+            .max_retries
+            .saturating_add(1)
+            .clamp(1, 4);
+        let mut attempt = 0usize;
+        let data = loop {
+            let resp = self
+                .client
+                .download_file_byte_range(
+                    &spec.box_file_id,
+                    block_start,
+                    block_end_inclusive,
+                    spec.etag.as_deref(),
+                )
+                .await?;
 
-        let status = resp.status();
-        if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            return Ok(Bytes::new());
-        }
-
-        let resp_etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim_matches('"').to_string());
-
-        if let (Some(expected_etag), Some(actual_etag)) = (&spec.etag, &resp_etag) {
-            if actual_etag != expected_etag {
-                self.invalidate_file_blocks_except_etag(&spec.box_file_id, Some(actual_etag));
+            let status = resp.status();
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                return Ok(Bytes::new());
             }
-        }
 
-        let data = if status == StatusCode::PARTIAL_CONTENT {
-            let raw = resp
-                .bytes()
-                .await
-                .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
-            self.client
-                .bandwidth_limiter()
-                .acquire_download(raw.len())
-                .await;
-            if raw.len() > expected_len {
-                raw.slice(..expected_len)
+            let resp_etag = resp
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim_matches('"').to_string());
+
+            if let (Some(expected_etag), Some(actual_etag)) = (&spec.etag, &resp_etag) {
+                if actual_etag != expected_etag {
+                    self.invalidate_file_blocks_except_etag(&spec.box_file_id, Some(actual_etag));
+                }
+            }
+
+            let stream_res: Result<Bytes, HydrationError> = if status == StatusCode::PARTIAL_CONTENT
+            {
+                let mut out = BytesMut::with_capacity(expected_len);
+                let mut stream = resp.bytes_stream();
+                let mut err_opt: Option<HydrationError> = None;
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = match chunk_res {
+                        Ok(c) => c,
+                        Err(e) => {
+                            err_opt = Some(HydrationError::Api(BoxApiError::Http(
+                                crate::box_api::sanitize_reqwest_error(&e, ""),
+                            )));
+                            break;
+                        }
+                    };
+                    self.client
+                        .bandwidth_limiter()
+                        .acquire_download(chunk.len())
+                        .await;
+                    if out.len() < expected_len {
+                        let take = (expected_len - out.len()).min(chunk.len());
+                        out.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                match err_opt {
+                    Some(e) => Err(e),
+                    None => Ok(out.freeze()),
+                }
             } else {
-                raw
+                // 200 OK (e.g. `If-Range` mismatched because remote file updated, or server ignored Range):
+                // stream in O(1) RAM, skipping `[0..block_start)` and capturing `[block_start..=block_end_inclusive]`.
+                if block_start > 0 && spec.etag.is_some() {
+                    self.invalidate_file_blocks_except_etag(
+                        &spec.box_file_id,
+                        resp_etag.as_deref(),
+                    );
+                }
+                extract_window_from_stream(
+                    resp,
+                    block_start,
+                    expected_len,
+                    self.client.bandwidth_limiter(),
+                )
+                .await
+            };
+
+            match stream_res {
+                Ok(bytes) => break bytes,
+                Err(HydrationError::Api(BoxApiError::Http(_))) if attempt + 1 < max_attempts => {
+                    let delay = self
+                        .client
+                        .config()
+                        .base_retry_delay
+                        .saturating_mul(1u32 << attempt.min(4))
+                        .min(Duration::from_secs(1));
+                    attempt += 1;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                Err(err) => return Err(err),
             }
-        } else {
-            // 200 OK (e.g. `If-Range` mismatched because remote file updated, or server ignored Range):
-            // stream in O(1) RAM, skipping `[0..block_start)` and capturing `[block_start..=block_end_inclusive]`.
-            if block_start > 0 && spec.etag.is_some() {
-                self.invalidate_file_blocks_except_etag(&spec.box_file_id, resp_etag.as_deref());
-            }
-            extract_window_from_stream(
-                resp,
-                block_start,
-                expected_len,
-                self.client.bandwidth_limiter(),
-            )
-            .await?
         };
 
         if data.is_empty() {
@@ -874,6 +947,10 @@ impl HydrationCacheManager {
             if let Some(evicted_paths) =
                 self.reserve_pool_bytes_evicting_lru(data_len, settings.max_cache_bytes)
             {
+                let mut res_guard = PoolReservationGuard {
+                    manager: self,
+                    reserved_bytes: data_len,
+                };
                 for p in evicted_paths {
                     let _ = fs::remove_file(p);
                 }
@@ -887,9 +964,18 @@ impl HydrationCacheManager {
                     key.block_idx
                 ));
 
-                match write_cache_file_atomic(&blk_dir, &blk_path, &data, strict_perms) {
+                // Clean read blocks are ephemeral and re-fetchable from Box, so skip fdatasync
+                // to avoid per-block SSD fsync stalls during heavy streaming reads.
+                match write_cache_file_atomic_with_sync(
+                    &blk_dir,
+                    &blk_path,
+                    &data,
+                    strict_perms,
+                    false,
+                ) {
                     Ok(()) => {
                         let mut pool = self.lock_pool();
+                        res_guard.defuse();
                         pool.reserved_bytes = pool.reserved_bytes.saturating_sub(data_len);
                         pool.next_seq = pool.next_seq.wrapping_add(1);
                         let seq = pool.next_seq;
@@ -909,8 +995,7 @@ impl HydrationCacheManager {
                         pool.clean_bytes += data_len;
                     }
                     Err(err) => {
-                        let mut pool = self.lock_pool();
-                        pool.reserved_bytes = pool.reserved_bytes.saturating_sub(data_len);
+                        drop(res_guard);
                         tracing::warn!(
                             path = %blk_path.display(),
                             error = %err,
@@ -1197,116 +1282,169 @@ impl HydrationCacheManager {
         spec: &RemoteFileSpec,
         truncate: bool,
     ) -> Result<WritableStagingHandle, HydrationError> {
-        let _mig_guard = self.migration_lock.read().await;
-        let _stg_guard = self.write_staging_lock.lock().await;
-
-        let settings = self.settings.read().await.clone();
-        let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
-        ensure_cache_subdirs(&settings.cache_dir, strict_perms)?;
-
         let norm_rel = normalize_rel(&spec.rel_path);
-        let stg_dir = staging_subdir(&settings.cache_dir);
 
-        let existing_dirty = self
-            .store
-            .get_dirty_staging_by_rel_path(spec.sync_root_id, &norm_rel)?;
+        // Phase 1: check under staging lock whether a dirty staging file already exists or can
+        // be materialized locally without network I/O. If a network download is required, release
+        // `write_staging_lock` and `migration_lock` during the download so concurrent opens,
+        // renames, and atomic saves across other files are never blocked by a slow download.
+        let mut downloaded_tmp: Option<TempFileCleanupGuard> = None;
+        loop {
+            let need_download: Option<(PathBuf, bool)> = {
+                let _mig_guard = self.migration_lock.read().await;
+                let _stg_guard = self.write_staging_lock.lock().await;
 
-        let dirty_row = if let Some(existing) = existing_dirty {
-            let stg_path = PathBuf::from(&existing.staging_path);
-            if truncate || !stg_path.exists() {
-                write_cache_file_atomic(&stg_dir, &stg_path, &[], strict_perms)?;
-            }
-            let meta = fs::metadata(&stg_path)?;
-            let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-            let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
-            self.store.update_dirty_staging_metadata(
-                existing.id,
-                meta.len(),
-                mtime_ns,
-                mtime_rfc.as_deref(),
-                DirtyStagingState::PendingUpload,
-            )?
-        } else {
-            let stg_path = stg_dir.join(format!("{}_{}.stg", spec.sync_root_id, Uuid::new_v4()));
-            if truncate || spec.size == 0 {
-                write_cache_file_atomic(&stg_dir, &stg_path, &[], strict_perms)?;
-            } else {
-                let mut copied_from_pin = false;
-                if let Some(pin) = self
+                let settings = self.settings.read().await.clone();
+                let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+                ensure_cache_subdirs(&settings.cache_dir, strict_perms)?;
+                let stg_dir = staging_subdir(&settings.cache_dir);
+
+                let existing_dirty = self
                     .store
-                    .get_pinned_item_by_box_id(spec.sync_root_id, &spec.box_file_id)?
-                {
-                    if pin.hydrated && pin.expected_etag == spec.etag {
-                        if let Some(ref p_str) = pin.pinned_path {
-                            let p_path = Path::new(p_str);
-                            if p_path.is_file() {
-                                fs::copy(p_path, &stg_path)?;
-                                apply_staging_perms(&stg_path, strict_perms)?;
-                                copied_from_pin = true;
+                    .get_dirty_staging_by_rel_path(spec.sync_root_id, &norm_rel)?;
+
+                if let Some(existing) = existing_dirty {
+                    // Another writer already materialized a staging file; drop any speculative
+                    // download temp file and share the existing staging inode.
+                    drop(downloaded_tmp.take());
+                    let stg_path = PathBuf::from(&existing.staging_path);
+                    if !stg_path.exists() {
+                        write_cache_file_atomic(&stg_dir, &stg_path, &[], strict_perms)?;
+                    } else if truncate {
+                        // Truncate in place so any co-open `WritableStagingHandle` keeps pointing
+                        // at the same inode instead of an unlinked orphan.
+                        let f = OpenOptions::new()
+                            .write(true)
+                            .truncate(true)
+                            .open(&stg_path)?;
+                        f.sync_data()?;
+                    }
+                    let meta = fs::metadata(&stg_path)?;
+                    let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
+                    let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
+                    let dirty_row = self.store.update_dirty_staging_metadata(
+                        existing.id,
+                        meta.len(),
+                        mtime_ns,
+                        mtime_rfc.as_deref(),
+                        DirtyStagingState::PendingUpload,
+                    )?;
+                    self.bump_dirty_seq(spec.sync_root_id, &norm_rel);
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&dirty_row.staging_path)?;
+                    self.increment_writer(spec.sync_root_id, &norm_rel);
+                    return Ok(WritableStagingHandle {
+                        manager: Arc::clone(self),
+                        dirty_id: dirty_row.id,
+                        sync_root_id: spec.sync_root_id,
+                        rel_path: norm_rel,
+                        staging_path: PathBuf::from(&dirty_row.staging_path),
+                        file: Mutex::new(file),
+                        closed: false,
+                    });
+                }
+
+                let stg_path =
+                    stg_dir.join(format!("{}_{}.stg", spec.sync_root_id, Uuid::new_v4()));
+                let mut materialized = false;
+                if truncate || spec.size == 0 {
+                    write_cache_file_atomic(&stg_dir, &stg_path, &[], strict_perms)?;
+                    materialized = true;
+                } else if let Some(mut dl_guard) = downloaded_tmp.take() {
+                    if let Some(dl_path) = dl_guard.take() {
+                        move_file_with_fallback(&dl_path, &stg_path, strict_perms)?;
+                        materialized = true;
+                    }
+                } else {
+                    if let Some(pin) = self
+                        .store
+                        .get_pinned_item_by_box_id(spec.sync_root_id, &spec.box_file_id)?
+                    {
+                        if pin.hydrated && pin.expected_etag == spec.etag {
+                            if let Some(ref p_str) = pin.pinned_path {
+                                let p_path = Path::new(p_str);
+                                if p_path.is_file() {
+                                    fs::copy(p_path, &stg_path)?;
+                                    apply_staging_perms(&stg_path, strict_perms)?;
+                                    materialized = true;
+                                }
                             }
                         }
                     }
+
+                    if !materialized
+                        && self.try_materialize_from_cached_blocks(
+                            spec,
+                            &stg_dir,
+                            &stg_path,
+                            strict_perms,
+                        )?
+                    {
+                        materialized = true;
+                    }
                 }
 
-                if !copied_from_pin
-                    && !self.try_materialize_from_cached_blocks(
-                        spec,
-                        &stg_dir,
-                        &stg_path,
-                        strict_perms,
-                    )?
-                {
-                    download_remote_to_local_verified(
-                        &self.client,
-                        &spec.box_file_id,
-                        &norm_rel,
-                        spec.size,
-                        spec.sha1.as_deref(),
-                        spec.etag.as_deref(),
-                        spec.content_modified_at.as_deref(),
-                        &stg_dir,
-                        &stg_path,
-                        strict_perms,
-                    )
-                    .await?;
+                if materialized {
+                    let meta = fs::metadata(&stg_path)?;
+                    let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
+                    let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
+                    let dirty_row = self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
+                        sync_root_id: spec.sync_root_id,
+                        rel_path: norm_rel.clone(),
+                        parent_box_id: spec.parent_box_id.clone(),
+                        box_file_id: Some(spec.box_file_id.clone()),
+                        base_etag: spec.etag.clone(),
+                        base_sha1: spec.sha1.clone(),
+                        content_modified_at: mtime_rfc,
+                        staging_path: stg_path.to_string_lossy().into_owned(),
+                        size: meta.len(),
+                        local_mtime_ns: mtime_ns,
+                        dirty_state: DirtyStagingState::PendingUpload,
+                        rejection_reason: None,
+                        last_error: None,
+                    })?;
+                    self.bump_dirty_seq(spec.sync_root_id, &norm_rel);
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&dirty_row.staging_path)?;
+                    self.increment_writer(spec.sync_root_id, &norm_rel);
+                    return Ok(WritableStagingHandle {
+                        manager: Arc::clone(self),
+                        dirty_id: dirty_row.id,
+                        sync_root_id: spec.sync_root_id,
+                        rel_path: norm_rel,
+                        staging_path: PathBuf::from(&dirty_row.staging_path),
+                        file: Mutex::new(file),
+                        closed: false,
+                    });
                 }
-            }
 
-            let meta = fs::metadata(&stg_path)?;
-            let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-            let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
-            self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
-                sync_root_id: spec.sync_root_id,
-                rel_path: norm_rel.clone(),
-                parent_box_id: spec.parent_box_id.clone(),
-                box_file_id: Some(spec.box_file_id.clone()),
-                base_etag: spec.etag.clone(),
-                base_sha1: spec.sha1.clone(),
-                content_modified_at: mtime_rfc,
-                staging_path: stg_path.to_string_lossy().into_owned(),
-                size: meta.len(),
-                local_mtime_ns: mtime_ns,
-                dirty_state: DirtyStagingState::PendingUpload,
-                rejection_reason: None,
-                last_error: None,
-            })?
-        };
+                Some((stg_dir, strict_perms))
+            };
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&dirty_row.staging_path)?;
-        self.increment_writer(spec.sync_root_id, &norm_rel);
-
-        Ok(WritableStagingHandle {
-            manager: Arc::clone(self),
-            dirty_id: dirty_row.id,
-            sync_root_id: spec.sync_root_id,
-            rel_path: norm_rel,
-            staging_path: PathBuf::from(&dirty_row.staging_path),
-            file: Mutex::new(file),
-            closed: false,
-        })
+            let Some((dl_dir, dl_strict_perms)) = need_download else {
+                unreachable!("materialized path always returns")
+            };
+            let dl_tmp = dl_dir.join(format!(".{}_{}.dl.stg", spec.sync_root_id, Uuid::new_v4()));
+            let dl_guard = TempFileCleanupGuard::new(dl_tmp.clone());
+            download_remote_to_local_verified(
+                &self.client,
+                &spec.box_file_id,
+                &norm_rel,
+                spec.size,
+                spec.sha1.as_deref(),
+                spec.etag.as_deref(),
+                spec.content_modified_at.as_deref(),
+                &dl_dir,
+                &dl_tmp,
+                dl_strict_perms,
+            )
+            .await?;
+            downloaded_tmp = Some(dl_guard);
+        }
     }
 
     /// Creates or opens a brand-new writable file inside an `OnlineOnly` folder (`O_CREAT`),
@@ -1333,8 +1471,14 @@ impl HydrationCacheManager {
             .get_dirty_staging_by_rel_path(sync_root_id, &norm_rel)?
         {
             let stg_path = PathBuf::from(&existing.staging_path);
-            if truncate || !stg_path.exists() {
+            if !stg_path.exists() {
                 write_cache_file_atomic(&stg_dir, &stg_path, &[], strict_perms)?;
+            } else if truncate {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&stg_path)?;
+                f.sync_data()?;
             }
             let meta = fs::metadata(&stg_path)?;
             let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
@@ -1368,6 +1512,7 @@ impl HydrationCacheManager {
                 last_error: None,
             })?
         };
+        self.bump_dirty_seq(sync_root_id, &norm_rel);
 
         let file = OpenOptions::new()
             .read(true)
@@ -1430,9 +1575,14 @@ impl HydrationCacheManager {
             .store
             .get_dirty_staging_by_rel_path(sync_root_id, &norm_dst)?
         {
-            let prev_path = Path::new(&prev.staging_path);
-            if prev_path != new_stg_path && prev_path.exists() {
-                let _ = fs::remove_file(prev_path);
+            // Never unlink the previous staging file while `flush_dirty_file()` is actively
+            // uploading it — `flush_dirty_file()` owns cleanup of its superseded `stg_path`
+            // once the upload finishes so in-flight reads never hit `ENOENT` or sharing errors.
+            if prev.dirty_state != DirtyStagingState::Uploading {
+                let prev_path = Path::new(&prev.staging_path);
+                if prev_path != new_stg_path && prev_path.exists() {
+                    let _ = fs::remove_file(prev_path);
+                }
             }
         }
 
@@ -1441,7 +1591,7 @@ impl HydrationCacheManager {
         let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
         let row = self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
             sync_root_id,
-            rel_path: norm_dst,
+            rel_path: norm_dst.clone(),
             parent_box_id: parent_box_id.to_string(),
             box_file_id: target_spec.map(|s| s.box_file_id.clone()),
             base_etag: target_spec.and_then(|s| s.etag.clone()),
@@ -1454,6 +1604,7 @@ impl HydrationCacheManager {
             rejection_reason: None,
             last_error: None,
         })?;
+        self.bump_dirty_seq(sync_root_id, &norm_dst);
         Ok(row)
     }
 
@@ -1521,6 +1672,8 @@ impl HydrationCacheManager {
                 let _ = fs::remove_file(p);
             }
         }
+        self.bump_dirty_seq(sync_root_id, &norm_from);
+        self.bump_dirty_seq(sync_root_id, &norm_to);
 
         Ok((updated, superseded_remote_id))
     }
@@ -1561,31 +1714,47 @@ impl HydrationCacheManager {
         rel_path: &str,
     ) -> Result<DirtyFlushOutcome, HydrationError> {
         let norm_rel = normalize_rel(rel_path);
-        if self.writer_count(sync_root_id, &norm_rel) > 0 {
-            return Ok(DirtyFlushOutcome::SkippedOpenHandle);
-        }
 
-        let Some(dirty) = self
-            .store
-            .get_dirty_staging_by_rel_path(sync_root_id, &norm_rel)?
-        else {
-            return Err(HydrationError::Db(DbError::NotFound(format!(
-                "dirty_staging_file root={sync_root_id} rel_path={norm_rel}"
-            ))));
+        // Snapshot staging row, metadata, and mutation generation atomically under the same
+        // `migration_lock -> write_staging_lock` lock order used by all staging writers.
+        let (dirty, stg_path, disk_size, disk_mtime_ns, mtime_rfc, start_seq) = {
+            let _mig_guard = self.migration_lock.read().await;
+            let _stg_guard = self.write_staging_lock.lock().await;
+            if self.writer_count(sync_root_id, &norm_rel) > 0 {
+                return Ok(DirtyFlushOutcome::SkippedOpenHandle);
+            }
+
+            let Some(dirty) = self
+                .store
+                .get_dirty_staging_by_rel_path(sync_root_id, &norm_rel)?
+            else {
+                return Err(HydrationError::Db(DbError::NotFound(format!(
+                    "dirty_staging_file root={sync_root_id} rel_path={norm_rel}"
+                ))));
+            };
+
+            let stg_path = PathBuf::from(&dirty.staging_path);
+            let meta = fs::metadata(&stg_path)?;
+            let disk_size = meta.len();
+            let disk_mtime_ns = metadata_mtime_ns(&meta).unwrap_or(dirty.local_mtime_ns);
+            let mtime_rfc = format_mtime_ns_rfc3339(disk_mtime_ns);
+            let start_seq = self.dirty_seq(sync_root_id, &norm_rel);
+
+            self.store.update_dirty_staging_state(
+                dirty.id,
+                DirtyStagingState::Uploading,
+                None,
+                None,
+            )?;
+            (
+                dirty,
+                stg_path,
+                disk_size,
+                disk_mtime_ns,
+                mtime_rfc,
+                start_seq,
+            )
         };
-
-        let stg_path = PathBuf::from(&dirty.staging_path);
-        let meta = fs::metadata(&stg_path)?;
-        let disk_size = meta.len();
-        let disk_mtime_ns = metadata_mtime_ns(&meta).unwrap_or(dirty.local_mtime_ns);
-        let mtime_rfc = format_mtime_ns_rfc3339(disk_mtime_ns);
-
-        self.store.update_dirty_staging_state(
-            dirty.id,
-            DirtyStagingState::Uploading,
-            None,
-            None,
-        )?;
 
         let upload_res = upload_file_smart(
             &self.client,
@@ -1610,67 +1779,123 @@ impl HydrationCacheManager {
                     .delete_rejected_upload(dirty.sync_root_id, &dirty.rel_path);
                 self.invalidate_file_blocks_except_etag(&up.entry.id, up.entry.etag.as_deref());
 
-                // Verify the staging file was not reopened or mutated concurrently while uploading.
-                let cur_writers = self.writer_count(dirty.sync_root_id, &norm_rel);
-                let cur_meta = fs::metadata(&stg_path).ok();
-                let mutated_during_upload = cur_writers > 0
-                    || cur_meta.as_ref().is_some_and(|m| {
-                        m.len() != disk_size
-                            || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns) != disk_mtime_ns
-                    });
+                // Finalize strictly under `migration_lock -> write_staging_lock` so concurrent
+                // opens, writes, or atomic-save `rename()` replacements can NEVER have their
+                // staging file unlinked or their SQLite dirty row deleted out from under them.
+                let _mig_guard = self.migration_lock.read().await;
+                let _stg_guard = self.write_staging_lock.lock().await;
 
-                if mutated_during_upload {
-                    let new_size = cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
-                    let new_mtime = cur_meta
-                        .as_ref()
-                        .and_then(metadata_mtime_ns)
-                        .unwrap_or(disk_mtime_ns);
-                    self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
-                        sync_root_id: dirty.sync_root_id,
-                        rel_path: dirty.rel_path,
-                        parent_box_id: dirty.parent_box_id,
-                        box_file_id: Some(up.entry.id.clone()),
-                        base_etag: up.entry.etag.clone(),
-                        base_sha1: Some(up.file_sha1_hex.clone()),
-                        content_modified_at: format_mtime_ns_rfc3339(new_mtime),
-                        staging_path: dirty.staging_path,
-                        size: new_size,
-                        local_mtime_ns: new_mtime,
-                        dirty_state: DirtyStagingState::PendingUpload,
-                        rejection_reason: None,
-                        last_error: None,
-                    })?;
-                } else {
-                    let _mig_guard = self.migration_lock.read().await;
-                    let settings = self.settings.read().await.clone();
-                    let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+                let current_row = self
+                    .store
+                    .get_dirty_staging_by_rel_path(dirty.sync_root_id, &norm_rel)?;
 
-                    if self
-                        .store
-                        .get_pinned_item_by_box_id(dirty.sync_root_id, &up.entry.id)?
-                        .is_some()
-                    {
-                        let pin_path = pinned_subdir(&settings.cache_dir).join(format!(
-                            "{}_{}.pin",
-                            dirty.sync_root_id,
-                            sanitize_id(&up.entry.id)
-                        ));
-                        let _ = move_file_with_fallback(&stg_path, &pin_path, strict_perms);
-                        let _ = self.store.update_pinned_item_hydration(
-                            dirty.sync_root_id,
-                            &up.entry.id,
-                            Some(&pin_path.to_string_lossy()),
-                            Some(disk_size),
-                            Some(&up.file_sha1_hex),
-                            up.entry.etag.as_deref(),
-                            pin_path.is_file(),
-                        );
-                    } else {
-                        let _ = fs::remove_file(&stg_path);
+                match current_row {
+                    None => {
+                        // Row was already removed or rebound to another path while uploading.
+                        if stg_path.exists() {
+                            let _ = fs::remove_file(&stg_path);
+                        }
                     }
+                    Some(cur) if cur.id != dirty.id || cur.staging_path != dirty.staging_path => {
+                        // An atomic save (`adopt_scratch_into_dirty_staging`) or rename replaced
+                        // the staging file while our upload was in flight. Clean up our superseded
+                        // staging file, preserve the newer staging file, and update its Box target
+                        // metadata so the next upload cleanly versions on top of `up.entry`!
+                        let cur_path = Path::new(&cur.staging_path);
+                        if stg_path != cur_path && stg_path.exists() {
+                            let _ = fs::remove_file(&stg_path);
+                        }
+                        let cur_meta = fs::metadata(cur_path).ok();
+                        let new_size = cur_meta
+                            .as_ref()
+                            .map(|m| m.len())
+                            .unwrap_or(cur.size.max(0) as u64);
+                        let new_mtime = cur_meta
+                            .as_ref()
+                            .and_then(metadata_mtime_ns)
+                            .unwrap_or(cur.local_mtime_ns);
+                        self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
+                            sync_root_id: cur.sync_root_id,
+                            rel_path: cur.rel_path,
+                            parent_box_id: cur.parent_box_id,
+                            box_file_id: Some(up.entry.id.clone()),
+                            base_etag: up.entry.etag.clone(),
+                            base_sha1: Some(up.file_sha1_hex.clone()),
+                            content_modified_at: format_mtime_ns_rfc3339(new_mtime),
+                            staging_path: cur.staging_path,
+                            size: new_size,
+                            local_mtime_ns: new_mtime,
+                            dirty_state: DirtyStagingState::PendingUpload,
+                            rejection_reason: None,
+                            last_error: None,
+                        })?;
+                    }
+                    Some(_cur) => {
+                        let cur_writers = self.writer_count(dirty.sync_root_id, &norm_rel);
+                        let cur_seq = self.dirty_seq(dirty.sync_root_id, &norm_rel);
+                        let cur_meta = fs::metadata(&stg_path).ok();
+                        let mutated_during_upload = cur_writers > 0
+                            || cur_seq != start_seq
+                            || cur_meta.as_ref().is_none_or(|m| {
+                                m.len() != disk_size
+                                    || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns)
+                                        != disk_mtime_ns
+                            });
 
-                    self.store.delete_dirty_staging_file(dirty.id)?;
-                    let _ = self.store.reclaim_space();
+                        if mutated_during_upload {
+                            let new_size = cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
+                            let new_mtime = cur_meta
+                                .as_ref()
+                                .and_then(metadata_mtime_ns)
+                                .unwrap_or(disk_mtime_ns);
+                            self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
+                                sync_root_id: dirty.sync_root_id,
+                                rel_path: dirty.rel_path,
+                                parent_box_id: dirty.parent_box_id,
+                                box_file_id: Some(up.entry.id.clone()),
+                                base_etag: up.entry.etag.clone(),
+                                base_sha1: Some(up.file_sha1_hex.clone()),
+                                content_modified_at: format_mtime_ns_rfc3339(new_mtime),
+                                staging_path: dirty.staging_path,
+                                size: new_size,
+                                local_mtime_ns: new_mtime,
+                                dirty_state: DirtyStagingState::PendingUpload,
+                                rejection_reason: None,
+                                last_error: None,
+                            })?;
+                        } else {
+                            let settings = self.settings.read().await.clone();
+                            let strict_perms =
+                                is_path_inside(&settings.cache_dir, self.app_paths.root());
+
+                            if self
+                                .store
+                                .get_pinned_item_by_box_id(dirty.sync_root_id, &up.entry.id)?
+                                .is_some()
+                            {
+                                let pin_path = pinned_subdir(&settings.cache_dir).join(format!(
+                                    "{}_{}.pin",
+                                    dirty.sync_root_id,
+                                    sanitize_id(&up.entry.id)
+                                ));
+                                let _ = move_file_with_fallback(&stg_path, &pin_path, strict_perms);
+                                let _ = self.store.update_pinned_item_hydration(
+                                    dirty.sync_root_id,
+                                    &up.entry.id,
+                                    Some(&pin_path.to_string_lossy()),
+                                    Some(disk_size),
+                                    Some(&up.file_sha1_hex),
+                                    up.entry.etag.as_deref(),
+                                    pin_path.is_file(),
+                                );
+                            } else {
+                                let _ = fs::remove_file(&stg_path);
+                            }
+
+                            self.store.delete_dirty_staging_file(dirty.id)?;
+                            let _ = self.store.reclaim_space();
+                        }
+                    }
                 }
 
                 Ok(DirtyFlushOutcome::Uploaded {
@@ -1774,12 +1999,43 @@ impl HydrationCacheManager {
             }
             Err(err) => {
                 let err_str = err.to_string();
-                let _ = self.store.update_dirty_staging_state(
-                    dirty.id,
-                    DirtyStagingState::PendingUpload,
-                    None,
-                    Some(&err_str),
-                );
+                let _mig_guard = self.migration_lock.read().await;
+                let _stg_guard = self.write_staging_lock.lock().await;
+                match self
+                    .store
+                    .get_dirty_staging_by_rel_path(dirty.sync_root_id, &norm_rel)
+                {
+                    Ok(Some(cur))
+                        if cur.id == dirty.id && cur.staging_path == dirty.staging_path =>
+                    {
+                        let _ = self.store.update_dirty_staging_state(
+                            dirty.id,
+                            DirtyStagingState::PendingUpload,
+                            None,
+                            Some(&err_str),
+                        );
+                    }
+                    Ok(Some(cur)) => {
+                        // A newer atomic save superseded this upload; remove only our old file
+                        // without overwriting the newer staging row's state.
+                        if Path::new(&cur.staging_path) != stg_path && stg_path.exists() {
+                            let _ = fs::remove_file(&stg_path);
+                        }
+                    }
+                    Ok(None) => {
+                        if stg_path.exists() {
+                            let _ = fs::remove_file(&stg_path);
+                        }
+                    }
+                    Err(_) => {
+                        let _ = self.store.update_dirty_staging_state(
+                            dirty.id,
+                            DirtyStagingState::PendingUpload,
+                            None,
+                            Some(&err_str),
+                        );
+                    }
+                }
                 Err(HydrationError::Transfer(err))
             }
         }
@@ -1983,9 +2239,32 @@ impl HydrationCacheManager {
                 if let Some(ref bid) = dirty.box_file_id {
                     self.invalidate_file_blocks_except_etag(bid, None);
                 }
-                let _ = fs::remove_file(stg_path);
-                self.store.delete_dirty_staging_file(dirty.id)?;
-                let _ = self.store.reclaim_space();
+                {
+                    let _mig_guard = self.migration_lock.read().await;
+                    let _stg_guard = self.write_staging_lock.lock().await;
+                    let cur_opt = self
+                        .store
+                        .get_dirty_staging_by_rel_path(dirty.sync_root_id, &dirty.rel_path)?;
+                    match cur_opt {
+                        Some(cur)
+                            if cur.id == dirty.id && cur.staging_path == dirty.staging_path =>
+                        {
+                            let _ = fs::remove_file(stg_path);
+                            self.store.delete_dirty_staging_file(dirty.id)?;
+                            let _ = self.store.reclaim_space();
+                        }
+                        Some(cur) => {
+                            if Path::new(&cur.staging_path) != stg_path && stg_path.exists() {
+                                let _ = fs::remove_file(stg_path);
+                            }
+                        }
+                        None => {
+                            if stg_path.exists() {
+                                let _ = fs::remove_file(stg_path);
+                            }
+                        }
+                    }
+                }
                 let msg = format!(
                     "Remote version changed on Box; uploaded local edits as '{conflict_rel}' and refreshed '{}'",
                     dirty.rel_path
@@ -2006,12 +2285,43 @@ impl HydrationCacheManager {
             }
             Err(err) => {
                 let err_str = err.to_string();
-                let _ = self.store.update_dirty_staging_state(
-                    dirty.id,
-                    DirtyStagingState::PendingUpload,
-                    None,
-                    Some(&err_str),
-                );
+                let _mig_guard = self.migration_lock.read().await;
+                let _stg_guard = self.write_staging_lock.lock().await;
+                match self
+                    .store
+                    .get_dirty_staging_by_rel_path(dirty.sync_root_id, &dirty.rel_path)
+                {
+                    Ok(Some(cur))
+                        if cur.id == dirty.id && cur.staging_path == dirty.staging_path =>
+                    {
+                        let _ = self.store.update_dirty_staging_state(
+                            dirty.id,
+                            DirtyStagingState::PendingUpload,
+                            None,
+                            Some(&err_str),
+                        );
+                    }
+                    Ok(Some(cur)) => {
+                        // A newer atomic save superseded this upload; remove only our old file
+                        // without overwriting the newer staging row's state.
+                        if Path::new(&cur.staging_path) != stg_path && stg_path.exists() {
+                            let _ = fs::remove_file(stg_path);
+                        }
+                    }
+                    Ok(None) => {
+                        if stg_path.exists() {
+                            let _ = fs::remove_file(stg_path);
+                        }
+                    }
+                    Err(_) => {
+                        let _ = self.store.update_dirty_staging_state(
+                            dirty.id,
+                            DirtyStagingState::PendingUpload,
+                            None,
+                            Some(&err_str),
+                        );
+                    }
+                }
                 Err(HydrationError::Transfer(err))
             }
         }
@@ -2243,6 +2553,44 @@ impl HydrationCacheManager {
 
     // --- Resident Byte Accounting & Diagnostics ---
 
+    /// Computes actual resident local disk bytes using pre-fetched `(dirty, pinned)` overlay rows
+    /// to avoid redundant SQLite lookups on hot FUSE `getattr`/`lookup` paths.
+    pub fn item_resident_bytes_from_overlay(
+        &self,
+        box_file_id: Option<&str>,
+        dirty: Option<&DirtyStagingFile>,
+        pinned: Option<&PinnedItem>,
+    ) -> u64 {
+        if let Some(d) = dirty {
+            if let Ok(m) = fs::metadata(&d.staging_path) {
+                return m.len();
+            }
+            return d.size.max(0) as u64;
+        }
+        if let Some(pin) = pinned {
+            if pin.hydrated {
+                if let Some(ref p_str) = pin.pinned_path {
+                    if let Ok(m) = fs::metadata(p_str) {
+                        return m.len();
+                    }
+                }
+            }
+        }
+        if let Some(bid) = box_file_id {
+            let pool = self.lock_pool();
+            if pool.blocks.is_empty() {
+                return 0;
+            }
+            return pool
+                .blocks
+                .iter()
+                .filter(|(k, _)| k.box_file_id == bid)
+                .map(|(_, e)| e.size_bytes)
+                .sum();
+        }
+        0
+    }
+
     /// Returns actual local disk bytes currently allocated for an item (`0` when unhydrated
     /// `OnlineOnly`, so POSIX `getattr` can report `st_blocks = 0` and `du -sh` reports `0B`).
     pub fn item_resident_bytes(
@@ -2252,45 +2600,20 @@ impl HydrationCacheManager {
         rel_path: &str,
     ) -> Result<u64, HydrationError> {
         let norm_rel = normalize_rel(rel_path);
-        if let Some(dirty) = self
-            .store
-            .get_dirty_staging_by_rel_path(sync_root_id, &norm_rel)?
-        {
-            if let Ok(m) = fs::metadata(&dirty.staging_path) {
-                return Ok(m.len());
-            }
-            return Ok(dirty.size.max(0) as u64);
-        }
-
         if let Some(bid) = box_file_id {
-            if let Some(dirty_by_id) = self.store.get_dirty_staging_by_box_id(sync_root_id, bid)? {
-                if let Ok(m) = fs::metadata(&dirty_by_id.staging_path) {
-                    return Ok(m.len());
-                }
-                return Ok(dirty_by_id.size.max(0) as u64);
-            }
-
-            if let Some(pin) = self.store.get_pinned_item_by_box_id(sync_root_id, bid)? {
-                if pin.hydrated {
-                    if let Some(ref p_str) = pin.pinned_path {
-                        if let Ok(m) = fs::metadata(p_str) {
-                            return Ok(m.len());
-                        }
-                    }
-                }
-            }
-
-            let pool = self.lock_pool();
-            let resident: u64 = pool
-                .blocks
-                .iter()
-                .filter(|(k, _)| k.box_file_id == bid)
-                .map(|(_, e)| e.size_bytes)
-                .sum();
-            return Ok(resident);
+            let (dirty, pinned) =
+                self.store
+                    .get_online_file_overlay(sync_root_id, bid, &norm_rel)?;
+            return Ok(self.item_resident_bytes_from_overlay(
+                Some(bid),
+                dirty.as_ref(),
+                pinned.as_ref(),
+            ));
         }
-
-        Ok(0)
+        let dirty = self
+            .store
+            .get_dirty_staging_by_rel_path(sync_root_id, &norm_rel)?;
+        Ok(self.item_resident_bytes_from_overlay(None, dirty.as_ref(), None))
     }
 
     /// Returns a snapshot of current clean cache usage, active read blocks, locked dirty bytes,
@@ -2484,6 +2807,26 @@ impl HydrationCacheManager {
         map.values().sum()
     }
 
+    fn bump_dirty_seq(&self, sync_root_id: i64, norm_rel: &str) -> u64 {
+        let seq = self.next_dirty_seq.fetch_add(1, Ordering::Relaxed);
+        let mut map = self
+            .dirty_mutation_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert((sync_root_id, norm_rel.to_string()), seq);
+        seq
+    }
+
+    fn dirty_seq(&self, sync_root_id: i64, norm_rel: &str) -> u64 {
+        let map = self
+            .dirty_mutation_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&(sync_root_id, norm_rel.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Attempts to assemble `spec` locally from warm read-cache `.blk` chunks when every block
     /// of `[0..spec.size)` is already resident on disk, avoiding redundant network transfers
     /// and allowing `O_RDWR` saves even if Wi-Fi dropped after reading a file.
@@ -2650,6 +2993,8 @@ impl WritableStagingHandle {
         let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(data)?;
+        self.manager
+            .bump_dirty_seq(self.sync_root_id, &self.rel_path);
         Ok(data.len())
     }
 
@@ -2677,6 +3022,8 @@ impl WritableStagingHandle {
     pub fn set_len(&self, new_len: u64) -> Result<(), HydrationError> {
         let f = self.file.lock().unwrap_or_else(|e| e.into_inner());
         f.set_len(new_len)?;
+        self.manager
+            .bump_dirty_seq(self.sync_root_id, &self.rel_path);
         Ok(())
     }
 
@@ -2697,6 +3044,8 @@ impl WritableStagingHandle {
             mtime_rfc.as_deref(),
             DirtyStagingState::PendingUpload,
         )?;
+        self.manager
+            .bump_dirty_seq(self.sync_root_id, &self.rel_path);
         self.manager
             .decrement_writer(self.sync_root_id, &self.rel_path);
         self.closed = true;
@@ -2722,8 +3071,99 @@ impl Drop for WritableStagingHandle {
                 }
             }
             self.manager
+                .bump_dirty_seq(self.sync_root_id, &self.rel_path);
+            self.manager
                 .decrement_writer(self.sync_root_id, &self.rel_path);
             self.closed = true;
+        }
+    }
+}
+
+struct ActiveBlockReaderGuard<'a> {
+    manager: &'a HydrationCacheManager,
+    key: BlockKey,
+}
+
+impl Drop for ActiveBlockReaderGuard<'_> {
+    fn drop(&mut self) {
+        let mut pool = self.manager.lock_pool();
+        if let Some(entry) = pool.blocks.get_mut(&self.key) {
+            entry.active_readers = entry.active_readers.saturating_sub(1);
+            entry.last_accessed = Instant::now();
+        }
+    }
+}
+
+struct InFlightBlockGuard<'a> {
+    manager: &'a HydrationCacheManager,
+    key: BlockKey,
+    tx: InFlightBlockTx,
+    completed: bool,
+}
+
+impl InFlightBlockGuard<'_> {
+    fn complete(&mut self, data: Option<Bytes>) {
+        if !self.completed {
+            self.completed = true;
+            {
+                let mut pool = self.manager.lock_pool();
+                pool.in_flight.remove(&self.key);
+            }
+            let _ = self.tx.send(Some(data.ok_or(())));
+        }
+    }
+}
+
+impl Drop for InFlightBlockGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut pool = self.manager.lock_pool();
+                pool.in_flight.remove(&self.key);
+            }
+            let _ = self.tx.send(Some(Err(())));
+        }
+    }
+}
+
+struct PoolReservationGuard<'a> {
+    manager: &'a HydrationCacheManager,
+    reserved_bytes: u64,
+}
+
+impl PoolReservationGuard<'_> {
+    fn defuse(&mut self) {
+        self.reserved_bytes = 0;
+    }
+}
+
+impl Drop for PoolReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            let mut pool = self.manager.lock_pool();
+            pool.reserved_bytes = pool.reserved_bytes.saturating_sub(self.reserved_bytes);
+        }
+    }
+}
+
+struct TempFileCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn take(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
         }
     }
 }
@@ -2839,6 +3279,16 @@ fn write_cache_file_atomic(
     bytes: &[u8],
     strict_perms: bool,
 ) -> io::Result<()> {
+    write_cache_file_atomic_with_sync(dir, target_path, bytes, strict_perms, true)
+}
+
+fn write_cache_file_atomic_with_sync(
+    dir: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+    strict_perms: bool,
+    sync_data: bool,
+) -> io::Result<()> {
     ensure_dir_0700_with_policy(dir, strict_perms)?;
     let tmp_path = dir.join(format!(
         ".{}.tmp.{}",
@@ -2856,7 +3306,10 @@ fn write_cache_file_atomic(
         opts.mode(0o600);
         let mut f = opts.open(&tmp_path)?;
         f.write_all(bytes)?;
-        f.sync_data()?;
+        if sync_data {
+            f.sync_data()?;
+        }
+        drop(f);
         apply_staging_perms(&tmp_path, strict_perms)?;
         fs::rename(&tmp_path, target_path)?;
         Ok(())
@@ -2886,6 +3339,7 @@ fn move_file_with_fallback(src: &Path, dst: &Path, strict_perms: bool) -> io::Re
                 }
                 f.sync_all()?;
                 let copied_len = f.metadata()?.len();
+                drop(f);
                 if copied_len != expected_len {
                     return Err(io::Error::other(format!(
                         "cross-device cache copy size mismatch ({copied_len} != {expected_len})"
@@ -2933,9 +3387,22 @@ fn sum_regular_files_in_dir(dir: &Path) -> io::Result<u64> {
         return Ok(0);
     }
     let mut sum = 0u64;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    for entry_res in rd {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
         if meta.is_file() {
             sum += meta.len();
         }
@@ -3001,10 +3468,6 @@ async fn download_remote_to_local_verified(
         Uuid::new_v4()
     ));
 
-    let resp = client
-        .download_file_range(box_file_id, None, expected_etag)
-        .await?;
-
     let mut file = {
         let mut opts = tokio::fs::OpenOptions::new();
         opts.create_new(true).write(true);
@@ -3015,25 +3478,94 @@ async fn download_remote_to_local_verified(
 
     let mut hasher = Sha1::new();
     let mut actual_size = 0u64;
-    let mut stream = resp.bytes_stream();
+    let max_attempts = client.config().max_retries.saturating_add(1).clamp(1, 6);
+    let mut attempt = 0usize;
 
-    let stream_res: Result<(), HydrationError> = async {
+    let stream_res: Result<(), HydrationError> = loop {
+        let range_start = (actual_size > 0).then_some(actual_size);
+        let resp = match client
+            .download_file_range(box_file_id, range_start, expected_etag)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => break Err(HydrationError::Api(err)),
+        };
+
+        let status = resp.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE
+            && actual_size == expected_size
+            && actual_size > 0
+        {
+            if let Err(e) = file.flush().await {
+                break Err(HydrationError::Io(e));
+            }
+            if let Err(e) = file.sync_all().await {
+                break Err(HydrationError::Io(e));
+            }
+            break Ok(());
+        }
+
+        if status != StatusCode::PARTIAL_CONTENT && actual_size > 0 {
+            // Server returned full 200 OK instead of 206 Partial Content; reset temp file & hasher.
+            if let Err(e) = file.set_len(0).await {
+                break Err(HydrationError::Io(e));
+            }
+            if let Err(e) = file.seek(SeekFrom::Start(0)).await {
+                break Err(HydrationError::Io(e));
+            }
+            hasher = Sha1::new();
+            actual_size = 0;
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut chunk_err: Option<HydrationError> = None;
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res
-                .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = file.flush().await;
+                    chunk_err = Some(HydrationError::Api(BoxApiError::Http(
+                        crate::box_api::sanitize_reqwest_error(&e, ""),
+                    )));
+                    break;
+                }
+            };
             client
                 .bandwidth_limiter()
                 .acquire_download(chunk.len())
                 .await;
             hasher.update(&chunk);
             actual_size += chunk.len() as u64;
-            file.write_all(&chunk).await?;
+            if let Err(e) = file.write_all(&chunk).await {
+                chunk_err = Some(HydrationError::Io(e));
+                break;
+            }
         }
-        file.flush().await?;
-        file.sync_all().await?;
-        Ok(())
-    }
-    .await;
+
+        match chunk_err {
+            None => {
+                if let Err(e) = file.flush().await {
+                    break Err(HydrationError::Io(e));
+                }
+                if let Err(e) = file.sync_all().await {
+                    break Err(HydrationError::Io(e));
+                }
+                break Ok(());
+            }
+            Some(HydrationError::Api(BoxApiError::Http(_))) if attempt + 1 < max_attempts => {
+                let delay = client
+                    .config()
+                    .base_retry_delay
+                    .saturating_mul(1u32 << attempt.min(5))
+                    .min(Duration::from_secs(2));
+                attempt += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Some(err) => break Err(err),
+        }
+    };
 
     drop(file);
     if let Err(err) = stream_res {

@@ -330,6 +330,7 @@ fn run_windows_devicechange_loop(
     hwnd_slot.store(0, Ordering::SeqCst);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
         drop(Box::from_raw(state_ptr));
     }
 }

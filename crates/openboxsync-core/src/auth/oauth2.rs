@@ -324,6 +324,8 @@ impl NativeOAuth2Provider {
         let initial = StoredOAuth2Tokens::load(&tokens_path)?;
         let http = reqwest::Client::builder()
             .use_rustls_tls()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| AuthError::Http(e.to_string()))?;
 

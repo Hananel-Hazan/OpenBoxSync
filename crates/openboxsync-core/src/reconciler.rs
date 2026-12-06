@@ -14,6 +14,7 @@ use crate::platform::{
     remove_file_with_lock_retry, rename_with_lock_retry, to_os_fs_path, validate_windows_rel_path,
     ACTIVITY_CATEGORY_WINDOWS_NAME_INCOMPATIBLE,
 };
+pub use crate::queue::CancelSignal;
 use crate::queue::{TransferLane, TwoLaneExecutor};
 #[cfg(unix)]
 use crate::startup::is_virtual_fuse_fstype;
@@ -33,49 +34,15 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::Notify;
 
 pub const DEFAULT_LARGE_CONFLICT_BYTES: u64 = 500 * 1024 * 1024;
 pub const DEFAULT_MAX_LOCAL_DELETES_PER_BATCH: usize = 50;
 pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_REMOTE_CRAWL_CONCURRENCY: usize = 8;
-
-/// Thread-safe cooperative cancellation signal usable in both async (`tokio::select!`)
-/// and synchronous `spawn_blocking` loops.
-#[derive(Debug, Clone, Default)]
-pub struct CancelSignal {
-    inner: Arc<(AtomicBool, Notify)>,
-}
-
-impl CancelSignal {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn cancel(&self) {
-        if !self.inner.0.swap(true, Ordering::SeqCst) {
-            self.inner.1.notify_waiters();
-        }
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.inner.0.load(Ordering::SeqCst)
-    }
-
-    pub async fn cancelled(&self) {
-        let notified = self.inner.1.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.is_cancelled() {
-            return;
-        }
-        notified.await;
-    }
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalScanProgress {
@@ -796,12 +763,12 @@ fn scan_local_direct_children_checked(
         root_dir.join(&norm_dir)
     };
     if !norm_dir.is_empty() {
-        if let Ok(content) = fs::read_to_string(dir_path.join(BOXIGNORE_FILENAME)) {
+        if let Ok(content) = fs::read_to_string(to_os_fs_path(&dir_path.join(BOXIGNORE_FILENAME))) {
             dir_ignore.add_boxignore_file(&norm_dir, &content);
         }
     }
 
-    if !dir_path.exists() {
+    if !to_os_fs_path(&dir_path).exists() {
         return Ok(LocalScanOutput::default());
     }
 
@@ -838,7 +805,8 @@ fn read_and_filter_dir_children(
     tracked_rel_paths: Option<&HashSet<String>>,
     trust_posix_inodes: bool,
 ) -> Result<FilteredDirChildren, ReconcileError> {
-    let read_dir = match fs::read_dir(dir_path) {
+    let dir_os_path = to_os_fs_path(dir_path);
+    let read_dir = match fs::read_dir(&dir_os_path) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(e) => return Err(ReconcileError::Io(e)),
@@ -897,7 +865,7 @@ fn read_and_filter_dir_children(
             }
         }
 
-        let meta = match fs::symlink_metadata(&full_path) {
+        let meta = match fs::symlink_metadata(to_os_fs_path(&full_path)) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(ReconcileError::Io(e)),
@@ -2074,7 +2042,7 @@ where
 
             if trust_posix_inodes {
                 if let (Some(b_dev), Some(b_ino)) = (b_folder.local_dev, b_folder.local_ino) {
-                    if b_ino > 0 && l_folder.dev == Some(b_dev) && l_folder.ino == Some(b_ino) {
+                    if b_ino != 0 && l_folder.dev == Some(b_dev) && l_folder.ino == Some(b_ino) {
                         best_match =
                             Some((l_folder, (true, usize::MAX, usize::MAX, same_basename)));
                         break;
@@ -6454,14 +6422,14 @@ impl SyncEngine {
                             continue;
                         }
                         self.notify_local_write(root.id);
-                        let src = root_dir.join(&from_rel_path);
+                        let src = rel_path_to_local_path(root_dir, &from_rel_path);
                         match item_type {
                             ItemType::Folder => {
                                 if dst.exists() && !src.exists() {
                                     if let Some(parent) = src.parent() {
                                         fs::create_dir_all(parent)?;
                                     }
-                                    fs::rename(&dst, &src)?;
+                                    rename_with_lock_retry(&dst, &src)?;
                                 } else if !src.exists() {
                                     fs::create_dir_all(&src)?;
                                 }
@@ -6551,7 +6519,7 @@ impl SyncEngine {
                                     if let Some(parent) = src.parent() {
                                         fs::create_dir_all(parent)?;
                                     }
-                                    fs::rename(&dst, &src)?;
+                                    rename_with_lock_retry(&dst, &src)?;
                                     let restored_snap = snapshot_single_local_with_inodes(
                                         &src,
                                         &from_rel_path,
@@ -6604,11 +6572,11 @@ impl SyncEngine {
                                             self.policy.effective_date(),
                                             &self.policy.hostname,
                                         );
-                                        let ro_path = root_dir.join(&ro_rel);
+                                        let ro_path = rel_path_to_local_path(root_dir, &ro_rel);
                                         if let Some(p) = ro_path.parent() {
                                             fs::create_dir_all(p)?;
                                         }
-                                        fs::rename(&src, &ro_path)?;
+                                        rename_with_lock_retry(&src, &ro_path)?;
                                         if let Ok(ro_snap) = snapshot_single_local_with_inodes(
                                             &ro_path,
                                             &ro_rel,
@@ -6840,6 +6808,7 @@ impl SyncEngine {
         // Execute file transfers via Two-Lane Executor!
         let total_transfers = runnable_transfers.len();
         let completed_transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared_folder_map = Arc::new(folder_id_map);
         let mut transfer_tasks = Vec::with_capacity(runnable_transfers.len());
         for action in runnable_transfers {
             let lane = match &action {
@@ -6873,7 +6842,7 @@ impl SyncEngine {
             let root_sync_mode = root.sync_mode;
             let root_box_folder_id = root.box_folder_id.clone();
             let root_dir = root_dir.to_path_buf();
-            let folder_map_snapshot = folder_id_map.clone();
+            let folder_map_snapshot = Arc::clone(&shared_folder_map);
             let cancel_c = cancel.cloned();
             let progress_c = progress.cloned();
             let done_ctr = Arc::clone(&completed_transfers);
@@ -6909,7 +6878,10 @@ impl SyncEngine {
             }));
         }
 
-        let transfer_results = self.executor.execute_all(transfer_tasks).await;
+        let transfer_results = self
+            .executor
+            .execute_all_cancellable(transfer_tasks, cancel, || ReconcileError::Cancelled)
+            .await;
         let mut saw_cancelled = false;
         for res in transfer_results {
             match res {
@@ -6985,7 +6957,7 @@ impl SyncEngine {
                         Some(total_local_deletes),
                     );
                 }
-                let target = root_dir.join(&rel_path);
+                let target = rel_path_to_local_path(root_dir, &rel_path);
                 unlink_local_path(&target)?;
                 self.store.delete_tracked_item(&box_id)?;
                 local_delete_count += 1;
@@ -7186,7 +7158,7 @@ impl SyncEngine {
                             match item_type {
                                 ItemType::File => {
                                     let remote_entry = self.client.get_file_info(&box_id).await?;
-                                    let target_path = root_dir.join(&rel_path);
+                                    let target_path = rel_path_to_local_path(root_dir, &rel_path);
                                     if target_path.exists() {
                                         let ro_rel = unique_readonly_copy_rel_path(
                                             root_dir,
@@ -7194,11 +7166,11 @@ impl SyncEngine {
                                             self.policy.effective_date(),
                                             &self.policy.hostname,
                                         );
-                                        let ro_path = root_dir.join(&ro_rel);
+                                        let ro_path = rel_path_to_local_path(root_dir, &ro_rel);
                                         if let Some(p) = ro_path.parent() {
                                             fs::create_dir_all(p)?;
                                         }
-                                        fs::rename(&target_path, &ro_path)?;
+                                        rename_with_lock_retry(&target_path, &ro_path)?;
                                         if let Ok(ro_snap) = snapshot_single_local_with_inodes(
                                             &ro_path,
                                             &ro_rel,
@@ -7264,7 +7236,7 @@ impl SyncEngine {
                                     actions_executed += 1;
                                 }
                                 ItemType::Folder => {
-                                    let target_path = root_dir.join(&rel_path);
+                                    let target_path = rel_path_to_local_path(root_dir, &rel_path);
                                     fs::create_dir_all(&target_path)?;
                                     let snap = snapshot_single_local_with_inodes(
                                         &target_path,
@@ -7277,7 +7249,7 @@ impl SyncEngine {
                                             let fallback_parent = resolve_parent_box_id(
                                                 &rel_path,
                                                 &root.box_folder_id,
-                                                &folder_id_map,
+                                                &shared_folder_map,
                                             )
                                             .ok();
                                             self.store.upsert_tracked_item(
@@ -8626,7 +8598,7 @@ async fn execute_single_transfer_action(
             rel_path, local, ..
         } => {
             let parent_id = resolve_parent_box_id(&rel_path, root_box_folder_id, folder_id_map)?;
-            let local_path = root_dir.join(&rel_path);
+            let local_path = rel_path_to_local_path(root_dir, &rel_path);
             let mtime_rfc = format_mtime_ns_rfc3339(local.mtime_ns);
             let res = upload_file_smart(
                 client,
@@ -8766,6 +8738,71 @@ async fn execute_single_transfer_action(
                                 return Ok(TransferOutcomeKind::AdoptedExisting);
                             }
 
+                            if sync_mode == SyncMode::BackupUploadOnly {
+                                let retry_res = upload_file_smart(
+                                    client,
+                                    store,
+                                    &UploadRequest {
+                                        sync_root_id: root_id,
+                                        rel_path: &rel_path,
+                                        parent_folder_id: &parent_id,
+                                        existing_file_id: Some(&remote_entry.id),
+                                        if_match_etag: remote_entry.etag.as_deref(),
+                                        local_path: &local_path,
+                                        content_modified_at: mtime_rfc.as_deref(),
+                                    },
+                                    transfer_cfg,
+                                )
+                                .await;
+                                return match retry_res {
+                                    Ok(up) => {
+                                        let _ = store.delete_rejected_upload(root_id, &rel_path);
+                                        let fresh_local = snapshot_single_local_with_inodes(
+                                            &local_path,
+                                            &rel_path,
+                                            trust_inodes,
+                                        )
+                                        .unwrap_or(local);
+                                        store.upsert_tracked_item(&tracked_from_box_entry(
+                                            root_id,
+                                            &up.entry,
+                                            &rel_path,
+                                            Some(&fresh_local),
+                                            Some(up.file_sha1_hex),
+                                            Some(&parent_id),
+                                        ))?;
+                                        Ok(TransferOutcomeKind::Uploaded)
+                                    }
+                                    Err(TransferError::Api(BoxApiError::Forbidden {
+                                        message,
+                                        ..
+                                    })) => {
+                                        let snap = snapshot_single_local_with_inodes(
+                                            &local_path,
+                                            &rel_path,
+                                            trust_inodes,
+                                        )
+                                        .unwrap_or(local);
+                                        let warn_msg = format!(
+                                            "Cannot upload new version of '{rel_path}': Box file is read-only (HTTP 403: {message}). Local backup file kept untouched."
+                                        );
+                                        record_upload_rejection(
+                                            store,
+                                            root_id,
+                                            &rel_path,
+                                            ItemType::File,
+                                            snap.size,
+                                            snap.mtime_ns,
+                                            UploadRejectionReason::Forbidden,
+                                            "upload_rejected",
+                                            &warn_msg,
+                                        )?;
+                                        Ok(TransferOutcomeKind::UploadRejected)
+                                    }
+                                    Err(err) => Err(ReconcileError::Transfer(err)),
+                                };
+                            }
+
                             let max_size = local.size.max(remote_size);
                             if max_size >= policy.large_conflict_threshold_bytes {
                                 let item = TrackedItem {
@@ -8883,7 +8920,7 @@ async fn execute_single_transfer_action(
             local,
         } => {
             let parent_id = resolve_parent_box_id(&rel_path, root_box_folder_id, folder_id_map)?;
-            let local_path = root_dir.join(&rel_path);
+            let local_path = rel_path_to_local_path(root_dir, &rel_path);
             let mtime_rfc = format_mtime_ns_rfc3339(local.mtime_ns);
             let res = upload_file_smart(
                 client,
@@ -8952,12 +8989,12 @@ async fn execute_single_transfer_action(
                         policy.effective_date(),
                         &policy.hostname,
                     );
-                    let readonly_path = root_dir.join(&readonly_rel);
+                    let readonly_path = rel_path_to_local_path(root_dir, &readonly_rel);
                     if local_path.exists() {
                         if let Some(parent) = readonly_path.parent() {
                             fs::create_dir_all(parent)?;
                         }
-                        fs::rename(&local_path, &readonly_path)?;
+                        rename_with_lock_retry(&local_path, &readonly_path)?;
                         if let Ok(ro_snap) = snapshot_single_local_with_inodes(
                             &readonly_path,
                             &readonly_rel,
@@ -10474,7 +10511,7 @@ fn should_fallback_for_scoped_deletes(
             return true;
         };
         match (base.local_dev, base.local_ino) {
-            (Some(dev), Some(ino)) if ino > 0 => {
+            (Some(dev), Some(ino)) if ino != 0 => {
                 missing_inodes.insert((dev, ino));
             }
             _ => return true,

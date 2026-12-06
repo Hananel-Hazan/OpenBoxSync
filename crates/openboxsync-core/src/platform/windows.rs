@@ -38,10 +38,10 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetFileInformationByHandle,
-    GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, LockFileEx, UnlockFileEx,
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
+    GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, LockFileEx,
+    UnlockFileEx, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{
@@ -636,104 +636,157 @@ pub fn metadata_device_id(path: &Path, meta: &fs::Metadata) -> Option<i64> {
     file_identity_for_path(path, Some(meta)).map(|id| id.dev)
 }
 
+fn query_windows_volume_fs_type(root_wide_null: &[u16]) -> Option<String> {
+    let mut fs_name_buf = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root_wide_null.as_ptr(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            fs_name_buf.as_mut_ptr(),
+            fs_name_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let nul = fs_name_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name_buf.len());
+    let s = OsString::from_wide(&fs_name_buf[..nul])
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 /// Enumerates mounted Windows volumes and their mount paths (`C:\`, `V:\`, directory mount points)
 /// alongside their filesystem type (`NTFS`, `exFAT`, `FAT32`, `ReFS`) for `MountTable`.
+///
+/// Combines `FindFirstVolumeW`/`FindNextVolumeW` (which discovers local partitions and directory
+/// mount points) with `GetLogicalDriveStringsW` so VeraCrypt volumes, `subst` drives, and SMB
+/// mapped network drives (e.g., `V:\`, `Z:\`) are also detected reliably.
 pub fn enumerate_windows_mount_entries() -> io::Result<Vec<(PathBuf, Option<String>)>> {
     let mut entries = Vec::new();
+    let mut seen_lower = std::collections::HashSet::<String>::new();
     let mut vol_name = vec![0u16; MAX_PATH as usize + 1];
 
     let find_handle = unsafe { FindFirstVolumeW(vol_name.as_mut_ptr(), vol_name.len() as u32) };
-    if find_handle == INVALID_HANDLE_VALUE || find_handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-
-    struct FindGuard(HANDLE);
-    impl Drop for FindGuard {
-        fn drop(&mut self) {
-            unsafe {
-                FindVolumeClose(self.0);
+    if find_handle != INVALID_HANDLE_VALUE && !find_handle.is_null() {
+        struct FindGuard(HANDLE);
+        impl Drop for FindGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    FindVolumeClose(self.0);
+                }
             }
         }
-    }
-    let _guard = FindGuard(find_handle);
+        let _guard = FindGuard(find_handle);
 
-    loop {
-        let mut fs_name_buf = vec![0u16; 64];
-        let fs_type = {
-            let ok = unsafe {
-                GetVolumeInformationW(
+        loop {
+            let fs_type = query_windows_volume_fs_type(&vol_name);
+
+            let mut needed: u32 = 0;
+            unsafe {
+                GetVolumePathNamesForVolumeNameW(
                     vol_name.as_ptr(),
                     ptr::null_mut(),
                     0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    fs_name_buf.as_mut_ptr(),
-                    fs_name_buf.len() as u32,
-                )
-            };
-            if ok != 0 {
-                let nul = fs_name_buf
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(fs_name_buf.len());
-                let s = OsString::from_wide(&fs_name_buf[..nul])
-                    .to_string_lossy()
-                    .trim()
-                    .to_string();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s)
-                }
-            } else {
-                None
-            }
-        };
-
-        let mut needed: u32 = 0;
-        unsafe {
-            GetVolumePathNamesForVolumeNameW(vol_name.as_ptr(), ptr::null_mut(), 0, &mut needed);
-        }
-        if needed > 0 {
-            let mut paths_buf = vec![0u16; needed as usize];
-            let ok = unsafe {
-                GetVolumePathNamesForVolumeNameW(
-                    vol_name.as_ptr(),
-                    paths_buf.as_mut_ptr(),
-                    paths_buf.len() as u32,
                     &mut needed,
-                )
-            };
-            if ok != 0 {
-                // Multi-string list terminated by double NUL.
-                let mut idx = 0usize;
-                while idx < paths_buf.len() && paths_buf[idx] != 0 {
-                    let end = paths_buf[idx..]
-                        .iter()
-                        .position(|&c| c == 0)
-                        .map(|off| idx + off)
-                        .unwrap_or(paths_buf.len());
-                    let mount_str = OsString::from_wide(&paths_buf[idx..end]);
-                    if !mount_str.is_empty() {
-                        entries.push((PathBuf::from(mount_str), fs_type.clone()));
+                );
+            }
+            if needed > 0 {
+                let mut paths_buf = vec![0u16; needed as usize];
+                let ok = unsafe {
+                    GetVolumePathNamesForVolumeNameW(
+                        vol_name.as_ptr(),
+                        paths_buf.as_mut_ptr(),
+                        paths_buf.len() as u32,
+                        &mut needed,
+                    )
+                };
+                if ok != 0 {
+                    // Multi-string list terminated by double NUL.
+                    let mut idx = 0usize;
+                    while idx < paths_buf.len() && paths_buf[idx] != 0 {
+                        let end = paths_buf[idx..]
+                            .iter()
+                            .position(|&c| c == 0)
+                            .map(|off| idx + off)
+                            .unwrap_or(paths_buf.len());
+                        let mount_str = OsString::from_wide(&paths_buf[idx..end]);
+                        if !mount_str.is_empty() {
+                            let key = mount_str
+                                .to_string_lossy()
+                                .trim_end_matches(['\\', '/'])
+                                .to_ascii_lowercase();
+                            if seen_lower.insert(key) {
+                                entries.push((PathBuf::from(mount_str), fs_type.clone()));
+                            }
+                        }
+                        idx = end + 1;
                     }
-                    idx = end + 1;
                 }
             }
-        }
 
-        let next_ok =
-            unsafe { FindNextVolumeW(find_handle, vol_name.as_mut_ptr(), vol_name.len() as u32) };
-        if next_ok == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+            let next_ok = unsafe {
+                FindNextVolumeW(find_handle, vol_name.as_mut_ptr(), vol_name.len() as u32)
+            };
+            if next_ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+                    tracing::debug!(error = %err, "FindNextVolumeW stopped early");
+                }
                 break;
             }
-            break;
         }
     }
 
+    // Supplement with `GetLogicalDriveStringsW` so VeraCrypt volumes, `subst` virtual drives,
+    // and SMB mapped drive letters are never missed by the Volume Manager API.
+    let needed = unsafe { GetLogicalDriveStringsW(0, ptr::null_mut()) };
+    if needed > 0 {
+        let mut drives_buf = vec![0u16; needed as usize + 1];
+        let written =
+            unsafe { GetLogicalDriveStringsW(drives_buf.len() as u32, drives_buf.as_mut_ptr()) };
+        let limit = (written as usize).min(drives_buf.len());
+        let mut idx = 0usize;
+        while idx < limit && drives_buf[idx] != 0 {
+            let end = drives_buf[idx..limit]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|off| idx + off)
+                .unwrap_or(limit);
+            let slice = &drives_buf[idx..end];
+            if !slice.is_empty() {
+                let drive_os = OsString::from_wide(slice);
+                let key = drive_os
+                    .to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .to_ascii_lowercase();
+                if seen_lower.insert(key) {
+                    let mut wide_null = Vec::with_capacity(slice.len() + 1);
+                    wide_null.extend_from_slice(slice);
+                    wide_null.push(0);
+                    let fs_type = query_windows_volume_fs_type(&wide_null);
+                    entries.push((PathBuf::from(drive_os), fs_type));
+                }
+            }
+            idx = end + 1;
+        }
+    }
+
+    if entries.is_empty() {
+        return Err(io::Error::last_os_error());
+    }
     Ok(entries)
 }
 

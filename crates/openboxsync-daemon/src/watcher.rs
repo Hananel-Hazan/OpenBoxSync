@@ -1101,7 +1101,8 @@ impl ActiveFolderWatcher {
             }
 
             if !candidate_dirs.is_empty() {
-                let mut added = Vec::new();
+                let mut added: Vec<PathBuf> = Vec::new();
+                #[cfg(not(windows))]
                 {
                     let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ref mut w) = *w_guard {
@@ -1111,6 +1112,12 @@ impl ActiveFolderWatcher {
                             }
                         }
                     }
+                }
+                #[cfg(windows)]
+                {
+                    // Windows uses a single root-level `RecursiveMode::Recursive` watch;
+                    // never open per-subdirectory handles (which lock folders against rename/delete).
+                    added.extend(candidate_dirs);
                 }
                 if !added.is_empty() {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1480,16 +1487,37 @@ async fn run_dynamic_watch_loop(
     raw_tx: mpsc::UnboundedSender<RawWatchChange>,
     suppress_until: Arc<Mutex<HashMap<i64, Instant>>>,
 ) {
-    while let Some(cmd) = dyn_rx.recv().await {
+    const MAX_DYN_CMD_BATCH: usize = 256;
+    while let Some(first_cmd) = dyn_rx.recv().await {
+        let mut batch = Vec::with_capacity(16);
+        batch.push(first_cmd);
+        while batch.len() < MAX_DYN_CMD_BATCH {
+            match dyn_rx.try_recv() {
+                Ok(next) => batch.push(next),
+                Err(_) => break,
+            }
+        }
         let watcher_c = Arc::clone(&watcher);
         let ops_c = Arc::clone(&watch_ops_lock);
         let state_c = Arc::clone(&state);
         let raw_tx_c = raw_tx.clone();
         let suppress_c = Arc::clone(&suppress_until);
 
-        // Run directory walks & `inotify` watch updates off Tokio async worker threads.
+        // Run batched directory walks & `inotify` watch updates off Tokio async worker threads,
+        // refreshing the host mount table ONCE per batch instead of once per directory event.
         let _ = tokio::task::spawn_blocking(move || {
-            process_dynamic_watch_cmd(cmd, &watcher_c, &ops_c, &state_c, &raw_tx_c, &suppress_c);
+            let _ops_guard = ops_c.lock().unwrap_or_else(|e| e.into_inner());
+            let live_mounts = MountTable::from_proc_mountinfo().ok();
+            for cmd in batch {
+                process_dynamic_watch_cmd(
+                    cmd,
+                    live_mounts.as_ref(),
+                    &watcher_c,
+                    &state_c,
+                    &raw_tx_c,
+                    &suppress_c,
+                );
+            }
         })
         .await;
     }
@@ -1513,15 +1541,12 @@ fn dir_has_non_ignored_entry(dir: &Path) -> bool {
 
 fn process_dynamic_watch_cmd(
     cmd: DynamicWatchCmd,
+    live_mounts: Option<&MountTable>,
     watcher: &Arc<Mutex<Option<RecommendedWatcher>>>,
-    watch_ops_lock: &Arc<Mutex<()>>,
     state: &Arc<Mutex<WatcherState>>,
     raw_tx: &mpsc::UnboundedSender<RawWatchChange>,
     suppress_until: &Arc<Mutex<HashMap<i64, Instant>>>,
 ) {
-    let _ops_guard = watch_ops_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let live_mounts = MountTable::from_proc_mountinfo().ok();
-
     match cmd {
         DynamicWatchCmd::EnsureDirTree { root_id, path } => {
             let snapshot = {
@@ -1537,7 +1562,7 @@ fn process_dynamic_watch_cmd(
                 root_st.root_dev,
                 &root_st.ignore_filter,
                 &root_st.skip_paths,
-                live_mounts.as_ref(),
+                live_mounts,
             );
             let to_add: Vec<PathBuf> = discovered
                 .into_iter()
@@ -1652,7 +1677,7 @@ fn process_dynamic_watch_cmd(
                 root_st.root_dev,
                 &root_st.ignore_filter,
                 &root_st.skip_paths,
-                live_mounts.as_ref(),
+                live_mounts,
             );
             let is_live_dir = !discovered.is_empty();
             let mut added: Vec<PathBuf> = Vec::new();
@@ -1729,7 +1754,7 @@ fn process_dynamic_watch_cmd(
                 root_st.root_dev,
                 &root_st.ignore_filter,
                 &root_st.skip_paths,
-                live_mounts.as_ref(),
+                live_mounts,
             );
             #[cfg(windows)]
             {

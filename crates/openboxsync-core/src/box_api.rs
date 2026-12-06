@@ -515,7 +515,8 @@ struct RateLimitThrottleState {
     last_429_at: Option<tokio::time::Instant>,
 }
 
-const PACED_UPLOAD_SLICE_BYTES: usize = 64 * 1024;
+const MAX_PACED_UPLOAD_SLICE_BYTES: usize = 64 * 1024;
+const MIN_PACED_UPLOAD_SLICE_BYTES: usize = 4 * 1024;
 
 /// Shared lock-free-when-unlimited GCRA bandwidth limiter (`0` = unlimited) coordinating smooth
 /// upload and download pacing across concurrent fast-lane, heavy-lane, and FUSE hydration workers.
@@ -525,6 +526,7 @@ pub struct BandwidthLimiter {
     max_download_bps: AtomicU64,
     upload_next_at: Mutex<Option<tokio::time::Instant>>,
     download_next_at: Mutex<Option<tokio::time::Instant>>,
+    limit_changed: tokio::sync::Notify,
 }
 
 impl BandwidthLimiter {
@@ -546,6 +548,7 @@ impl BandwidthLimiter {
         if let Ok(mut g) = self.download_next_at.lock() {
             *g = None;
         }
+        self.limit_changed.notify_waiters();
     }
 
     pub fn max_upload_bytes_per_sec(&self) -> u64 {
@@ -564,47 +567,81 @@ impl BandwidthLimiter {
     }
 
     pub async fn acquire_upload(&self, bytes: usize) {
-        let bps = self.max_upload_bps.load(Ordering::Relaxed);
-        if bps == 0 || bytes == 0 {
-            return;
-        }
-        acquire_gcra_slot(&self.upload_next_at, bps, bytes).await;
+        acquire_gcra_slot(
+            &self.upload_next_at,
+            &self.max_upload_bps,
+            &self.limit_changed,
+            bytes,
+        )
+        .await;
     }
 
     pub async fn acquire_download(&self, bytes: usize) {
-        let bps = self.max_download_bps.load(Ordering::Relaxed);
-        if bps == 0 || bytes == 0 {
-            return;
-        }
-        acquire_gcra_slot(&self.download_next_at, bps, bytes).await;
+        acquire_gcra_slot(
+            &self.download_next_at,
+            &self.max_download_bps,
+            &self.limit_changed,
+            bytes,
+        )
+        .await;
     }
 }
 
 async fn acquire_gcra_slot(
     slot: &Mutex<Option<tokio::time::Instant>>,
-    rate_bps: u64,
+    rate_bps_atomic: &AtomicU64,
+    limit_changed: &tokio::sync::Notify,
     bytes: usize,
 ) {
-    if rate_bps == 0 || bytes == 0 {
+    if bytes == 0 {
         return;
     }
-    let now = tokio::time::Instant::now();
-    let advance_nanos = ((bytes as u128).saturating_mul(1_000_000_000u128) / (rate_bps as u128))
-        .min(u64::MAX as u128) as u64;
-    let advance = Duration::from_nanos(advance_nanos);
-    let burst_window = Duration::from_millis(40);
+    loop {
+        let rate_bps = rate_bps_atomic.load(Ordering::Relaxed);
+        if rate_bps == 0 {
+            return;
+        }
+        // Register notification BEFORE computing wait_until so a concurrent `set_limits_kbps`
+        // cannot be missed between reading the rate and sleeping.
+        let notified = limit_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
 
-    let wait_until = {
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let earliest = now.checked_sub(burst_window).unwrap_or(now);
-        let base = guard.map(|t| t.max(earliest)).unwrap_or(now);
-        let next = base + advance;
-        *guard = Some(next);
-        (next > now).then_some(next)
-    };
+        let rate_bps_now = rate_bps_atomic.load(Ordering::Relaxed);
+        if rate_bps_now == 0 {
+            return;
+        }
 
-    if let Some(deadline) = wait_until {
-        tokio::time::sleep_until(deadline).await;
+        let now = tokio::time::Instant::now();
+        let advance_nanos = ((bytes as u128).saturating_mul(1_000_000_000u128)
+            / (rate_bps_now as u128))
+            .min(u64::MAX as u128) as u64;
+        let advance = Duration::from_nanos(advance_nanos);
+        let burst_window = Duration::from_millis(40);
+
+        let wait_until = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let earliest = now.checked_sub(burst_window).unwrap_or(now);
+            let base = guard.map(|t| t.max(earliest)).unwrap_or(now);
+            let next = base + advance;
+            *guard = Some(next);
+            (next > now).then_some(next)
+        };
+
+        let Some(deadline) = wait_until else {
+            return;
+        };
+
+        tokio::select! {
+            biased;
+            _ = notified => {
+                // Rate cap changed live (e.g. raised or cleared); re-evaluate immediately.
+                continue;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return;
+            }
+        }
     }
 }
 
@@ -617,7 +654,16 @@ fn paced_upload_body(bytes: Bytes, limiter: Arc<BandwidthLimiter>) -> reqwest::B
             if offset >= buf.len() {
                 return None;
             }
-            let end = (offset + PACED_UPLOAD_SLICE_BYTES).min(buf.len());
+            let rate_bps = lim.max_upload_bytes_per_sec();
+            let slice_size = if rate_bps == 0 {
+                buf.len() - offset
+            } else {
+                // Keep per-slice pacing <= ~125ms so low caps (e.g. 4–16 KiB/s) stay smooth and
+                // never trigger upstream HTTP read timeouts.
+                ((rate_bps / 8) as usize)
+                    .clamp(MIN_PACED_UPLOAD_SLICE_BYTES, MAX_PACED_UPLOAD_SLICE_BYTES)
+            };
+            let end = (offset + slice_size).min(buf.len());
             let slice = buf.slice(offset..end);
             lim.acquire_upload(slice.len()).await;
             Some((Ok::<Bytes, std::io::Error>(slice), (buf, end, lim)))
@@ -650,6 +696,8 @@ impl BoxApiClient {
             .use_rustls_tls()
             .connect_timeout(connect_timeout)
             .read_timeout(config.request_timeout)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(60))
             .tcp_keepalive(Some(Duration::from_secs(30)))
             .http2_keep_alive_interval(Some(Duration::from_secs(30)))
             .http2_keep_alive_timeout(Duration::from_secs(20))
@@ -658,6 +706,8 @@ impl BoxApiClient {
         let long_poll_http = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(connect_timeout)
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(60))
             .tcp_keepalive(Some(Duration::from_secs(30)))
             .http2_keep_alive_interval(Some(Duration::from_secs(30)))
             .http2_keep_alive_timeout(Duration::from_secs(20))
@@ -1242,7 +1292,11 @@ impl BoxApiClient {
                         )
                         .file_name(safe_header_filename.clone())
                     } else {
-                        Part::bytes(bytes.to_vec()).file_name(safe_header_filename.clone())
+                        Part::stream_with_length(
+                            reqwest::Body::from(bytes.clone()),
+                            bytes.len() as u64,
+                        )
+                        .file_name(safe_header_filename.clone())
                     };
                     let form = Form::new()
                         .text("attributes", attrs_json.clone())
@@ -1367,7 +1421,11 @@ impl BoxApiClient {
                         )
                         .file_name(safe_header_filename.clone())
                     } else {
-                        Part::bytes(bytes.to_vec()).file_name(safe_header_filename.clone())
+                        Part::stream_with_length(
+                            reqwest::Body::from(bytes.clone()),
+                            bytes.len() as u64,
+                        )
+                        .file_name(safe_header_filename.clone())
                     };
                     let form = Form::new()
                         .text("attributes", attrs_json.clone())

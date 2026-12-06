@@ -68,6 +68,8 @@ pub async fn probe_box_api_with_as_user(
     let base = api_base_url.trim_end_matches('/');
     let client = reqwest::Client::builder()
         .use_rustls_tls()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| AuthError::Http(e.to_string()))?;
 

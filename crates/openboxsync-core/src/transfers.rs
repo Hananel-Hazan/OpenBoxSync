@@ -300,13 +300,14 @@ pub async fn upload_file_smart(
             ))
         })?;
 
-    let meta = tokio::fs::metadata(req.local_path).await?;
+    let local_os_path = to_os_fs_path(req.local_path);
+    let meta = tokio::fs::metadata(&local_os_path).await?;
     let total_size = meta.len();
 
     if total_size < config.chunked_threshold_bytes {
-        let (file_sha1_hex, _, _) =
-            compute_file_sha1(req.local_path, config.hash_buffer_bytes).await?;
-        let raw = tokio::fs::read(req.local_path).await?;
+        let raw = tokio::fs::read(&local_os_path).await?;
+        let actual_size = raw.len() as u64;
+        let file_sha1_hex = hex::encode(Sha1::digest(&raw));
         let bytes = Bytes::from(raw);
         let entry = match req.existing_file_id {
             Some(file_id) => {
@@ -340,11 +341,11 @@ pub async fn upload_file_smart(
             message: format!(
                 "Uploaded '{}' ({})",
                 req.rel_path,
-                format_human_bytes(total_size)
+                format_human_bytes(actual_size)
             ),
             details_json: Some(
                 serde_json::json!({
-                    "size": total_size,
+                    "size": actual_size,
                     "chunked": false,
                     "version_update": req.existing_file_id.is_some()
                 })
@@ -377,8 +378,9 @@ async fn upload_file_chunked_delta(
     let (session_id, part_size, endpoints, expires_at, mut resumed_parts, resumed_session) =
         resolve_or_create_upload_session(client, store, req, file_name, total_size, now).await?;
 
+    let local_os_path = to_os_fs_path(req.local_path);
     let manifest =
-        hash_file_parts_streaming(req.local_path, part_size, config.hash_buffer_bytes).await?;
+        hash_file_parts_streaming(&local_os_path, part_size, config.hash_buffer_bytes).await?;
     let total_parts = manifest.parts.len();
 
     let mut part_map: BTreeMap<u64, UploadedPart> = BTreeMap::new();
@@ -828,7 +830,7 @@ async fn upload_missing_parts_chunked(
     for part in misses_to_upload {
         let permit_sem = Arc::clone(&sem);
         let upload_url = endpoints.upload_part.clone();
-        let local_path = req.local_path.to_path_buf();
+        let local_path = to_os_fs_path(req.local_path);
 
         futs.push(async move {
             let _permit = permit_sem
@@ -1158,12 +1160,20 @@ async fn read_file_range(path: &Path, offset: u64, len: usize) -> io::Result<Byt
 
 /// Computes the sibling `.boxpart` temporary path in the target file's parent directory
 /// so atomic `rename()` stays on the same filesystem and large downloads stay out of `.AppImage.home`.
+/// Falls back to a compact deterministic hash name (`.obs-part-<16hex>.boxpart`) when
+/// `.{file_name}.boxpart` would exceed the 255-byte filesystem component limit.
 pub fn boxpart_path_for(target_path: &Path) -> PathBuf {
     let file_name = target_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("download");
-    let part_name = format!(".{file_name}.boxpart");
+    let candidate = format!(".{file_name}.boxpart");
+    let part_name = if candidate.len() <= 250 {
+        candidate
+    } else {
+        let digest = hex::encode(Sha1::digest(file_name.as_bytes()));
+        format!(".obs-part-{}.boxpart", &digest[..16])
+    };
     match target_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
         _ => PathBuf::from(part_name),
@@ -1185,15 +1195,6 @@ pub async fn download_file_resumable(
     }
 
     let boxpart_path = to_os_fs_path(&boxpart_path_for(req.target_path));
-    let existing_len = match tokio::fs::symlink_metadata(&boxpart_path).await {
-        Ok(m) if m.is_file() => m.len(),
-        Ok(_) => {
-            let _ = tokio::fs::remove_file(&boxpart_path).await;
-            0
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(TransferError::Io(e)),
-    };
 
     let now = Utc::now();
     let session_id = format!("dl:{}:{}", req.sync_root_id, req.box_file_id);
@@ -1215,39 +1216,95 @@ pub async fn download_file_resumable(
     })?;
 
     let mut resumed_from_bytes = 0u64;
-    let resp = client
-        .download_file_range(
-            req.box_file_id,
-            if existing_len > 0 {
-                Some(existing_len)
+    let max_stream_attempts = client.config().max_retries.saturating_add(1).clamp(1, 6);
+    let mut attempt = 0usize;
+    let inline_hash = loop {
+        let existing_len = match tokio::fs::symlink_metadata(&boxpart_path).await {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => {
+                let _ = tokio::fs::remove_file(&boxpart_path).await;
+                0
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(TransferError::Io(e)),
+        };
+
+        let resp = client
+            .download_file_range(
+                req.box_file_id,
+                if existing_len > 0 {
+                    Some(existing_len)
+                } else {
+                    None
+                },
+                req.expected_etag,
+            )
+            .await?;
+
+        let status = resp.status();
+        let stream_res = if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            if req.expected_size == Some(existing_len) && existing_len > 0 {
+                if resumed_from_bytes == 0 {
+                    resumed_from_bytes = existing_len;
+                }
+                Ok(None)
             } else {
-                None
-            },
-            req.expected_etag,
-        )
-        .await?;
-
-    let status = resp.status();
-    if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        if req.expected_size == Some(existing_len) && existing_len > 0 {
-            resumed_from_bytes = existing_len;
+                let _ = tokio::fs::remove_file(&boxpart_path).await;
+                let fresh_resp = client
+                    .download_file_range(req.box_file_id, None, None)
+                    .await?;
+                stream_response_to_file(
+                    fresh_resp,
+                    &boxpart_path,
+                    false,
+                    client.bandwidth_limiter(),
+                )
+                .await
+            }
+        } else if status == StatusCode::PARTIAL_CONTENT && existing_len > 0 {
+            if resumed_from_bytes == 0 {
+                resumed_from_bytes = existing_len;
+            }
+            stream_response_to_file(resp, &boxpart_path, true, client.bandwidth_limiter()).await
         } else {
-            let _ = tokio::fs::remove_file(&boxpart_path).await;
-            let fresh_resp = client
-                .download_file_range(req.box_file_id, None, None)
-                .await?;
-            stream_response_to_file(fresh_resp, &boxpart_path, false, client.bandwidth_limiter())
-                .await?;
-        }
-    } else if status == StatusCode::PARTIAL_CONTENT && existing_len > 0 {
-        resumed_from_bytes = existing_len;
-        stream_response_to_file(resp, &boxpart_path, true, client.bandwidth_limiter()).await?;
-    } else {
-        stream_response_to_file(resp, &boxpart_path, false, client.bandwidth_limiter()).await?;
-    }
+            stream_response_to_file(resp, &boxpart_path, false, client.bandwidth_limiter()).await
+        };
 
-    let (actual_sha1_hex, _, actual_size) =
-        compute_file_sha1(&boxpart_path, DEFAULT_HASH_BUFFER_BYTES).await?;
+        match stream_res {
+            Ok(hash_opt) => break hash_opt,
+            Err(TransferError::Api(BoxApiError::Http(msg)))
+                if attempt + 1 < max_stream_attempts =>
+            {
+                let delay = client
+                    .config()
+                    .base_retry_delay
+                    .saturating_mul(1u32 << attempt.min(5))
+                    .min(Duration::from_secs(2));
+                tracing::warn!(
+                    rel_path = req.rel_path,
+                    box_file_id = req.box_file_id,
+                    attempt = attempt + 1,
+                    max_attempts = max_stream_attempts,
+                    error = %msg,
+                    "download body stream interrupted mid-transfer; resuming via HTTP Range"
+                );
+                attempt += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    let (actual_sha1_hex, actual_size) = match inline_hash {
+        Some((sha1_hex, written)) => (sha1_hex, written),
+        None => {
+            let (sha1_hex, _, size) =
+                compute_file_sha1(&boxpart_path, DEFAULT_HASH_BUFFER_BYTES).await?;
+            (sha1_hex, size)
+        }
+    };
 
     if let Some(expected_size) = req.expected_size {
         if actual_size != expected_size {
@@ -1366,7 +1423,7 @@ async fn stream_response_to_file(
     path: &Path,
     append: bool,
     limiter: &BandwidthLimiter,
-) -> Result<(), TransferError> {
+) -> Result<Option<(String, u64)>, TransferError> {
     let mut file = if append {
         tokio::fs::OpenOptions::new()
             .create(true)
@@ -1382,16 +1439,31 @@ async fn stream_response_to_file(
             .await?
     };
 
+    let mut hasher = (!append).then(Sha1::new);
+    let mut written: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res
-            .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                // Flush already-received bytes to `.boxpart` so an immediate HTTP Range retry
+                // resumes cleanly from the last received byte rather than starting from 0.
+                let _ = file.flush().await;
+                return Err(TransferError::Api(BoxApiError::Http(
+                    crate::box_api::sanitize_reqwest_error(&e, ""),
+                )));
+            }
+        };
         limiter.acquire_download(chunk.len()).await;
+        if let Some(ref mut h) = hasher {
+            h.update(&chunk);
+        }
+        written = written.saturating_add(chunk.len() as u64);
         file.write_all(&chunk).await?;
     }
     file.flush().await?;
     file.sync_all().await?;
-    Ok(())
+    Ok(hasher.map(|h| (hex::encode(h.finalize()), written)))
 }
 
 pub fn metadata_mtime_ns(meta: &fs::Metadata) -> Option<i64> {
@@ -1714,5 +1786,39 @@ mod tests {
         // Never returns 0 even for invalid inputs.
         assert_eq!(effective_part_upload_concurrency(0, 64 * 1024 * 1024), 1);
         assert_eq!(effective_part_upload_concurrency(3, 0), 3);
+    }
+
+    #[test]
+    fn test_boxpart_path_caps_long_filenames_within_filesystem_name_limit() {
+        let dir = Path::new("/tmp/sync-root");
+        // Short names preserve the readable hidden `.<name>.boxpart` convention.
+        let short = boxpart_path_for(&dir.join("report.pdf"));
+        assert_eq!(
+            short.file_name().unwrap().to_str().unwrap(),
+            ".report.pdf.boxpart"
+        );
+
+        // Filenames close to or at the 255-byte component limit must NEVER exceed 255 bytes
+        // when `.boxpart` is appended, must remain deterministic, and must stay collision-free.
+        for len in [245usize, 247, 250, 255] {
+            let name_a = format!("{}a", "x".repeat(len - 1));
+            let name_b = format!("{}b", "x".repeat(len - 1));
+            let part_a = boxpart_path_for(&dir.join(&name_a));
+            let part_a2 = boxpart_path_for(&dir.join(&name_a));
+            let part_b = boxpart_path_for(&dir.join(&name_b));
+            let fname_a = part_a.file_name().unwrap().to_str().unwrap();
+            let fname_b = part_b.file_name().unwrap().to_str().unwrap();
+            assert!(
+                fname_a.len() <= 255,
+                "len={len} produced oversized boxpart name ({} bytes): {fname_a}",
+                fname_a.len()
+            );
+            assert!(fname_a.ends_with(".boxpart"));
+            assert_eq!(part_a, part_a2);
+            assert_ne!(
+                fname_a, fname_b,
+                "distinct {len}-byte filenames must map to distinct .boxpart names"
+            );
+        }
     }
 }

@@ -53,6 +53,8 @@ pub fn rel_path_to_local_path(root: &Path, rel_path: &str) -> PathBuf {
 /// Pure, cross-platform formatter adding the Windows `\\?\` (or `\\?\UNC\`) extended-length prefix
 /// to an absolute Windows path when its length reaches `threshold` UTF-16 code units.
 ///
+/// Lexically collapses `.`, `..`, and redundant `\` separators before prefixing because Win32
+/// verbatim (`\\?\`) paths bypass kernel path normalization and reject `.`/`..`/`\\` segments.
 /// Leaves paths that already start with `\\?\` or `\\.\`, relative paths, and short paths untouched.
 pub fn apply_windows_extended_prefix_str(raw: &str, threshold: usize) -> String {
     if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
@@ -72,6 +74,25 @@ pub fn apply_windows_extended_prefix_str(raw: &str, threshold: usize) -> String 
     // Check UNC path: `\\server\share\...`
     if let Some(rest) = normalized.strip_prefix(r"\\") {
         if !rest.is_empty() && !rest.starts_with('\\') {
+            let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+            if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+                let mut stack: Vec<&str> = Vec::new();
+                for seg in parts {
+                    match seg {
+                        "." => {}
+                        ".." => {
+                            stack.pop();
+                        }
+                        other => stack.push(other),
+                    }
+                }
+                let mut out = format!(r"\\?\UNC\{server}\{share}");
+                for seg in stack {
+                    out.push('\\');
+                    out.push_str(seg);
+                }
+                return out;
+            }
             return format!(r"\\?\UNC\{rest}");
         }
     }
@@ -79,7 +100,25 @@ pub fn apply_windows_extended_prefix_str(raw: &str, threshold: usize) -> String 
     // Check drive-rooted absolute path: `C:\...`
     let bytes = normalized.as_bytes();
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        return format!(r"\\?\{normalized}");
+        let drive_prefix = &normalized[..2];
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in normalized[3..].split('\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        let mut out = format!(r"\\?\{drive_prefix}\");
+        for (i, seg) in stack.iter().enumerate() {
+            if i > 0 {
+                out.push('\\');
+            }
+            out.push_str(seg);
+        }
+        return out;
     }
 
     raw.to_string()
@@ -392,6 +431,22 @@ mod tests {
 
         // Already prefixed path is idempotent
         assert_eq!(apply_windows_extended_prefix_str(&prefixed, 240), prefixed);
+
+        // Relative dot / dot-dot and redundant separators must be lexically collapsed
+        // before prepending `\\?\` (Win32 bypasses path normalization on verbatim paths).
+        let long_dirty_drive = format!(r"C:\Users\.\Alice\tmp\..\{long_tail}\\sub\.\..\file.pdf");
+        let clean_drive = apply_windows_extended_prefix_str(&long_dirty_drive, 240);
+        assert!(clean_drive.starts_with(r"\\?\C:\Users\Alice\"));
+        assert!(!clean_drive.contains(r"\.\"));
+        assert!(!clean_drive.contains(r"\..\"));
+        assert!(!clean_drive[4..].contains(r"\\"));
+        assert!(clean_drive.ends_with(r"\file.pdf"));
+
+        let long_dirty_unc = format!(r"\\fileserver\share\.\a\b\..\{long_tail}file.pdf");
+        let clean_unc = apply_windows_extended_prefix_str(&long_dirty_unc, 240);
+        assert!(clean_unc.starts_with(r"\\?\UNC\fileserver\share\a\"));
+        assert!(!clean_unc.contains(r"\.\"));
+        assert!(!clean_unc.contains(r"\..\"));
     }
 
     #[test]

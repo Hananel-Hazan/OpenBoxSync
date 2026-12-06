@@ -8,6 +8,39 @@ pub const DEFAULT_FAST_LANE_WORKERS: usize = 4;
 pub const DEFAULT_HEAVY_LANE_WORKERS: usize = 2;
 pub const DEFAULT_HEAVY_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 
+/// Thread-safe cooperative cancellation signal usable in both async (`tokio::select!`)
+/// and synchronous `spawn_blocking` loops.
+#[derive(Debug, Clone, Default)]
+pub struct CancelSignal {
+    inner: Arc<(AtomicBool, Notify)>,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        if !self.inner.0.swap(true, Ordering::SeqCst) {
+            self.inner.1.notify_waiters();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.0.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.inner.1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferLane {
     Fast,
@@ -102,14 +135,30 @@ impl TwoLaneExecutor {
     }
 
     pub async fn wait_if_paused(&self) {
+        let _ = self.wait_if_paused_cancellable(None).await;
+    }
+
+    /// Waits while the executor is paused, returning `false` immediately if `cancel` triggers.
+    pub async fn wait_if_paused_cancellable(&self, cancel: Option<&CancelSignal>) -> bool {
         loop {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return false;
+            }
             let notified = self.resume_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if !self.paused.load(Ordering::SeqCst) {
-                return;
+                return true;
             }
-            notified.await;
+            if let Some(sig) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => return false,
+                    _ = notified => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 
@@ -129,13 +178,83 @@ impl TwoLaneExecutor {
     where
         F: Future<Output = Result<T, E>>,
     {
-        self.wait_if_paused().await;
-
         let sem = match lane {
             TransferLane::Fast => &self.fast_sem,
             TransferLane::Heavy => &self.heavy_sem,
         };
-        let _permit = sem.acquire().await.expect("lane semaphore never closes");
+        let _permit = loop {
+            self.wait_if_paused().await;
+            let permit = sem.acquire().await.expect("lane semaphore never closes");
+            if !self.is_paused() {
+                break permit;
+            }
+            drop(permit);
+        };
+
+        let in_flight = match lane {
+            TransferLane::Fast => &self.fast_in_flight,
+            TransferLane::Heavy => &self.heavy_in_flight,
+        };
+        in_flight.fetch_add(1, Ordering::SeqCst);
+        let _in_flight_guard = InFlightGuard(in_flight);
+        let result = fut.await;
+        drop(_in_flight_guard);
+
+        match (&result, lane) {
+            (Ok(_), TransferLane::Fast) => {
+                self.fast_completed.fetch_add(1, Ordering::SeqCst);
+            }
+            (Ok(_), TransferLane::Heavy) => {
+                self.heavy_completed.fetch_add(1, Ordering::SeqCst);
+            }
+            (Err(_), TransferLane::Fast) => {
+                self.fast_failed.fetch_add(1, Ordering::SeqCst);
+            }
+            (Err(_), TransferLane::Heavy) => {
+                self.heavy_failed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        result
+    }
+
+    /// Runs `fut` in `lane`, aborting wait-for-resume and lane-permit waits immediately if
+    /// `cancel` triggers (returning `on_cancelled()` without deadlocking when paused).
+    pub async fn run_in_lane_cancellable<F, T, E, C>(
+        &self,
+        lane: TransferLane,
+        cancel: Option<&CancelSignal>,
+        on_cancelled: C,
+        fut: F,
+    ) -> Result<T, E>
+    where
+        F: Future<Output = Result<T, E>>,
+        C: FnOnce() -> E,
+    {
+        let sem = match lane {
+            TransferLane::Fast => &self.fast_sem,
+            TransferLane::Heavy => &self.heavy_sem,
+        };
+        let _permit = loop {
+            if !self.wait_if_paused_cancellable(cancel).await {
+                return Err(on_cancelled());
+            }
+            let permit = if let Some(sig) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => return Err(on_cancelled()),
+                    p = sem.acquire() => p.expect("lane semaphore never closes"),
+                }
+            } else {
+                sem.acquire().await.expect("lane semaphore never closes")
+            };
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Err(on_cancelled());
+            }
+            if !self.is_paused() {
+                break permit;
+            }
+            drop(permit);
+        };
 
         let in_flight = match lane {
             TransferLane::Fast => &self.fast_in_flight,
@@ -164,7 +283,7 @@ impl TwoLaneExecutor {
     }
 
     /// Runs a heterogeneous batch of `(TransferLane, Future)` tasks across both lanes concurrently,
-    /// returning results in their original input order.
+    /// returning results in their original input order with bounded task-spawning memory.
     pub async fn execute_all<I, F, T, E>(&self, tasks: I) -> Vec<Result<T, E>>
     where
         I: IntoIterator<Item = (TransferLane, F)>,
@@ -172,28 +291,140 @@ impl TwoLaneExecutor {
         T: Send + 'static,
         E: Send + 'static,
     {
-        let mut set = JoinSet::new();
-        let mut count = 0usize;
+        self.execute_all_with_cancel(tasks, None, || unreachable!("no cancel signal"))
+            .await
+    }
 
+    /// Runs a heterogeneous batch of `(TransferLane, Future)` tasks across both lanes concurrently
+    /// with cooperative cancellation across pause/semaphore waits and bounded in-flight spawning
+    /// (preventing multi-thousand-task memory spikes and pause/shutdown deadlocks).
+    pub async fn execute_all_cancellable<I, F, T, E, C>(
+        &self,
+        tasks: I,
+        cancel: Option<&CancelSignal>,
+        on_cancelled: C,
+    ) -> Vec<Result<T, E>>
+    where
+        I: IntoIterator<Item = (TransferLane, F)>,
+        F: Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+        C: Fn() -> E + Send + Sync + Clone + 'static,
+    {
+        self.execute_all_with_cancel(tasks, cancel, on_cancelled)
+            .await
+    }
+
+    async fn execute_all_with_cancel<I, F, T, E, C>(
+        &self,
+        tasks: I,
+        cancel: Option<&CancelSignal>,
+        on_cancelled: C,
+    ) -> Vec<Result<T, E>>
+    where
+        I: IntoIterator<Item = (TransferLane, F)>,
+        F: Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+        C: Fn() -> E + Send + Sync + Clone + 'static,
+    {
+        // Keep enough fast & heavy tasks ready in the JoinSet so heavy transfers can never starve
+        // fast-lane slots, while capping concurrent Tokio tasks for multi-thousand-file batches.
+        let mut fast_pending = std::collections::VecDeque::new();
+        let mut heavy_pending = std::collections::VecDeque::new();
+        let mut count = 0usize;
         for (idx, (lane, fut)) in tasks.into_iter().enumerate() {
             count += 1;
-            let exec = self.clone();
-            set.spawn(async move {
-                let res = exec.run_in_lane(lane, fut).await;
-                (idx, res)
-            });
+            match lane {
+                TransferLane::Fast => fast_pending.push_back((idx, fut)),
+                TransferLane::Heavy => heavy_pending.push_back((idx, fut)),
+            }
         }
 
+        if count == 0 {
+            return Vec::new();
+        }
+
+        let max_fast_window = self.config.fast_lane_workers.max(1).saturating_mul(2);
+        let max_heavy_window = self.config.heavy_lane_workers.max(1).saturating_mul(2);
+        let mut fast_spawned = 0usize;
+        let mut heavy_spawned = 0usize;
+        let mut set: JoinSet<(usize, TransferLane, Result<T, E>)> = JoinSet::new();
         let mut ordered: Vec<Option<Result<T, E>>> = (0..count).map(|_| None).collect();
-        while let Some(joined) = set.join_next().await {
-            if let Ok((idx, res)) = joined {
+
+        let spawn_lane_task = |set: &mut JoinSet<(usize, TransferLane, Result<T, E>)>,
+                               exec: TwoLaneExecutor,
+                               lane: TransferLane,
+                               idx: usize,
+                               fut: F,
+                               cancel_opt: Option<CancelSignal>,
+                               on_cancel: C| {
+            set.spawn(async move {
+                let res = exec
+                    .run_in_lane_cancellable(lane, cancel_opt.as_ref(), on_cancel, fut)
+                    .await;
+                (idx, lane, res)
+            });
+        };
+
+        let cancel_owned = cancel.cloned();
+
+        loop {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                while let Some((idx, _)) = fast_pending.pop_front() {
+                    ordered[idx] = Some(Err(on_cancelled()));
+                }
+                while let Some((idx, _)) = heavy_pending.pop_front() {
+                    ordered[idx] = Some(Err(on_cancelled()));
+                }
+            } else {
+                while fast_spawned < max_fast_window {
+                    let Some((idx, fut)) = fast_pending.pop_front() else {
+                        break;
+                    };
+                    fast_spawned += 1;
+                    spawn_lane_task(
+                        &mut set,
+                        self.clone(),
+                        TransferLane::Fast,
+                        idx,
+                        fut,
+                        cancel_owned.clone(),
+                        on_cancelled.clone(),
+                    );
+                }
+                while heavy_spawned < max_heavy_window {
+                    let Some((idx, fut)) = heavy_pending.pop_front() else {
+                        break;
+                    };
+                    heavy_spawned += 1;
+                    spawn_lane_task(
+                        &mut set,
+                        self.clone(),
+                        TransferLane::Heavy,
+                        idx,
+                        fut,
+                        cancel_owned.clone(),
+                        on_cancelled.clone(),
+                    );
+                }
+            }
+
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            if let Ok((idx, lane, res)) = joined {
+                match lane {
+                    TransferLane::Fast => fast_spawned = fast_spawned.saturating_sub(1),
+                    TransferLane::Heavy => heavy_spawned = heavy_spawned.saturating_sub(1),
+                }
                 ordered[idx] = Some(res);
             }
         }
 
         ordered
             .into_iter()
-            .map(|item| item.expect("all lane tasks completed"))
+            .map(|item| item.unwrap_or_else(|| Err(on_cancelled())))
             .collect()
     }
 }
@@ -319,5 +550,81 @@ mod tests {
                 .expect("wait_if_paused must never miss resume notification")
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_cancellable_batch_unblocks_while_paused_and_bounds_spawn_window() {
+        let exec = TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 4,
+            heavy_lane_workers: 2,
+            heavy_threshold_bytes: 1024,
+        });
+
+        // 1. Pause, enqueue 200 mixed tasks, and cancel WITHOUT resuming — must return promptly.
+        exec.pause();
+        let cancel = CancelSignal::new();
+        let cancel_trigger = cancel.clone();
+        let exec_batch = exec.clone();
+        let handle = tokio::spawn(async move {
+            let tasks = (0..200usize).map(|i| {
+                let lane = if i.is_multiple_of(5) {
+                    TransferLane::Heavy
+                } else {
+                    TransferLane::Fast
+                };
+                (lane, async move { Ok::<usize, &'static str>(i) })
+            });
+            exec_batch
+                .execute_all_cancellable(tasks, Some(&cancel), || "cancelled")
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !handle.is_finished(),
+            "paused cancellable batch must remain blocked before cancel"
+        );
+        cancel_trigger.cancel();
+        let results = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancelling while paused must unblock immediately without deadlock")
+            .unwrap();
+        assert_eq!(results.len(), 200);
+        assert!(results.iter().all(|r| *r == Err("cancelled")));
+        assert_eq!(exec.metrics().fast_in_flight, 0);
+        assert_eq!(exec.metrics().heavy_in_flight, 0);
+
+        // 2. Resume and run 250 tasks verifying exact ordering and bounded concurrency.
+        exec.resume();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let tasks = (0..250usize).map(|i| {
+            let lane = if i.is_multiple_of(10) {
+                TransferLane::Heavy
+            } else {
+                TransferLane::Fast
+            };
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            (lane, async move {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok::<usize, &'static str>(i)
+            })
+        });
+        let ordered = exec.execute_all(tasks).await;
+        assert_eq!(ordered.len(), 250);
+        for (idx, res) in ordered.into_iter().enumerate() {
+            assert_eq!(res, Ok(idx));
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) <= 6,
+            "peak active tasks must not exceed fast_workers + heavy_workers (6), got {}",
+            peak.load(Ordering::SeqCst)
+        );
+        assert_eq!(exec.metrics().fast_in_flight, 0);
+        assert_eq!(exec.metrics().heavy_in_flight, 0);
     }
 }

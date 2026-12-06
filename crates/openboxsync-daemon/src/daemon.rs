@@ -423,6 +423,7 @@ impl DaemonHandle {
 
     pub fn shutdown(&self) {
         self.controller.ops.cancel_active_for_shutdown();
+        self.controller.executor.resume();
         let _ = self.shutdown_tx.send(true);
     }
 
@@ -781,15 +782,18 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     if let Some(mut ext_rx) = config.external_shutdown_rx.take() {
         if *ext_rx.borrow() {
             controller.ops.cancel_active_for_shutdown();
+            controller.executor.resume();
             let _ = shutdown_tx.send(true);
         } else {
             let tx_ext = shutdown_tx.clone();
             let ops_ext = Arc::clone(&controller.ops);
+            let exec_ext = controller.executor.clone();
             let mut int_rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 tokio::select! {
                     _ = ext_rx.wait_for(|v| *v) => {
                         ops_ext.cancel_active_for_shutdown();
+                        exec_ext.resume();
                         let _ = tx_ext.send(true);
                     }
                     _ = int_rx.wait_for(|v| *v) => {}
@@ -1024,10 +1028,12 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     //    coordinates Priority 1 interactive ops vs Priority 2/3 sync with cooperative preemption).
     controller.ops.recover_on_startup();
     let ops_for_shutdown = Arc::clone(&controller.ops);
+    let exec_for_shutdown = controller.executor.clone();
     let mut cancel_on_shutdown = shutdown_rx.clone();
     tasks.push(tokio::spawn(async move {
         let _ = cancel_on_shutdown.wait_for(|v| *v).await;
         ops_for_shutdown.cancel_active_for_shutdown();
+        exec_for_shutdown.resume();
     }));
     let ctrl_for_ops = Arc::clone(&controller);
     let ops_shutdown = shutdown_rx.clone();
@@ -1706,7 +1712,26 @@ impl DaemonController {
     }
 
     pub async fn build_status(&self) -> DaemonStatus {
-        let st = self.state.lock().await;
+        let (
+            phase,
+            paused,
+            auth_configured,
+            auth_health,
+            recovery_issues,
+            last_sync_at,
+            last_error,
+        ) = {
+            let st = self.state.lock().await;
+            (
+                st.phase,
+                st.paused,
+                st.auth_configured,
+                st.auth_health.clone(),
+                st.recovery_issues.clone(),
+                st.last_sync_at.clone(),
+                st.last_error.clone(),
+            )
+        };
         let roots = self.store.list_sync_roots().unwrap_or_default();
         let autostart_enabled = self.store.autostart_enabled().unwrap_or(false);
         let desktop_shortcut_enabled = self.store.desktop_shortcut_enabled().unwrap_or(false);
@@ -1789,15 +1814,15 @@ impl DaemonController {
             version: Some(self.current_version.clone()),
             uptime_secs: self.started_at.elapsed().as_secs(),
             state_root: self.paths.root().display().to_string(),
-            phase: st.phase,
-            paused: st.paused,
+            phase,
+            paused,
             headless_mode: self.headless_mode,
             system_mode: self.system_mode,
             autostart_enabled,
             desktop_shortcut_enabled,
             badges_enabled,
-            auth_configured: st.auth_configured,
-            auth_health: st.auth_health.clone(),
+            auth_configured,
+            auth_health,
             watched_roots_count: watched_ids.len(),
             roots: root_summaries,
             queue: QueueMetricsDto::from(self.executor.metrics()),
@@ -1809,16 +1834,15 @@ impl DaemonController {
             pending_conflicts,
             rejected_uploads_count,
             warnings,
-            recovery_issues: st.recovery_issues.clone(),
+            recovery_issues,
             circuit_breaker: load_circuit_breaker_report(&self.store),
             move_rejections,
             update_status,
             transfer_settings: Some(self.current_transfer_settings_dto()),
             api_telemetry,
-            last_sync_at: st.last_sync_at.clone(),
-            last_error: st.last_error.clone(),
+            last_sync_at,
+            last_error,
         };
-        drop(st);
         if self.system_mode {
             let _ = SystemBackupPublicStatus::from_daemon_status(&status)
                 .write_to_app_paths(&self.paths);
@@ -6468,9 +6492,11 @@ impl DaemonController {
         // over `run.sock` before the listener closes and FUSE mounts unmount cleanly.
         let shutdown_tx = self.shutdown_tx.clone();
         let ops = Arc::clone(&self.ops);
+        let exec = self.executor.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(75)).await;
             ops.cancel_active_for_shutdown();
+            exec.resume();
             let _ = shutdown_tx.send(true);
         });
 

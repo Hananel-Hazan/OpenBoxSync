@@ -1,0 +1,1160 @@
+use async_trait::async_trait;
+use chrono::{NaiveDate, Utc};
+use openboxsync_core::auth::{AuthError, AuthProvider};
+use openboxsync_core::db::{StateStore, SyncMode};
+use openboxsync_core::ipc::{DaemonPhase, IpcClient, IpcPayload, IpcRequest, IpcResponse};
+use openboxsync_core::paths::{AppPaths, RealUserHome};
+use openboxsync_core::platform::connect_ipc_stream;
+use openboxsync_core::reconciler::ReconcilePolicy;
+use openboxsync_core::startup::{
+    initialize_sync_root, MountTable, StartupEnvironment, DEFAULT_STALE_BOXPART_AGE,
+};
+use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
+use serde_json::{json, Value};
+use sha1::{Digest as _, Sha1};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tempfile::TempDir;
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+#[cfg(target_os = "linux")]
+use openboxsync_core::db::HydrationSettings;
+#[cfg(target_os = "linux")]
+use openboxsync_core::hydration::HydrationConfig;
+#[cfg(target_os = "linux")]
+use openboxsync_core::startup::{probe_fuse_available, unmount_fuse_mountpoint};
+#[cfg(target_os = "linux")]
+use std::io::Write as _;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::process::Command;
+
+struct DummyAuth;
+
+#[async_trait]
+impl AuthProvider for DummyAuth {
+    fn provider_name(&self) -> &'static str {
+        "DaemonStressAuth"
+    }
+
+    async fn access_token(&self) -> Result<String, AuthError> {
+        Ok("daemon-stress-token".to_string())
+    }
+
+    async fn force_refresh(&self) -> Result<String, AuthError> {
+        Ok("daemon-stress-token-refreshed".to_string())
+    }
+
+    async fn is_authenticated(&self) -> bool {
+        true
+    }
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(3);
+    for chunk in out.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let bytes = x.to_le_bytes();
+        let n = chunk.len();
+        chunk.copy_from_slice(&bytes[..n]);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn current_rss_kib() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn list_open_fds_under(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| fs::read_link(e.path()).ok())
+        .filter(|target| target.starts_with(dir))
+        .collect()
+}
+
+fn sqlite_bundle_bytes(db_path: &Path) -> u64 {
+    let base = db_path.to_string_lossy();
+    [
+        db_path.to_path_buf(),
+        std::path::PathBuf::from(format!("{base}-wal")),
+        std::path::PathBuf::from(format!("{base}-shm")),
+    ]
+    .into_iter()
+    .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+    .sum()
+}
+
+#[derive(Clone)]
+struct MockFolder {
+    id: String,
+    name: String,
+    parent_id: Option<String>,
+    etag: u64,
+}
+
+#[derive(Clone)]
+struct MockFile {
+    id: String,
+    name: String,
+    parent_id: String,
+    bytes: Arc<Vec<u8>>,
+    sha1: String,
+    etag: u64,
+}
+
+struct MockBoxState {
+    server_uri: String,
+    next_id: u64,
+    folders: HashMap<String, MockFolder>,
+    files: HashMap<String, MockFile>,
+}
+
+impl MockBoxState {
+    fn new(server_uri: String) -> Self {
+        Self {
+            server_uri,
+            next_id: 20_000,
+            folders: HashMap::new(),
+            files: HashMap::new(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> String {
+        self.next_id += 1;
+        self.next_id.to_string()
+    }
+
+    fn add_folder(&mut self, id: &str, name: &str, parent_id: Option<&str>) {
+        self.folders.insert(
+            id.to_string(),
+            MockFolder {
+                id: id.to_string(),
+                name: name.to_string(),
+                parent_id: parent_id.map(str::to_string),
+                etag: 1,
+            },
+        );
+    }
+
+    fn add_file(&mut self, parent_id: &str, name: &str, data: Vec<u8>) -> MockFile {
+        let id = self.alloc_id();
+        let sha1 = sha1_hex(&data);
+        let f = MockFile {
+            id: id.clone(),
+            name: name.to_string(),
+            parent_id: parent_id.to_string(),
+            bytes: Arc::new(data),
+            sha1,
+            etag: 1,
+        };
+        self.files.insert(id, f.clone());
+        f
+    }
+
+    fn folder_json(&self, f: &MockFolder) -> Value {
+        let parent = f
+            .parent_id
+            .as_ref()
+            .map(|pid| json!({ "id": pid, "type": "folder" }));
+        json!({
+            "id": f.id,
+            "type": "folder",
+            "name": f.name,
+            "etag": f.etag.to_string(),
+            "parent": parent,
+            "item_status": "active",
+            "modified_at": "2026-12-06T12:00:00Z",
+        })
+    }
+
+    fn file_json(&self, f: &MockFile) -> Value {
+        json!({
+            "id": f.id,
+            "type": "file",
+            "name": f.name,
+            "size": f.bytes.len(),
+            "sha1": f.sha1,
+            "etag": f.etag.to_string(),
+            "parent": { "id": f.parent_id, "type": "folder" },
+            "item_status": "active",
+            "modified_at": "2026-12-06T12:00:00Z",
+            "content_modified_at": "2026-12-06T12:00:00Z",
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect_rel_files(&self, root_id: &str) -> HashMap<String, (String, Vec<u8>)> {
+        let mut out = HashMap::new();
+        let mut stack = vec![(root_id.to_string(), String::new())];
+        while let Some((fid, prefix)) = stack.pop() {
+            for f in self.files.values().filter(|f| f.parent_id == fid) {
+                let rel = if prefix.is_empty() {
+                    f.name.clone()
+                } else {
+                    format!("{prefix}/{}", f.name)
+                };
+                out.insert(rel, (f.sha1.clone(), (*f.bytes).clone()));
+            }
+            for d in self
+                .folders
+                .values()
+                .filter(|d| d.parent_id.as_deref() == Some(fid.as_str()))
+            {
+                let rel = if prefix.is_empty() {
+                    d.name.clone()
+                } else {
+                    format!("{prefix}/{}", d.name)
+                };
+                stack.push((d.id.clone(), rel));
+            }
+        }
+        out
+    }
+}
+
+fn parse_multipart_upload(req: &Request) -> Option<(Value, Vec<u8>)> {
+    let ct = req.headers.get("content-type")?.to_str().ok()?;
+    let boundary = ct.split("boundary=").nth(1)?.trim().trim_matches('"');
+    let delim = format!("--{boundary}").into_bytes();
+    let body = &req.body;
+
+    let mut positions = Vec::new();
+    let mut i = 0;
+    while i + delim.len() <= body.len() {
+        if &body[i..i + delim.len()] == delim.as_slice() {
+            positions.push(i);
+            i += delim.len();
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut attrs: Option<Value> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+    for pair in positions.windows(2) {
+        let mut start = pair[0] + delim.len();
+        if body[start..].starts_with(b"\r\n") {
+            start += 2;
+        }
+        let mut end = pair[1];
+        if end >= 2 && &body[end - 2..end] == b"\r\n" {
+            end -= 2;
+        }
+        if start >= end {
+            continue;
+        }
+        let part = &body[start..end];
+        let sep = part.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let headers = String::from_utf8_lossy(&part[..sep]);
+        let payload = &part[sep + 4..];
+        if headers.contains("name=\"attributes\"") {
+            attrs = serde_json::from_slice(payload).ok();
+        } else if headers.contains("name=\"file\"") {
+            file_bytes = Some(payload.to_vec());
+        }
+    }
+    Some((attrs?, file_bytes?))
+}
+
+struct DaemonBoxResponder {
+    state: Arc<Mutex<MockBoxState>>,
+    upload_delay_ms: Arc<AtomicU64>,
+}
+
+impl Respond for DaemonBoxResponder {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let method = req.method.as_str();
+        let path = req.url.path();
+
+        if method == "GET" && path == "/2.0/users/me" {
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "id": "u-daemon-stress",
+                "name": "Stress User",
+                "login": "stress@example.test",
+                "space_amount": 100_000_000_000u64,
+                "space_used": 1_000_000u64,
+                "max_upload_size": 5_000_000_000u64
+            }));
+        }
+
+        if method == "OPTIONS" && path == "/2.0/events" {
+            let uri = self.state.lock().unwrap().server_uri.clone();
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "entries": [{ "url": format!("{uri}/realtime") }]
+            }));
+        }
+
+        if method == "GET" && path == "/realtime" {
+            return ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_json(json!({ "message": "reconnect" }));
+        }
+
+        if method == "GET" && path == "/2.0/events" {
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "chunk_size": 0,
+                "next_stream_position": "100",
+                "entries": []
+            }));
+        }
+
+        if method == "GET" && path.starts_with("/2.0/folders/") && path.ends_with("/items") {
+            let folder_id = path
+                .trim_start_matches("/2.0/folders/")
+                .trim_end_matches("/items");
+            let st = self.state.lock().unwrap();
+            if !st.folders.contains_key(folder_id) {
+                return ResponseTemplate::new(404);
+            }
+            let mut entries = Vec::new();
+            let mut dirs: Vec<&MockFolder> = st
+                .folders
+                .values()
+                .filter(|d| d.parent_id.as_deref() == Some(folder_id))
+                .collect();
+            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+            for d in dirs {
+                entries.push(st.folder_json(d));
+            }
+            let mut files: Vec<&MockFile> = st
+                .files
+                .values()
+                .filter(|f| f.parent_id == folder_id)
+                .collect();
+            files.sort_by(|a, b| a.name.cmp(&b.name));
+            for f in files {
+                entries.push(st.file_json(f));
+            }
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "total_count": entries.len(),
+                "offset": 0,
+                "limit": 1000,
+                "entries": entries
+            }));
+        }
+
+        if method == "GET" && path.starts_with("/2.0/folders/") {
+            let folder_id = path.trim_start_matches("/2.0/folders/");
+            let st = self.state.lock().unwrap();
+            return match st.folders.get(folder_id) {
+                Some(d) => ResponseTemplate::new(200).set_body_json(st.folder_json(d)),
+                None => ResponseTemplate::new(404),
+            };
+        }
+
+        if method == "POST" && path == "/2.0/folders" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let name = body["name"].as_str().unwrap_or_default().to_string();
+            let parent_id = body["parent"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut st = self.state.lock().unwrap();
+            if let Some(existing) = st
+                .folders
+                .values()
+                .find(|d| d.parent_id.as_deref() == Some(parent_id.as_str()) && d.name == name)
+            {
+                return ResponseTemplate::new(409).set_body_json(json!({
+                    "type": "error",
+                    "status": 409,
+                    "code": "item_name_in_use",
+                    "context_info": {
+                        "conflicts": [{ "id": existing.id, "type": "folder", "name": existing.name }]
+                    }
+                }));
+            }
+            let id = st.alloc_id();
+            let folder = MockFolder {
+                id: id.clone(),
+                name,
+                parent_id: Some(parent_id),
+                etag: 1,
+            };
+            let j = st.folder_json(&folder);
+            st.folders.insert(id, folder);
+            return ResponseTemplate::new(201).set_body_json(j);
+        }
+
+        if method == "PUT" && path.starts_with("/2.0/folders/") {
+            let folder_id = path.trim_start_matches("/2.0/folders/");
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let mut st = self.state.lock().unwrap();
+            let Some(mut d) = st.folders.get(folder_id).cloned() else {
+                return ResponseTemplate::new(404);
+            };
+            if let Some(new_name) = body.get("name").and_then(Value::as_str) {
+                d.name = new_name.to_string();
+            }
+            if let Some(new_parent) = body
+                .get("parent")
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+            {
+                d.parent_id = Some(new_parent.to_string());
+            }
+            d.etag += 1;
+            let j = st.folder_json(&d);
+            st.folders.insert(folder_id.to_string(), d);
+            return ResponseTemplate::new(200).set_body_json(j);
+        }
+
+        if method == "DELETE" && path.starts_with("/2.0/folders/") {
+            let folder_id = path.trim_start_matches("/2.0/folders/");
+            let mut st = self.state.lock().unwrap();
+            st.folders.remove(folder_id);
+            st.files.retain(|_, f| f.parent_id != folder_id);
+            return ResponseTemplate::new(204);
+        }
+
+        if method == "GET" && path.starts_with("/2.0/files/") && path.ends_with("/content") {
+            let file_id = path
+                .trim_start_matches("/2.0/files/")
+                .trim_end_matches("/content");
+            let (data, etag) = {
+                let st = self.state.lock().unwrap();
+                let Some(f) = st.files.get(file_id).cloned() else {
+                    return ResponseTemplate::new(404);
+                };
+                (f.bytes, f.etag.to_string())
+            };
+            let total = data.len();
+            if let Some(range_hdr) = req.headers.get("range").and_then(|v| v.to_str().ok()) {
+                if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                    if let Some((start_s, end_s)) = spec.split_once('-') {
+                        if let Ok(start) = start_s.trim().parse::<usize>() {
+                            if start >= total {
+                                return ResponseTemplate::new(416)
+                                    .insert_header("Content-Range", format!("bytes */{total}"));
+                            }
+                            let end_incl = if end_s.trim().is_empty() {
+                                total - 1
+                            } else {
+                                end_s
+                                    .trim()
+                                    .parse::<usize>()
+                                    .unwrap_or(total - 1)
+                                    .min(total - 1)
+                            };
+                            return ResponseTemplate::new(206)
+                                .insert_header("ETag", format!("\"{etag}\""))
+                                .insert_header(
+                                    "Content-Range",
+                                    format!("bytes {start}-{end_incl}/{total}"),
+                                )
+                                .set_body_bytes(data[start..=end_incl].to_vec());
+                        }
+                    }
+                }
+            }
+            return ResponseTemplate::new(200)
+                .insert_header("ETag", format!("\"{etag}\""))
+                .set_body_bytes(data.as_slice().to_vec());
+        }
+
+        if method == "GET" && path.starts_with("/2.0/files/") {
+            let file_id = path.trim_start_matches("/2.0/files/");
+            let st = self.state.lock().unwrap();
+            return match st.files.get(file_id) {
+                Some(f) => ResponseTemplate::new(200).set_body_json(st.file_json(f)),
+                None => ResponseTemplate::new(404),
+            };
+        }
+
+        if method == "PUT" && path.starts_with("/2.0/files/") {
+            let file_id = path.trim_start_matches("/2.0/files/");
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let mut st = self.state.lock().unwrap();
+            let Some(mut f) = st.files.get(file_id).cloned() else {
+                return ResponseTemplate::new(404);
+            };
+            if let Some(new_name) = body.get("name").and_then(Value::as_str) {
+                f.name = new_name.to_string();
+            }
+            if let Some(new_parent) = body
+                .get("parent")
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+            {
+                f.parent_id = new_parent.to_string();
+            }
+            f.etag += 1;
+            let j = st.file_json(&f);
+            st.files.insert(file_id.to_string(), f);
+            return ResponseTemplate::new(200).set_body_json(j);
+        }
+
+        if method == "DELETE" && path.starts_with("/2.0/files/") {
+            let file_id = path.trim_start_matches("/2.0/files/");
+            self.state.lock().unwrap().files.remove(file_id);
+            return ResponseTemplate::new(204);
+        }
+
+        if method == "POST" && path == "/api/2.0/files/content" {
+            let delay = self.upload_delay_ms.load(Ordering::Relaxed);
+            let Some((attrs, bytes)) = parse_multipart_upload(req) else {
+                return ResponseTemplate::new(400);
+            };
+            let name = attrs["name"].as_str().unwrap_or_default().to_string();
+            let parent_id = attrs["parent"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut st = self.state.lock().unwrap();
+            if let Some(existing) = st
+                .files
+                .values()
+                .find(|f| f.parent_id == parent_id && f.name == name)
+            {
+                return ResponseTemplate::new(409).set_body_json(json!({
+                    "type": "error",
+                    "status": 409,
+                    "code": "item_name_in_use",
+                    "context_info": {
+                        "conflicts": { "id": existing.id, "type": "file", "name": existing.name }
+                    }
+                }));
+            }
+            let file = st.add_file(&parent_id, &name, bytes);
+            let j = st.file_json(&file);
+            let mut resp = ResponseTemplate::new(201).set_body_json(json!({
+                "total_count": 1,
+                "entries": [j]
+            }));
+            if delay > 0 {
+                resp = resp.set_delay(Duration::from_millis(delay));
+            }
+            return resp;
+        }
+
+        if method == "POST" && path.starts_with("/api/2.0/files/") && path.ends_with("/content") {
+            let delay = self.upload_delay_ms.load(Ordering::Relaxed);
+            let file_id = path
+                .trim_start_matches("/api/2.0/files/")
+                .trim_end_matches("/content");
+            let Some((attrs, bytes)) = parse_multipart_upload(req) else {
+                return ResponseTemplate::new(400);
+            };
+            let mut st = self.state.lock().unwrap();
+            let Some(mut f) = st.files.get(file_id).cloned() else {
+                return ResponseTemplate::new(404);
+            };
+            if let Some(new_name) = attrs.get("name").and_then(Value::as_str) {
+                f.name = new_name.to_string();
+            }
+            f.sha1 = sha1_hex(&bytes);
+            f.bytes = Arc::new(bytes);
+            f.etag += 1;
+            let j = st.file_json(&f);
+            st.files.insert(file_id.to_string(), f);
+            let mut resp = ResponseTemplate::new(201).set_body_json(json!({
+                "total_count": 1,
+                "entries": [j]
+            }));
+            if delay > 0 {
+                resp = resp.set_delay(Duration::from_millis(delay));
+            }
+            return resp;
+        }
+
+        ResponseTemplate::new(404)
+    }
+}
+
+fn make_test_env(paths: AppPaths, real_home: RealUserHome, machine_id: &str) -> StartupEnvironment {
+    StartupEnvironment {
+        app_paths: paths,
+        real_user_home: real_home,
+        machine_id: machine_id.to_string(),
+        mount_table: MountTable::from_mount_points(["/"]),
+        current_exec: None,
+        now: Utc::now(),
+        now_system: SystemTime::now(),
+        stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+    }
+}
+
+fn make_test_policy() -> ReconcilePolicy {
+    ReconcilePolicy {
+        large_conflict_threshold_bytes: 500 * 1024 * 1024,
+        max_local_deletes_per_batch: 50,
+        low_freq_scan_interval: Duration::from_secs(24 * 60 * 60),
+        hostname: "stress-host".to_string(),
+        today: NaiveDate::from_ymd_opt(2026, 12, 6),
+    }
+}
+
+/// Cross-platform stress test: rapid Pause / Resume / Status IPC bursts under active sync load,
+/// hung silent IPC clients (verifying non-starvation of healthy clients), and shutdown while
+/// paused mid-sync (verifying zero deadlock and `unclean_shutdown == false`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stress_daemon_rapid_pause_resume_and_shutdown_while_paused_under_load() {
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(MockBoxState::new(server.uri())));
+    state
+        .lock()
+        .unwrap()
+        .add_folder("root_live", "LiveSync", None);
+    let upload_delay_ms = Arc::new(AtomicU64::new(35));
+    Mock::given(any())
+        .respond_with(DaemonBoxResponder {
+            state: Arc::clone(&state),
+            upload_delay_ms: Arc::clone(&upload_delay_ms),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    paths.ensure_dirs().unwrap();
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let local_root_dir = tmp.path().join("LiveSync");
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("stress-machine").unwrap();
+    let mounts = MountTable::from_mount_points(["/"]);
+    initialize_sync_root(
+        &store,
+        &mounts,
+        "root_live",
+        "LiveSync",
+        SyncMode::ActiveTwoWay,
+        &local_root_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    // Seed 60 local files so syncing stays actively busy during pause/resume/shutdown hammering.
+    for i in 0..60usize {
+        fs::write(
+            local_root_dir.join(format!("doc_{i:03}.bin")),
+            deterministic_bytes(4096, 100 + i as u64),
+        )
+        .unwrap();
+    }
+
+    let env = make_test_env(paths.clone(), real_home, "stress-machine");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+    cfg.settle_debounce = Duration::from_millis(50);
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // Open 4 silent/hung IPC connections (never send a newline) to ensure healthy clients
+    // remain completely unaffected and responsive under concurrent load.
+    let mut silent_conns = Vec::new();
+    for _ in 0..4 {
+        if let Ok(conn) = connect_ipc_stream(&sock).await {
+            silent_conns.push(conn);
+        }
+    }
+
+    // Trigger sync in background and rapidly hammer Pause / Resume / Status from concurrent tasks.
+    let sock_sync = sock.clone();
+    let sync_task = tokio::spawn(async move {
+        let _ = IpcClient::send(&sock_sync, &IpcRequest::SyncNow { root_id: None }).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    for round in 0..10usize {
+        let req = if round.is_multiple_of(2) {
+            IpcRequest::Pause
+        } else {
+            IpcRequest::Resume
+        };
+        let resp = tokio::time::timeout(Duration::from_secs(3), IpcClient::send(&sock, &req))
+            .await
+            .expect("Pause/Resume IPC must not stall under load")
+            .expect("IPC send failed");
+        assert!(matches!(resp, IpcResponse::Ok(_)));
+
+        let status_resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            IpcClient::send(&sock, &IpcRequest::Status),
+        )
+        .await
+        .expect("Status IPC must not stall behind sync or silent clients")
+        .expect("Status IPC failed");
+        assert!(matches!(
+            status_resp,
+            IpcResponse::Ok(IpcPayload::Status(_))
+        ));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Now PAUSE while sync is actively running, verify phase is Paused, and invoke shutdown()
+    // WITHOUT resuming — must exit cleanly within 5s with zero deadlock!
+    let pause_resp = IpcClient::send(&sock, &IpcRequest::Pause).await.unwrap();
+    assert!(matches!(pause_resp, IpcResponse::Ok(_)));
+    let paused_status = IpcClient::send(&sock, &IpcRequest::Status).await.unwrap();
+    if let IpcResponse::Ok(IpcPayload::Status(s)) = paused_status {
+        assert_eq!(s.phase, DaemonPhase::Paused);
+    } else {
+        panic!("expected Status payload");
+    }
+
+    let shutdown_start = Instant::now();
+    daemon.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), daemon.wait())
+        .await
+        .expect("daemon shutdown while PAUSED mid-sync deadlocked!");
+    let shutdown_elapsed = shutdown_start.elapsed();
+
+    drop(silent_conns);
+    let _ = sync_task.await;
+
+    let store_after = StateStore::open_in_app_paths(&paths).unwrap();
+    let prev_run = store_after.inspect_previous_daemon_run().unwrap();
+    assert!(
+        !prev_run.unclean_shutdown,
+        "shutdown while paused must still mark clean shutdown in SQLite"
+    );
+
+    eprintln!(
+        "[STRESS daemon pause/shutdown] 10 rapid Pause/Resume/Status cycles + 4 silent IPC clients + \
+         shutdown-while-paused: clean exit in {:.0}ms, sqlite={}KiB",
+        shutdown_elapsed.as_millis(),
+        sqlite_bundle_bytes(&paths.db_path()) / 1024
+    );
+}
+
+#[cfg(target_os = "linux")]
+struct MountCleanupGuard(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for MountCleanupGuard {
+    fn drop(&mut self) {
+        let _ = unmount_fuse_mountpoint(&self.0);
+    }
+}
+
+/// Child-process entrypoint invoked by `test_stress_multiprocess_online_only_fuse_and_watched_local_sync`.
+/// Returns immediately as a no-op during normal `cargo test` runs when `OPENBOXSYNC_STRESS_WORKER_ID` is unset.
+#[cfg(target_os = "linux")]
+#[test]
+fn stress_multiprocess_fuse_worker_entrypoint() {
+    let Ok(worker_id_str) = std::env::var("OPENBOXSYNC_STRESS_WORKER_ID") else {
+        return;
+    };
+    let worker_id: usize = worker_id_str.parse().unwrap();
+    let fuse_root = PathBuf::from(std::env::var("OPENBOXSYNC_STRESS_FUSE_DIR").unwrap());
+    let local_root = PathBuf::from(std::env::var("OPENBOXSYNC_STRESS_LOCAL_DIR").unwrap());
+
+    // 1. Concurrently open, read, and verify SHA-1 of shared Online-Only FUSE files
+    //    (driving concurrent multi-process hydration & LRU cache pressure!).
+    for idx in 0..16usize {
+        let file_idx = (worker_id * 5 + idx) % 16;
+        let folder_idx = file_idx % 4;
+        let path = fuse_root
+            .join(format!("folder_{folder_idx}"))
+            .join(format!("shared_{file_idx:02}.bin"));
+        let data = fs::read(&path).unwrap_or_else(|e| {
+            panic!("worker {worker_id} failed reading {}: {e}", path.display())
+        });
+        let expected_len = if file_idx < 4 { 256 * 1024 } else { 32 * 1024 };
+        let expected = deterministic_bytes(expected_len, 50_000 + file_idx as u64);
+        assert_eq!(
+            data,
+            expected,
+            "worker {worker_id} read corrupted bytes from FUSE file {}",
+            path.display()
+        );
+    }
+
+    // 2. Test `dup()` + `close(dup_fd)` + continued writes on an Online-Only FUSE file
+    //    (regression test for `op_flush` closing staging handles prematurely on `dup()`!).
+    let dup_target = fuse_root.join(format!("dup_edit_w{worker_id}.txt"));
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&dup_target)
+            .unwrap_or_else(|e| panic!("worker {worker_id} open dup target failed: {e}"));
+        let first_part = format!("worker-{worker_id}-before-dup-close\n");
+        f.write_all(first_part.as_bytes()).unwrap();
+        let dup_fd = unsafe { libc::dup(f.as_raw_fd()) };
+        assert!(dup_fd >= 0, "dup() failed");
+        let close_rc = unsafe { libc::close(dup_fd) };
+        assert_eq!(close_rc, 0, "close(dup_fd) failed");
+        // Original fd MUST still write cleanly after `dup_fd` triggered FUSE `FLUSH`!
+        let second_part = format!("worker-{worker_id}-after-dup-close-survives!\n");
+        f.write_all(second_part.as_bytes()).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    // 3. Test real atomic editor save (`tmp -> rename(target)`) on an Online-Only FUSE file.
+    let tmp_save = fuse_root.join(format!(".atomic_save_w{worker_id}.tmp"));
+    let atomic_target = fuse_root.join(format!("atomic_doc_w{worker_id}.txt"));
+    let atomic_payload = format!(
+        "atomic-editor-payload-from-pid-{}-worker-{worker_id}",
+        std::process::id()
+    );
+    fs::write(&tmp_save, atomic_payload.as_bytes()).unwrap();
+    fs::rename(&tmp_save, &atomic_target).unwrap();
+    assert_eq!(fs::read_to_string(&atomic_target).unwrap(), atomic_payload);
+
+    // 4. Simultaneously edit, create, and rename files in the local watched `ActiveTwoWay` folder!
+    let sub = local_root.join(format!("proc_{worker_id}"));
+    fs::create_dir_all(&sub).unwrap();
+    for k in 0..6usize {
+        let p = sub.join(format!("note_{k}.txt"));
+        fs::write(&p, format!("local-w{worker_id}-item-{k}-v1")).unwrap();
+        fs::write(&p, format!("local-w{worker_id}-item-{k}-v2-final")).unwrap();
+    }
+    let ren_src = sub.join("temp_name.txt");
+    let ren_dst = sub.join("renamed_final.txt");
+    fs::write(&ren_src, format!("renamed-payload-w{worker_id}")).unwrap();
+    fs::rename(&ren_src, &ren_dst).unwrap();
+}
+
+/// Linux multi-process stress test: spawns 6 independent OS child processes simultaneously reading
+/// and editing dozens of Online-Only `/dev/fuse` files (with tight cache cap forcing live LRU
+/// eviction, `dup()`+close writes, atomic saves, and remote-folder rename) AND local watched
+/// `ActiveTwoWay` files, measuring convergence, RSS, DB size, open FD leaks, and clean unmount.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stress_multiprocess_online_only_fuse_and_watched_local_sync() {
+    if !probe_fuse_available() {
+        eprintln!("skipping multi-process FUSE stress test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let wall_start = Instant::now();
+    let rss_before = current_rss_kib();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(MockBoxState::new(server.uri())));
+    {
+        let mut st = state.lock().unwrap();
+        st.add_folder("root_online", "OnlineBox", None);
+        st.add_folder("root_local", "LocalWatched", None);
+        for d in 0..4usize {
+            let fid = format!("sub_folder_{d}");
+            st.add_folder(&fid, &format!("folder_{d}"), Some("root_online"));
+        }
+        // Seed 16 remote files inside OnlineBox: 4x 256 KiB + 12x 32 KiB (~1.4 MiB total > 384 KiB cap!).
+        for idx in 0..16usize {
+            let folder_id = format!("sub_folder_{}", idx % 4);
+            let len = if idx < 4 { 256 * 1024 } else { 32 * 1024 };
+            let data = deterministic_bytes(len, 50_000 + idx as u64);
+            st.add_file(&folder_id, &format!("shared_{idx:02}.bin"), data);
+        }
+        // Pre-seed target files for atomic overwrite tests (`atomic_doc_w0..w5.txt`).
+        for w in 0..6usize {
+            st.add_file(
+                "root_online",
+                &format!("atomic_doc_w{w}.txt"),
+                format!("original-remote-doc-{w}").into_bytes(),
+            );
+        }
+    }
+
+    Mock::given(any())
+        .respond_with(DaemonBoxResponder {
+            state: Arc::clone(&state),
+            upload_delay_ms: Arc::new(AtomicU64::new(0)),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    paths.ensure_dirs().unwrap();
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let fuse_dir = tmp.path().join("OnlineBoxMount");
+    let local_dir = tmp.path().join("LocalWatched");
+    let _mount_guard = MountCleanupGuard(fuse_dir.clone());
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("fuse-stress-machine").unwrap();
+    let mounts =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    let online_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "root_online",
+        "OnlineBox",
+        SyncMode::OnlineOnly,
+        &fuse_dir,
+        None,
+    )
+    .unwrap();
+    let local_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "root_local",
+        "LocalWatched",
+        SyncMode::ActiveTwoWay,
+        &local_dir,
+        None,
+    )
+    .unwrap();
+    // Tight 384 KiB hydration cache cap -> forces continuous LRU eviction under 6-process reads!
+    let hyd_settings = HydrationSettings {
+        cache_dir: paths.default_hydration_cache_dir(),
+        max_cache_bytes: 384 * 1024,
+        idle_evict_secs: 60,
+        thumbnailer_guard_bytes: 5 * 1024 * 1024,
+    };
+    store
+        .save_hydration_settings(&paths, &hyd_settings)
+        .unwrap();
+    drop(store);
+
+    let mut env = make_test_env(paths.clone(), real_home, "fuse-stress-machine");
+    env.mount_table = mounts.clone();
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+    cfg.use_live_mount_table = true;
+    cfg.settle_debounce = Duration::from_millis(80);
+    cfg.hydration_config = HydrationConfig {
+        block_size_bytes: 64 * 1024,
+        ..HydrationConfig::default()
+    };
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    assert_eq!(daemon.mounted_fuse_root_ids().await, vec![online_root.id]);
+    assert_eq!(daemon.watched_root_ids(), vec![local_root.id]);
+    let sock = daemon.socket_path.clone();
+
+    // Wait briefly until the FUSE mount is active and listing root entries.
+    let mut mount_ready = false;
+    for _ in 0..50 {
+        if fuse_dir.join("folder_0").is_dir() {
+            mount_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        mount_ready,
+        "Online-Only FUSE mount did not become ready in time"
+    );
+
+    // Spawn 6 real independent OS child processes simultaneously hammering FUSE + local watched folder!
+    let exe = std::env::current_exe().unwrap();
+    let mut children = Vec::new();
+    for worker_id in 0..6usize {
+        let child = Command::new(&exe)
+            .arg("--exact")
+            .arg("stress_multiprocess_fuse_worker_entrypoint")
+            .arg("--nocapture")
+            .env("OPENBOXSYNC_STRESS_WORKER_ID", worker_id.to_string())
+            .env("OPENBOXSYNC_STRESS_FUSE_DIR", &fuse_dir)
+            .env("OPENBOXSYNC_STRESS_LOCAL_DIR", &local_dir)
+            .spawn()
+            .unwrap();
+        children.push((worker_id, child));
+    }
+
+    // Simultaneously query live file-manager badges over IPC while all 6 child processes hammer FUSE!
+    let badge_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![
+                fuse_dir
+                    .join("folder_0/shared_00.bin")
+                    .to_string_lossy()
+                    .into_owned(),
+                fuse_dir
+                    .join("atomic_doc_w0.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(badge_resp, IpcResponse::Ok(_)));
+
+    for (worker_id, mut child) in children {
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.success(),
+            "OS child worker {worker_id} failed with {status}"
+        );
+    }
+
+    // Test RemoteFolder rename inside the live FUSE mount (`folder_3` -> `folder_3_renamed`)
+    // and verify descendant lookup + read returns exact bytes (`rewrite_descendant_paths`!).
+    let old_folder = fuse_dir.join("folder_3");
+    let renamed_folder = fuse_dir.join("folder_3_renamed");
+    tokio::task::spawn_blocking(move || {
+        fs::rename(&old_folder, &renamed_folder).unwrap();
+        let bytes = fs::read(renamed_folder.join("shared_03.bin")).unwrap();
+        assert_eq!(bytes, deterministic_bytes(256 * 1024, 50_003));
+    })
+    .await
+    .unwrap();
+
+    // Trigger full sync + dirty staging flush via IPC and verify 100% convergence on mock Box!
+    let sync_resp = tokio::time::timeout(
+        Duration::from_secs(20),
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None }),
+    )
+    .await
+    .expect("SyncNow timed out after multi-process FUSE stress")
+    .unwrap();
+    assert!(matches!(sync_resp, IpcResponse::Ok(_)));
+
+    // Poll until all 6 workers' FUSE dirty files + local watched files converge on mock Box.
+    let mut converged = false;
+    for _ in 0..60 {
+        let ok = {
+            let st = state.lock().unwrap();
+            let online = st.collect_rel_files("root_online");
+            let local = st.collect_rel_files("root_local");
+            let online_ok = (0..6usize).all(|w| {
+                let dup_ok = online
+                    .get(&format!("dup_edit_w{w}.txt"))
+                    .is_some_and(|(_, b)| {
+                        let s = String::from_utf8_lossy(b);
+                        s.contains(&format!("worker-{w}-before-dup-close"))
+                            && s.contains(&format!("worker-{w}-after-dup-close-survives!"))
+                    });
+                let atomic_ok =
+                    online
+                        .get(&format!("atomic_doc_w{w}.txt"))
+                        .is_some_and(|(_, b)| {
+                            String::from_utf8_lossy(b).contains("atomic-editor-payload-from-pid-")
+                                && String::from_utf8_lossy(b).ends_with(&format!("-worker-{w}"))
+                        });
+                dup_ok && atomic_ok
+            });
+            let local_ok = (0..6usize).all(|w| {
+                local
+                    .get(&format!("proc_{w}/renamed_final.txt"))
+                    .is_some_and(|(_, b)| b == format!("renamed-payload-w{w}").as_bytes())
+                    && (0..6usize).all(|k| {
+                        local
+                            .get(&format!("proc_{w}/note_{k}.txt"))
+                            .is_some_and(|(_, b)| {
+                                b == format!("local-w{w}-item-{k}-v2-final").as_bytes()
+                            })
+                    })
+            });
+            online_ok && local_ok
+        };
+        if ok {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        converged,
+        "multi-process FUSE edits and local watched edits did not fully converge to Box"
+    );
+
+    // Verify clean hydration cache stats stay within cap and dirty count reached 0.
+    let hyd_resp = IpcClient::send(&sock, &IpcRequest::GetHydrationStatus)
+        .await
+        .unwrap();
+    if let IpcResponse::Ok(IpcPayload::HydrationStatus(hs)) = hyd_resp {
+        assert_eq!(
+            hs.dirty_file_count, 0,
+            "all FUSE dirty files must be flushed"
+        );
+        assert!(
+            hs.clean_cache_bytes <= 384 * 1024,
+            "FUSE clean cache exceeded 384 KiB cap: {}",
+            hs.clean_cache_bytes
+        );
+    } else {
+        panic!("expected HydrationStatus payload, got {hyd_resp:?}");
+    }
+
+    // Clean shutdown and verify 0 orphaned mounts + clean SQLite marker + zero leaked FDs!
+    daemon.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+        .await
+        .expect("daemon shutdown after FUSE stress timed out");
+
+    let post_mounts = MountTable::from_proc_mountinfo().unwrap();
+    let fuse_canonical = fs::canonicalize(&fuse_dir).unwrap_or_else(|_| fuse_dir.clone());
+    assert!(
+        !post_mounts
+            .virtual_fuse_mount_points()
+            .iter()
+            .any(|mp| *mp == fuse_dir || *mp == fuse_canonical),
+        "orphaned FUSE mount left in /proc/self/mountinfo at {}",
+        fuse_dir.display()
+    );
+
+    let store_after = StateStore::open_in_app_paths(&paths).unwrap();
+    let prev = store_after.inspect_previous_daemon_run().unwrap();
+    assert!(!prev.unclean_shutdown);
+    drop(store_after);
+
+    let db_bytes = sqlite_bundle_bytes(&paths.db_path());
+    assert!(
+        db_bytes < 8 * 1024 * 1024,
+        "SQLite DB+WAL grew unexpectedly large: {db_bytes}B"
+    );
+    let leaked_fds = list_open_fds_under(tmp.path());
+    assert!(
+        leaked_fds.is_empty(),
+        "open file descriptors leaked inside TempDir after daemon shutdown: {leaked_fds:?}"
+    );
+    let rss_after = current_rss_kib();
+    eprintln!(
+        "[STRESS multi-process FUSE + watcher] 6 OS child processes x (16 FUSE reads + dup-write + \
+         atomic-save + 7 local watched writes/renames) + live FUSE folder rename: PASS in {:.2}s | \
+         sqlite={}KiB, leaked_fds={}, rss_kib={:?}->{:?}",
+        wall_start.elapsed().as_secs_f64(),
+        db_bytes / 1024,
+        leaked_fds.len(),
+        rss_before,
+        rss_after,
+    );
+}

@@ -1296,6 +1296,7 @@ mod windows_tray {
         snapshot: Arc<Mutex<TraySnapshot>>,
         cmd_tx: mpsc::UnboundedSender<TrayCommand>,
         current_icon: HICON,
+        current_visual_state: TrayVisualState,
     }
 
     #[derive(Clone)]
@@ -1433,7 +1434,11 @@ mod windows_tray {
             WM_TRAY_REFRESH if !user_ptr.is_null() => {
                 let state = &mut *user_ptr;
                 let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
-                let new_icon = create_hicon_from_state(snap.visual_state());
+                let next_visual = snap.visual_state();
+                let mut new_icon: HICON = ptr::null_mut();
+                if next_visual != state.current_visual_state || state.current_icon.is_null() {
+                    new_icon = create_hicon_from_state(next_visual);
+                }
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                 nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                 nid.hWnd = hwnd;
@@ -1452,6 +1457,7 @@ mod windows_tray {
                         DestroyIcon(state.current_icon);
                     }
                     state.current_icon = new_icon;
+                    state.current_visual_state = next_visual;
                 }
                 0
             }
@@ -1465,6 +1471,7 @@ mod windows_tray {
                 0
             }
             WM_DESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
                 0
             }
@@ -1524,11 +1531,13 @@ mod windows_tray {
                     return;
                 }
 
-                let initial_icon = create_hicon_from_state(initial.visual_state());
+                let initial_visual = initial.visual_state();
+                let initial_icon = create_hicon_from_state(initial_visual);
                 let state = Box::new(TrayWindowState {
                     snapshot: snap_for_thread,
                     cmd_tx,
                     current_icon: initial_icon,
+                    current_visual_state: initial_visual,
                 });
                 let state_ptr = Box::into_raw(state);
                 unsafe {

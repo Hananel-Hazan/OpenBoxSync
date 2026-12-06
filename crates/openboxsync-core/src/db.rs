@@ -3720,7 +3720,7 @@ impl StateStore {
         box_id: &str,
     ) -> Result<Option<PinnedItem>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
                     expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
              FROM pinned_items
@@ -3741,7 +3741,7 @@ impl StateStore {
     ) -> Result<Option<PinnedItem>, DbError> {
         let norm_rel = rel_path.trim_matches('/');
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
                     expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
              FROM pinned_items
@@ -3762,7 +3762,7 @@ impl StateStore {
         sync_root_id: i64,
     ) -> Result<Vec<PinnedItem>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
                     expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
              FROM pinned_items
@@ -4081,9 +4081,72 @@ impl StateStore {
         )?
     }
 
+    /// Loads `(dirty_staging, pinned_item)` for an `OnlineOnly` file under a single SQLite mutex
+    /// acquisition using cached B-tree prepared statements (multi-connection WAL-safe).
+    pub fn get_online_file_overlay(
+        &self,
+        sync_root_id: i64,
+        box_file_id: &str,
+        rel_path: &str,
+    ) -> Result<(Option<DirtyStagingFile>, Option<PinnedItem>), DbError> {
+        let norm_rel = rel_path.trim_matches('/');
+        let conn = self.lock_conn();
+
+        let dirty = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                        content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                        rejection_reason, last_error, created_at, updated_at
+                 FROM dirty_staging_files
+                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, norm_rel])?;
+            if let Some(row) = rows.next()? {
+                Some(row_to_dirty_staging_file(row)?)
+            } else {
+                drop(rows);
+                drop(stmt);
+                let mut stmt_id = conn.prepare_cached(
+                    "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                            content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                            rejection_reason, last_error, created_at, updated_at
+                     FROM dirty_staging_files
+                     WHERE sync_root_id = ?1 AND box_file_id = ?2
+                     ORDER BY id ASC
+                     LIMIT 1;",
+                )?;
+                let mut rows_id = stmt_id.query(params![sync_root_id, box_file_id])?;
+                if let Some(row) = rows_id.next()? {
+                    Some(row_to_dirty_staging_file(row)?)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let pinned = if dirty.is_some() {
+            None
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                        expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+                 FROM pinned_items
+                 WHERE sync_root_id = ?1 AND box_id = ?2;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, box_file_id])?;
+            if let Some(row) = rows.next()? {
+                Some(row_to_pinned_item(row)?)
+            } else {
+                None
+            }
+        };
+
+        Ok((dirty, pinned))
+    }
+
     pub fn get_dirty_staging_by_id(&self, id: i64) -> Result<Option<DirtyStagingFile>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
                     rejection_reason, last_error, created_at, updated_at
@@ -4105,7 +4168,7 @@ impl StateStore {
     ) -> Result<Option<DirtyStagingFile>, DbError> {
         let norm_rel = rel_path.trim_matches('/');
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
                     rejection_reason, last_error, created_at, updated_at
@@ -4126,7 +4189,7 @@ impl StateStore {
         box_file_id: &str,
     ) -> Result<Option<DirtyStagingFile>, DbError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
                     rejection_reason, last_error, created_at, updated_at

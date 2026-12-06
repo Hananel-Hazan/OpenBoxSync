@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{oneshot, watch, Mutex, Notify};
+use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
 /// Maximum metadata cache entries (`<= 50,000` inodes) held in RAM per `OnlineOnly` mount.
@@ -562,6 +562,7 @@ struct MetadataTable {
     inodes: HashMap<u64, InodeRecord>,
     by_rel_path: HashMap<String, u64>,
     by_box_id: HashMap<String, u64>,
+    children_by_parent: HashMap<u64, HashSet<u64>>,
     dir_cache: HashMap<u64, CachedDirListing>,
 }
 
@@ -599,6 +600,7 @@ impl MetadataTable {
             inodes,
             by_rel_path,
             by_box_id,
+            children_by_parent: HashMap::new(),
             dir_cache: HashMap::new(),
         }
     }
@@ -647,6 +649,7 @@ impl MetadataTable {
 
         if let Some(ino) = existing_ino {
             // Clean up old indexes if moved/renamed or box_id changed.
+            let old_parent_ino = self.inodes.get(&ino).map(|old| old.parent_ino);
             if let Some(old) = self.inodes.get(&ino) {
                 if old.rel_path != norm_rel && self.by_rel_path.get(&old.rel_path) == Some(&ino) {
                     self.by_rel_path.remove(&old.rel_path);
@@ -662,6 +665,16 @@ impl MetadataTable {
                     _ => {}
                 }
             }
+            if let Some(old_p) = old_parent_ino {
+                if old_p != parent_ino {
+                    if let Some(set) = self.children_by_parent.get_mut(&old_p) {
+                        set.remove(&ino);
+                        if set.is_empty() {
+                            self.children_by_parent.remove(&old_p);
+                        }
+                    }
+                }
+            }
             // If another stale inode sat at `norm_rel`, remove it if unreferenced.
             if let Some(prev_at_rel) = self.by_rel_path.insert(norm_rel.clone(), ino) {
                 if prev_at_rel != ino {
@@ -671,6 +684,10 @@ impl MetadataTable {
             if let Some(ref bid) = new_box_id {
                 self.by_box_id.insert(bid.clone(), ino);
             }
+            self.children_by_parent
+                .entry(parent_ino)
+                .or_default()
+                .insert(ino);
             if let Some(rec) = self.inodes.get_mut(&ino) {
                 rec.parent_ino = parent_ino;
                 rec.name = name;
@@ -688,6 +705,10 @@ impl MetadataTable {
             self.by_box_id.insert(bid.clone(), ino);
         }
         self.by_rel_path.insert(norm_rel.clone(), ino);
+        self.children_by_parent
+            .entry(parent_ino)
+            .or_default()
+            .insert(ino);
         self.inodes.insert(
             ino,
             InodeRecord {
@@ -722,11 +743,53 @@ impl MetadataTable {
             }
             _ => {}
         }
+        if let Some(set) = self.children_by_parent.get_mut(&removed.parent_ino) {
+            set.remove(&ino);
+            if set.is_empty() {
+                self.children_by_parent.remove(&removed.parent_ino);
+            }
+        }
         self.dir_cache.remove(&ino);
         if let Some(parent_listing) = self.dir_cache.get_mut(&removed.parent_ino) {
             parent_listing.child_inos.retain(|&c| c != ino);
         }
         Some(removed)
+    }
+
+    /// Rewrites cached descendant `rel_path` and `by_rel_path` mappings when a folder is renamed or
+    /// moved so subsequent child lookups and stats stay consistent with the folder's new prefix.
+    fn rewrite_descendant_paths(&mut self, old_prefix: &str, new_prefix: &str) {
+        let old_norm = normalize_rel(old_prefix);
+        let new_norm = normalize_rel(new_prefix);
+        if old_norm.is_empty() || old_norm == new_norm {
+            return;
+        }
+        let old_slash = format!("{old_norm}/");
+        let affected: Vec<(u64, String, String)> = self
+            .inodes
+            .values()
+            .filter_map(|rec| {
+                let tail = rec.rel_path.strip_prefix(&old_slash)?;
+                let updated = if new_norm.is_empty() {
+                    tail.to_string()
+                } else {
+                    format!("{new_norm}/{tail}")
+                };
+                Some((rec.ino, rec.rel_path.clone(), updated))
+            })
+            .collect();
+
+        for (ino, old_rel, _) in &affected {
+            if self.by_rel_path.get(old_rel) == Some(ino) {
+                self.by_rel_path.remove(old_rel);
+            }
+        }
+        for (ino, _, new_rel) in affected {
+            self.by_rel_path.insert(new_rel.clone(), ino);
+            if let Some(rec) = self.inodes.get_mut(&ino) {
+                rec.rel_path = new_rel;
+            }
+        }
     }
 
     fn remove_inode_if_safe(&mut self, ino: u64) -> bool {
@@ -907,7 +970,7 @@ struct OnlineOnlyFs {
     root_marker_bytes: Arc<Vec<u8>>,
     initial_root_boxignore: Option<String>,
     meta: Mutex<MetadataTable>,
-    dir_fetch_inflight: StdMutex<HashMap<String, Arc<Notify>>>,
+    dir_fetch_inflight: StdMutex<HashMap<String, Arc<watch::Sender<bool>>>>,
     next_fh: AtomicU64,
     file_handles: Mutex<HashMap<u64, OpenFileHandle>>,
     dir_handles: Mutex<HashMap<u64, Vec<DirEntrySnapshot>>>,
@@ -915,6 +978,8 @@ struct OnlineOnlyFs {
     active_hydrations: Mutex<HashMap<String, ActiveHydrationProgress>>,
     pending_new_flushes: StdMutex<HashMap<String, u64>>,
     flush_seq: AtomicU64,
+    shutdown_rx: watch::Receiver<bool>,
+    background_flushes: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl OnlineOnlyFs {
@@ -928,6 +993,7 @@ impl OnlineOnlyFs {
         config: OnlineOnlyMountConfig,
         root_marker_bytes: Vec<u8>,
         initial_root_boxignore: Option<String>,
+        shutdown_rx: watch::Receiver<bool>,
     ) -> Arc<Self> {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
@@ -953,7 +1019,18 @@ impl OnlineOnlyFs {
             active_hydrations: Mutex::new(HashMap::new()),
             pending_new_flushes: StdMutex::new(HashMap::new()),
             flush_seq: AtomicU64::new(1),
+            shutdown_rx,
+            background_flushes: StdMutex::new(Vec::new()),
         })
+    }
+
+    fn register_background_flush(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut guard = self
+            .background_flushes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
     }
 
     fn alloc_fh(&self) -> u64 {
@@ -1251,20 +1328,14 @@ impl OnlineOnlyFs {
                 modified_ns,
                 ..
             } => {
-                // Dirty staging override takes precedence for size & mtime when edited locally.
-                let dirty_override = self
+                // Load dirty staging + pin overlays under a single SQLite mutex acquisition
+                // using cached prepared statements (multi-connection WAL-safe).
+                let (dirty_override, pinned_override) = self
                     .store
-                    .get_dirty_staging_by_rel_path(self.root.id, &rec.rel_path)
-                    .ok()
-                    .flatten()
-                    .or_else(|| {
-                        self.store
-                            .get_dirty_staging_by_box_id(self.root.id, box_id)
-                            .ok()
-                            .flatten()
-                    });
+                    .get_online_file_overlay(self.root.id, box_id, &rec.rel_path)
+                    .unwrap_or((None, None));
 
-                let (effective_size, effective_ns) = if let Some(d) = dirty_override {
+                let (effective_size, effective_ns) = if let Some(ref d) = dirty_override {
                     let disk_len = fs::metadata(&d.staging_path)
                         .map(|m| m.len())
                         .unwrap_or(d.size.max(0) as u64);
@@ -1273,10 +1344,11 @@ impl OnlineOnlyFs {
                     (*size, *modified_ns)
                 };
 
-                let resident_bytes = self
-                    .hydration
-                    .item_resident_bytes(self.root.id, Some(box_id), &rec.rel_path)
-                    .unwrap_or(0);
+                let resident_bytes = self.hydration.item_resident_bytes_from_overlay(
+                    Some(box_id),
+                    dirty_override.as_ref(),
+                    pinned_override.as_ref(),
+                );
                 let blocks = if resident_bytes == 0 {
                     0
                 } else {
@@ -1319,160 +1391,189 @@ impl OnlineOnlyFs {
 
     // --- Lazy Directory Fetching & Overlay Merging ---
 
-    async fn ensure_folder_loaded(&self, folder_ino: u64) -> Result<Vec<u64>, i32> {
-        let (folder_box_id, folder_rel_path) = {
-            let mut meta = self.meta.lock().await;
-            let Some(rec) = meta.get_mut(folder_ino).cloned() else {
-                return Err(libc::ENOENT);
-            };
-            if !rec.is_dir() {
-                return Err(libc::ENOTDIR);
-            }
-
-            if let NodeBacking::LocalScratchFolder { .. } = rec.backing {
-                let children: Vec<u64> = meta
-                    .inodes
-                    .values()
-                    .filter(|c| c.ino != folder_ino && c.parent_ino == folder_ino)
-                    .map(|c| c.ino)
-                    .collect();
-                return Ok(children);
-            }
-
-            if let Some(cached) = meta.dir_cache.get(&folder_ino) {
-                if cached.fetched_at.elapsed() < self.config.dir_cache_ttl {
-                    return Ok(self.collect_folder_children_with_local_overlays(
-                        &mut meta,
-                        folder_ino,
-                        &rec.rel_path,
-                    ));
+    /// Ensures `folder_ino`'s directory cache is populated and fresh (with cancellation-safe
+    /// single-flight deduplication), returning `(folder_rel_path, is_local_scratch)` without
+    /// scanning or sorting all children (used by O(1) `op_lookup`).
+    async fn ensure_folder_cached(&self, folder_ino: u64) -> Result<(String, bool), i32> {
+        loop {
+            let (folder_box_id, folder_rel_path) = {
+                let mut meta = self.meta.lock().await;
+                let Some(rec) = meta.get_mut(folder_ino).cloned() else {
+                    return Err(libc::ENOENT);
+                };
+                if !rec.is_dir() {
+                    return Err(libc::ENOTDIR);
                 }
-            }
 
-            let NodeBacking::RemoteFolder { box_id, .. } = rec.backing else {
-                return Err(libc::ENOTDIR);
+                if let NodeBacking::LocalScratchFolder { .. } = rec.backing {
+                    return Ok((rec.rel_path, true));
+                }
+
+                if let Some(cached) = meta.dir_cache.get(&folder_ino) {
+                    if cached.fetched_at.elapsed() < self.config.dir_cache_ttl {
+                        return Ok((rec.rel_path, false));
+                    }
+                }
+
+                let NodeBacking::RemoteFolder { box_id, .. } = rec.backing else {
+                    return Err(libc::ENOTDIR);
+                };
+                (box_id, rec.rel_path)
             };
-            (box_id, rec.rel_path)
-        };
 
-        // Single-flight deduplication per `folder_box_id`.
-        enum Flight {
-            Leader(Arc<Notify>),
-            Follower(Arc<Notify>),
-        }
-        let flight = {
-            let mut inflight = self
-                .dir_fetch_inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = inflight.get(&folder_box_id) {
-                Flight::Follower(Arc::clone(existing))
-            } else {
-                let notify = Arc::new(Notify::new());
-                inflight.insert(folder_box_id.clone(), Arc::clone(&notify));
-                Flight::Leader(notify)
+            // Cancellation-safe single-flight deduplication per `folder_box_id`.
+            // Subscribing to the `watch::Sender` while holding `dir_fetch_inflight` eliminates
+            // lost wakeups, and `DirFetchGuard` releases waiters after `dir_cache` is inserted
+            // (or immediately on error/timeout/cancellation so directories can never deadlock).
+            enum Flight {
+                Leader(Arc<watch::Sender<bool>>),
+                Follower(watch::Receiver<bool>),
             }
-        };
-
-        if let Flight::Follower(ref notify) = flight {
-            notify.notified().await;
-            let mut meta = self.meta.lock().await;
-            if meta.dir_cache.contains_key(&folder_ino) {
-                return Ok(self.collect_folder_children_with_local_overlays(
-                    &mut meta,
-                    folder_ino,
-                    &folder_rel_path,
-                ));
-            }
-        }
-
-        let fetch_res = self.client.list_all_folder_items(&folder_box_id).await;
-        if let Flight::Leader(notify) = flight {
-            {
+            let flight = {
                 let mut inflight = self
                     .dir_fetch_inflight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                inflight.remove(&folder_box_id);
-            }
-            notify.notify_waiters();
-        }
-
-        let remote_items = fetch_res.map_err(box_api_err_to_errno)?;
-        let ignore = self.load_ignore_filter();
-
-        let mut meta = self.meta.lock().await;
-        // Retain local scratch children; replace clean remote snapshot for this folder.
-        let mut remote_child_inos = Vec::new();
-        let mut seen_remote_ids = HashSet::new();
-
-        for entry in remote_items {
-            if entry.item_status.as_deref().is_some_and(|s| s != "active") {
-                continue;
-            }
-            let child_rel = join_rel(&folder_rel_path, &entry.name);
-            if ignore.should_ignore_remote(&entry.id, &entry.item_type, &child_rel, &entry.name) {
-                continue;
-            }
-            let mod_ns = entry
-                .effective_modified_at()
-                .and_then(parse_rfc3339_to_system_time)
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or_else(current_unix_ns);
-
-            let backing = match entry.item_type.as_str() {
-                "folder" => NodeBacking::RemoteFolder {
-                    box_id: entry.id.clone(),
-                    etag: entry.etag.clone(),
-                    modified_ns: mod_ns,
-                },
-                "file" => NodeBacking::RemoteFile {
-                    box_id: entry.id.clone(),
-                    parent_box_id: folder_box_id.clone(),
-                    size: entry.size.unwrap_or(0),
-                    sha1: entry.sha1.clone(),
-                    etag: entry.etag.clone(),
-                    content_modified_at: entry.effective_modified_at().map(str::to_string),
-                    modified_ns: mod_ns,
-                },
-                _ => continue,
+                if let Some(existing) = inflight.get(&folder_box_id) {
+                    Flight::Follower(existing.subscribe())
+                } else {
+                    let (tx, _rx) = watch::channel(false);
+                    let tx = Arc::new(tx);
+                    inflight.insert(folder_box_id.clone(), Arc::clone(&tx));
+                    Flight::Leader(tx)
+                }
             };
 
-            seen_remote_ids.insert(entry.id);
-            let child_ino = meta.upsert_node(folder_ino, entry.name, child_rel, backing);
-            remote_child_inos.push(child_ino);
-        }
-
-        // Prune stale remote children that disappeared from Box since an earlier listing.
-        let stale_inos: Vec<u64> = meta
-            .inodes
-            .values()
-            .filter(|r| {
-                r.parent_ino == folder_ino
-                    && r.ino != folder_ino
-                    && match &r.backing {
-                        NodeBacking::RemoteFile { box_id, .. }
-                        | NodeBacking::RemoteFolder { box_id, .. } => {
-                            !seen_remote_ids.contains(box_id)
+            match flight {
+                Flight::Follower(mut rx) => {
+                    let _ = rx.wait_for(|done| *done).await;
+                    let meta = self.meta.lock().await;
+                    if let Some(cached) = meta.dir_cache.get(&folder_ino) {
+                        if cached.fetched_at.elapsed() < self.config.dir_cache_ttl {
+                            return Ok((folder_rel_path, false));
                         }
-                        _ => false,
                     }
-            })
-            .map(|r| r.ino)
-            .collect();
-        for s_ino in stale_inos {
-            meta.remove_inode_if_safe(s_ino);
+                    // Leader failed or was cancelled; retry cleanly (becoming leader if needed).
+                    continue;
+                }
+                Flight::Leader(tx) => {
+                    let mut dir_guard = DirFetchGuard {
+                        fs: self,
+                        folder_box_id: folder_box_id.clone(),
+                        tx,
+                        completed: false,
+                    };
+
+                    let remote_items = self
+                        .client
+                        .list_all_folder_items(&folder_box_id)
+                        .await
+                        .map_err(box_api_err_to_errno)?;
+                    let ignore = self.load_ignore_filter();
+
+                    {
+                        let mut meta = self.meta.lock().await;
+                        // Retain local scratch children; replace clean remote snapshot for this folder.
+                        let mut remote_child_inos = Vec::new();
+                        let mut seen_remote_ids = HashSet::new();
+
+                        for entry in remote_items {
+                            if entry.item_status.as_deref().is_some_and(|s| s != "active") {
+                                continue;
+                            }
+                            let child_rel = join_rel(&folder_rel_path, &entry.name);
+                            if ignore.should_ignore_remote(
+                                &entry.id,
+                                &entry.item_type,
+                                &child_rel,
+                                &entry.name,
+                            ) {
+                                continue;
+                            }
+                            let mod_ns = entry
+                                .effective_modified_at()
+                                .and_then(parse_rfc3339_to_system_time)
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos() as i64)
+                                .unwrap_or_else(current_unix_ns);
+
+                            let backing = match entry.item_type.as_str() {
+                                "folder" => NodeBacking::RemoteFolder {
+                                    box_id: entry.id.clone(),
+                                    etag: entry.etag.clone(),
+                                    modified_ns: mod_ns,
+                                },
+                                "file" => NodeBacking::RemoteFile {
+                                    box_id: entry.id.clone(),
+                                    parent_box_id: folder_box_id.clone(),
+                                    size: entry.size.unwrap_or(0),
+                                    sha1: entry.sha1.clone(),
+                                    etag: entry.etag.clone(),
+                                    content_modified_at: entry
+                                        .effective_modified_at()
+                                        .map(str::to_string),
+                                    modified_ns: mod_ns,
+                                },
+                                _ => continue,
+                            };
+
+                            seen_remote_ids.insert(entry.id);
+                            let child_ino =
+                                meta.upsert_node(folder_ino, entry.name, child_rel, backing);
+                            remote_child_inos.push(child_ino);
+                        }
+
+                        // Prune stale remote children that disappeared from Box since an earlier listing.
+                        let stale_inos: Vec<u64> = meta
+                            .children_by_parent
+                            .get(&folder_ino)
+                            .into_iter()
+                            .flat_map(|set| set.iter().copied())
+                            .filter(|&c_ino| {
+                                c_ino != folder_ino
+                                    && meta.inodes.get(&c_ino).is_some_and(|r| match &r.backing {
+                                        NodeBacking::RemoteFile { box_id, .. }
+                                        | NodeBacking::RemoteFolder { box_id, .. } => {
+                                            !seen_remote_ids.contains(box_id)
+                                        }
+                                        _ => false,
+                                    })
+                            })
+                            .collect();
+                        for s_ino in stale_inos {
+                            meta.remove_inode_if_safe(s_ino);
+                        }
+
+                        meta.dir_cache.insert(
+                            folder_ino,
+                            CachedDirListing {
+                                child_inos: remote_child_inos,
+                                fetched_at: Instant::now(),
+                            },
+                        );
+                    }
+
+                    // Wake followers ONLY after `meta.dir_cache` is populated and `meta` lock dropped.
+                    dir_guard.finish();
+                    return Ok((folder_rel_path, false));
+                }
+            }
         }
+    }
 
-        meta.dir_cache.insert(
-            folder_ino,
-            CachedDirListing {
-                child_inos: remote_child_inos,
-                fetched_at: Instant::now(),
-            },
-        );
-
+    async fn ensure_folder_loaded(&self, folder_ino: u64) -> Result<Vec<u64>, i32> {
+        let (folder_rel_path, is_scratch) = self.ensure_folder_cached(folder_ino).await?;
+        let mut meta = self.meta.lock().await;
+        if is_scratch {
+            let children: Vec<u64> = meta
+                .children_by_parent
+                .get(&folder_ino)
+                .into_iter()
+                .flat_map(|set| set.iter().copied())
+                .filter(|&c| c != folder_ino)
+                .collect();
+            return Ok(children);
+        }
         Ok(self.collect_folder_children_with_local_overlays(
             &mut meta,
             folder_ino,
@@ -1492,7 +1593,7 @@ impl OnlineOnlyFs {
         };
 
         // Ensure any local-only dirty staging files (e.g. uncommitted new files or 403 preserved copies)
-        // in this direct folder have active inodes.
+        // in this direct folder have active inodes (0 SQLite locks when `dirty_staging_files` is empty).
         if let Ok(dirty_rows) = self
             .store
             .list_dirty_staging_by_prefix(self.root.id, folder_rel_path)
@@ -1524,10 +1625,11 @@ impl OnlineOnlyFs {
         }
 
         let mut inos: Vec<u64> = meta
-            .inodes
-            .values()
-            .filter(|r| r.ino != folder_ino && r.parent_ino == folder_ino)
-            .map(|r| r.ino)
+            .children_by_parent
+            .get(&folder_ino)
+            .into_iter()
+            .flat_map(|set| set.iter().copied())
+            .filter(|&c| c != folder_ino)
             .collect();
         inos.sort_by(|a, b| {
             let na = meta.get(*a).map(|r| r.name.as_str()).unwrap_or("");
@@ -1562,18 +1664,55 @@ impl OnlineOnlyFs {
             }
         }
 
-        let child_inos = self.ensure_folder_loaded(parent_ino).await?;
-        let mut meta = self.meta.lock().await;
-        for c_ino in child_inos {
-            if meta.get(c_ino).is_some_and(|r| r.name == name) {
-                let rec = meta.get_mut(c_ino).expect("checked");
-                rec.nlookup = rec.nlookup.saturating_add(1);
-                let snap = rec.clone();
-                let attr = self.build_attr_for_record(&snap);
-                return Ok(Self::make_entry_out(attr));
-            }
-        }
-        Err(libc::ENOENT)
+        let (parent_rel, is_scratch) = self.ensure_folder_cached(parent_ino).await?;
+        let child_rel = join_rel(&parent_rel, name);
+        let snap = {
+            let mut meta = self.meta.lock().await;
+            let found_ino = if let Some(&ino) = meta.by_rel_path.get(&child_rel) {
+                meta.get(ino)
+                    .is_some_and(|r| r.parent_ino == parent_ino && r.name == name)
+                    .then_some(ino)
+            } else if !is_scratch {
+                if let Ok(Some(d)) = self
+                    .store
+                    .get_dirty_staging_by_rel_path(self.root.id, &child_rel)
+                {
+                    if d.box_file_id.is_none() {
+                        let p_box = if d.parent_box_id.is_empty() {
+                            match meta.get(parent_ino).map(|r| &r.backing) {
+                                Some(NodeBacking::RemoteFolder { box_id, .. }) => box_id.clone(),
+                                _ => String::new(),
+                            }
+                        } else {
+                            d.parent_box_id
+                        };
+                        Some(meta.upsert_node(
+                            parent_ino,
+                            name.to_string(),
+                            d.rel_path,
+                            NodeBacking::LocalDirtyOnlyFile {
+                                parent_box_id: p_box,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let Some(c_ino) = found_ino else {
+                return Err(libc::ENOENT);
+            };
+            let rec = meta.get_mut(c_ino).ok_or(libc::ENOENT)?;
+            rec.nlookup = rec.nlookup.saturating_add(1);
+            rec.clone()
+        };
+        let attr = self.build_attr_for_record(&snap);
+        Ok(Self::make_entry_out(attr))
     }
 
     async fn op_getattr(&self, ino: u64) -> Result<FuseAttrOut, i32> {
@@ -2084,8 +2223,12 @@ impl OnlineOnlyFs {
                 buf.truncate(total);
                 Ok(buf)
             }
-            OpenFileHandle::WritableStaging { writer, .. } => {
-                let guard = writer.lock().await;
+            OpenFileHandle::WritableStaging { ino, writer, .. } => {
+                let mut guard = writer.lock().await;
+                if guard.is_none() {
+                    let reopened = self.reopen_writable_staging_for_ino(ino).await?;
+                    *guard = Some(reopened);
+                }
                 let Some(ref w) = *guard else {
                     return Err(libc::EBADF);
                 };
@@ -2298,6 +2441,35 @@ impl OnlineOnlyFs {
         }
     }
 
+    /// Lazily reopens a `WritableStagingHandle` when an earlier `dup()`'d fd copy triggered
+    /// `FUSE_FLUSH` while the open file description (`fh`) remained alive for subsequent I/O.
+    async fn reopen_writable_staging_for_ino(
+        &self,
+        ino: u64,
+    ) -> Result<WritableStagingHandle, i32> {
+        let rec = {
+            let meta = self.meta.lock().await;
+            meta.get(ino).cloned().ok_or(libc::EBADF)?
+        };
+        match &rec.backing {
+            NodeBacking::LocalDirtyOnlyFile { parent_box_id } => {
+                self.cancel_pending_new_flush(&rec.rel_path);
+                self.hydration
+                    .open_writable_new(self.root.id, parent_box_id, &rec.rel_path, false)
+                    .await
+                    .map_err(hydration_err_to_errno)
+            }
+            NodeBacking::RemoteFile { .. } => {
+                let spec = rec.remote_file_spec(self.root.id).ok_or(libc::EBADF)?;
+                self.hydration
+                    .open_writable_existing(&spec, false)
+                    .await
+                    .map_err(hydration_err_to_errno)
+            }
+            _ => Err(libc::EBADF),
+        }
+    }
+
     async fn op_write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<FuseWriteOut, i32> {
         let handle = {
             let guard = self.file_handles.lock().await;
@@ -2306,7 +2478,11 @@ impl OnlineOnlyFs {
 
         match handle {
             OpenFileHandle::WritableStaging { ino, writer, .. } => {
-                let guard = writer.lock().await;
+                let mut guard = writer.lock().await;
+                if guard.is_none() {
+                    let reopened = self.reopen_writable_staging_for_ino(ino).await?;
+                    *guard = Some(reopened);
+                }
                 let Some(ref w) = *guard else {
                     return Err(libc::EBADF);
                 };
@@ -2358,8 +2534,16 @@ impl OnlineOnlyFs {
 
             if (setattr.valid & FATTR_FH) != 0 {
                 let fh_opt = self.file_handles.lock().await.get(&setattr.fh).cloned();
-                if let Some(OpenFileHandle::WritableStaging { writer, .. }) = fh_opt {
-                    let guard = writer.lock().await;
+                if let Some(OpenFileHandle::WritableStaging {
+                    ino: h_ino, writer, ..
+                }) = fh_opt
+                {
+                    let mut guard = writer.lock().await;
+                    if guard.is_none() {
+                        if let Ok(reopened) = self.reopen_writable_staging_for_ino(h_ino).await {
+                            *guard = Some(reopened);
+                        }
+                    }
                     if let Some(ref w) = *guard {
                         w.set_len(new_size).map_err(hydration_err_to_errno)?;
                         handled_via_fh = true;
@@ -2574,9 +2758,18 @@ impl OnlineOnlyFs {
                         self.schedule_coalesced_new_file_flush(rel);
                     } else {
                         let fs_clone = Arc::clone(self);
-                        tokio::spawn(async move {
-                            fs_clone.flush_and_sync_inode_metadata(&rel).await;
+                        let mut shutdown = self.shutdown_rx.clone();
+                        let handle = tokio::spawn(async move {
+                            if *shutdown.borrow() {
+                                return;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.wait_for(|v| *v) => {}
+                                _ = fs_clone.flush_and_sync_inode_metadata(&rel) => {}
+                            }
                         });
+                        self.register_background_flush(handle);
                     }
                 }
             }
@@ -2606,9 +2799,17 @@ impl OnlineOnlyFs {
         }
         let delay = self.config.new_file_flush_coalesce;
         let fs_clone = Arc::clone(self);
-        tokio::spawn(async move {
+        let mut shutdown = self.shutdown_rx.clone();
+        let handle = tokio::spawn(async move {
+            if *shutdown.borrow() {
+                return;
+            }
             if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|v| *v) => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
             let still_current = {
                 let mut map = fs_clone
@@ -2622,10 +2823,15 @@ impl OnlineOnlyFs {
                     false
                 }
             };
-            if still_current {
-                fs_clone.flush_and_sync_inode_metadata(&norm).await;
+            if still_current && !*shutdown.borrow() {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|v| *v) => {}
+                    _ = fs_clone.flush_and_sync_inode_metadata(&norm) => {}
+                }
             }
         });
+        self.register_background_flush(handle);
     }
 
     async fn flush_and_sync_inode_metadata(&self, rel_path: &str) {
@@ -3249,9 +3455,12 @@ impl OnlineOnlyFs {
                 }
             }
 
-            {
+            let new_ino = {
                 let mut meta = self.meta.lock().await;
-                meta.remove_inode_completely(src_rec.ino);
+                let prev_open_handles = meta
+                    .remove_inode_completely(src_rec.ino)
+                    .map(|r| r.open_handles)
+                    .unwrap_or(0);
                 let backing = if let Some(ref bid) = rebound.box_file_id {
                     NodeBacking::RemoteFile {
                         box_id: bid.clone(),
@@ -3267,13 +3476,20 @@ impl OnlineOnlyFs {
                         parent_box_id: dst_parent_box_id.clone(),
                     }
                 };
-                meta.upsert_node(
+                let upserted_ino = meta.upsert_node(
                     new_parent_ino,
                     new_name.to_string(),
                     dst_rel.clone(),
                     backing,
                 );
-            }
+                if prev_open_handles > 0 {
+                    if let Some(rec) = meta.inodes.get_mut(&upserted_ino) {
+                        rec.open_handles = rec.open_handles.saturating_add(prev_open_handles);
+                    }
+                }
+                upserted_ino
+            };
+            self.retarget_open_handle_inos(src_rec.ino, new_ino).await;
 
             if self.hydration.writer_count_for_path(self.root.id, &dst_rel) == 0 {
                 self.flush_and_sync_inode_metadata(&dst_rel).await;
@@ -3367,18 +3583,39 @@ impl OnlineOnlyFs {
             meta.upsert_node(
                 new_parent_ino,
                 moved.name,
-                dst_rel,
+                dst_rel.clone(),
                 NodeBacking::RemoteFolder {
                     box_id: moved.id,
                     etag: moved.etag,
                     modified_ns: current_unix_ns(),
                 },
             );
+            meta.rewrite_descendant_paths(&src_rec.rel_path, &dst_rel);
             meta.invalidate_all_dirs();
             return Ok(());
         }
 
         Err(libc::EINVAL)
+    }
+
+    async fn retarget_open_handle_inos(&self, old_ino: u64, new_ino: u64) {
+        if old_ino == new_ino {
+            return;
+        }
+        let mut handles = self.file_handles.lock().await;
+        for handle in handles.values_mut() {
+            match handle {
+                OpenFileHandle::WritableStaging { ino, .. }
+                | OpenFileHandle::ReadOnlyCloud { ino, .. }
+                | OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
+                | OpenFileHandle::LocalScratch { ino, .. }
+                    if *ino == old_ino =>
+                {
+                    *ino = new_ino;
+                }
+                _ => {}
+            }
+        }
     }
 
     async fn retarget_open_writers(
@@ -4209,6 +4446,7 @@ impl OnlineOnlyMountHandle {
         );
 
         let root_id = root.id;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let fs = OnlineOnlyFs::new(
             root,
             store,
@@ -4218,9 +4456,8 @@ impl OnlineOnlyMountHandle {
             config,
             root_marker_bytes,
             initial_root_boxignore,
+            shutdown_rx.clone(),
         );
-
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (init_tx, init_rx) = oneshot::channel::<()>();
 
         let fs_for_loop = Arc::clone(&fs);
@@ -4315,7 +4552,7 @@ impl OnlineOnlyMountHandle {
         let ignore = self
             .fs
             .store
-            .load_online_root_ignore_filter(self.root_id, None)
+            .load_online_root_ignore_filter(self.root_id, self.fs.initial_root_boxignore.as_deref())
             .unwrap_or_default();
         let mut meta = self.fs.meta.lock().await;
         meta.invalidate_for_ignore_change(&ignore);
@@ -4350,12 +4587,75 @@ impl OnlineOnlyMountHandle {
     /// `/dev/fuse` loop task to exit (preventing any orphaned `ENOTCONN` mountpoint).
     pub async fn unmount(self) -> io::Result<()> {
         let _ = self.shutdown_tx.send(true);
+        // Interrupt all active FUSE requests and hydrations before detaching so blocked readers
+        // abort immediately instead of holding up unmount or daemon shutdown.
+        {
+            let inflight = self
+                .fs
+                .in_flight_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for tx in inflight.values() {
+                let _ = tx.send(true);
+            }
+        }
+        {
+            let mut active = self.fs.active_hydrations.lock().await;
+            for prog in active.values_mut() {
+                prog.cancelled = true;
+                let _ = prog.cancel_tx.send(true);
+            }
+        }
         let mp = self.mountpoint.clone();
         let unmount_res = tokio::task::spawn_blocking(move || unmount_fuse_mountpoint(&mp))
             .await
             .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
         let _ = tokio::time::timeout(Duration::from_secs(5), self.loop_task).await;
+        // Abort and join any pending coalesced/background FUSE flush tasks so no detached task
+        // retains `Arc<OnlineOnlyFs>` / `Arc<StateStore>` or touches SQLite after unmount returns.
+        let flushes = {
+            let mut guard = self
+                .fs
+                .background_flushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in flushes {
+            handle.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+        }
         unmount_res
+    }
+}
+
+struct DirFetchGuard<'a> {
+    fs: &'a OnlineOnlyFs,
+    folder_box_id: String,
+    tx: Arc<watch::Sender<bool>>,
+    completed: bool,
+}
+
+impl DirFetchGuard<'_> {
+    fn finish(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            {
+                let mut inflight = self
+                    .fs
+                    .dir_fetch_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                inflight.remove(&self.folder_box_id);
+            }
+            let _ = self.tx.send(true);
+        }
+    }
+}
+
+impl Drop for DirFetchGuard<'_> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -4853,7 +5153,15 @@ fn write_fuse_reply(fuse_fd: RawFd, unique: u64, payload: &[u8]) {
         },
     ];
     let iovcnt = if payload.is_empty() { 1 } else { 2 };
-    let _ = unsafe { libc::writev(fuse_fd, iov.as_ptr(), iovcnt) };
+    loop {
+        let rc = unsafe { libc::writev(fuse_fd, iov.as_ptr(), iovcnt) };
+        if rc >= 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
 }
 
 fn write_fuse_error(fuse_fd: RawFd, unique: u64, pos_errno: i32) {
@@ -4864,7 +5172,15 @@ fn write_fuse_error(fuse_fd: RawFd, unique: u64, pos_errno: i32) {
         unique,
     };
     let hdr_bytes = pod_to_slice(&hdr);
-    let _ = unsafe { libc::write(fuse_fd, hdr_bytes.as_ptr().cast(), hdr_bytes.len()) };
+    loop {
+        let rc = unsafe { libc::write(fuse_fd, hdr_bytes.as_ptr().cast(), hdr_bytes.len()) };
+        if rc >= 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
 }
 
 /// Appends an 8-byte-aligned `fuse_dirent` record into `out` if it fits within `max_cap`.

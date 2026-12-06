@@ -110,14 +110,28 @@ where
     let mut buf_reader = BufReader::new(reader);
     let mut req_buf = Vec::new();
 
-    let n = match read_line_capped(&mut buf_reader, &mut req_buf, MAX_REQUEST_BYTES).await {
-        Ok(n) => n,
-        Err(err) => {
+    let read_timeout = std::time::Duration::from_secs(15);
+    let n = match tokio::time::timeout(
+        read_timeout,
+        read_line_capped(&mut buf_reader, &mut req_buf, MAX_REQUEST_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(n)) => n,
+        Ok(Err(err)) => {
             let resp = IpcResponse::Error {
                 code: "bad_request".to_string(),
                 message: err.to_string(),
             };
-            write_response(&mut writer, &resp).await?;
+            let _ = write_response(&mut writer, &resp).await;
+            return Ok(());
+        }
+        Err(_) => {
+            let resp = IpcResponse::Error {
+                code: "request_timeout".to_string(),
+                message: "IPC request timed out waiting for client newline".to_string(),
+            };
+            let _ = write_response(&mut writer, &resp).await;
             return Ok(());
         }
     };
