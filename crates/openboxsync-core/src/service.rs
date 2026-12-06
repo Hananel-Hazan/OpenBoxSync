@@ -137,7 +137,9 @@ pub fn run_alert_hook_command(
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd.exe");
-        c.arg("/C").arg(trimmed);
+        // Use `raw_arg` with outer quotes so `cmd.exe /C` strips only the outermost quote pair
+        // and runs the user command verbatim without Rust's MSVC `argv` quote-escaping (`\"`).
+        c.raw_arg(format!("/C \"{trimmed}\""));
         // CREATE_NO_WINDOW (0x0800_0000) prevents flashing console windows on desktop Windows.
         c.creation_flags(0x0800_0000);
         c

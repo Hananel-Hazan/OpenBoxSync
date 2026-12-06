@@ -285,7 +285,7 @@ async fn test_headless_cli_lifecycle_ccg_as_user_service_and_monitoring_exit_cod
     // 1. Before daemon starts, `status --check` must exit with code 2 and run `--alert-cmd`.
     #[cfg(windows)]
     let alert_cmd_str = format!(
-        "echo %OPENBOXSYNC_ALERT_EXIT%:%OPENBOXSYNC_ALERT_CODE%>\"{}\"",
+        "(echo %OPENBOXSYNC_ALERT_EXIT%:%OPENBOXSYNC_ALERT_CODE%)>\"{}\"",
         alert_file.display()
     );
     #[cfg(not(windows))]

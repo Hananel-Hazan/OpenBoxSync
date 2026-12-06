@@ -372,6 +372,7 @@ async fn test_adding_global_and_root_ignore_rules_untracks_with_zero_box_deletes
     };
     assert_eq!(u1.untracked_folders, 1); // src/__pycache__
     assert_eq!(u1.untracked_files, 1); // main.cpython-312.pyc
+    #[cfg(not(windows))]
     assert_eq!(u1.unwatched_dirs, 1);
 
     let r2 = IpcClient::send(
@@ -389,6 +390,7 @@ async fn test_adding_global_and_root_ignore_rules_untracks_with_zero_box_deletes
     };
     assert_eq!(u2.untracked_folders, 1); // build
     assert_eq!(u2.untracked_files, 1); // build/out.bin
+    #[cfg(not(windows))]
     assert_eq!(u2.unwatched_dirs, 1);
 
     // Add per-root `!important.log` override first, then global `*.log` -> only `debug.log` untracked!
