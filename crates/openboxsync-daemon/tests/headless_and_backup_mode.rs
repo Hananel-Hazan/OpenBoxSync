@@ -283,6 +283,12 @@ async fn test_headless_cli_lifecycle_ccg_as_user_service_and_monitoring_exit_cod
         .await;
 
     // 1. Before daemon starts, `status --check` must exit with code 2 and run `--alert-cmd`.
+    #[cfg(windows)]
+    let alert_cmd_str = format!(
+        "echo %OPENBOXSYNC_ALERT_EXIT%:%OPENBOXSYNC_ALERT_CODE%>\"{}\"",
+        alert_file.display()
+    );
+    #[cfg(not(windows))]
     let alert_cmd_str = format!(
         "printf '%s:%s' \"$OPENBOXSYNC_ALERT_EXIT\" \"$OPENBOXSYNC_ALERT_CODE\" > '{}'",
         alert_file.display()
@@ -294,7 +300,7 @@ async fn test_headless_cli_lifecycle_ccg_as_user_service_and_monitoring_exit_cod
         .unwrap();
     assert_eq!(out_unreach.status.code(), Some(2));
     assert_eq!(
-        fs::read_to_string(&alert_file).unwrap(),
+        fs::read_to_string(&alert_file).unwrap().trim(),
         "2:daemon_unreachable"
     );
 

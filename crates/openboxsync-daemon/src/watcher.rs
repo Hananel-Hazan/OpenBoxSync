@@ -541,7 +541,7 @@ impl ActiveFolderWatcher {
             // they are skipped lexically even before/after FUSE mount transitions.
             let skip_paths = compute_skip_paths_for_root(root.id, raw_dir, &watch_dir, roots);
 
-            let (watched_dirs, sub_boxignores) = collect_watchable_dirs_with_boxignores(
+            let (mut watched_dirs, sub_boxignores) = collect_watchable_dirs_with_boxignores(
                 &watch_dir,
                 &watch_dir,
                 root_dev,
@@ -549,6 +549,17 @@ impl ActiveFolderWatcher {
                 &skip_paths,
                 live_mounts.as_ref(),
             );
+            // On Windows, `ReadDirectoryChangesW` holds an open handle on every watched directory
+            // which blocks users from renaming or deleting watched subdirectories. Use a single
+            // `RecursiveMode::Recursive` watch on the sync root while still loading nested
+            // `.boxignore` files above and filtering excluded paths in our event handler.
+            #[cfg(windows)]
+            {
+                watched_dirs.clear();
+                watched_dirs.insert(watch_dir.clone());
+            }
+            #[cfg(not(windows))]
+            let _ = &mut watched_dirs;
             boxignore_cache.extend(sub_boxignores);
             let ignore_filter = build_effective_ignore_with_cache(&base_ignore, &boxignore_cache);
 
@@ -619,8 +630,12 @@ impl ActiveFolderWatcher {
                             );
                         }
                     }
+                    #[cfg(windows)]
+                    let watch_mode = RecursiveMode::Recursive;
+                    #[cfg(not(windows))]
+                    let watch_mode = RecursiveMode::NonRecursive;
                     for new_dir in &to_watch {
-                        match w.watch(new_dir, RecursiveMode::NonRecursive) {
+                        match w.watch(new_dir, watch_mode) {
                             Ok(()) => {
                                 successfully_watched.insert(new_dir.clone());
                             }
@@ -849,53 +864,61 @@ impl ActiveFolderWatcher {
                 }
             }
         }
-        let to_add: Vec<PathBuf> = discovered
-            .into_iter()
-            .filter(|d| !already_watched.contains(d))
-            .collect();
-        if to_add.is_empty() {
-            return 0;
-        }
-
-        let mut added = Vec::new();
+        #[cfg(windows)]
         {
-            let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut w) = *w_guard {
-                for dir in to_add {
-                    match w.watch(&dir, RecursiveMode::NonRecursive) {
-                        Ok(()) => added.push(dir),
-                        Err(err) => {
-                            tracing::debug!(
-                                path = %dir.display(),
-                                error = %err,
-                                "skipped incremental non-recursive watch on transient subdirectory"
-                            );
+            let _ = (&discovered, &already_watched);
+            0
+        }
+        #[cfg(not(windows))]
+        {
+            let to_add: Vec<PathBuf> = discovered
+                .into_iter()
+                .filter(|d| !already_watched.contains(d))
+                .collect();
+            if to_add.is_empty() {
+                return 0;
+            }
+
+            let mut added = Vec::new();
+            {
+                let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut w) = *w_guard {
+                    for dir in to_add {
+                        match w.watch(&dir, RecursiveMode::NonRecursive) {
+                            Ok(()) => added.push(dir),
+                            Err(err) => {
+                                tracing::debug!(
+                                    path = %dir.display(),
+                                    error = %err,
+                                    "skipped incremental non-recursive watch on transient subdirectory"
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
 
-        if !added.is_empty() {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(st) = guard.roots.get_mut(&root_id) {
-                if st.root_dir == root_dir {
-                    for dir in &added {
-                        if !st.is_path_excluded_lexical(dir) {
-                            st.watched_dirs.insert(dir.clone());
+            if !added.is_empty() {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(st) = guard.roots.get_mut(&root_id) {
+                    if st.root_dir == root_dir {
+                        for dir in &added {
+                            if !st.is_path_excluded_lexical(dir) {
+                                st.watched_dirs.insert(dir.clone());
+                            }
                         }
                     }
                 }
             }
-        }
 
-        tracing::debug!(
-            root_id,
-            subtree_rel = trimmed_rel,
-            newly_watched = added.len(),
-            "incrementally attached inotify watches to included subtree"
-        );
-        added.len()
+            tracing::debug!(
+                root_id,
+                subtree_rel = trimmed_rel,
+                newly_watched = added.len(),
+                "incrementally attached inotify watches to included subtree"
+            );
+            added.len()
+        }
     }
 
     /// Evaluates `.boxignore` edits in `boxignore_dirs` against the cached `.boxignore` snapshot
@@ -1524,6 +1547,7 @@ fn process_dynamic_watch_cmd(
                 return;
             }
             let mut added = Vec::new();
+            #[cfg(not(windows))]
             if !to_add.is_empty() {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut w) = *w_guard {
@@ -1534,6 +1558,8 @@ fn process_dynamic_watch_cmd(
                     }
                 }
             }
+            #[cfg(windows)]
+            let _ = (&to_add, &mut added);
             if !added.is_empty() || !new_sub_bis.is_empty() {
                 let mut any_populated = false;
                 {
@@ -1630,6 +1656,7 @@ fn process_dynamic_watch_cmd(
             );
             let is_live_dir = !discovered.is_empty();
             let mut added = Vec::new();
+            #[cfg(not(windows))]
             if is_live_dir {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut w) = *w_guard {
@@ -1642,6 +1669,8 @@ fn process_dynamic_watch_cmd(
                     }
                 }
             }
+            #[cfg(windows)]
+            let _ = (&discovered, &mut added);
 
             if !stale.is_empty() || !added.is_empty() || !new_sub_bis.is_empty() {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1694,7 +1723,7 @@ fn process_dynamic_watch_cmd(
             let Some(root_st) = snapshot else {
                 return;
             };
-            let (desired, new_sub_bis) = collect_watchable_dirs_with_boxignores(
+            let (mut desired, new_sub_bis) = collect_watchable_dirs_with_boxignores(
                 &root_st.root_dir,
                 &root_st.root_dir,
                 root_st.root_dev,
@@ -1702,6 +1731,13 @@ fn process_dynamic_watch_cmd(
                 &root_st.skip_paths,
                 live_mounts.as_ref(),
             );
+            #[cfg(windows)]
+            {
+                desired.clear();
+                desired.insert(root_st.root_dir.clone());
+            }
+            #[cfg(not(windows))]
+            let _ = &mut desired;
             let to_unwatch: Vec<PathBuf> =
                 root_st.watched_dirs.difference(&desired).cloned().collect();
             let to_watch: Vec<PathBuf> =
@@ -1713,8 +1749,12 @@ fn process_dynamic_watch_cmd(
                     for old_dir in &to_unwatch {
                         let _ = w.unwatch(old_dir);
                     }
+                    #[cfg(windows)]
+                    let watch_mode = RecursiveMode::Recursive;
+                    #[cfg(not(windows))]
+                    let watch_mode = RecursiveMode::NonRecursive;
                     for new_dir in to_watch {
-                        if w.watch(&new_dir, RecursiveMode::NonRecursive).is_ok() {
+                        if w.watch(&new_dir, watch_mode).is_ok() {
                             added.push(new_dir);
                         }
                     }
@@ -2270,6 +2310,7 @@ mod tests {
             &fs::canonicalize(&active_dir).unwrap(),
         );
         assert!(watched.contains(&canon_root));
+        #[cfg(not(windows))]
         assert!(watched.contains(&canon_root.join("Work")));
         assert!(!watched
             .iter()
@@ -2288,7 +2329,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(220)).await;
         assert!(rx.try_recv().is_err());
 
-        // Dynamically creating a nested real subdirectory attaches NonRecursive watches to it.
+        // Dynamically creating a nested real subdirectory attaches NonRecursive watches on Unix
+        // (on Windows the single root Recursive watch already monitors all new subdirectories).
         let deep_new = active_dir.join("Work/Dynamic/Leaf");
         fs::create_dir_all(&deep_new).unwrap();
         let _create_trigger = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -2296,20 +2338,23 @@ mod tests {
             .expect("expected create trigger")
             .expect("channel open");
 
-        // Wait briefly for dynamic_watch_task to register Leaf, then write inside Leaf.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if watcher
-                .watched_dir_paths(active_root.id)
-                .contains(&canon_root.join("Work/Dynamic/Leaf"))
-            {
-                break;
+        #[cfg(not(windows))]
+        {
+            // Wait briefly for dynamic_watch_task to register Leaf, then write inside Leaf.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if watcher
+                    .watched_dir_paths(active_root.id)
+                    .contains(&canon_root.join("Work/Dynamic/Leaf"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(watcher
+                .watched_dir_paths(active_root.id)
+                .contains(&canon_root.join("Work/Dynamic/Leaf")));
         }
-        assert!(watcher
-            .watched_dir_paths(active_root.id)
-            .contains(&canon_root.join("Work/Dynamic/Leaf")));
 
         // Drain any trailing event before writing into Leaf.
         tokio::time::sleep(Duration::from_millis(160)).await;
@@ -2339,29 +2384,36 @@ mod tests {
         );
         watcher.sync_roots_with_exclusions(&roots, &ex_map).unwrap();
         let watched_after = watcher.watched_dir_paths(active_root.id);
-        assert!(watched_after.contains(&canon_root.join("ExcludedDir")));
-        assert!(watched_after.contains(&canon_root.join("ExcludedDir/Deep")));
+        #[cfg(not(windows))]
+        {
+            assert!(watched_after.contains(&canon_root.join("ExcludedDir")));
+            assert!(watched_after.contains(&canon_root.join("ExcludedDir/Deep")));
+        }
         assert!(!watched_after
             .iter()
             .any(|p| p.ends_with("CarvedOnlineOnly")));
 
-        // Renaming a watched subdirectory updates per-directory NonRecursive watches cleanly.
+        // Renaming a watched subdirectory updates per-directory NonRecursive watches cleanly on Unix
+        // and succeeds without holding child directory handles on Windows!
         let renamed_dir = active_dir.join("Work/DynamicRenamed");
         fs::rename(active_dir.join("Work/Dynamic"), &renamed_dir).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
-        let rename_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < rename_deadline {
-            let paths = watcher.watched_dir_paths(active_root.id);
-            if paths.contains(&canon_root.join("Work/DynamicRenamed/Leaf"))
-                && !paths.contains(&canon_root.join("Work/Dynamic"))
-            {
-                break;
+        #[cfg(not(windows))]
+        {
+            let rename_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < rename_deadline {
+                let paths = watcher.watched_dir_paths(active_root.id);
+                if paths.contains(&canon_root.join("Work/DynamicRenamed/Leaf"))
+                    && !paths.contains(&canon_root.join("Work/Dynamic"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let paths_after_mv = watcher.watched_dir_paths(active_root.id);
+            assert!(paths_after_mv.contains(&canon_root.join("Work/DynamicRenamed/Leaf")));
+            assert!(!paths_after_mv.contains(&canon_root.join("Work/Dynamic")));
         }
-        let paths_after_mv = watcher.watched_dir_paths(active_root.id);
-        assert!(paths_after_mv.contains(&canon_root.join("Work/DynamicRenamed/Leaf")));
-        assert!(!paths_after_mv.contains(&canon_root.join("Work/Dynamic")));
 
         tokio::time::sleep(Duration::from_millis(160)).await;
         while rx.try_recv().is_ok() {}
@@ -2446,6 +2498,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_incremental_watcher_unwatch_and_watch_subtree_without_touching_siblings() {
         use openboxsync_core::db::ExclusionRuleType;
@@ -2568,8 +2621,11 @@ mod tests {
         );
         let watched = watcher.watched_dir_paths(root.id);
         assert!(watched.contains(&canon_root));
-        assert!(watched.contains(&canon_root.join("src")));
-        assert!(watched.contains(&canon_root.join("src").join("nested")));
+        #[cfg(not(windows))]
+        {
+            assert!(watched.contains(&canon_root.join("src")));
+            assert!(watched.contains(&canon_root.join("src").join("nested")));
+        }
         assert!(
             !watched.contains(&canon_root.join("__pycache__")),
             "__pycache__ excluded via .boxignore must never receive an inotify watch"
@@ -2678,6 +2734,7 @@ mod tests {
         let canon_root = openboxsync_core::platform::strip_windows_extended_prefix_path(
             &fs::canonicalize(&root_dir).unwrap(),
         );
+        #[cfg(not(windows))]
         assert!(watcher
             .watched_dir_paths(root.id)
             .contains(&canon_root.join("Projects").join("sub")));

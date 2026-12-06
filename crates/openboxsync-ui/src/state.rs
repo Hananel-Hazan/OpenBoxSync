@@ -2977,19 +2977,21 @@ mod tests {
             false,
         );
 
+        let docs_path = Path::new(box_root).join("Docs").display().to_string();
+        let readme_path = Path::new(box_root).join("readme.md").display().to_string();
         let paths_to_query = app.collect_visible_badge_query_paths();
         assert_eq!(
             paths_to_query,
             vec![
-                "/home/alice/Box".to_string(),
-                "/mnt/ssd/ExternalArchive".to_string(),
-                "/home/alice/Box/Docs".to_string(),
-                "/home/alice/Box/readme.md".to_string(),
+                box_root.to_string(),
+                ext_root.to_string(),
+                docs_path,
+                readme_path.clone(),
             ]
         );
 
         app.apply_path_badges(vec![PathBadgeEntry {
-            path: "/home/alice/Box/readme.md".to_string(),
+            path: readme_path.clone(),
             status: PathBadgeStatus::OnlineOnly,
             pinned: false,
             sync_mode: Some(SyncMode::OnlineOnly),
@@ -2998,8 +3000,7 @@ mod tests {
             detail: None,
         }]);
         assert_eq!(
-            app.badge_for_path("/home/alice/Box/readme.md")
-                .map(|b| b.status),
+            app.badge_for_path(&readme_path).map(|b| b.status),
             Some(PathBadgeStatus::OnlineOnly)
         );
     }
@@ -3764,7 +3765,11 @@ mod tests {
         assert!(search_app.expanded_folders.contains("10"));
         let scoped_badges = search_app.collect_visible_badge_query_paths();
         assert!(scoped_badges.contains(&"/home/alice/Projects".to_string()));
-        assert!(scoped_badges.contains(&"/home/alice/Projects/Quarterly_Report.pdf".to_string()));
+        let expected_report = Path::new("/home/alice/Projects")
+            .join("Quarterly_Report.pdf")
+            .display()
+            .to_string();
+        assert!(scoped_badges.contains(&expected_report));
     }
 
     #[test]

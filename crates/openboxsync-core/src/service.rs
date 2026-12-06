@@ -120,8 +120,9 @@ pub fn evaluate_daemon_health_check(status: &DaemonStatus) -> HealthCheckVerdict
     }
 }
 
-/// Runs an optional non-interactive alert command (`/bin/sh -c <alert_cmd>`) with sanitized host
-/// environment variables when `status --check` detects an unhealthy verdict.
+/// Runs an optional non-interactive alert command (`/bin/sh -c <alert_cmd>` on Unix;
+/// `cmd.exe /C <alert_cmd>` on Windows) with sanitized host environment variables when
+/// `status --check` detects an unhealthy verdict.
 pub fn run_alert_hook_command(
     alert_cmd: &str,
     verdict: &HealthCheckVerdict,
@@ -132,13 +133,25 @@ pub fn run_alert_hook_command(
     if trimmed.is_empty() {
         return Ok(0);
     }
-    let mut cmd = Command::new("/bin/sh");
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd.exe");
+        c.arg("/C").arg(trimmed);
+        // CREATE_NO_WINDOW (0x0800_0000) prevents flashing console windows on desktop Windows.
+        c.creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(trimmed);
+        c
+    };
     if let Some(rh) = real_home {
         sanitize_host_command_env(&mut cmd, rh, Some(state_root));
     }
-    cmd.arg("-c")
-        .arg(trimmed)
-        .env("OPENBOXSYNC_ALERT_EXIT", verdict.exit_code.to_string())
+    cmd.env("OPENBOXSYNC_ALERT_EXIT", verdict.exit_code.to_string())
         .env("OPENBOXSYNC_ALERT_CODE", &verdict.status_code)
         .env("OPENBOXSYNC_ALERT_REASON", &verdict.reason)
         .env("OPENBOXSYNC_STATE_ROOT", state_root)

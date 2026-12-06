@@ -871,8 +871,14 @@ async fn test_daemon_status_surfaces_rejected_uploads_and_readonly_warnings_over
         panic!("expected Ack from Scan, got {scan_resp:?}");
     };
 
-    assert_eq!(status.rejected_uploads_count, 3);
-    assert_eq!(status.warnings.len(), 3);
+    // Windows NTFS is case-insensitive so `Budget.xlsx` and `budget.xlsx` share one directory entry;
+    // case-sensitive Unix filesystems also surface the 3rd `[Case Collision]` warning.
+    #[cfg(windows)]
+    let expected_warnings = 2;
+    #[cfg(not(windows))]
+    let expected_warnings = 3;
+    assert_eq!(status.rejected_uploads_count, expected_warnings);
+    assert_eq!(status.warnings.len(), expected_warnings);
     assert!(status
         .warnings
         .iter()
@@ -881,6 +887,7 @@ async fn test_daemon_status_surfaces_rejected_uploads_and_readonly_warnings_over
         .warnings
         .iter()
         .any(|w| w.contains("[507 Quota Full]")));
+    #[cfg(not(windows))]
     assert!(status
         .warnings
         .iter()
