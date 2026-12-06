@@ -1546,7 +1546,7 @@ fn process_dynamic_watch_cmd(
             if to_add.is_empty() && new_sub_bis.is_empty() {
                 return;
             }
-            let mut added = Vec::new();
+            let mut added: Vec<PathBuf> = Vec::new();
             #[cfg(not(windows))]
             if !to_add.is_empty() {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
@@ -1655,7 +1655,7 @@ fn process_dynamic_watch_cmd(
                 live_mounts.as_ref(),
             );
             let is_live_dir = !discovered.is_empty();
-            let mut added = Vec::new();
+            let mut added: Vec<PathBuf> = Vec::new();
             #[cfg(not(windows))]
             if is_live_dir {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
