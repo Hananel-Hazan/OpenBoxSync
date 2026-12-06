@@ -190,7 +190,7 @@ fn default_host_font_dirs() -> Vec<PathBuf> {
                     .join("Fonts"),
             );
         }
-        return dirs;
+        dirs
     }
     #[cfg(not(windows))]
     {
