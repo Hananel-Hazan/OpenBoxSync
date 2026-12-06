@@ -5,9 +5,11 @@ use openboxsync_core::ignore::{
     classify_boxignore_diff, is_builtin_local_ignored_name, BoxignoreDiffKind, GlobalIgnoreConfig,
     IgnoreFilter, BOXIGNORE_FILENAME,
 };
+#[cfg(unix)]
+use openboxsync_core::startup::is_virtual_fuse_fstype;
 use openboxsync_core::startup::{
-    effective_sync_root_path, is_strict_subpath, is_virtual_fuse_fstype, normalize_lexical_path,
-    relative_subpath_str, MountTable,
+    effective_sync_root_path, is_strict_subpath, normalize_lexical_path, relative_subpath_str,
+    MountTable,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1279,6 +1281,8 @@ fn is_dir_watchable(
         return false;
     }
 
+    #[cfg(not(unix))]
+    let _ = root_dev;
     #[cfg(unix)]
     if let Some(expected_dev) = root_dev {
         if meta.dev() != expected_dev {

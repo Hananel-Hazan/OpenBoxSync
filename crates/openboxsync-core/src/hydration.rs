@@ -4,7 +4,9 @@ use crate::db::{
     NewActivityEntry, NewDirtyStagingFile, NewPinnedItem, NewRejectedUpload, PinnedItem,
     StateStore, UploadRejectionReason, DEFAULT_HYDRATION_BLOCK_BYTES,
 };
-use crate::paths::{apply_file_permissions_with, ensure_dir_0700_with_policy, AppPaths};
+#[cfg(unix)]
+use crate::paths::apply_file_permissions_with;
+use crate::paths::{ensure_dir_0700_with_policy, AppPaths};
 use crate::reconciler::{
     format_conflict_filename, format_readonly_copy_filename, CancelSignal, ReconcilePolicy,
     SyncProgressCallback, SyncProgressUpdate,

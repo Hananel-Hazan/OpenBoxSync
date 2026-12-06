@@ -1,14 +1,17 @@
+#[cfg(unix)]
 use chrono::{DateTime, Utc};
 #[cfg(unix)]
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 #[cfg(unix)]
 use ksni::{Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
 use openboxsync_core::db::{StateStore, TransferDirection};
+#[cfg(unix)]
+use openboxsync_core::ipc::collect_active_and_recent_transfers;
 use openboxsync_core::ipc::{
-    collect_active_and_recent_transfers, ActiveTransferSummary, DaemonPhase, DaemonStatus,
-    RecentTransferSummary,
+    ActiveTransferSummary, DaemonPhase, DaemonStatus, RecentTransferSummary,
 };
 use openboxsync_core::startup::format_waiting_mount_points;
+#[cfg(unix)]
 use openboxsync_core::transfers::format_human_bytes;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

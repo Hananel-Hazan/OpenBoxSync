@@ -909,6 +909,33 @@ impl Drop for AdvisoryFileLock {
     }
 }
 
+fn try_lock_file_exclusive(file: &File) -> io::Result<bool> {
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as HANDLE,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    let would_block = matches!(
+        err.raw_os_error(),
+        Some(code) if code == ERROR_LOCK_VIOLATION as i32 || code == ERROR_IO_PENDING as i32
+    );
+    if would_block {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
 impl AdvisoryFileLock {
     pub async fn acquire_exclusive(
         lock_path: &Path,
@@ -926,27 +953,8 @@ impl AdvisoryFileLock {
             .open(lock_path)?;
 
         loop {
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
-                LockFileEx(
-                    file.as_raw_handle() as HANDLE,
-                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                    0,
-                    1,
-                    0,
-                    &mut overlapped,
-                )
-            };
-            if ok != 0 {
+            if try_lock_file_exclusive(&file)? {
                 return Ok(Self { file });
-            }
-            let err = io::Error::last_os_error();
-            let would_block = matches!(
-                err.raw_os_error(),
-                Some(code) if code == ERROR_LOCK_VIOLATION as i32 || code == ERROR_IO_PENDING as i32
-            );
-            if !would_block {
-                return Err(err);
             }
 
             if let Some(ref mut rx) = cancel {

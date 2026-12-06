@@ -15,10 +15,12 @@ use crate::platform::{
     ACTIVITY_CATEGORY_WINDOWS_NAME_INCOMPATIBLE,
 };
 use crate::queue::{TransferLane, TwoLaneExecutor};
+#[cfg(unix)]
+use crate::startup::is_virtual_fuse_fstype;
 use crate::startup::{
-    effective_sync_root_path, is_virtual_fuse_fstype, nested_online_only_children,
-    read_root_marker, read_root_marker_for_root, relative_subpath_str,
-    remove_detached_backup_marker, MarkerError, MountTable,
+    effective_sync_root_path, nested_online_only_children, read_root_marker,
+    read_root_marker_for_root, relative_subpath_str, remove_detached_backup_marker, MarkerError,
+    MountTable,
 };
 use crate::transfers::{
     download_file_resumable, format_mtime_ns_rfc3339, metadata_mtime_ns, upload_file_smart,
@@ -9684,6 +9686,8 @@ fn remove_dir_mount_safe(
             Err(e) => return Err(e),
         };
         if meta.is_dir() && !meta.file_type().is_symlink() {
+            #[cfg(not(unix))]
+            let _ = expected_dev;
             #[cfg(unix)]
             if let Some(root_dev) = expected_dev {
                 if metadata_device_id(&child, &meta).is_some_and(|d| d != root_dev) {

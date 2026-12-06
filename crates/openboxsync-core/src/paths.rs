@@ -522,6 +522,7 @@ pub fn is_ignorable_external_chmod_error(err: &io::Error) -> bool {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn apply_file_permissions_with<F>(
     mode: u32,
     strict_permissions: bool,
