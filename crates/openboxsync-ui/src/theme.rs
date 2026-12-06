@@ -549,6 +549,7 @@ pub fn friendly_sync_mode_label(mode: SyncMode) -> &'static str {
         SyncMode::ActiveTwoWay => "Always Synced",
         SyncMode::LowFreqClone => "Daily Archive",
         SyncMode::OnlineOnly => "Online-Only (0 B)",
+        SyncMode::BackupUploadOnly => "One-Way Backup",
     }
 }
 
@@ -563,6 +564,9 @@ pub fn friendly_sync_mode_tooltip(mode: SyncMode) -> &'static str {
         }
         SyncMode::OnlineOnly => {
             "Shows all your Box files without using disk space until you open them, then clears temporary files automatically when you're done."
+        }
+        SyncMode::BackupUploadOnly => {
+            "Strictly one-way local -> Box backup: uploads local files to Box while never writing, renaming, downloading, or deleting local files."
         }
     }
 }

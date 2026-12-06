@@ -19,6 +19,88 @@ use std::os::unix::process::CommandExt;
 /// intended strictly for isolated containers or specialized non-desktop setups.
 pub const ALLOW_ROOT_ENV_VAR: &str = "OPENBOXSYNC_ALLOW_ROOT";
 
+/// Environment variable that forces headless server/SSH operation (`1` / `true` / `yes`),
+/// disabling system tray D-Bus registration, desktop notifications, and automatic `--ui` launches.
+pub const HEADLESS_ENV_VAR: &str = "OPENBOXSYNC_HEADLESS";
+
+/// Environment variable selecting the isolated system backup service profile (`/var/lib/openboxsync`).
+pub const SYSTEM_MODE_ENV_VAR: &str = "OPENBOXSYNC_SYSTEM";
+
+/// Default state directory for the dedicated multi-user system backup service (`--system`).
+pub const DEFAULT_SYSTEM_STATE_ROOT: &str = "/var/lib/openboxsync";
+
+/// Read-only sanitized status snapshot written (`0644`) inside `<state_root>/public-status.json`
+/// when `--system` mode is active so unprivileged desktop UI sessions can inspect backup health
+/// without accessing `0600` credentials, SQLite, or `run.sock`.
+pub const PUBLIC_SYSTEM_STATUS_FILENAME: &str = "public-status.json";
+
+fn parse_env_truthy(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Pure, deterministic check for headless operation:
+/// 1. Explicit `--headless` CLI flag (`explicit_flag == true`) always enables headless mode.
+/// 2. `OPENBOXSYNC_HEADLESS=1|true|yes|on` forces headless mode (while `=0|false` defers to display presence).
+/// 3. Automatically enables headless mode whenever both `DISPLAY` and `WAYLAND_DISPLAY` are unset or empty.
+pub fn is_headless_environment_with(
+    explicit_flag: bool,
+    headless_env: Option<&str>,
+    display: Option<&OsStr>,
+    wayland_display: Option<&OsStr>,
+) -> bool {
+    if explicit_flag {
+        return true;
+    }
+    if parse_env_truthy(headless_env) == Some(true) {
+        return true;
+    }
+    let has_display =
+        display.is_some_and(|v| !v.is_empty()) || wayland_display.is_some_and(|v| !v.is_empty());
+    !has_display
+}
+
+/// Returns `true` when OpenBoxSync should run in headless mode (no tray, no notifications, no GUI spawns).
+pub fn is_headless_environment(explicit_flag: bool) -> bool {
+    let headless_env = env::var(HEADLESS_ENV_VAR).ok();
+    let display = env::var_os("DISPLAY");
+    let wayland = env::var_os("WAYLAND_DISPLAY");
+    is_headless_environment_with(
+        explicit_flag,
+        headless_env.as_deref(),
+        display.as_deref(),
+        wayland.as_deref(),
+    )
+}
+
+/// Pure check for `--system` multi-user backup profile (`--system` or `OPENBOXSYNC_SYSTEM=1`).
+pub fn is_system_mode_enabled_with(explicit_flag: bool, system_env: Option<&str>) -> bool {
+    explicit_flag || parse_env_truthy(system_env) == Some(true)
+}
+
+/// Returns `true` when `--system` service mode is active.
+pub fn is_system_mode_enabled(explicit_flag: bool) -> bool {
+    let sys_env = env::var(SYSTEM_MODE_ENV_VAR).ok();
+    is_system_mode_enabled_with(explicit_flag, sys_env.as_deref())
+}
+
 /// Real OS user home directory resolved from `/etc/passwd` (`getpwuid_r`),
 /// bypassing `$HOME` so `.AppImage.home` overrides never bury synced data inside `.AppImage.home`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +160,16 @@ impl RealUserHome {
     /// Real user's optional application launcher shortcut (`~/.local/share/applications/openboxsync.desktop`).
     pub fn application_desktop_path(&self) -> PathBuf {
         self.applications_dir().join("openboxsync.desktop")
+    }
+
+    /// Real user's `systemd --user` unit directory (`~/.config/systemd/user`).
+    pub fn systemd_user_dir(&self) -> PathBuf {
+        self.0.join(".config").join("systemd").join("user")
+    }
+
+    /// Real user's `systemd --user` service unit (`~/.config/systemd/user/openboxsync.service`).
+    pub fn systemd_user_service_path(&self) -> PathBuf {
+        self.systemd_user_dir().join("openboxsync.service")
     }
 }
 
@@ -157,6 +249,12 @@ impl AppPaths {
     /// 4. `$HOME` directly when running inside an AppImage with portable `.AppImage.home` active
     /// 5. `$HOME/.local/share/openboxsync` otherwise
     pub fn resolve(home_override: Option<PathBuf>) -> io::Result<Self> {
+        Self::resolve_for_mode(home_override, is_system_mode_enabled(false))
+    }
+
+    /// Resolves `AppPaths` honoring `--system` (`/var/lib/openboxsync`) when `system_mode` is `true`
+    /// and neither `home_override` nor `OPENBOXSYNC_HOME` was explicitly specified.
+    pub fn resolve_for_mode(home_override: Option<PathBuf>, system_mode: bool) -> io::Result<Self> {
         let openboxsync_home = env::var_os("OPENBOXSYNC_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -171,13 +269,14 @@ impl AppPaths {
             .map(PathBuf::from);
         let real_home = RealUserHome::resolve().ok();
 
-        Self::resolve_with_env(
+        Self::resolve_with_env_and_system(
             home_override,
             openboxsync_home,
             legacy_boxsync_home,
             appimage,
             env_home,
             real_home.as_ref().map(|h| h.path()),
+            system_mode,
         )
     }
 
@@ -190,10 +289,33 @@ impl AppPaths {
         env_home: Option<PathBuf>,
         real_user_home: Option<&Path>,
     ) -> io::Result<Self> {
+        Self::resolve_with_env_and_system(
+            home_override,
+            openboxsync_home,
+            legacy_boxsync_home,
+            appimage,
+            env_home,
+            real_user_home,
+            false,
+        )
+    }
+
+    /// Pure resolution helper supporting `--system` profile selection.
+    pub fn resolve_with_env_and_system(
+        home_override: Option<PathBuf>,
+        openboxsync_home: Option<PathBuf>,
+        legacy_boxsync_home: Option<PathBuf>,
+        appimage: Option<PathBuf>,
+        env_home: Option<PathBuf>,
+        real_user_home: Option<&Path>,
+        system_mode: bool,
+    ) -> io::Result<Self> {
         let root = if let Some(dir) = home_override.filter(|p| !p.as_os_str().is_empty()) {
             dir
         } else if let Some(val) = openboxsync_home.filter(|p| !p.as_os_str().is_empty()) {
             val
+        } else if system_mode {
+            PathBuf::from(DEFAULT_SYSTEM_STATE_ROOT)
         } else if let Some(val) = legacy_boxsync_home.filter(|p| !p.as_os_str().is_empty()) {
             val
         } else {
@@ -236,6 +358,22 @@ impl AppPaths {
         self.auth_dir().join("oauth2_tokens.json")
     }
 
+    pub fn ccg_config_path(&self) -> PathBuf {
+        self.auth_dir().join("ccg_config.json")
+    }
+
+    pub fn ccg_tokens_path(&self) -> PathBuf {
+        self.auth_dir().join("ccg_tokens.json")
+    }
+
+    pub fn jwt_config_path(&self) -> PathBuf {
+        self.auth_dir().join("jwt_config.json")
+    }
+
+    pub fn jwt_tokens_path(&self) -> PathBuf {
+        self.auth_dir().join("jwt_tokens.json")
+    }
+
     pub fn auth_mode_path(&self) -> PathBuf {
         self.auth_dir().join("auth_mode.json")
     }
@@ -264,6 +402,17 @@ impl AppPaths {
         self.root.join("tmp")
     }
 
+    /// Detached `0700` directory storing root markers for `BackupUploadOnly` roots so OpenBoxSync
+    /// never writes `.openboxsync-root` inside read-only multi-user source directories.
+    pub fn backup_markers_dir(&self) -> PathBuf {
+        self.root.join("backup-markers")
+    }
+
+    /// Sanitized read-only status snapshot (`0644`) written when `--system` mode is active.
+    pub fn public_status_path(&self) -> PathBuf {
+        self.root.join(PUBLIC_SYSTEM_STATUS_FILENAME)
+    }
+
     /// Default zero-at-rest hydration cache directory (`<state_root>/hydration-cache`).
     pub fn default_hydration_cache_dir(&self) -> PathBuf {
         self.root.join("hydration-cache")
@@ -271,10 +420,26 @@ impl AppPaths {
 
     /// Ensures the state root, `auth`, `logs`, and `tmp` directories exist with `0700` permissions on Unix.
     pub fn ensure_dirs(&self) -> io::Result<()> {
-        ensure_dir_0700(&self.root)?;
+        self.ensure_dirs_for_mode(false)
+    }
+
+    /// Ensures state directories exist. When `system_mode` is `true`, `<state_root>` uses `0755`
+    /// so unprivileged desktop sessions can read `public-status.json` (`0644`), while `auth/`,
+    /// `logs/`, `tmp/`, `backup-markers/`, `state.sqlite`, and `run.sock` remain strictly `0700`/`0600`.
+    pub fn ensure_dirs_for_mode(&self, system_mode: bool) -> io::Result<()> {
+        if system_mode {
+            fs::create_dir_all(&self.root)?;
+            #[cfg(unix)]
+            apply_file_permissions_with(0o755, false, |m| {
+                fs::set_permissions(&self.root, fs::Permissions::from_mode(m))
+            })?;
+        } else {
+            ensure_dir_0700(&self.root)?;
+        }
         ensure_dir_0700(&self.auth_dir())?;
         ensure_dir_0700(&self.logs_dir())?;
         ensure_dir_0700(&self.tmp_dir())?;
+        ensure_dir_0700(&self.backup_markers_dir())?;
         Ok(())
     }
 }

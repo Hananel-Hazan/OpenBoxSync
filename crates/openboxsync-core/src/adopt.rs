@@ -2582,7 +2582,10 @@ impl AdoptionExecutor {
         emit_exec("Validating adoption plan...".to_string(), None);
 
         // 1. Strict pre-flight validation BEFORE mutating disk, SQLite, or Box!
-        if req.sync_mode == SyncMode::OnlineOnly {
+        if matches!(
+            req.sync_mode,
+            SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+        ) {
             return Err(AdoptionError::UnsupportedSyncMode(req.sync_mode));
         }
 

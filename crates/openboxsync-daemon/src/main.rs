@@ -1,14 +1,17 @@
+mod cli_headless;
+
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use cli_headless::{
+    run_auth_test_command, run_bandwidth_command, run_conflicts_command,
+    run_deselect_subtree_command, run_ls_command, run_recovery_command, run_roots_command,
+    run_service_command, run_setup_command, run_status_command, AuthTestCommandArgs,
+    BandwidthCommandArgs, ConflictsCommandArgs, DeselectSubtreeArgs, LsCommandArgs,
+    RecoveryCommandArgs, RootsCommandArgs, ServiceCommandArgs, SetupCommandArgs, StatusCommandArgs,
+};
 use openboxsync_core::adopt::{
     AdoptionAction, AdoptionPlan, AdoptionPolicyPreset, AdoptionPreview, AdoptionReport,
     AdoptionScanOptions,
-};
-use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
-use openboxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
-use openboxsync_core::auth::probe::probe_box_api;
-use openboxsync_core::auth::{
-    resolve_configured_api_urls, AuthError, AuthModeConfig, AuthProvider, BoxCloudPreset,
 };
 use openboxsync_core::badges::{
     install_file_manager_badges, query_file_manager_badges_status, uninstall_file_manager_badges,
@@ -23,10 +26,10 @@ use openboxsync_core::ipc::{
     IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest,
     IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, RecoveryAction,
 };
-use openboxsync_core::logging::init_daemon_logging;
+use openboxsync_core::logging::{init_daemon_logging_with_format, LogFormat};
 use openboxsync_core::paths::{
-    ensure_not_running_as_root, format_state_root_permission_hint, spawn_detached_daemon, AppPaths,
-    DetachedDaemonLaunch, RealUserHome,
+    ensure_not_running_as_root, format_state_root_permission_hint, is_headless_environment,
+    is_system_mode_enabled, spawn_detached_daemon, AppPaths, DetachedDaemonLaunch, RealUserHome,
 };
 use openboxsync_core::startup::{
     effective_sync_root_path, normalize_lexical_path, validate_cache_path_not_in_sync_roots,
@@ -74,6 +77,30 @@ struct Cli {
     #[arg(long, global = true)]
     recovery: bool,
 
+    /// Run purely headless (disables D-Bus tray, desktop notifications, and automatic `--ui` launches; also auto-enabled when `DISPLAY` & `WAYLAND_DISPLAY` are unset or `OPENBOXSYNC_HEADLESS=1`)
+    #[arg(long, global = true)]
+    headless: bool,
+
+    /// Run isolated multi-user read-only backup profile (`/var/lib/openboxsync` when `--home` is omitted)
+    #[arg(long, global = true)]
+    system: bool,
+
+    /// Log output format (`compact` or `json`; also configurable via `OPENBOXSYNC_LOG_FORMAT`)
+    #[arg(long, global = true)]
+    log_format: Option<String>,
+
+    /// Maximum upload bandwidth in KiB/s (`0` = unlimited)
+    #[arg(long, global = true)]
+    max_upload_kbps: Option<u64>,
+
+    /// Maximum download bandwidth in KiB/s (`0` = unlimited)
+    #[arg(long, global = true)]
+    max_download_kbps: Option<u64>,
+
+    /// Periodic scan interval in seconds for `LowFreqClone` and `BackupUploadOnly` roots
+    #[arg(long, global = true)]
+    low_freq_interval_secs: Option<u64>,
+
     /// Disable StatusNotifierItem system tray registration (headless mode)
     #[arg(long, global = true)]
     no_tray: bool,
@@ -116,12 +143,29 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Verify Box authentication, token refresh, and API access inside the isolated state directory
-    AuthTest(AuthTestArgs),
+    /// Verify Box authentication, token refresh, and API access (OAuth2, manual code, CLI, CCG, or JWT)
+    AuthTest(AuthTestCommandArgs),
+    /// Non-interactive first-run initialization (headless/SSH parity for Setup Wizard)
+    Setup(SetupCommandArgs),
+    /// List files and folders inside a Box cloud directory (`"0"` = All Files)
+    Ls(LsCommandArgs),
+    /// List, add, move, remove, or switch mode of configured Box sync roots
+    Roots(RootsCommandArgs),
+    /// Skip/deselect a specific subfolder or file locally while keeping it safe on Box
+    DeselectSubtree(DeselectSubtreeArgs),
+    /// List or resolve pending large (`>= 500 MB`) file conflicts
+    Conflicts(ConflictsCommandArgs),
+    /// Inspect or apply safety recovery actions (`accept-new-machine-id`, `relink-root`, `recreate-root-marker`, `disable-root`, `revalidate`, `clear-circuit-breaker`)
+    Recovery(RecoveryCommandArgs),
+    /// Install, uninstall, or inspect the `systemd --user` (or `--system`) background service unit
+    Service(ServiceCommandArgs),
+    /// View or set upload/download bandwidth limits and low-frequency scan interval
+    #[command(visible_alias = "throttle")]
+    Bandwidth(BandwidthCommandArgs),
     /// Validate SQLite state, machine ID, sync root markers, autostart, and perform self-cleaning sweeps
     HealthCheck,
-    /// Show running daemon sync status over Unix socket IPC
-    Status(OutputArgs),
+    /// Show running daemon sync status (or `--check` monitoring exit codes) over Unix socket IPC
+    Status(StatusCommandArgs),
     /// Trigger an immediate sync pass over Unix socket IPC
     Sync(TargetRootArgs),
     /// Scan local folders (including LowFreqClone roots) and reconcile changes
@@ -611,70 +655,6 @@ struct TargetRootArgs {
     json: bool,
 }
 
-#[derive(ValueEnum, Clone, Debug)]
-enum ProviderKind {
-    Native,
-    Cli,
-}
-
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-enum CloudPresetArg {
-    Standard,
-    #[value(alias = "govcloud")]
-    GovCloud,
-}
-
-impl From<CloudPresetArg> for BoxCloudPreset {
-    fn from(arg: CloudPresetArg) -> Self {
-        match arg {
-            CloudPresetArg::Standard => BoxCloudPreset::Standard,
-            CloudPresetArg::GovCloud => BoxCloudPreset::GovCloud,
-        }
-    }
-}
-
-#[derive(Args, Debug)]
-struct AuthTestArgs {
-    #[arg(long, value_enum, default_value_t = ProviderKind::Native)]
-    provider: ProviderKind,
-
-    /// Box cloud environment preset (`standard` or `govcloud` / `gov-cloud`)
-    #[arg(long, value_enum)]
-    cloud_preset: Option<CloudPresetArg>,
-
-    /// Run interactive browser login flow before probing the Box API
-    #[arg(long)]
-    login: bool,
-
-    /// Use manual `--code` copy-paste mode when logging in with `--provider cli --login`
-    #[arg(long)]
-    code: bool,
-
-    /// Force an immediate token refresh before probing the Box API
-    #[arg(long)]
-    refresh: bool,
-
-    /// Box OAuth2 Client ID (saves oauth_client.json inside <home>/auth/ when paired with --client-secret)
-    #[arg(long)]
-    client_id: Option<String>,
-
-    /// Box OAuth2 Client Secret
-    #[arg(long)]
-    client_secret: Option<String>,
-
-    /// OAuth2 Redirect URI override
-    #[arg(long)]
-    redirect_uri: Option<String>,
-
-    /// Path to `@box/cli` binary when using --provider cli
-    #[arg(long, default_value = "box")]
-    box_bin: PathBuf,
-
-    /// Box API base URL override (for testing)
-    #[arg(long, default_value = DEFAULT_BOX_API_BASE_URL)]
-    api_base_url: String,
-}
-
 #[cfg(unix)]
 fn raise_open_file_limit() {
     const TARGET_SOFT_NOFILE: libc::rlim_t = 65_536;
@@ -704,26 +684,99 @@ fn raise_open_file_limit() {}
 async fn main() -> Result<()> {
     raise_open_file_limit();
     let cli = Cli::parse();
-    ensure_not_running_as_root()?;
-    let paths = AppPaths::resolve(cli.home.clone())?;
+    let system_mode = is_system_mode_enabled(cli.system);
+    let headless_mode = system_mode || is_headless_environment(cli.headless);
+    let log_format =
+        LogFormat::resolve(cli.log_format.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+
+    if !system_mode {
+        ensure_not_running_as_root()?;
+    }
+    let paths = AppPaths::resolve_for_mode(cli.home.clone(), system_mode)?;
 
     if cli.ui {
+        if system_mode {
+            bail!("`--ui` cannot be combined with `--system`; open `--ui` as your regular desktop user to view read-only system backup status");
+        }
         return exec_ui_helper(&paths, &cli).await;
     }
 
     match cli.command {
         Some(Commands::AuthTest(args)) => {
             init_stderr_tracing();
-            run_auth_test(&paths, args).await
+            run_auth_test_command(&paths, system_mode, headless_mode, args).await
         }
+        Some(Commands::Setup(args)) => {
+            init_stderr_tracing();
+            run_setup_command(
+                &paths,
+                system_mode,
+                headless_mode,
+                &cli.api_base_url,
+                &cli.upload_base_url,
+                cli.max_upload_kbps,
+                cli.max_download_kbps,
+                cli.low_freq_interval_secs,
+                args,
+            )
+            .await
+        }
+        Some(Commands::Ls(args)) => {
+            run_ls_command(
+                &paths,
+                system_mode,
+                &cli.api_base_url,
+                &cli.upload_base_url,
+                args,
+            )
+            .await
+        }
+        Some(Commands::Roots(args)) => {
+            run_roots_command(
+                &paths,
+                system_mode,
+                &cli.api_base_url,
+                &cli.upload_base_url,
+                args,
+            )
+            .await
+        }
+        Some(Commands::DeselectSubtree(args)) => {
+            run_deselect_subtree_command(
+                &paths,
+                system_mode,
+                &cli.api_base_url,
+                &cli.upload_base_url,
+                args,
+            )
+            .await
+        }
+        Some(Commands::Conflicts(args)) => {
+            run_conflicts_command(
+                &paths,
+                system_mode,
+                &cli.api_base_url,
+                &cli.upload_base_url,
+                args,
+            )
+            .await
+        }
+        Some(Commands::Recovery(args)) => run_recovery_command(&paths, system_mode, args).await,
+        Some(Commands::Service(args)) => run_service_command(
+            &paths,
+            system_mode,
+            log_format,
+            cli.max_upload_kbps,
+            cli.max_download_kbps,
+            args,
+        ),
+        Some(Commands::Bandwidth(args)) => run_bandwidth_command(&paths, system_mode, args).await,
         Some(Commands::HealthCheck) => {
-            paths.ensure_dirs()?;
-            init_daemon_logging(&paths, true)?;
+            paths.ensure_dirs_for_mode(system_mode)?;
+            init_daemon_logging_with_format(&paths, true, log_format)?;
             run_health_check(&paths).await
         }
-        Some(Commands::Status(args)) => {
-            run_ipc_command(&paths, IpcRequest::Status, args.json).await
-        }
+        Some(Commands::Status(args)) => run_status_command(&paths, args, print_status).await,
         Some(Commands::Sync(args)) => {
             run_ipc_command(
                 &paths,
@@ -763,7 +816,7 @@ async fn main() -> Result<()> {
         Some(Commands::AnalyzeRoot(args)) => run_analyze_root_command(&paths, args).await,
         Some(Commands::Update(args)) => run_update_command(&paths, args).await,
         Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
-        None => run_daemon_entrypoint(paths, &cli).await,
+        None => run_daemon_entrypoint(paths, &cli, system_mode, headless_mode, log_format).await,
     }
 }
 
@@ -789,37 +842,53 @@ fn should_auto_start_daemon_for_ui(cli: &Cli) -> bool {
     !cli.smoke_check && cli.auto_close_ms.is_none() && !cli.no_auto_start_daemon
 }
 
-fn should_open_ui_when_already_running(cli: &Cli, has_graphical_display: bool) -> bool {
-    !cli.no_tray && !cli.no_ui_on_startup && has_graphical_display
+fn should_open_ui_when_already_running(
+    cli: &Cli,
+    headless_mode: bool,
+    has_graphical_display: bool,
+) -> bool {
+    !headless_mode && !cli.no_tray && !cli.no_ui_on_startup && has_graphical_display
 }
 
-async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
-    let has_graphical_display =
-        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+async fn run_daemon_entrypoint(
+    paths: AppPaths,
+    cli: &Cli,
+    system_mode: bool,
+    headless_mode: bool,
+    log_format: LogFormat,
+) -> Result<()> {
+    let has_graphical_display = !headless_mode
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some());
 
     // Deterministic activation: if the user launches the AppImage / `openboxsync` directly in a
     // desktop session while the background daemon is already active, open the UI window connected
     // to the running daemon instead of failing with AlreadyRunning.
-    if should_open_ui_when_already_running(cli, has_graphical_display)
+    if should_open_ui_when_already_running(cli, headless_mode, has_graphical_display)
         && is_socket_alive(&paths.socket_path()).await
     {
         return exec_ui_helper(&paths, cli).await;
     }
 
     paths
-        .ensure_dirs()
+        .ensure_dirs_for_mode(system_mode)
         .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
-    init_daemon_logging(&paths, true)
+    init_daemon_logging_with_format(&paths, true, log_format)
         .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
     let env = StartupEnvironment::from_host(paths.clone())?;
 
     let mut cfg = DaemonConfig::new(paths.clone(), env);
-    cfg.enable_tray = !cli.no_tray;
-    cfg.enable_notifications = !cli.no_notifications;
+    cfg.headless_mode = headless_mode;
+    cfg.system_mode = system_mode;
+    cfg.enable_tray = !headless_mode && !cli.no_tray;
+    cfg.enable_notifications = !headless_mode && !cli.no_notifications;
     cfg.use_live_mount_table = true;
-    cfg.enable_background_update_checks = true;
-    cfg.spawn_ui_on_startup = !cli.no_ui_on_startup && !cli.no_tray && has_graphical_display;
+    cfg.enable_background_update_checks = !system_mode;
+    cfg.spawn_ui_on_startup =
+        !headless_mode && !cli.no_ui_on_startup && !cli.no_tray && has_graphical_display;
     cfg.settle_debounce = Duration::from_millis(cli.debounce_ms.max(50));
+    cfg.initial_max_upload_kbps = cli.max_upload_kbps;
+    cfg.initial_max_download_kbps = cli.max_download_kbps;
+    cfg.initial_low_freq_scan_interval_secs = cli.low_freq_interval_secs;
     cfg.api_base_url = cli.api_base_url.clone();
     cfg.upload_base_url = cli.upload_base_url.clone();
 
@@ -1235,144 +1304,6 @@ async fn run_health_check(paths: &AppPaths) -> Result<()> {
         println!("Recovery Issues:");
         for issue in issues {
             println!("  - {issue:?}");
-        }
-    }
-
-    Ok(())
-}
-
-async fn run_auth_test(paths: &AppPaths, args: AuthTestArgs) -> Result<()> {
-    paths.ensure_dirs()?;
-
-    let explicit_preset = args.cloud_preset.map(BoxCloudPreset::from);
-
-    let provider: Box<dyn AuthProvider> = match args.provider {
-        ProviderKind::Native => {
-            let client_path = paths.oauth_client_path();
-            let config = match (args.client_id, args.client_secret) {
-                (Some(id), Some(secret)) => {
-                    let preset = explicit_preset.unwrap_or(BoxCloudPreset::Standard);
-                    let cfg =
-                        OAuth2ClientConfig::with_preset(id, secret, args.redirect_uri, preset);
-                    cfg.save(&client_path)?;
-                    AuthModeConfig::native(preset, &cfg.endpoints())
-                        .save(&paths.auth_mode_path())?;
-                    cfg
-                }
-                (None, None) => {
-                    let mut cfg = OAuth2ClientConfig::load_or_compile_time_default(&client_path)
-                        .with_context(|| {
-                            format!(
-                                "missing OAuth2 client config at {}; pass --client-id and --client-secret",
-                                client_path.display()
-                            )
-                        })?;
-                    if let Some(preset) = explicit_preset {
-                        cfg = OAuth2ClientConfig::with_preset(
-                            cfg.client_id,
-                            cfg.client_secret,
-                            Some(cfg.redirect_uri),
-                            preset,
-                        );
-                        cfg.save(&client_path)?;
-                        AuthModeConfig::native(preset, &cfg.endpoints())
-                            .save(&paths.auth_mode_path())?;
-                    }
-                    cfg
-                }
-                _ => bail!("both --client-id and --client-secret must be provided together"),
-            };
-
-            let native = NativeOAuth2Provider::new(config, paths.oauth_tokens_path())?;
-            if args.login {
-                native.interactive_login(true).await?;
-            }
-            Box::new(native)
-        }
-        ProviderKind::Cli => {
-            let preset = explicit_preset.unwrap_or(BoxCloudPreset::Standard);
-            if explicit_preset.is_some() || args.login {
-                AuthModeConfig::cli(args.box_bin.clone(), preset, &preset.endpoints())
-                    .save(&paths.auth_mode_path())?;
-            }
-            let mut cfg = BoxCliConfig::new(paths.root());
-            cfg.bin_path = args.box_bin;
-            let cli_provider = BoxCliBridgeProvider::new(cfg);
-            match cli_provider.probe_version_and_capabilities().await {
-                Ok(ver_info) => {
-                    println!("Box CLI:        {}", ver_info.summary_line());
-                    if ver_info.is_blocking_incompatible() {
-                        let msg = ver_info
-                            .warning_or_error
-                            .clone()
-                            .unwrap_or_else(|| ver_info.summary_line());
-                        bail!("{msg}");
-                    }
-                    if let Some(ref warn) = ver_info.warning_or_error {
-                        eprintln!("Warning: {warn}");
-                    }
-                }
-                Err(AuthError::CliNotFound(bin)) => {
-                    bail!(
-                        "Box CLI binary not found at {} — install `@box/cli` v4.6.0+ (`npm install --global @box/cli@latest`) or pass `--box-bin <PATH>`",
-                        bin.display()
-                    );
-                }
-                Err(err) => {
-                    eprintln!("Note: could not pre-probe `@box/cli` version ({err})");
-                }
-            }
-            if args.login {
-                if args.code {
-                    let _ = cli_provider.interactive_code_login().await?;
-                } else {
-                    cli_provider.interactive_login().await?;
-                }
-            }
-            Box::new(cli_provider)
-        }
-    };
-
-    let token = if args.refresh {
-        provider.force_refresh().await?
-    } else {
-        provider.access_token().await?
-    };
-
-    let (effective_api_url, _) =
-        resolve_configured_api_urls(paths, &args.api_base_url, DEFAULT_BOX_UPLOAD_BASE_URL);
-    let report = probe_box_api(&effective_api_url, &token).await?;
-    let enterprise = report
-        .user
-        .enterprise
-        .as_ref()
-        .map(|e| e.name.as_str())
-        .unwrap_or("Personal / None");
-
-    println!("Provider:       {}", provider.provider_name());
-    println!("State Root:     {}", paths.root().display());
-    println!(
-        "Token Refresh:  {}",
-        if args.refresh {
-            "ok (rotated)"
-        } else {
-            "cached/valid"
-        }
-    );
-    println!(
-        "User:           {} <{}> (id: {})",
-        report.user.name, report.user.login, report.user.id
-    );
-    println!("Enterprise:     {enterprise}");
-    println!(
-        "Root Folder:    {} (id: {}, total_count: {})",
-        report.root_folder.name, report.root_folder.id, report.root_folder.total_count
-    );
-
-    if !report.root_folder.entries.is_empty() {
-        println!("Sample Entries:");
-        for item in report.root_folder.entries.iter().take(5) {
-            println!("  - [{}] {} (id: {})", item.item_type, item.name, item.id);
         }
     }
 
@@ -3095,16 +3026,20 @@ fn print_noisy_folder_advisor(dto: &NoisyFolderAdvisorDto) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_headless::CloudPresetCliArg;
 
     #[test]
     fn test_cli_cloud_preset_accepts_both_govcloud_and_gov_cloud() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
         for raw in ["govcloud", "gov-cloud"] {
             let parsed =
                 Cli::try_parse_from(["openboxsync", "auth-test", "--cloud-preset", raw]).unwrap();
             let Some(Commands::AuthTest(args)) = parsed.command else {
                 panic!("expected AuthTest subcommand");
             };
-            assert_eq!(args.cloud_preset, Some(CloudPresetArg::GovCloud));
+            assert_eq!(args.cloud_preset, Some(CloudPresetCliArg::GovCloud));
         }
 
         let parsed_code = Cli::try_parse_from([
@@ -3120,7 +3055,7 @@ mod tests {
             panic!("expected AuthTest subcommand");
         };
         assert!(code_args.login);
-        assert!(code_args.code);
+        assert!(code_args.manual_code);
     }
 
     #[test]
@@ -3308,5 +3243,229 @@ mod tests {
         let plain =
             attach_permission_hint(other_err, std::path::Path::new("/tmp/obs.AppImage.home"));
         assert!(!plain.to_string().contains("chown -R"));
+    }
+
+    #[test]
+    fn test_headless_and_server_cli_subcommands_parse() {
+        use crate::cli_headless::{
+            BandwidthSubcommand, ConflictChoiceCliArg, ConflictsSubcommand, ProviderKindArg,
+            RecoveryActionCliArg, RecoverySubcommand, RootsSubcommand, ServiceSubcommand,
+            SubjectTypeArg, SyncModeCliArg,
+        };
+
+        let p_daemon = Cli::try_parse_from([
+            "openboxsync",
+            "--headless",
+            "--system",
+            "--log-format",
+            "json",
+            "--max-upload-kbps",
+            "2048",
+            "--max-download-kbps",
+            "4096",
+            "--low-freq-interval-secs",
+            "900",
+        ])
+        .unwrap();
+        assert!(p_daemon.headless);
+        assert!(p_daemon.system);
+        assert_eq!(p_daemon.log_format.as_deref(), Some("json"));
+        assert_eq!(p_daemon.max_upload_kbps, Some(2048));
+        assert_eq!(p_daemon.max_download_kbps, Some(4096));
+        assert_eq!(p_daemon.low_freq_interval_secs, Some(900));
+
+        let p_ccg = Cli::try_parse_from([
+            "openboxsync",
+            "auth-test",
+            "--provider",
+            "ccg",
+            "--client-id",
+            "cid",
+            "--client-secret",
+            "csec",
+            "--subject-type",
+            "enterprise",
+            "--subject-id",
+            "12345",
+            "--as-user",
+            "999",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::AuthTest(auth_args)) = p_ccg.command else {
+            panic!("expected AuthTest");
+        };
+        assert_eq!(auth_args.provider, ProviderKindArg::Ccg);
+        assert_eq!(auth_args.subject_type, Some(SubjectTypeArg::Enterprise));
+        assert_eq!(auth_args.subject_id.as_deref(), Some("12345"));
+        assert_eq!(auth_args.as_user.as_deref(), Some("999"));
+        assert!(auth_args.json);
+
+        let p_manual = Cli::try_parse_from([
+            "openboxsync",
+            "auth-test",
+            "--login",
+            "--manual-code",
+            "--auth-code",
+            "http://127.0.0.1:53682/callback?code=abc&state=xyz",
+        ])
+        .unwrap();
+        let Some(Commands::AuthTest(m_args)) = p_manual.command else {
+            panic!("expected AuthTest");
+        };
+        assert!(m_args.login);
+        assert!(m_args.manual_code);
+        assert!(m_args.auth_code.is_some());
+
+        let p_setup = Cli::try_parse_from([
+            "openboxsync",
+            "--headless",
+            "setup",
+            "--default-root",
+            "/srv/data/box",
+            "--sync-box-folder-id",
+            "777",
+            "--mode",
+            "backup-upload-only",
+        ])
+        .unwrap();
+        let Some(Commands::Setup(setup_args)) = p_setup.command else {
+            panic!("expected Setup");
+        };
+        assert_eq!(setup_args.sync_box_folder_id.as_deref(), Some("777"));
+        assert_eq!(setup_args.mode, SyncModeCliArg::BackupUploadOnly);
+
+        let p_ls = Cli::try_parse_from(["openboxsync", "ls", "42", "--all", "--json"]).unwrap();
+        let Some(Commands::Ls(ls_args)) = p_ls.command else {
+            panic!("expected Ls");
+        };
+        assert_eq!(ls_args.folder_id, "42");
+        assert!(ls_args.all);
+        assert!(ls_args.json);
+
+        let p_roots = Cli::try_parse_from([
+            "openboxsync",
+            "roots",
+            "add",
+            "--box-folder-id",
+            "99",
+            "--path",
+            "/data/lab",
+            "--mode",
+            "backup",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::Roots(roots_args)) = p_roots.command else {
+            panic!("expected Roots");
+        };
+        assert!(matches!(roots_args.action, RootsSubcommand::Add(_)));
+
+        let p_set_mode =
+            Cli::try_parse_from(["openboxsync", "roots", "set-mode", "1", "low-freq-clone"])
+                .unwrap();
+        let Some(Commands::Roots(sm_args)) = p_set_mode.command else {
+            panic!("expected Roots set-mode");
+        };
+        assert!(matches!(sm_args.action, RootsSubcommand::SetMode(_)));
+
+        let p_desel = Cli::try_parse_from([
+            "openboxsync",
+            "deselect-subtree",
+            "Archive/2020",
+            "--root-id",
+            "1",
+            "--dirty-policy",
+            "upload",
+        ])
+        .unwrap();
+        assert!(matches!(
+            p_desel.command,
+            Some(Commands::DeselectSubtree(_))
+        ));
+
+        let p_conf = Cli::try_parse_from([
+            "openboxsync",
+            "conflicts",
+            "resolve",
+            "f_900",
+            "--choice",
+            "keep-both",
+        ])
+        .unwrap();
+        let Some(Commands::Conflicts(conf_args)) = p_conf.command else {
+            panic!("expected Conflicts");
+        };
+        let ConflictsSubcommand::Resolve(res_args) = conf_args.action else {
+            panic!("expected Conflicts Resolve");
+        };
+        assert_eq!(res_args.choice, ConflictChoiceCliArg::KeepBoth);
+
+        let p_rec = Cli::try_parse_from([
+            "openboxsync",
+            "recovery",
+            "apply",
+            "relink-root",
+            "--root-id",
+            "2",
+            "--new-path",
+            "/mnt/nvme/Box",
+        ])
+        .unwrap();
+        let Some(Commands::Recovery(rec_args)) = p_rec.command else {
+            panic!("expected Recovery");
+        };
+        let RecoverySubcommand::Apply(apply_args) = rec_args.action else {
+            panic!("expected Recovery Apply");
+        };
+        assert_eq!(apply_args.action, RecoveryActionCliArg::RelinkRoot);
+        assert_eq!(apply_args.root_id, Some(2));
+
+        let p_svc = Cli::try_parse_from([
+            "openboxsync",
+            "service",
+            "install",
+            "--print-only",
+            "--no-systemctl",
+        ])
+        .unwrap();
+        let Some(Commands::Service(svc_args)) = p_svc.command else {
+            panic!("expected Service");
+        };
+        assert!(matches!(svc_args.action, ServiceSubcommand::Install(_)));
+
+        let p_bw = Cli::try_parse_from([
+            "openboxsync",
+            "bandwidth",
+            "set",
+            "--max-upload-kbps",
+            "1024",
+            "--max-download-kbps",
+            "0",
+        ])
+        .unwrap();
+        let Some(Commands::Bandwidth(bw_args)) = p_bw.command else {
+            panic!("expected Bandwidth");
+        };
+        assert!(matches!(bw_args.action, BandwidthSubcommand::Set(_)));
+
+        let p_chk = Cli::try_parse_from([
+            "openboxsync",
+            "status",
+            "--check",
+            "--alert-cmd",
+            "logger openboxsync-alert",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::Status(st_args)) = p_chk.command else {
+            panic!("expected Status");
+        };
+        assert!(st_args.check);
+        assert_eq!(
+            st_args.alert_cmd.as_deref(),
+            Some("logger openboxsync-alert")
+        );
+        assert!(st_args.json);
     }
 }

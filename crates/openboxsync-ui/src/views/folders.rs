@@ -462,7 +462,10 @@ fn render_mount_point_card(
                                 current_path: root.effective_path.clone(),
                                 new_path: root.effective_path.clone(),
                                 as_override: root.box_folder_id != "0",
-                                move_existing_files: root.sync_mode != SyncMode::OnlineOnly,
+                                move_existing_files: !matches!(
+                                    root.sync_mode,
+                                    SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+                                ),
                             });
                             ui.close_menu();
                         }
@@ -568,12 +571,19 @@ fn render_mount_point_card(
                 SyncMode::ActiveTwoWay,
                 SyncMode::LowFreqClone,
                 SyncMode::OnlineOnly,
+                SyncMode::BackupUploadOnly,
             ] {
                 let selected = root.sync_mode == mode;
-                let enabled =
-                    !root_busy && (mode != SyncMode::OnlineOnly || fuse_available || is_online);
+                let enabled = !root_busy
+                    && (mode != SyncMode::OnlineOnly
+                        || ((fuse_available || is_online)
+                            && root.sync_mode != SyncMode::BackupUploadOnly));
                 let tip = if mode == SyncMode::OnlineOnly && !fuse_available {
                     "Online-Only requires Linux fuse3 (/dev/fuse + fusermount3)."
+                } else if mode == SyncMode::OnlineOnly
+                    && root.sync_mode == SyncMode::BackupUploadOnly
+                {
+                    "Switch out of read-only One-Way Backup before dehydrating local files to Online-Only."
                 } else {
                     friendly_sync_mode_tooltip(mode)
                 };
@@ -1017,8 +1027,10 @@ fn render_mount_skipped_list(
                         render_row_action_indicator(ui, state, bridge, palette, &sub_key);
                     if !sub_busy {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if root.sync_mode != SyncMode::OnlineOnly
-                                && ui
+                            if !matches!(
+                                root.sync_mode,
+                                SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+                            ) && ui
                                     .add_enabled(
                                         fuse_available,
                                         egui::Button::new("Online-Only (0 B)").small(),
@@ -1324,6 +1336,12 @@ pub(crate) fn describe_inline_badge_pill(
                     Tone::Success,
                     "Temporarily cached while open; frees space automatically when closed.",
                 ))
+            } else if badge.sync_mode == Some(SyncMode::BackupUploadOnly) {
+                Some((
+                    "⬆ Backup Only",
+                    Tone::Info,
+                    "Backed up one-way to Box cloud — local file is never modified or deleted.",
+                ))
             } else {
                 Some((
                     "✔ Local Copy",
@@ -1344,18 +1362,22 @@ pub(crate) fn describe_inline_badge_pill(
 pub(crate) fn describe_fallback_enclosing_sync_pill(
     mode: SyncMode,
 ) -> (&'static str, Tone, &'static str) {
-    if mode == SyncMode::OnlineOnly {
-        (
+    match mode {
+        SyncMode::OnlineOnly => (
             "☁ Online-Only",
             Tone::Neutral,
             "In Box cloud only — uses 0 B on disk until opened.",
-        )
-    } else {
-        (
+        ),
+        SyncMode::BackupUploadOnly => (
+            "⬆ Backup Only",
+            Tone::Info,
+            "Backed up one-way to Box cloud — local file is never modified or deleted.",
+        ),
+        SyncMode::ActiveTwoWay | SyncMode::LowFreqClone => (
             "✔ Local Copy",
             Tone::Success,
             "Synced to Box cloud and saved as a local copy on this computer.",
-        )
+        ),
     }
 }
 

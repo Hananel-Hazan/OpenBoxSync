@@ -1,11 +1,13 @@
 pub mod box_cli;
 pub mod oauth2;
 pub mod probe;
+pub mod server_auth;
 
 use crate::auth::oauth2::{
     sanitize_oauth_input, OAuth2ClientConfig, DEFAULT_AUTHORIZE_URL, DEFAULT_REDIRECT_URI,
     DEFAULT_TOKEN_URL,
 };
+use crate::auth::server_auth::{CcgConfig, JwtServerConfig};
 use crate::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use crate::paths::{write_file_atomic_0600, AppPaths};
 use async_trait::async_trait;
@@ -161,6 +163,28 @@ impl AuthModeConfig {
         }
     }
 
+    pub fn ccg(preset: BoxCloudPreset, endpoints: &BoxCloudEndpoints) -> Self {
+        let norm = endpoints.normalized();
+        Self {
+            mode: "ccg".to_string(),
+            cli_bin: None,
+            cloud_preset: preset,
+            api_base_url: Some(norm.api_base_url),
+            upload_base_url: Some(norm.upload_base_url),
+        }
+    }
+
+    pub fn jwt(preset: BoxCloudPreset, endpoints: &BoxCloudEndpoints) -> Self {
+        let norm = endpoints.normalized();
+        Self {
+            mode: "jwt".to_string(),
+            cli_bin: None,
+            cloud_preset: preset,
+            api_base_url: Some(norm.api_base_url),
+            upload_base_url: Some(norm.upload_base_url),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Option<Self>, AuthError> {
         match fs::read(path) {
             Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
@@ -209,6 +233,30 @@ pub fn resolve_configured_api_urls(
     if (saved_api.is_none() || saved_upload.is_none()) && paths.oauth_client_path().exists() {
         if let Ok(oauth_cfg) = OAuth2ClientConfig::load(&paths.oauth_client_path()) {
             let eps = oauth_cfg.endpoints();
+            if saved_api.is_none() {
+                saved_api = Some(eps.api_base_url);
+            }
+            if saved_upload.is_none() {
+                saved_upload = Some(eps.upload_base_url);
+            }
+        }
+    }
+
+    if (saved_api.is_none() || saved_upload.is_none()) && paths.ccg_config_path().exists() {
+        if let Ok(ccg_cfg) = CcgConfig::load(&paths.ccg_config_path()) {
+            let eps = ccg_cfg.endpoints();
+            if saved_api.is_none() {
+                saved_api = Some(eps.api_base_url);
+            }
+            if saved_upload.is_none() {
+                saved_upload = Some(eps.upload_base_url);
+            }
+        }
+    }
+
+    if (saved_api.is_none() || saved_upload.is_none()) && paths.jwt_config_path().exists() {
+        if let Ok(jwt_cfg) = JwtServerConfig::load(&paths.jwt_config_path()) {
+            let eps = jwt_cfg.endpoints();
             if saved_api.is_none() {
                 saved_api = Some(eps.api_base_url);
             }
@@ -521,6 +569,12 @@ pub trait AuthProvider: Send + Sync {
 
     /// Returns true if persisted or cached credentials appear available.
     async fn is_authenticated(&self) -> bool;
+
+    /// Optional Box User ID to impersonate via the `As-User` HTTP header when using an
+    /// enterprise-authorized Service Account (`CCG` or `JWT` with `Perform Actions as Users` scope).
+    fn as_user_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[cfg(test)]

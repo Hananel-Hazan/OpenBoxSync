@@ -1,6 +1,6 @@
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use openboxsync_core::db::{ExclusionRule, SyncMode, SyncRoot};
+use openboxsync_core::db::{ExclusionRule, SyncRoot};
 use openboxsync_core::ignore::{
     classify_boxignore_diff, is_builtin_local_ignored_name, BoxignoreDiffKind, GlobalIgnoreConfig,
     IgnoreFilter, BOXIGNORE_FILENAME,
@@ -220,44 +220,25 @@ struct WatcherState {
     roots: HashMap<i64, WatchedRootState>,
 }
 
-/// Manages mount-boundary-safe Linux `inotify` per-directory `NonRecursive` watches strictly for
-/// enabled `ActiveTwoWay` sync roots (`LowFreqClone` and `OnlineOnly` roots are never watched),
-/// dynamically watching newly created real subdirectories while strictly skipping `ExclusionRule`
-/// prefixes, nested `OnlineOnly` carve-outs, symlinks, and `fuse*` mounts.
-pub struct ActiveFolderWatcher {
-    watcher: Arc<Mutex<RecommendedWatcher>>,
-    watch_ops_lock: Arc<Mutex<()>>,
+#[derive(Clone)]
+struct WatcherCallbackCtx {
     state: Arc<Mutex<WatcherState>>,
     suppress_until: Arc<Mutex<HashMap<i64, Instant>>>,
-    pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>>,
-    debouncer_task: JoinHandle<()>,
-    dynamic_watch_task: JoinHandle<()>,
+    dyn_tx: mpsc::UnboundedSender<DynamicWatchCmd>,
+    raw_tx: mpsc::UnboundedSender<RawWatchChange>,
 }
 
-impl ActiveFolderWatcher {
-    pub fn start(
-        settle_debounce: Duration,
-        trigger_tx: mpsc::UnboundedSender<WatchTrigger>,
-    ) -> Result<Self, notify::Error> {
-        let state: Arc<Mutex<WatcherState>> = Arc::new(Mutex::new(WatcherState::default()));
-        let suppress_until: Arc<Mutex<HashMap<i64, Instant>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let watch_ops_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
-
-        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<RawWatchChange>();
-        let (dyn_tx, dyn_rx) = mpsc::unbounded_channel::<DynamicWatchCmd>();
-
-        let state_for_cb = Arc::clone(&state);
-        let suppress_for_cb = Arc::clone(&suppress_until);
-        let dyn_tx_for_cb = dyn_tx.clone();
-        let raw_tx_for_cb = raw_tx.clone();
+impl WatcherCallbackCtx {
+    fn create_recommended_watcher(&self) -> Result<RecommendedWatcher, notify::Error> {
+        let state_for_cb = Arc::clone(&self.state);
+        let suppress_for_cb = Arc::clone(&self.suppress_until);
+        let dyn_tx_for_cb = self.dyn_tx.clone();
+        let raw_tx_for_cb = self.raw_tx.clone();
 
         // NOTE: Never call `watcher.watch` / `watcher.unwatch` or issue VFS syscalls into FUSE
         // mounts from inside `notify`'s event-loop callback; forward dynamic watch updates over
         // `dyn_tx_for_cb` to `dynamic_watch_task` so no deadlock with `notify`'s EventLoop can occur.
-        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        notify::recommended_watcher(move |res: notify::Result<Event>| {
             let event = match res {
                 Ok(ev) => ev,
                 Err(err) => {
@@ -402,9 +383,48 @@ impl ActiveFolderWatcher {
                     force_full,
                 });
             }
-        })?;
+        })
+    }
+}
 
-        let watcher = Arc::new(Mutex::new(watcher));
+/// Manages mount-boundary-safe Linux `inotify` per-directory `NonRecursive` watches strictly for
+/// enabled `ActiveTwoWay` sync roots (`LowFreqClone`, `OnlineOnly`, and `BackupUploadOnly` roots
+/// are never watched), allocating a kernel `inotify` instance lazily ONLY while at least one
+/// `ActiveTwoWay` root is active (dropping back to `0` `inotify` instances otherwise).
+pub struct ActiveFolderWatcher {
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
+    cb_ctx: WatcherCallbackCtx,
+    watch_ops_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<WatcherState>>,
+    suppress_until: Arc<Mutex<HashMap<i64, Instant>>>,
+    pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>>,
+    debouncer_task: JoinHandle<()>,
+    dynamic_watch_task: JoinHandle<()>,
+}
+
+impl ActiveFolderWatcher {
+    pub fn start(
+        settle_debounce: Duration,
+        trigger_tx: mpsc::UnboundedSender<WatchTrigger>,
+    ) -> Result<Self, notify::Error> {
+        let state: Arc<Mutex<WatcherState>> = Arc::new(Mutex::new(WatcherState::default()));
+        let suppress_until: Arc<Mutex<HashMap<i64, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let watch_ops_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<RawWatchChange>();
+        let (dyn_tx, dyn_rx) = mpsc::unbounded_channel::<DynamicWatchCmd>();
+
+        let cb_ctx = WatcherCallbackCtx {
+            state: Arc::clone(&state),
+            suppress_until: Arc::clone(&suppress_until),
+            dyn_tx,
+            raw_tx: raw_tx.clone(),
+        };
+
+        let watcher = Arc::new(Mutex::new(None));
         let debouncer_task = tokio::spawn(run_debouncer_loop(
             raw_rx,
             trigger_tx,
@@ -422,6 +442,7 @@ impl ActiveFolderWatcher {
 
         Ok(Self {
             watcher,
+            cb_ctx,
             watch_ops_lock,
             state,
             suppress_until,
@@ -467,7 +488,7 @@ impl ActiveFolderWatcher {
 
         let mut desired: HashMap<i64, WatchedRootState> = HashMap::new();
         for root in roots {
-            if !root.enabled || root.sync_mode != SyncMode::ActiveTwoWay {
+            if !root.enabled || !root.sync_mode.uses_inotify() {
                 continue;
             }
             let raw_dir = effective_sync_root_path(root);
@@ -578,35 +599,50 @@ impl ActiveFolderWatcher {
         let mut root_watch_err: Option<notify::Error> = None;
         {
             let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            for old_dir in &to_unwatch {
-                if let Err(err) = w_guard.unwatch(old_dir) {
-                    tracing::debug!(
-                        path = %old_dir.display(),
-                        error = %err,
-                        "non-recursive unwatch skipped or already removed"
-                    );
+            if all_desired_dirs.is_empty() {
+                // Release the kernel inotify FD completely when no ActiveTwoWay roots are watched.
+                *w_guard = None;
+                successfully_watched.clear();
+            } else {
+                if w_guard.is_none() {
+                    *w_guard = Some(self.cb_ctx.create_recommended_watcher()?);
                 }
-            }
-            for new_dir in &to_watch {
-                match w_guard.watch(new_dir, RecursiveMode::NonRecursive) {
-                    Ok(()) => {
-                        successfully_watched.insert(new_dir.clone());
-                    }
-                    Err(err) => {
-                        // A directory disappearing concurrently is benign; record root-level failure
-                        // and still commit `successfully_watched` below so `self.state` never
-                        // desynchronizes from active kernel `inotify` watch descriptors.
-                        let is_root_dir = desired.values().any(|st| st.root_dir == *new_dir);
-                        if is_root_dir && root_watch_err.is_none() {
-                            root_watch_err = Some(err);
-                        } else {
+                if let Some(ref mut w) = *w_guard {
+                    for old_dir in &to_unwatch {
+                        if let Err(err) = w.unwatch(old_dir) {
                             tracing::debug!(
-                                path = %new_dir.display(),
+                                path = %old_dir.display(),
                                 error = %err,
-                                "skipped non-recursive watch on transient subdirectory"
+                                "non-recursive unwatch skipped or already removed"
                             );
                         }
                     }
+                    for new_dir in &to_watch {
+                        match w.watch(new_dir, RecursiveMode::NonRecursive) {
+                            Ok(()) => {
+                                successfully_watched.insert(new_dir.clone());
+                            }
+                            Err(err) => {
+                                // A directory disappearing concurrently is benign; record root-level failure
+                                // and still commit `successfully_watched` below so `self.state` never
+                                // desynchronizes from active kernel `inotify` watch descriptors.
+                                let is_root_dir =
+                                    desired.values().any(|st| st.root_dir == *new_dir);
+                                if is_root_dir && root_watch_err.is_none() {
+                                    root_watch_err = Some(err);
+                                } else {
+                                    tracing::debug!(
+                                        path = %new_dir.display(),
+                                        error = %err,
+                                        "skipped non-recursive watch on transient subdirectory"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if successfully_watched.is_empty() {
+                    *w_guard = None;
                 }
             }
         }
@@ -691,13 +727,15 @@ impl ActiveFolderWatcher {
 
         if !to_unwatch.is_empty() {
             let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            for old_dir in &to_unwatch {
-                if let Err(err) = w_guard.unwatch(old_dir) {
-                    tracing::debug!(
-                        path = %old_dir.display(),
-                        error = %err,
-                        "incremental non-recursive unwatch skipped or already removed"
-                    );
+            if let Some(ref mut w) = *w_guard {
+                for old_dir in &to_unwatch {
+                    if let Err(err) = w.unwatch(old_dir) {
+                        tracing::debug!(
+                            path = %old_dir.display(),
+                            error = %err,
+                            "incremental non-recursive unwatch skipped or already removed"
+                        );
+                    }
                 }
             }
         }
@@ -777,8 +815,10 @@ impl ActiveFolderWatcher {
 
         if !stale_to_unwatch.is_empty() {
             let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            for old_dir in &stale_to_unwatch {
-                let _ = w_guard.unwatch(old_dir);
+            if let Some(ref mut w) = *w_guard {
+                for old_dir in &stale_to_unwatch {
+                    let _ = w.unwatch(old_dir);
+                }
             }
         }
 
@@ -818,15 +858,17 @@ impl ActiveFolderWatcher {
         let mut added = Vec::new();
         {
             let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            for dir in to_add {
-                match w_guard.watch(&dir, RecursiveMode::NonRecursive) {
-                    Ok(()) => added.push(dir),
-                    Err(err) => {
-                        tracing::debug!(
-                            path = %dir.display(),
-                            error = %err,
-                            "skipped incremental non-recursive watch on transient subdirectory"
-                        );
+            if let Some(ref mut w) = *w_guard {
+                for dir in to_add {
+                    match w.watch(&dir, RecursiveMode::NonRecursive) {
+                        Ok(()) => added.push(dir),
+                        Err(err) => {
+                            tracing::debug!(
+                                path = %dir.display(),
+                                error = %err,
+                                "skipped incremental non-recursive watch on transient subdirectory"
+                            );
+                        }
                     }
                 }
             }
@@ -988,8 +1030,10 @@ impl ActiveFolderWatcher {
         let unwatched_dirs = stale_to_unwatch.len();
         if !stale_to_unwatch.is_empty() {
             let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            for old_dir in &stale_to_unwatch {
-                let _ = w_guard.unwatch(old_dir);
+            if let Some(ref mut w) = *w_guard {
+                for old_dir in &stale_to_unwatch {
+                    let _ = w.unwatch(old_dir);
+                }
             }
         }
 
@@ -1035,9 +1079,11 @@ impl ActiveFolderWatcher {
                 let mut added = Vec::new();
                 {
                     let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-                    for dir in candidate_dirs {
-                        if w_guard.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
-                            added.push(dir);
+                    if let Some(ref mut w) = *w_guard {
+                        for dir in candidate_dirs {
+                            if w.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                                added.push(dir);
+                            }
                         }
                     }
                 }
@@ -1138,6 +1184,14 @@ impl ActiveFolderWatcher {
         if deadline > *entry {
             *entry = deadline;
         }
+    }
+
+    /// Returns `true` when a kernel `inotify` instance (`RecommendedWatcher`) is currently open.
+    pub fn has_live_inotify_instance(&self) -> bool {
+        self.watcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
     pub fn shutdown(self) {
@@ -1393,7 +1447,7 @@ fn collect_watchable_dirs(
 
 async fn run_dynamic_watch_loop(
     mut dyn_rx: mpsc::UnboundedReceiver<DynamicWatchCmd>,
-    watcher: Arc<Mutex<RecommendedWatcher>>,
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     watch_ops_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<WatcherState>>,
     raw_tx: mpsc::UnboundedSender<RawWatchChange>,
@@ -1432,7 +1486,7 @@ fn dir_has_non_ignored_entry(dir: &Path) -> bool {
 
 fn process_dynamic_watch_cmd(
     cmd: DynamicWatchCmd,
-    watcher: &Arc<Mutex<RecommendedWatcher>>,
+    watcher: &Arc<Mutex<Option<RecommendedWatcher>>>,
     watch_ops_lock: &Arc<Mutex<()>>,
     state: &Arc<Mutex<WatcherState>>,
     raw_tx: &mpsc::UnboundedSender<RawWatchChange>,
@@ -1468,9 +1522,11 @@ fn process_dynamic_watch_cmd(
             let mut added = Vec::new();
             if !to_add.is_empty() {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-                for dir in to_add {
-                    if w_guard.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
-                        added.push(dir);
+                if let Some(ref mut w) = *w_guard {
+                    for dir in to_add {
+                        if w.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                            added.push(dir);
+                        }
                     }
                 }
             }
@@ -1550,8 +1606,10 @@ fn process_dynamic_watch_cmd(
 
             if !stale.is_empty() {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-                for old_dir in &stale {
-                    let _ = w_guard.unwatch(old_dir);
+                if let Some(ref mut w) = *w_guard {
+                    for old_dir in &stale {
+                        let _ = w.unwatch(old_dir);
+                    }
                 }
             }
 
@@ -1570,11 +1628,13 @@ fn process_dynamic_watch_cmd(
             let mut added = Vec::new();
             if is_live_dir {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-                for dir in discovered {
-                    if (!root_st.watched_dirs.contains(&dir) || stale.iter().any(|s| s == &dir))
-                        && w_guard.watch(&dir, RecursiveMode::NonRecursive).is_ok()
-                    {
-                        added.push(dir);
+                if let Some(ref mut w) = *w_guard {
+                    for dir in discovered {
+                        if (!root_st.watched_dirs.contains(&dir) || stale.iter().any(|s| s == &dir))
+                            && w.watch(&dir, RecursiveMode::NonRecursive).is_ok()
+                        {
+                            added.push(dir);
+                        }
                     }
                 }
             }
@@ -1645,12 +1705,14 @@ fn process_dynamic_watch_cmd(
             let mut added = Vec::new();
             {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-                for old_dir in &to_unwatch {
-                    let _ = w_guard.unwatch(old_dir);
-                }
-                for new_dir in to_watch {
-                    if w_guard.watch(&new_dir, RecursiveMode::NonRecursive).is_ok() {
-                        added.push(new_dir);
+                if let Some(ref mut w) = *w_guard {
+                    for old_dir in &to_unwatch {
+                        let _ = w.unwatch(old_dir);
+                    }
+                    for new_dir in to_watch {
+                        if w.watch(&new_dir, RecursiveMode::NonRecursive).is_ok() {
+                            added.push(new_dir);
+                        }
                     }
                 }
             }
@@ -2037,7 +2099,7 @@ async fn run_debouncer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openboxsync_core::db::{ExclusionRuleType, StateStore};
+    use openboxsync_core::db::{ExclusionRuleType, StateStore, SyncMode};
     use openboxsync_core::startup::{initialize_sync_root, MountTable};
     use tempfile::TempDir;
 
@@ -2643,6 +2705,65 @@ mod tests {
         assert!(burst_trig
             .dirty_prefixes
             .contains(&"Projects/sub".to_string()));
+
+        watcher.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_lazy_inotify_instance_allocated_only_when_active_two_way_roots_exist() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let active_dir = tmp.path().join("active");
+        let backup_dir = tmp.path().join("backup");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        let paths = openboxsync_core::paths::AppPaths::from_root(tmp.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        let store = openboxsync_core::db::StateStore::open_in_app_paths(&paths).unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+        let backup_root = openboxsync_core::startup::initialize_sync_root(
+            &store,
+            &mounts,
+            "b1",
+            "BackupOnly",
+            SyncMode::BackupUploadOnly,
+            &backup_dir,
+            None,
+        )
+        .unwrap();
+        let active_root = openboxsync_core::startup::initialize_sync_root(
+            &store,
+            &mounts,
+            "a1",
+            "Active",
+            SyncMode::ActiveTwoWay,
+            &active_dir,
+            None,
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(80), tx).unwrap();
+        assert!(
+            !watcher.has_live_inotify_instance(),
+            "startup before watching ActiveTwoWay roots must hold 0 kernel inotify instances"
+        );
+
+        // Syncing only non-inotify roots keeps 0 kernel inotify instances.
+        watcher
+            .sync_roots(std::slice::from_ref(&backup_root))
+            .unwrap();
+        assert!(!watcher.has_live_inotify_instance());
+
+        // Adding an ActiveTwoWay root lazily opens 1 kernel inotify instance.
+        watcher
+            .sync_roots(&[backup_root.clone(), active_root])
+            .unwrap();
+        assert!(watcher.has_live_inotify_instance());
+
+        // Removing/pausing ActiveTwoWay roots drops the kernel inotify instance back to 0.
+        watcher.sync_roots(&[backup_root]).unwrap();
+        assert!(!watcher.has_live_inotify_instance());
 
         watcher.shutdown();
     }

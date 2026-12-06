@@ -585,6 +585,16 @@ pub fn dismiss_move_rejection(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferSettingsDto {
+    /// Maximum upload rate in KiB/s (`0` = unlimited).
+    pub max_upload_kbps: u64,
+    /// Maximum download rate in KiB/s (`0` = unlimited).
+    pub max_download_kbps: u64,
+    /// Periodic scan interval in seconds for `LowFreqClone` and `BackupUploadOnly` roots.
+    pub low_freq_scan_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
     #[serde(default)]
@@ -593,6 +603,10 @@ pub struct DaemonStatus {
     pub state_root: String,
     pub phase: DaemonPhase,
     pub paused: bool,
+    #[serde(default)]
+    pub headless_mode: bool,
+    #[serde(default)]
+    pub system_mode: bool,
     pub autostart_enabled: bool,
     #[serde(default)]
     pub desktop_shortcut_enabled: bool,
@@ -625,6 +639,8 @@ pub struct DaemonStatus {
     pub move_rejections: Vec<MoveRejectionNotice>,
     #[serde(default)]
     pub update_status: Option<UpdateStatusDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_settings: Option<TransferSettingsDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_telemetry: Option<BoxApiTelemetrySnapshot>,
     pub last_sync_at: Option<String>,
@@ -1418,6 +1434,19 @@ pub enum IpcRequest {
         #[serde(default = "default_advisor_limit")]
         limit: usize,
     },
+    SetSyncRootMode {
+        root_id: i64,
+        sync_mode: SyncMode,
+    },
+    GetTransferSettings,
+    UpdateTransferSettings {
+        #[serde(default)]
+        max_upload_kbps: Option<u64>,
+        #[serde(default)]
+        max_download_kbps: Option<u64>,
+        #[serde(default)]
+        low_freq_scan_interval_secs: Option<u64>,
+    },
     Quit,
 }
 
@@ -1534,6 +1563,7 @@ pub enum IpcPayload {
     IgnoreRulesUpdated(Box<IgnoreRulesUpdateResultDto>),
     IgnorePathTested(Box<IgnorePathTestResultDto>),
     NoisyFolders(NoisyFolderAdvisorDto),
+    TransferSettings(TransferSettingsDto),
 }
 
 /// Async client talking over `.AppImage.home/run.sock` using newline-delimited JSON.
@@ -1805,6 +1835,8 @@ mod tests {
             state_root: "/tmp/box.home".to_string(),
             phase: DaemonPhase::Idle,
             paused: false,
+            headless_mode: false,
+            system_mode: false,
             autostart_enabled: true,
             desktop_shortcut_enabled: false,
             badges_enabled: false,
@@ -1837,6 +1869,7 @@ mod tests {
             circuit_breaker: None,
             move_rejections: Vec::new(),
             update_status: None,
+            transfer_settings: None,
             api_telemetry: None,
             last_sync_at: None,
             last_error: None,

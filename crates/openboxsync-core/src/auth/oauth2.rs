@@ -382,6 +382,11 @@ impl NativeOAuth2Provider {
         if open_browser {
             let state_root = self.tokens_path.parent().and_then(Path::parent);
             let _ = crate::paths::open_url_on_host(auth_url.as_str(), state_root);
+        } else {
+            eprintln!(
+                "Headless tip: forward the callback port from your desktop (`ssh -L {port}:{host}:{port} <server>`),\n\
+                 or re-run with `--manual-code` to paste the redirected URL directly without port forwarding.\n"
+            );
         }
 
         self.login_with_listener(
@@ -392,6 +397,79 @@ impl NativeOAuth2Provider {
             None,
         )
         .await
+    }
+
+    /// Exchanges an authorization `code` directly for Box OAuth 2.0 tokens and persists them (`0600`).
+    pub async fn exchange_authorization_code(
+        &self,
+        auth_code: &str,
+    ) -> Result<StoredOAuth2Tokens, AuthError> {
+        let clean_code = sanitize_oauth_input(auth_code);
+        if clean_code.is_empty() {
+            return Err(AuthError::InvalidState);
+        }
+        let token_params = [
+            ("grant_type", "authorization_code"),
+            ("code", clean_code.as_str()),
+            ("client_id", self.config.client_id.as_str()),
+            ("client_secret", self.config.client_secret.as_str()),
+            ("redirect_uri", self.config.redirect_uri.as_str()),
+        ];
+        let tokens = self.post_token_form(&token_params).await?;
+        tokens.save(&self.tokens_path)?;
+        {
+            let mut guard = self.tokens.lock().await;
+            *guard = Some(tokens.clone());
+        }
+        Ok(tokens)
+    }
+
+    /// Completes manual copy-paste OAuth 2.0 login from a pasted redirect URL or authorization code.
+    pub async fn manual_code_login_with_input(
+        &self,
+        pasted_input: &str,
+        expected_state: Option<&str>,
+    ) -> Result<StoredOAuth2Tokens, AuthError> {
+        let code = parse_manual_authorization_input(pasted_input, expected_state)?;
+        self.exchange_authorization_code(&code).await
+    }
+
+    /// Prints the Box authorization URL for opening on another machine (zero local port binding
+    /// or browser required), reads the redirected URL or authorization code from stdin, validates
+    /// CSRF `state` if a URL/query was pasted, and exchanges it for `0600` tokens.
+    pub async fn interactive_manual_code_login(&self) -> Result<StoredOAuth2Tokens, AuthError> {
+        let state = Self::generate_state();
+        let auth_url = self.build_authorize_url(&state)?;
+
+        eprintln!(
+            "\n=== OpenBoxSync Headless OAuth 2.0 Copy-Paste Sign-In ===\n\
+             1. Open this URL in a browser on any computer:\n\n   {}\n\n\
+             2. Sign in to Box and click 'Grant access to Box'.\n\
+             3. Your browser will redirect to `{}`\n\
+                (it is normal if that page says 'Unable to connect' on a different machine).\n\
+             4. Copy the FULL redirected URL from your browser's address bar (or the `code=...` value)\n\
+                and paste it below:\n",
+            auth_url, self.config.redirect_uri
+        );
+        eprint!("Redirect URL or code: ");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+
+        let pasted = tokio::task::spawn_blocking(|| -> Result<String, std::io::Error> {
+            let mut line = String::new();
+            let n = std::io::stdin().read_line(&mut line)?;
+            if n == 0 && line.is_empty() {
+                return Err(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "EOF on stdin while waiting for OAuth redirect URL or code",
+                ));
+            }
+            Ok(line)
+        })
+        .await
+        .map_err(|e| AuthError::Io(std::io::Error::other(e.to_string())))??;
+
+        self.manual_code_login_with_input(&pasted, Some(&state))
+            .await
     }
 
     /// Accepts the loopback HTTP redirect on `listener`, validates `expected_state`,
@@ -679,6 +757,87 @@ pub fn parse_loopback_callback_target(
     let port = redirect.port_or_known_default().unwrap_or(53682);
     let expected_path = redirect.path().to_string();
     Ok((host, port, expected_path))
+}
+
+/// Extracts and validates an OAuth 2.0 authorization `code` from a pasted browser redirect URL
+/// (e.g. `http://127.0.0.1:53682/callback?code=ABC&state=XYZ`), a query fragment (`?code=...`),
+/// or a bare authorization code string.
+///
+/// If the pasted input contains a `state=` query parameter and `expected_state` is provided,
+/// CSRF `state` equality is strictly enforced.
+pub fn parse_manual_authorization_input(
+    raw_input: &str,
+    expected_state: Option<&str>,
+) -> Result<String, AuthError> {
+    let cleaned = sanitize_oauth_input(raw_input);
+    if cleaned.is_empty() {
+        return Err(AuthError::InvalidState);
+    }
+
+    let as_url = if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+        Some(Url::parse(&cleaned)?)
+    } else if cleaned.starts_with("/callback?")
+        || cleaned.starts_with('?')
+        || cleaned.contains("code=")
+        || cleaned.contains("error=")
+    {
+        let q = cleaned
+            .trim_start_matches('/')
+            .trim_start_matches("callback");
+        let q_with_mark = if q.starts_with('?') {
+            q.to_string()
+        } else {
+            format!("?{q}")
+        };
+        Some(Url::parse(&format!(
+            "http://127.0.0.1/callback{q_with_mark}"
+        ))?)
+    } else {
+        None
+    };
+
+    if let Some(parsed) = as_url {
+        let mut code: Option<String> = None;
+        let mut state: Option<String> = None;
+        let mut error: Option<String> = None;
+        let mut error_description: Option<String> = None;
+
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                "error" => error = Some(v.into_owned()),
+                "error_description" => error_description = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+
+        if let Some(err) = error {
+            return Err(AuthError::CallbackError {
+                error: err,
+                description: error_description,
+            });
+        }
+
+        if let Some(exp) = expected_state.filter(|s| !s.is_empty()) {
+            if let Some(ref got) = state {
+                if got != exp {
+                    return Err(AuthError::InvalidState);
+                }
+            }
+        }
+
+        let extracted = code.map(|c| sanitize_oauth_input(&c)).unwrap_or_default();
+        if extracted.is_empty() {
+            return Err(AuthError::InvalidState);
+        }
+        return Ok(extracted);
+    }
+
+    if cleaned.chars().any(char::is_whitespace) {
+        return Err(AuthError::InvalidState);
+    }
+    Ok(cleaned)
 }
 
 #[derive(Deserialize)]

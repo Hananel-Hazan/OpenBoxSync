@@ -1,3 +1,4 @@
+pub use crate::box_api::BandwidthLimiter;
 use crate::box_api::{
     BoxApiClient, BoxApiError, BoxEntry, PlanPartInput, UploadPlanResponse, UploadSession,
     UploadSessionEndpoints, UploadedPart,
@@ -1236,13 +1237,14 @@ pub async fn download_file_resumable(
             let fresh_resp = client
                 .download_file_range(req.box_file_id, None, None)
                 .await?;
-            stream_response_to_file(fresh_resp, &boxpart_path, false).await?;
+            stream_response_to_file(fresh_resp, &boxpart_path, false, client.bandwidth_limiter())
+                .await?;
         }
     } else if status == StatusCode::PARTIAL_CONTENT && existing_len > 0 {
         resumed_from_bytes = existing_len;
-        stream_response_to_file(resp, &boxpart_path, true).await?;
+        stream_response_to_file(resp, &boxpart_path, true, client.bandwidth_limiter()).await?;
     } else {
-        stream_response_to_file(resp, &boxpart_path, false).await?;
+        stream_response_to_file(resp, &boxpart_path, false, client.bandwidth_limiter()).await?;
     }
 
     let (actual_sha1_hex, _, actual_size) =
@@ -1361,6 +1363,7 @@ async fn stream_response_to_file(
     resp: reqwest::Response,
     path: &Path,
     append: bool,
+    limiter: &BandwidthLimiter,
 ) -> Result<(), TransferError> {
     let mut file = if append {
         tokio::fs::OpenOptions::new()
@@ -1381,6 +1384,7 @@ async fn stream_response_to_file(
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res
             .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
+        limiter.acquire_download(chunk.len()).await;
         file.write_all(&chunk).await?;
     }
     file.flush().await?;

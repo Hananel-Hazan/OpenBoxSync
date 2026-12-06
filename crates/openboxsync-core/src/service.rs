@@ -1,0 +1,659 @@
+//! `systemd` user/system service unit generation, health-check exit-code classification
+//! (`openboxsync status --check`), alert hooks, and sanitized read-only `--system` status snapshots.
+
+use crate::db::{StateStore, SyncMode};
+use crate::ipc::{DaemonPhase, DaemonStatus};
+use crate::logging::LogFormat;
+use crate::paths::{
+    sanitize_host_command_env, write_file_atomic_preserve_dir, AppPaths, RealUserHome,
+};
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const USER_SERVICE_UNIT_NAME: &str = "openboxsync.service";
+pub const SYSTEM_SERVICE_UNIT_NAME: &str = "openboxsync-system.service";
+
+/// Exit code `0`: Daemon is running and healthy (`Idle`, `Syncing`, or manually `Paused` with no safety issues).
+pub const HEALTH_EXIT_OK: i32 = 0;
+/// Exit code `2`: Daemon is not running or `run.sock` is unreachable.
+pub const HEALTH_EXIT_DAEMON_UNREACHABLE: i32 = 2;
+/// Exit code `3`: First-run setup or Box re-authentication is required.
+pub const HEALTH_EXIT_AUTH_REQUIRED: i32 = 3;
+/// Exit code `4`: Syncing is paused for safety recovery, missing drive, or mass-delete circuit breaker.
+pub const HEALTH_EXIT_RECOVERY_NEEDED: i32 = 4;
+/// Exit code `5`: One or more `>= 500 MB` file conflicts are waiting for user resolution.
+pub const HEALTH_EXIT_CONFLICTS_PENDING: i32 = 5;
+
+/// Deterministic monitoring verdict produced by `openboxsync status --check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthCheckVerdict {
+    pub healthy: bool,
+    pub exit_code: i32,
+    pub status_code: String,
+    pub reason: String,
+}
+
+/// Evaluates a live [`DaemonStatus`] into a monitoring [`HealthCheckVerdict`] with distinct
+/// non-zero exit codes for scripts, cron jobs, and `systemd` / Nagios / Prometheus checks.
+pub fn evaluate_daemon_health_check(status: &DaemonStatus) -> HealthCheckVerdict {
+    if status.phase == DaemonPhase::NeedsFirstRunSetup || !status.auth_configured {
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_AUTH_REQUIRED,
+            status_code: "setup_or_auth_required".to_string(),
+            reason: "OpenBoxSync requires initial setup or Box authentication".to_string(),
+        };
+    }
+
+    if status.phase == DaemonPhase::AuthRequired
+        || matches!(
+            status.auth_health,
+            crate::startup::AuthHealth::NeedsReauth(_)
+        )
+    {
+        let detail = match &status.auth_health {
+            crate::startup::AuthHealth::NeedsReauth(msg) => msg.clone(),
+            _ => "Box credentials expired or revoked".to_string(),
+        };
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_AUTH_REQUIRED,
+            status_code: "auth_required".to_string(),
+            reason: format!("Box re-authentication required: {detail}"),
+        };
+    }
+
+    if let Some(ref cb) = status.circuit_breaker {
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_RECOVERY_NEEDED,
+            status_code: "circuit_breaker_tripped".to_string(),
+            reason: format!(
+                "Mass deletion circuit breaker tripped on '{}' ({} missing files > limit {})",
+                cb.root_name, cb.detected_file_deletes, cb.limit
+            ),
+        };
+    }
+
+    if !status.recovery_issues.is_empty()
+        || matches!(
+            status.phase,
+            DaemonPhase::PausedNeedsRecovery | DaemonPhase::WaitingForDrive | DaemonPhase::Error
+        )
+    {
+        let detail = status
+            .last_error
+            .clone()
+            .unwrap_or_else(|| format!("{} recovery issue(s)", status.recovery_issues.len()));
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_RECOVERY_NEEDED,
+            status_code: "recovery_needed".to_string(),
+            reason: format!(
+                "Daemon requires safety/drive recovery ({}): {detail}",
+                status.phase.label()
+            ),
+        };
+    }
+
+    if status.pending_conflicts > 0 {
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_CONFLICTS_PENDING,
+            status_code: "conflicts_pending".to_string(),
+            reason: format!(
+                "{} large file conflict(s) pending resolution",
+                status.pending_conflicts
+            ),
+        };
+    }
+
+    HealthCheckVerdict {
+        healthy: true,
+        exit_code: HEALTH_EXIT_OK,
+        status_code: "ok".to_string(),
+        reason: format!("Healthy ({})", status.phase.label()),
+    }
+}
+
+/// Runs an optional non-interactive alert command (`/bin/sh -c <alert_cmd>`) with sanitized host
+/// environment variables when `status --check` detects an unhealthy verdict.
+pub fn run_alert_hook_command(
+    alert_cmd: &str,
+    verdict: &HealthCheckVerdict,
+    state_root: &Path,
+    real_home: Option<&RealUserHome>,
+) -> io::Result<i32> {
+    let trimmed = alert_cmd.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let mut cmd = Command::new("/bin/sh");
+    if let Some(rh) = real_home {
+        sanitize_host_command_env(&mut cmd, rh, Some(state_root));
+    }
+    cmd.arg("-c")
+        .arg(trimmed)
+        .env("OPENBOXSYNC_ALERT_EXIT", verdict.exit_code.to_string())
+        .env("OPENBOXSYNC_ALERT_CODE", &verdict.status_code)
+        .env("OPENBOXSYNC_ALERT_REASON", &verdict.reason)
+        .env("OPENBOXSYNC_STATE_ROOT", state_root)
+        .stdin(Stdio::null());
+    let status = cmd.status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Escapes a single argument for a `systemd` `ExecStart=` command line, quoting paths with spaces
+/// or special characters and doubling `%` / `$` specifiers so `systemd` never misinterprets them.
+pub fn escape_systemd_exec_arg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Escapes a path for `systemd` path directives (`ReadWritePaths=`, `WorkingDirectory=`).
+fn escape_systemd_path_directive(path: &Path) -> String {
+    escape_systemd_exec_arg(&path.to_string_lossy())
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemdServiceSpec {
+    pub exec_path: PathBuf,
+    pub state_root: PathBuf,
+    pub log_format: LogFormat,
+    pub max_upload_kbps: Option<u64>,
+    pub max_download_kbps: Option<u64>,
+}
+
+/// Renders a clean `systemd --user` service unit (`~/.config/systemd/user/openboxsync.service`).
+pub fn render_user_service_unit(spec: &SystemdServiceSpec) -> String {
+    let mut exec_parts = vec![
+        escape_systemd_exec_arg(&spec.exec_path.to_string_lossy()),
+        "--home".to_string(),
+        escape_systemd_exec_arg(&spec.state_root.to_string_lossy()),
+        "--headless".to_string(),
+        "--log-format".to_string(),
+        spec.log_format.as_str().to_string(),
+    ];
+    if let Some(up) = spec.max_upload_kbps.filter(|&v| v > 0) {
+        exec_parts.push("--max-upload-kbps".to_string());
+        exec_parts.push(up.to_string());
+    }
+    if let Some(down) = spec.max_download_kbps.filter(|&v| v > 0) {
+        exec_parts.push("--max-download-kbps".to_string());
+        exec_parts.push(down.to_string());
+    }
+    let exec_line = exec_parts.join(" ");
+
+    format!(
+        "# Managed by OpenBoxSync (`openboxsync service install`).\n\
+         # Unofficial — not affiliated with Box, Inc. Provided AS IS without warranty (AGPL-3.0-or-later).\n\
+         [Unit]\n\
+         Description=OpenBoxSync Headless Box Sync Daemon (Unofficial)\n\
+         Documentation=https://github.com/Hananel-Hazan/OpenBoxSync\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={exec_line}\n\
+         Restart=on-failure\n\
+         RestartSec=5s\n\
+         TimeoutStopSec=30s\n\
+         LimitNOFILE=65536\n\
+         NoNewPrivileges=true\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+/// Renders a hardened multi-user read-only backup system unit (`openboxsync-system.service`)
+/// running as dedicated unprivileged user `openboxsync` with `AmbientCapabilities=CAP_DAC_READ_SEARCH`
+/// (read-only multi-user file access without `CAP_DAC_OVERRIDE` write privileges).
+pub fn render_system_backup_service_unit(spec: &SystemdServiceSpec) -> String {
+    let mut exec_parts = vec![
+        escape_systemd_exec_arg(&spec.exec_path.to_string_lossy()),
+        "--system".to_string(),
+        "--home".to_string(),
+        escape_systemd_exec_arg(&spec.state_root.to_string_lossy()),
+        "--headless".to_string(),
+        "--log-format".to_string(),
+        spec.log_format.as_str().to_string(),
+    ];
+    if let Some(up) = spec.max_upload_kbps.filter(|&v| v > 0) {
+        exec_parts.push("--max-upload-kbps".to_string());
+        exec_parts.push(up.to_string());
+    }
+    if let Some(down) = spec.max_download_kbps.filter(|&v| v > 0) {
+        exec_parts.push("--max-download-kbps".to_string());
+        exec_parts.push(down.to_string());
+    }
+    let exec_line = exec_parts.join(" ");
+    let rw_state = escape_systemd_path_directive(&spec.state_root);
+
+    format!(
+        "# Managed by OpenBoxSync (`openboxsync service install --system`).\n\
+         # Unofficial — not affiliated with Box, Inc. Provided AS IS without warranty (AGPL-3.0-or-later).\n\
+         # Setup: sudo useradd --system --home-dir /var/lib/openboxsync --create-home --shell /usr/sbin/nologin openboxsync\n\
+         [Unit]\n\
+         Description=OpenBoxSync Multi-User Read-Only Backup Service (Unofficial)\n\
+         Documentation=https://github.com/Hananel-Hazan/OpenBoxSync\n\
+         After=network-online.target local-fs.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         User=openboxsync\n\
+         Group=openboxsync\n\
+         StateDirectory=openboxsync\n\
+         StateDirectoryMode=0755\n\
+         ExecStart={exec_line}\n\
+         Restart=on-failure\n\
+         RestartSec=10s\n\
+         TimeoutStopSec=30s\n\
+         LimitNOFILE=65536\n\
+         AmbientCapabilities=CAP_DAC_READ_SEARCH\n\
+         CapabilityBoundingSet=CAP_DAC_READ_SEARCH\n\
+         NoNewPrivileges=true\n\
+         ProtectSystem=strict\n\
+         ProtectHome=read-only\n\
+         PrivateTmp=true\n\
+         ReadWritePaths={rw_state}\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatusDto {
+    pub scope: String,
+    pub unit_path: String,
+    pub unit_installed: bool,
+    pub enabled_in_state_db: bool,
+    pub systemctl_active: Option<String>,
+    pub systemctl_enabled: Option<String>,
+    pub linger_hint: String,
+}
+
+/// Installs (or updates) `~/.config/systemd/user/openboxsync.service`, optionally reloading and
+/// enabling it via `systemctl --user`.
+pub fn install_systemd_user_service(
+    store: &StateStore,
+    real_home: &RealUserHome,
+    spec: &SystemdServiceSpec,
+    run_systemctl: bool,
+    start_now: bool,
+) -> io::Result<ServiceStatusDto> {
+    let unit_path = real_home.systemd_user_service_path();
+    let content = render_user_service_unit(spec);
+    write_file_atomic_preserve_dir(&unit_path, content.as_bytes(), 0o644)?;
+    let _ = store.set_systemd_service_enabled_meta(true);
+
+    if run_systemctl {
+        let _ = run_user_systemctl(real_home, Some(&spec.state_root), &["daemon-reload"]);
+        if start_now {
+            let _ = run_user_systemctl(
+                real_home,
+                Some(&spec.state_root),
+                &["enable", "--now", USER_SERVICE_UNIT_NAME],
+            );
+        } else {
+            let _ = run_user_systemctl(
+                real_home,
+                Some(&spec.state_root),
+                &["enable", USER_SERVICE_UNIT_NAME],
+            );
+        }
+    }
+
+    Ok(query_systemd_user_service_status(
+        Some(store),
+        real_home,
+        Some(&spec.state_root),
+        run_systemctl,
+    ))
+}
+
+/// Stops/disables (when `run_systemctl` is true) and removes `~/.config/systemd/user/openboxsync.service`,
+/// cleaning up empty directories created inside `real_home`.
+pub fn uninstall_systemd_user_service(
+    store: Option<&StateStore>,
+    real_home: &RealUserHome,
+    state_root: Option<&Path>,
+    run_systemctl: bool,
+) -> io::Result<ServiceStatusDto> {
+    if run_systemctl {
+        let _ = run_user_systemctl(
+            real_home,
+            state_root,
+            &["disable", "--now", USER_SERVICE_UNIT_NAME],
+        );
+    }
+
+    let unit_path = real_home.systemd_user_service_path();
+    if unit_path.exists() {
+        fs::remove_file(&unit_path)?;
+    }
+
+    // Prune empty `~/.config/systemd/user`, `~/.config/systemd`, and `~/.config` if empty.
+    let user_dir = real_home.systemd_user_dir();
+    let _ = fs::remove_dir(&user_dir);
+    if let Some(systemd_dir) = user_dir.parent() {
+        let _ = fs::remove_dir(systemd_dir);
+        if let Some(cfg_dir) = systemd_dir.parent() {
+            if cfg_dir != real_home.path() {
+                let _ = fs::remove_dir(cfg_dir);
+            }
+        }
+    }
+
+    if run_systemctl {
+        let _ = run_user_systemctl(real_home, state_root, &["daemon-reload"]);
+    }
+    if let Some(s) = store {
+        let _ = s.set_systemd_service_enabled_meta(false);
+    }
+
+    Ok(query_systemd_user_service_status(
+        store,
+        real_home,
+        state_root,
+        run_systemctl,
+    ))
+}
+
+/// Self-heals `~/.config/systemd/user/openboxsync.service` on startup if `systemd_service_enabled`
+/// is true in SQLite and the executable path changed (e.g. moved AppImage or binary).
+pub fn heal_systemd_user_service_if_enabled(
+    store: &StateStore,
+    real_home: &RealUserHome,
+    exec_path: &Path,
+    state_root: &Path,
+) -> io::Result<bool> {
+    if !store.systemd_service_enabled().unwrap_or(false) {
+        return Ok(false);
+    }
+    let unit_path = real_home.systemd_user_service_path();
+    let settings = store.transfer_runtime_settings().unwrap_or_default();
+    let spec = SystemdServiceSpec {
+        exec_path: exec_path.to_path_buf(),
+        state_root: state_root.to_path_buf(),
+        log_format: LogFormat::Compact,
+        max_upload_kbps: (settings.max_upload_kbps > 0).then_some(settings.max_upload_kbps),
+        max_download_kbps: (settings.max_download_kbps > 0).then_some(settings.max_download_kbps),
+    };
+    let desired = render_user_service_unit(&spec);
+    let existing = fs::read_to_string(&unit_path).unwrap_or_default();
+    if existing == desired {
+        return Ok(false);
+    }
+    write_file_atomic_preserve_dir(&unit_path, desired.as_bytes(), 0o644)?;
+    Ok(true)
+}
+
+/// Queries current `systemd --user` service installation and runtime state.
+pub fn query_systemd_user_service_status(
+    store: Option<&StateStore>,
+    real_home: &RealUserHome,
+    state_root: Option<&Path>,
+    query_systemctl: bool,
+) -> ServiceStatusDto {
+    let unit_path = real_home.systemd_user_service_path();
+    let unit_installed = unit_path.is_file();
+    let enabled_in_state_db = store
+        .and_then(|s| s.systemd_service_enabled().ok())
+        .unwrap_or(unit_installed);
+
+    let (systemctl_active, systemctl_enabled) = if query_systemctl {
+        (
+            run_user_systemctl(
+                real_home,
+                state_root,
+                &["is-active", USER_SERVICE_UNIT_NAME],
+            ),
+            run_user_systemctl(
+                real_home,
+                state_root,
+                &["is-enabled", USER_SERVICE_UNIT_NAME],
+            ),
+        )
+    } else {
+        (None, None)
+    };
+
+    ServiceStatusDto {
+        scope: "user".to_string(),
+        unit_path: unit_path.display().to_string(),
+        unit_installed,
+        enabled_in_state_db,
+        systemctl_active,
+        systemctl_enabled,
+        linger_hint: "Run `loginctl enable-linger $USER` once so your headless user service keeps running after SSH logout and starts at boot.".to_string(),
+    }
+}
+
+fn run_user_systemctl(
+    real_home: &RealUserHome,
+    state_root: Option<&Path>,
+    args: &[&str],
+) -> Option<String> {
+    let mut cmd = Command::new("systemctl");
+    sanitize_host_command_env(&mut cmd, real_home, state_root);
+    cmd.arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!txt.is_empty()).then_some(txt)
+}
+
+// ============================================================================
+// Sanitized Read-Only `--system` Backup Status Snapshot (`public-status.json`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemBackupRootSummary {
+    pub name: String,
+    pub sync_mode: SyncMode,
+    pub enabled: bool,
+    pub tracked_items: i64,
+    pub last_full_scan_at: Option<String>,
+}
+
+/// Sanitized `0644` status summary written by `--system` backup daemons so desktop UI sessions
+/// can display multi-user backup health in read-only mode with zero access to `0600` secrets/DB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemBackupPublicStatus {
+    pub version: Option<String>,
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub phase: DaemonPhase,
+    pub paused: bool,
+    pub roots: Vec<SystemBackupRootSummary>,
+    pub fast_in_flight: usize,
+    pub heavy_in_flight: usize,
+    pub pending_conflicts: usize,
+    pub rejected_uploads_count: usize,
+    pub warnings_count: usize,
+    pub last_sync_at: Option<String>,
+    pub updated_at: String,
+}
+
+impl SystemBackupPublicStatus {
+    pub fn from_daemon_status(status: &DaemonStatus) -> Self {
+        Self {
+            version: status.version.clone(),
+            pid: status.pid,
+            uptime_secs: status.uptime_secs,
+            phase: status.phase,
+            paused: status.paused,
+            roots: status
+                .roots
+                .iter()
+                .map(|r| SystemBackupRootSummary {
+                    name: r.name.clone(),
+                    sync_mode: r.sync_mode,
+                    enabled: r.enabled,
+                    tracked_items: r.tracked_items,
+                    last_full_scan_at: r.last_full_scan_at.clone(),
+                })
+                .collect(),
+            fast_in_flight: status.queue.fast_in_flight,
+            heavy_in_flight: status.queue.heavy_in_flight,
+            pending_conflicts: status.pending_conflicts,
+            rejected_uploads_count: status.rejected_uploads_count,
+            warnings_count: status.warnings.len(),
+            last_sync_at: status.last_sync_at.clone(),
+            updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        }
+    }
+
+    pub fn write_to_app_paths(&self, paths: &AppPaths) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_file_atomic_preserve_dir(&paths.public_status_path(), &bytes, 0o644)
+    }
+
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::QueueMetricsDto;
+    use crate::startup::AuthHealth;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_systemd_unit_escaping_and_zero_leftover_uninstall() {
+        let tmp = TempDir::new().unwrap();
+        let fake_real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+        fs::create_dir_all(fake_real_home.path()).unwrap();
+
+        let state_paths = AppPaths::from_root(tmp.path().join("state#dir $1"));
+        state_paths.ensure_dirs().unwrap();
+        let store = StateStore::open_in_app_paths(&state_paths).unwrap();
+
+        let spec = SystemdServiceSpec {
+            exec_path: PathBuf::from("/opt/openboxsync/bin with spaces/openboxsync"),
+            state_root: state_paths.root().to_path_buf(),
+            log_format: LogFormat::Json,
+            max_upload_kbps: Some(2048),
+            max_download_kbps: Some(4096),
+        };
+        let installed =
+            install_systemd_user_service(&store, &fake_real_home, &spec, false, false).unwrap();
+        assert!(installed.unit_installed);
+        assert!(installed.enabled_in_state_db);
+
+        let unit_txt = fs::read_to_string(&installed.unit_path).unwrap();
+        assert!(unit_txt.contains("\"/opt/openboxsync/bin with spaces/openboxsync\""));
+        assert!(unit_txt.contains("$$1"));
+        assert!(unit_txt.contains("--headless --log-format json"));
+        assert!(unit_txt.contains("--max-upload-kbps 2048"));
+        assert!(unit_txt.contains("--max-download-kbps 4096"));
+
+        let sys_unit = render_system_backup_service_unit(&spec);
+        assert!(sys_unit.contains("AmbientCapabilities=CAP_DAC_READ_SEARCH"));
+        assert!(sys_unit.contains("CapabilityBoundingSet=CAP_DAC_READ_SEARCH"));
+        assert!(sys_unit.contains("ProtectHome=read-only"));
+        assert!(sys_unit.contains("--system"));
+
+        let removed = uninstall_systemd_user_service(
+            Some(&store),
+            &fake_real_home,
+            Some(state_paths.root()),
+            false,
+        )
+        .unwrap();
+        assert!(!removed.unit_installed);
+        assert!(!removed.enabled_in_state_db);
+        assert!(
+            fs::read_dir(fake_real_home.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "uninstall must leave zero directories or files in RealUserHome"
+        );
+    }
+
+    #[test]
+    fn test_evaluate_daemon_health_check_distinct_exit_codes() {
+        let mut status = DaemonStatus {
+            version: Some("0.5.0".to_string()),
+            pid: 1234,
+            uptime_secs: 60,
+            state_root: "/tmp/state".to_string(),
+            phase: DaemonPhase::Idle,
+            paused: false,
+            headless_mode: true,
+            system_mode: false,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            auth_configured: true,
+            auth_health: AuthHealth::Healthy,
+            watched_roots_count: 1,
+            roots: Vec::new(),
+            queue: QueueMetricsDto::default(),
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            circuit_breaker: None,
+            move_rejections: Vec::new(),
+            update_status: None,
+            transfer_settings: None,
+            api_telemetry: None,
+            last_sync_at: None,
+            last_error: None,
+        };
+
+        let ok = evaluate_daemon_health_check(&status);
+        assert!(ok.healthy);
+        assert_eq!(ok.exit_code, HEALTH_EXIT_OK);
+
+        status.pending_conflicts = 2;
+        assert_eq!(
+            evaluate_daemon_health_check(&status).exit_code,
+            HEALTH_EXIT_CONFLICTS_PENDING
+        );
+
+        status.phase = DaemonPhase::PausedNeedsRecovery;
+        assert_eq!(
+            evaluate_daemon_health_check(&status).exit_code,
+            HEALTH_EXIT_RECOVERY_NEEDED
+        );
+
+        status.phase = DaemonPhase::AuthRequired;
+        assert_eq!(
+            evaluate_daemon_health_check(&status).exit_code,
+            HEALTH_EXIT_AUTH_REQUIRED
+        );
+    }
+}

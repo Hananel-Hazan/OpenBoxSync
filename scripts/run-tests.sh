@@ -81,7 +81,7 @@ echo "==> [2/3] Running Clippy static analysis (-D warnings across all workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
 echo "==> [3/3] Running all workspace unit, integration, FUSE, UI, and SQLite query-plan tests..."
-cargo test --workspace
+cargo test --workspace -- --test-threads="${OPENBOXSYNC_TEST_THREADS:-8}"
 
 if [ "$MODE" = "full" ] || [ "$MODE" = "appimage" ]; then
   if command -v python3 >/dev/null 2>&1; then

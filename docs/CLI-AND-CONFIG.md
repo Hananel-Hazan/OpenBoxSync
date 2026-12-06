@@ -1,8 +1,8 @@
 # CLI, On-Demand UI & Ignore Rules
 
-[← Back to README](../README.md) · [Installation](INSTALLATION.md) · [Box Auth Setup](BOX-AUTH.md) · [Online-Only & Badges](ONLINE-ONLY-AND-BADGES.md)
+[← Back to README](../README.md) · [Installation](INSTALLATION.md) · [Headless & Server Guide](HEADLESS-LINUX.md) · [Box Auth Setup](BOX-AUTH.md) · [Online-Only & Badges](ONLINE-ONLY-AND-BADGES.md)
 
-Running `OpenBoxSync-<arch>.AppImage` with no arguments starts the background daemon and `StatusNotifierItem` system tray. While it is running, invoke the same `.AppImage` to control the daemon over `<state_root>/run.sock` or open individual UI windows on demand.
+Running `OpenBoxSync-<arch>.AppImage` (or standalone `openboxsync`) with no arguments starts the background daemon (plus the `StatusNotifierItem` system tray when a graphical session is active). While it is running, invoke the same binary to control the daemon over `<state_root>/run.sock` or open individual UI windows on demand.
 
 ---
 
@@ -11,7 +11,13 @@ Running `OpenBoxSync-<arch>.AppImage` with no arguments starts the background da
 | Flag | Description |
 | :--- | :--- |
 | `--home <DIR>` | Override the isolated state directory (also via `OPENBOXSYNC_HOME`, legacy `BOXSYNC_HOME`, `.AppImage.home/`, or default `~/.local/share/openboxsync`) |
-| `--no-tray` | Run the daemon without registering a `StatusNotifierItem` tray icon (headless servers / custom setups) |
+| `--headless` | Run strictly headless (disables D-Bus tray, desktop notifications, and automatic `--ui` launches; also enabled via `OPENBOXSYNC_HEADLESS=1` or automatically when `DISPLAY` & `WAYLAND_DISPLAY` are unset) |
+| `--system` | Use the isolated multi-user system backup profile (`/var/lib/openboxsync`, `OPENBOXSYNC_SYSTEM=1`) |
+| `--log-format <FMT>` | Daemon log output format: `compact` (default) or `json` (structured single-line JSON; also `OPENBOXSYNC_LOG_FORMAT`) |
+| `--max-upload-kbps <KBPS>` | Cap upload bandwidth in KiB/s (`0` = unlimited) |
+| `--max-download-kbps <KBPS>` | Cap download bandwidth in KiB/s (`0` = unlimited) |
+| `--low-freq-interval-secs <S>` | Periodic local disk scan interval in seconds for `LowFreqClone` and `BackupUploadOnly` roots |
+| `--no-tray` | Run the daemon without registering a `StatusNotifierItem` tray icon |
 | `--no-notifications` | Disable FreeDesktop desktop notifications |
 | `--no-ui-on-startup` | Do not automatically launch `--ui` on first-run setup or recovery states |
 | `--debounce-ms <MS>` | Local `inotify` write-settle debounce window in milliseconds (default: `1500`) |
@@ -33,17 +39,46 @@ Each `--ui` window runs inside the short-lived `openboxsync-ui` helper process a
 
 ---
 
-## 3. Daemon Control Commands
+## 3. Daemon Control, Headless Lifecycle & Service Commands
 
-Append `--json` to any IPC command for machine-readable output:
+Append `--json` to any command for machine-readable scripting output:
 
 ```bash
-./OpenBoxSync-x86_64.AppImage status
+# Status & monitoring exit codes (0=OK, 2=unreachable, 3=setup/auth, 4=recovery, 5=conflicts)
+./OpenBoxSync-x86_64.AppImage status [--check] [--alert-cmd <CMD>] [--json]
+
+# Non-interactive setup & remote Box directory listing
+./OpenBoxSync-x86_64.AppImage setup [--default-root <DIR>] [--sync-box-folder-id <ID>] [--mode <MODE>]
+./OpenBoxSync-x86_64.AppImage ls [<BOX_FOLDER_ID>] [--all] [--limit 200] [--json]
+
+# Sync root management (`active-two-way`, `low-freq-clone`, `online-only`, `backup-upload-only`)
+./OpenBoxSync-x86_64.AppImage roots list [--json]
+./OpenBoxSync-x86_64.AppImage roots add --box-folder-id <ID> --path <DIR> [--mode <MODE>]
+./OpenBoxSync-x86_64.AppImage roots set-mode <ID_OR_PATH> <MODE>
+./OpenBoxSync-x86_64.AppImage roots move <ID_OR_PATH> <NEW_DIR> [--as-override] [--no-move-files]
+./OpenBoxSync-x86_64.AppImage roots remove <ID_OR_PATH> [--dirty-policy abort|upload|discard]
+./OpenBoxSync-x86_64.AppImage deselect-subtree <PATH> [--root-id <ID>] [--dirty-policy abort|upload|discard]
+./OpenBoxSync-x86_64.AppImage include-subtree --root-id <ID> <REL_PATH>
+
+# Sync, scan, pause/resume, bandwidth limits & systemd service management
 ./OpenBoxSync-x86_64.AppImage sync [--root-id <ID>]
-./OpenBoxSync-x86_64.AppImage scan [--root-id <ID>]   # Forces immediate local scan (including LowFreqClone roots)
+./OpenBoxSync-x86_64.AppImage scan [--root-id <ID>]   # Forces immediate local scan (including LowFreqClone & BackupUploadOnly)
 ./OpenBoxSync-x86_64.AppImage pause
 ./OpenBoxSync-x86_64.AppImage resume
+./OpenBoxSync-x86_64.AppImage bandwidth status [--json]
+./OpenBoxSync-x86_64.AppImage bandwidth set [--max-upload-kbps <N>] [--max-download-kbps <N>] [--low-freq-interval-secs <S>] [--unlimited]
+./OpenBoxSync-x86_64.AppImage service install [--start] [--print-only] [--no-systemctl]
+./OpenBoxSync-x86_64.AppImage service status [--json]
+./OpenBoxSync-x86_64.AppImage service uninstall [--no-systemctl]
+
+# Conflicts, safety recovery & mass-delete circuit breaker
+./OpenBoxSync-x86_64.AppImage conflicts list [--json]
+./OpenBoxSync-x86_64.AppImage conflicts resolve <BOX_FILE_ID_OR_PATH> --choice <keep-local|keep-box|keep-both>
+./OpenBoxSync-x86_64.AppImage recovery status [--json]
+./OpenBoxSync-x86_64.AppImage recovery apply <accept-new-machine-id|relink-root|recreate-root-marker|disable-root|revalidate|clear-circuit-breaker> [--root-id <ID>] [--new-path <DIR>]
 ./OpenBoxSync-x86_64.AppImage circuit-breaker <approve|restore|skip> [--root-id <ID>]
+
+# Self-update & shutdown
 ./OpenBoxSync-x86_64.AppImage update --check          # Check GitHub Releases without downloading
 ./OpenBoxSync-x86_64.AppImage update [--yes] [--appimage-path <FILE>]
 ./OpenBoxSync-x86_64.AppImage update [--enable-auto-check | --disable-auto-check]
@@ -96,7 +131,9 @@ These work even when the daemon is not running (and respect `--home <DIR>` / `OP
 
 ```bash
 ./OpenBoxSync-x86_64.AppImage health-check
-./OpenBoxSync-x86_64.AppImage auth-test [--login] [--refresh] [--provider native|cli] [--cloud-preset standard|govcloud]
+./OpenBoxSync-x86_64.AppImage auth-test [--login] [--manual-code] [--auth-code <URL_OR_CODE>] \
+  [--refresh] [--provider native|cli|ccg|jwt] [--subject-type enterprise|user] [--subject-id <ID>] \
+  [--jwt-config <FILE>] [--as-user <USER_ID>] [--cloud-preset standard|govcloud]
 ```
 
 ---

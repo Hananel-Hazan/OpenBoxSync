@@ -10,6 +10,7 @@ pub mod logging;
 pub mod paths;
 pub mod queue;
 pub mod reconciler;
+pub mod service;
 pub mod startup;
 pub mod transfers;
 pub mod updater;

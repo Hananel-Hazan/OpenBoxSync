@@ -39,7 +39,8 @@ Box still does not ship an official Linux desktop sync client. That usually leav
 
 ## What it can do
 
-- ☁️ **Three sync modes, per folder—and per subfolder.** Pick **Active** (real-time two-way sync), **Clone** (two-way sync without burning `inotify` watches—scans disk every 24h or on demand), or **Online-Only** (browse huge cloud folders at **0 bytes** on disk, stream only the chunks you open, and automatically sweep clean cache back to `0 B` when idle). You can even carve out individual heavy subfolders inside a synced `~/Box` folder as `0 B` **Online-Only** mounts while keeping sibling folders natively offline on disk.
+- ☁️ **Four sync modes, per folder—and per subfolder.** Pick **Active** (real-time two-way sync), **Clone** (two-way sync without burning `inotify` watches—scans disk on your schedule or on demand), **Online-Only** (browse huge cloud folders at **0 bytes** on disk, stream only the chunks you open, and automatically sweep clean cache back to `0 B` when idle), or **One-Way Backup** (`backup-upload-only`, strictly read-only local -> Box archive that never modifies, downloads, renames, or deletes local files). You can even carve out individual heavy subfolders inside a synced `~/Box` folder as `0 B` **Online-Only** mounts while keeping sibling folders natively offline on disk.
+- 🖥️ **First-class Headless, SSH, Server & HPC support.** Download the standalone `openboxsync-headless-<arch>.tar.gz` single binary (zero `libfuse2`, zero GUI/D-Bus libraries), sign in over SSH via copy-paste OAuth 2.0 or unattended Box Enterprise Server Auth (Client Credentials Grant & JWT `boxAppSettings` JSON), manage every workflow from the CLI (`setup`, `ls`, `roots`, `conflicts`, `recovery`, `bandwidth`), install a self-healing `systemd --user` service, or run a hardened non-root `--system` multi-user backup service (`CAP_DAC_READ_SEARCH`).
 - 🔗 **In-place folder adoption (`0 B` zero-transfer linking).** Migrating from Windows Box Sync / Box Drive or reconnecting an existing `~/Box` folder? Run a strictly read-only pre-flight dry-run scan that pairs identical, case-renamed, and moved files via size-gated SHA-1 without re-uploading or re-downloading, highlights differences with one-click policy presets (*Smart Recommended*, *Cloud Authoritative*, *Local Authoritative*, *Safe Keep-Both*), ignores Windows/Office clutter (`desktop.ini`, `Thumbs.db`, `~$*.docx`), and detects `cp -r` bulk timestamp resets automatically.
 - 📌 **Pin what you need offline.** Keep individual files or subfolders inside an Online-Only folder permanently offline—via the GUI, CLI, extended attributes, or your file manager's right-click menu.
 - 🎒 **Portable or standard, no clutter.** Supports both self-contained `.AppImage.home/` mode and standard `~/.local/share/openboxsync`. Either way, synced files default to your real `~/Box` and launching your browser for login never opens an empty profile inside `.AppImage.home/`.
@@ -96,13 +97,14 @@ Everything detailed lives in `docs/` and the project guides so this page stays r
 | Guide | What's inside |
 | :--- | :--- |
 | [Installation & Compatibility](docs/INSTALLATION.md) | Portable vs. Standard modes, SHA-256 verification, `libfuse2` / GNOME notes, full Compatibility Matrix, upgrading from legacy `BoxSync` |
-| [Box Auth Setup](docs/BOX-AUTH.md) | Step-by-step Box Developer Console OAuth 2.0 setup (Personal + 2FA, University/Enterprise SSO, GovCloud) and `@box/cli` fallback |
+| [Headless Linux, SSH, HPC & Backup](docs/HEADLESS-LINUX.md) | Standalone `.tar.gz` server binaries, SSH copy-paste & CCG/JWT Server Auth, full CLI lifecycle, `systemd --user`, monitoring exit codes, bandwidth throttling, and multi-user `--system` backup mode |
+| [Box Auth Setup](docs/BOX-AUTH.md) | Step-by-step Box Developer Console OAuth 2.0 setup (Personal + 2FA, University/Enterprise SSO, GovCloud), unattended CCG/JWT Server Auth, and `@box/cli` fallback |
 | [Online-Only & File Manager Badges](docs/ONLINE-ONLY-AND-BADGES.md) | `0 B` Online-Only virtual mounts, hydration cache tuning & relocation, pinning offline, thumbnailer guard, and opt-in badges (`Dolphin`, `Nautilus`, `Nemo`, `Caja`, `Thunar`) |
 | [CLI, UI & `.boxignore`](docs/CLI-AND-CONFIG.md) | All CLI & `--ui` commands, daemon flags, built-in ignore list, and `.boxignore` syntax |
 | [Building from Source](docs/BUILDING.md) | Build dependencies, tests, Clippy, multi-arch `.AppImage` packaging, workspace layout, and optional live Box sandbox tests |
 | [Architecture](ARCHITECTURE.md) | Process topology, zero-bloat daemon link gate, SQLite anti-bloat design, `/dev/fuse` internals, and safety invariants |
-| [Release Notes](CHANGELOG.md) | Version-by-version highlights, performance improvements, and upgrade notes (`v0.2.0` → `v0.4.6`) |
-| [Roadmap](ROADMAP.md) | Released milestones (`v0.2.0` → `v0.4.6`) and what's planned next |
+| [Release Notes](CHANGELOG.md) | Version-by-version highlights, performance improvements, and upgrade notes (`v0.2.0` → `v0.4.10`) |
+| [Roadmap](ROADMAP.md) | Released milestones (`v0.2.0` → `v0.4.10`) and what's planned next |
 | [Contributing](CONTRIBUTING.md) & [Security](SECURITY.md) | Development workflow, PR gates, AI-assisted PR policy, and private vulnerability reporting |
 
 ## Suggestions, Contributors & AI-Assisted PRs
@@ -115,8 +117,8 @@ Suggestions, bug reports, desktop feedback, and pull requests are all very welco
 
 - 🦾 **Real-hardware ARM64 (`aarch64`) testing:** Try `OpenBoxSync-aarch64.AppImage` on a Raspberry Pi, Asahi Linux Mac, or ARM laptop/SBC and let us know what works—or what breaks.
 - 📂 **Non-KDE file manager badges & menus:** Daily-driver testing and distro-specific polish for GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`).
-- 🐧 **Distro, filesystem & SSO edge cases:** Unusual Wayland compositors, secondary `exFAT`/`NTFS`/network drives, or locked-down institutional Box setups (`openboxsync health-check` output helps a ton).
-- 🗺️ **Upcoming roadmap features:** Per-lane bandwidth limiting, unattended headless server auth (JWT / Client Credentials), and items tracked in [ROADMAP.md](ROADMAP.md).
+- 🐧 **Distro, filesystem & SSO edge cases:** Unusual Wayland compositors, secondary `exFAT`/`NTFS`/network drives, HPC cluster transfer nodes, or locked-down institutional Box setups (`openboxsync health-check` output helps a ton).
+- 🗺️ **Upcoming roadmap features:** Cross-platform Windows Cloud Files API (`CfApi`) support and items tracked in [ROADMAP.md](ROADMAP.md).
 
 Before opening a PR (human or human-driving-an-AI), please read [ARCHITECTURE.md](ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md)—especially the zero-bloat daemon link gate and deletion safety invariants.
 

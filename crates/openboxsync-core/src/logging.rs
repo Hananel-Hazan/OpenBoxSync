@@ -1,9 +1,16 @@
 use crate::paths::{ensure_dir_0700, AppPaths};
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use std::fmt as stdfmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tracing_subscriber::fmt::MakeWriter;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Subscriber};
+use tracing_subscriber::fmt::format::Writer as FmtWriter;
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(unix)]
@@ -13,6 +20,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// Maximum number of rotating log files retained (`openboxsync.log` and `openboxsync.log.1`).
 pub const MAX_LOG_FILES: usize = 2;
+/// Environment variable overriding daemon log format (`compact` or `json`).
+pub const LOG_FORMAT_ENV_VAR: &str = "OPENBOXSYNC_LOG_FORMAT";
 
 #[derive(Debug)]
 struct RotatingFileState {
@@ -218,18 +227,197 @@ impl<'a> MakeWriter<'a> for DaemonLogMakeWriter {
     }
 }
 
+/// Supported output formats for daemon logs (`compact` human lines or `json` structured lines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Compact,
+    Json,
+}
+
+impl LogFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, io::Error> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "compact" | "text" | "plain" => Ok(Self::Compact),
+            "json" => Ok(Self::Json),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid log format `{other}` (expected `compact` or `json`)"),
+            )),
+        }
+    }
+
+    pub fn resolve(cli_value: Option<&str>) -> Result<Self, io::Error> {
+        if let Some(raw) = cli_value {
+            return Self::parse(raw);
+        }
+        if let Ok(env_raw) = std::env::var(LOG_FORMAT_ENV_VAR) {
+            if !env_raw.trim().is_empty() {
+                return Self::parse(&env_raw);
+            }
+        }
+        Ok(Self::Compact)
+    }
+}
+
+#[derive(Default)]
+struct JsonFieldVisitor {
+    message: Option<String>,
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Visit for JsonFieldVisitor {
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.fields
+            .insert(field.name().to_string(), serde_json::Value::from(value));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.fields
+            .insert(field.name().to_string(), serde_json::Value::from(value));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.fields
+            .insert(field.name().to_string(), serde_json::Value::from(value));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.fields
+                .insert(field.name().to_string(), serde_json::Value::from(value));
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn stdfmt::Debug) {
+        let formatted = format!("{value:?}");
+        if field.name() == "message" {
+            self.message = Some(formatted);
+        } else {
+            self.fields
+                .insert(field.name().to_string(), serde_json::Value::from(formatted));
+        }
+    }
+}
+
+/// Zero-dependency newline-delimited JSON event formatter for `journald` / server log ingestion.
+pub struct JsonLineEventFormatter;
+
+impl<S, N> FormatEvent<S, N> for JsonLineEventFormatter
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &FmtContext<'_, S, N>,
+        mut writer: FmtWriter<'_>,
+        event: &Event<'_>,
+    ) -> stdfmt::Result {
+        let meta = event.metadata();
+        let mut visitor = JsonFieldVisitor::default();
+        event.record(&mut visitor);
+
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "timestamp".to_string(),
+            serde_json::Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
+        );
+        obj.insert(
+            "level".to_string(),
+            serde_json::Value::String(meta.level().as_str().to_string()),
+        );
+        obj.insert(
+            "target".to_string(),
+            serde_json::Value::String(meta.target().to_string()),
+        );
+        if let Some(msg) = visitor.message {
+            obj.insert("message".to_string(), serde_json::Value::String(msg));
+        }
+        if !visitor.fields.is_empty() {
+            obj.insert(
+                "fields".to_string(),
+                serde_json::Value::Object(visitor.fields),
+            );
+        }
+        let line = serde_json::Value::Object(obj).to_string();
+        writeln!(writer, "{line}")
+    }
+}
+
+/// Formats a single JSON log line directly for deterministic unit testing.
+pub fn format_json_log_record(
+    level: &str,
+    target: &str,
+    message: &str,
+    fields: serde_json::Map<String, serde_json::Value>,
+) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "timestamp".to_string(),
+        serde_json::Value::String(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
+    );
+    obj.insert(
+        "level".to_string(),
+        serde_json::Value::String(level.to_string()),
+    );
+    obj.insert(
+        "target".to_string(),
+        serde_json::Value::String(target.to_string()),
+    );
+    obj.insert(
+        "message".to_string(),
+        serde_json::Value::String(message.to_string()),
+    );
+    if !fields.is_empty() {
+        obj.insert("fields".to_string(), serde_json::Value::Object(fields));
+    }
+    serde_json::Value::Object(obj).to_string()
+}
+
 /// Initializes global `tracing` subscriber writing capped `2 × 5 MB` logs inside `paths.logs_dir()`.
 /// No-op if a global subscriber was already installed in the current process.
 pub fn init_daemon_logging(paths: &AppPaths, mirror_stderr: bool) -> io::Result<()> {
+    init_daemon_logging_with_format(paths, mirror_stderr, LogFormat::Compact)
+}
+
+/// Initializes global `tracing` subscriber with the requested [`LogFormat`] (`Compact` or `Json`).
+pub fn init_daemon_logging_with_format(
+    paths: &AppPaths,
+    mirror_stderr: bool,
+    format: LogFormat,
+) -> io::Result<()> {
     let file_writer = RotatingFileWriter::for_app_paths(paths)?;
     let make_writer = DaemonLogMakeWriter::new(file_writer, mirror_stderr);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(make_writer)
-        .try_init();
+    match format {
+        LogFormat::Compact => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(make_writer)
+                .try_init();
+        }
+        LogFormat::Json => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .event_format(JsonLineEventFormatter)
+                .with_writer(make_writer)
+                .try_init();
+        }
+    }
 
     Ok(())
 }

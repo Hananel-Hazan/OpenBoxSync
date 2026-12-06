@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.9+2"
+version = "0.4.10"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Unofficial, lightweight, portable Rust sync client for Box on Linux with 0 B Online-Only FUSE mounts, delta transfers, and data-safety guardrails."
@@ -32,6 +32,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 rand = "0.8"
+ring = "0.17"
 chrono = { version = "0.4", features = ["serde"] }
 libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }

@@ -17,8 +17,8 @@ use base64::Engine as _;
 use bytes::Bytes;
 use rand::Rng;
 use reqwest::header::{
-    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, IF_MATCH, IF_RANGE, RANGE,
-    RETRY_AFTER,
+    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_MATCH,
+    IF_RANGE, RANGE, RETRY_AFTER,
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, Response, StatusCode};
@@ -515,6 +515,116 @@ struct RateLimitThrottleState {
     last_429_at: Option<tokio::time::Instant>,
 }
 
+const PACED_UPLOAD_SLICE_BYTES: usize = 64 * 1024;
+
+/// Shared lock-free-when-unlimited GCRA bandwidth limiter (`0` = unlimited) coordinating smooth
+/// upload and download pacing across concurrent fast-lane, heavy-lane, and FUSE hydration workers.
+#[derive(Debug, Default)]
+pub struct BandwidthLimiter {
+    max_upload_bps: AtomicU64,
+    max_download_bps: AtomicU64,
+    upload_next_at: Mutex<Option<tokio::time::Instant>>,
+    download_next_at: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl BandwidthLimiter {
+    pub fn new(max_upload_kbps: u64, max_download_kbps: u64) -> Self {
+        let limiter = Self::default();
+        limiter.set_limits_kbps(max_upload_kbps, max_download_kbps);
+        limiter
+    }
+
+    /// Updates upload/download rate caps in KiB/s (`0` = unlimited) live without restarting workers.
+    pub fn set_limits_kbps(&self, max_upload_kbps: u64, max_download_kbps: u64) {
+        self.max_upload_bps
+            .store(max_upload_kbps.saturating_mul(1024), Ordering::Relaxed);
+        self.max_download_bps
+            .store(max_download_kbps.saturating_mul(1024), Ordering::Relaxed);
+        if let Ok(mut g) = self.upload_next_at.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.download_next_at.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn max_upload_bytes_per_sec(&self) -> u64 {
+        self.max_upload_bps.load(Ordering::Relaxed)
+    }
+
+    pub fn max_download_bytes_per_sec(&self) -> u64 {
+        self.max_download_bps.load(Ordering::Relaxed)
+    }
+
+    pub fn limits_kbps(&self) -> (u64, u64) {
+        (
+            self.max_upload_bytes_per_sec() / 1024,
+            self.max_download_bytes_per_sec() / 1024,
+        )
+    }
+
+    pub async fn acquire_upload(&self, bytes: usize) {
+        let bps = self.max_upload_bps.load(Ordering::Relaxed);
+        if bps == 0 || bytes == 0 {
+            return;
+        }
+        acquire_gcra_slot(&self.upload_next_at, bps, bytes).await;
+    }
+
+    pub async fn acquire_download(&self, bytes: usize) {
+        let bps = self.max_download_bps.load(Ordering::Relaxed);
+        if bps == 0 || bytes == 0 {
+            return;
+        }
+        acquire_gcra_slot(&self.download_next_at, bps, bytes).await;
+    }
+}
+
+async fn acquire_gcra_slot(
+    slot: &Mutex<Option<tokio::time::Instant>>,
+    rate_bps: u64,
+    bytes: usize,
+) {
+    if rate_bps == 0 || bytes == 0 {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    let advance_nanos = ((bytes as u128).saturating_mul(1_000_000_000u128) / (rate_bps as u128))
+        .min(u64::MAX as u128) as u64;
+    let advance = Duration::from_nanos(advance_nanos);
+    let burst_window = Duration::from_millis(40);
+
+    let wait_until = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let earliest = now.checked_sub(burst_window).unwrap_or(now);
+        let base = guard.map(|t| t.max(earliest)).unwrap_or(now);
+        let next = base + advance;
+        *guard = Some(next);
+        (next > now).then_some(next)
+    };
+
+    if let Some(deadline) = wait_until {
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
+fn paced_upload_body(bytes: Bytes, limiter: Arc<BandwidthLimiter>) -> reqwest::Body {
+    if limiter.max_upload_bytes_per_sec() == 0 || bytes.is_empty() {
+        return reqwest::Body::from(bytes);
+    }
+    let stream =
+        futures_util::stream::unfold((bytes, 0usize, limiter), |(buf, offset, lim)| async move {
+            if offset >= buf.len() {
+                return None;
+            }
+            let end = (offset + PACED_UPLOAD_SLICE_BYTES).min(buf.len());
+            let slice = buf.slice(offset..end);
+            lim.acquire_upload(slice.len()).await;
+            Some((Ok::<Bytes, std::io::Error>(slice), (buf, end, lim)))
+        });
+    reqwest::Body::wrap_stream(stream)
+}
+
 /// Box REST v2.0 HTTP/2 client backed by `reqwest` + `rustls` and `AuthProvider`.
 #[derive(Clone)]
 pub struct BoxApiClient {
@@ -529,6 +639,8 @@ pub struct BoxApiClient {
     rate_limit_state: Arc<Mutex<RateLimitThrottleState>>,
     /// Shared atomic API call, `429`, and retry telemetry counters.
     telemetry: Arc<BoxApiTelemetry>,
+    /// Shared optional upload/download bandwidth limiter (`0` = unlimited).
+    bandwidth: Arc<BandwidthLimiter>,
 }
 
 impl BoxApiClient {
@@ -558,7 +670,22 @@ impl BoxApiClient {
             config,
             rate_limit_state: Arc::new(Mutex::new(RateLimitThrottleState::default())),
             telemetry: Arc::new(BoxApiTelemetry::default()),
+            bandwidth: Arc::new(BandwidthLimiter::default()),
         })
+    }
+
+    pub fn with_bandwidth_limiter(mut self, limiter: Arc<BandwidthLimiter>) -> Self {
+        self.bandwidth = limiter;
+        self
+    }
+
+    pub fn bandwidth_limiter(&self) -> &Arc<BandwidthLimiter> {
+        &self.bandwidth
+    }
+
+    pub fn set_bandwidth_limits_kbps(&self, max_upload_kbps: u64, max_download_kbps: u64) {
+        self.bandwidth
+            .set_limits_kbps(max_upload_kbps, max_download_kbps);
     }
 
     /// Returns a point-in-time snapshot of outgoing request, `429`, and retry counts.
@@ -680,7 +807,11 @@ impl BoxApiClient {
     }
 
     pub(crate) fn upload_timeout_for_bytes(&self, payload_bytes: usize) -> Duration {
-        compute_upload_timeout(self.config.request_timeout, payload_bytes)
+        compute_upload_timeout_with_cap(
+            self.config.request_timeout,
+            payload_bytes,
+            self.bandwidth.max_upload_bytes_per_sec(),
+        )
     }
 
     fn api_url(&self, path: &str) -> String {
@@ -1104,10 +1235,18 @@ impl BoxApiClient {
                 },
                 || {
                     // Box requires `attributes` BEFORE `file` in multipart uploads.
-                    let form = Form::new().text("attributes", attrs_json.clone()).part(
-                        "file",
-                        Part::bytes(bytes.to_vec()).file_name(safe_header_filename.clone()),
-                    );
+                    let file_part = if self.bandwidth.max_upload_bytes_per_sec() > 0 {
+                        Part::stream_with_length(
+                            paced_upload_body(bytes.clone(), Arc::clone(&self.bandwidth)),
+                            bytes.len() as u64,
+                        )
+                        .file_name(safe_header_filename.clone())
+                    } else {
+                        Part::bytes(bytes.to_vec()).file_name(safe_header_filename.clone())
+                    };
+                    let form = Form::new()
+                        .text("attributes", attrs_json.clone())
+                        .part("file", file_part);
                     Ok(self.http.post(&url).multipart(form))
                 },
             )
@@ -1221,10 +1360,18 @@ impl BoxApiClient {
                 },
                 || {
                     // Box requires `attributes` BEFORE `file` in multipart uploads.
-                    let form = Form::new().text("attributes", attrs_json.clone()).part(
-                        "file",
-                        Part::bytes(bytes.to_vec()).file_name(safe_header_filename.clone()),
-                    );
+                    let file_part = if self.bandwidth.max_upload_bytes_per_sec() > 0 {
+                        Part::stream_with_length(
+                            paced_upload_body(bytes.clone(), Arc::clone(&self.bandwidth)),
+                            bytes.len() as u64,
+                        )
+                        .file_name(safe_header_filename.clone())
+                    } else {
+                        Part::bytes(bytes.to_vec()).file_name(safe_header_filename.clone())
+                    };
+                    let form = Form::new()
+                        .text("attributes", attrs_json.clone())
+                        .part("file", file_part);
                     let mut req = self.http.post(&url).multipart(form);
                     if let Some(ref hdrs) = headers {
                         req = req.headers(hdrs.clone());
@@ -1371,13 +1518,23 @@ impl BoxApiClient {
                     ambiguous_write_tracker: None,
                 },
                 || {
-                    Ok(self
+                    let mut req = self
                         .http
                         .put(upload_part_url)
                         .header(CONTENT_TYPE, "application/octet-stream")
                         .header(CONTENT_RANGE, &content_range)
-                        .header("Digest", &digest)
-                        .body(chunk.clone()))
+                        .header("Digest", &digest);
+                    if self.bandwidth.max_upload_bytes_per_sec() > 0 {
+                        req =
+                            req.header(CONTENT_LENGTH, chunk.len() as u64)
+                                .body(paced_upload_body(
+                                    chunk.clone(),
+                                    Arc::clone(&self.bandwidth),
+                                ));
+                    } else {
+                        req = req.body(chunk.clone());
+                    }
+                    Ok(req)
                 },
             )
             .await?;
@@ -1726,6 +1883,14 @@ impl BoxApiClient {
         for attempt in 0..=self.config.max_retries {
             self.wait_for_rate_limit_cooldown().await;
             let mut req_builder = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
+            if let Some(as_user) = self
+                .auth
+                .as_user_id()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                req_builder = req_builder.header("As-User", as_user);
+            }
             if let Some(total_timeout) = policy.total_timeout {
                 req_builder = req_builder.timeout(total_timeout);
             }
@@ -2146,14 +2311,33 @@ fn rate_limit_jitter(base: Duration) -> Duration {
     Duration::from_millis(rand::thread_rng().gen_range(0..=max_jitter_ms))
 }
 
+#[allow(dead_code)]
 fn compute_upload_timeout(base_timeout: Duration, payload_bytes: usize) -> Duration {
+    compute_upload_timeout_with_cap(base_timeout, payload_bytes, 0)
+}
+
+fn compute_upload_timeout_with_cap(
+    base_timeout: Duration,
+    payload_bytes: usize,
+    max_upload_bps: u64,
+) -> Duration {
     if base_timeout < SHORT_TEST_TIMEOUT_THRESHOLD {
         return base_timeout;
     }
-    let transfer_secs = (payload_bytes as u64).div_ceil(MIN_UPLOAD_FLOOR_BYTES_PER_SEC);
+    let effective_floor = if max_upload_bps > 0 {
+        MIN_UPLOAD_FLOOR_BYTES_PER_SEC.min(max_upload_bps).max(1024)
+    } else {
+        MIN_UPLOAD_FLOOR_BYTES_PER_SEC
+    };
+    let transfer_secs = (payload_bytes as u64).div_ceil(effective_floor);
+    let cap = if max_upload_bps > 0 {
+        MAX_UPLOAD_CHUNK_TIMEOUT.max(Duration::from_secs(transfer_secs.saturating_add(120)))
+    } else {
+        MAX_UPLOAD_CHUNK_TIMEOUT
+    };
     base_timeout
         .saturating_add(Duration::from_secs(transfer_secs))
-        .min(MAX_UPLOAD_CHUNK_TIMEOUT)
+        .min(cap)
 }
 
 fn is_idempotent_method(method: &Method) -> bool {

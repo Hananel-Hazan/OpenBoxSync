@@ -68,6 +68,11 @@ jobs:
       - name: Build OpenBoxSync-aarch64.AppImage and verify readelf daemon link gate
         run: ./scripts/build-appimage.sh --arch aarch64
 
+      - name: Build standalone headless server tarballs (x86_64 + aarch64)
+        run: |
+          ./scripts/build-headless-tarball.sh --arch x86_64
+          ./scripts/build-headless-tarball.sh --arch aarch64
+
       - name: Verify glibc <= 2.35 symbol baseline and .sha256 checksums
         run: |
           set -euo pipefail
@@ -75,6 +80,8 @@ jobs:
             cd dist
             sha256sum -c OpenBoxSync-x86_64.AppImage.sha256
             sha256sum -c OpenBoxSync-aarch64.AppImage.sha256
+            sha256sum -c openboxsync-headless-x86_64.tar.gz.sha256
+            sha256sum -c openboxsync-headless-aarch64.tar.gz.sha256
           )
           if LC_ALL=C objdump -T target/release/openboxsync target/release/openboxsync-ui | grep -Eo 'GLIBC_(2\.(3[6-9]|[4-9][0-9]|[1-9][0-9]{2,})|[3-9]\.)'; then
             echo "ERROR: x86_64 binaries reference glibc symbols newer than 2.35!" >&2
@@ -132,6 +139,21 @@ jobs:
           test -f "$TMP_ARM_HOME/state.sqlite"
           test ! -e "$HOME/.local/share/openboxsync"
           test ! -e "$HOME/.local/share/boxsync"
+
+          # Smoke-test standalone headless tarballs with zero DISPLAY/WAYLAND/DBUS.
+          tar -xzf "$GITHUB_WORKSPACE/dist/openboxsync-headless-x86_64.tar.gz" -C "$STAGE_DIR"
+          tar -xzf "$GITHUB_WORKSPACE/dist/openboxsync-headless-aarch64.tar.gz" -C "$STAGE_DIR"
+          TMP_HL_X86="$STAGE_DIR/ci-headless-x86_64.home"
+          TMP_HL_ARM="$STAGE_DIR/ci-headless-aarch64.home"
+          DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
+            "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --version
+          DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
+            "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --headless --home "$TMP_HL_X86" health-check
+          DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
+            "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --headless --home "$TMP_HL_X86" service install --print-only >/dev/null
+          DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+            "$STAGE_DIR/openboxsync-headless-aarch64/openboxsync" --headless --home "$TMP_HL_ARM" health-check
 
   dolphin-kf6-plugin:
     name: KDE Frameworks 6 Dolphin Overlay Plugin CMake Gate

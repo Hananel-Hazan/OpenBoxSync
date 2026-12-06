@@ -259,6 +259,9 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
             // 5. Software Updates
             render_updates_card(ui, state, bridge);
+
+            // 6. Optional Read-Only System Backup Service Status Card (shown only when present)
+            render_system_backup_status_card_if_present(ui, state);
         });
 }
 
@@ -1158,7 +1161,12 @@ fn render_ignore_rules_and_advisor_card(
         let local_roots: Vec<_> = snap
             .per_root_rules
             .iter()
-            .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
+            .filter(|r| {
+                !matches!(
+                    r.sync_mode,
+                    SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+                )
+            })
             .collect();
         if !local_roots.is_empty() {
             ui.add_space(density.row_gap());
@@ -1249,6 +1257,64 @@ fn render_ignore_rules_and_advisor_card(
                     }
                 });
             });
+    });
+}
+
+fn render_system_backup_status_card_if_present(ui: &mut egui::Ui, state: &mut UiAppState) {
+    let Some(sys_status) = state.system_backup_status(false) else {
+        return;
+    };
+    let palette = state.palette();
+    let density = state.density();
+    let total_tracked: i64 = sys_status.roots.iter().map(|r| r.tracked_items).sum();
+    let needs_attention = matches!(
+        sys_status.phase,
+        openboxsync_core::ipc::DaemonPhase::Error
+            | openboxsync_core::ipc::DaemonPhase::PausedNeedsRecovery
+            | openboxsync_core::ipc::DaemonPhase::AuthRequired
+    ) || sys_status.warnings_count > 0;
+
+    ui.add_space(density.section_gap());
+    card_frame(palette, density).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            section_title(ui, density, "System Backup Service (Read-Only Monitor)");
+            let (pill_lbl, tone) = if sys_status.paused {
+                ("⏸ Paused", Tone::Warning)
+            } else if needs_attention {
+                ("⚠ Needs Attention", Tone::Danger)
+            } else {
+                ("✔ Running", Tone::Success)
+            };
+            status_pill(ui, palette, tone, pill_lbl);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Refresh").clicked() {
+                    let _ = state.system_backup_status(true);
+                }
+            });
+        });
+        muted_text(
+            ui,
+            palette,
+            "Read-only status published by the isolated system backup daemon (/var/lib/openboxsync).",
+        );
+        ui.add_space(density.row_gap());
+        ui.horizontal_wrapped(|ui| {
+            let ver = sys_status.version.as_deref().unwrap_or("unknown");
+            ui.label(format!(
+                "Version: v{ver} • Phase: {} • Backed-up folders: {} ({} tracked items)",
+                sys_status.phase.label(),
+                sys_status.roots.len(),
+                total_tracked
+            ));
+            if let Some(ref ts) = sys_status.last_sync_at {
+                muted_text(
+                    ui,
+                    palette,
+                    format!("• Last backup: {}", format_friendly_timestamp(ts)),
+                );
+            }
+        });
     });
 }
 

@@ -27,6 +27,28 @@ pub const DEFAULT_HYDRATION_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_HYDRATION_IDLE_EVICT_SECS: u64 = 300;
 /// Default unpinned file size threshold (`2 MiB`) above which background thumbnailers/indexers are blocked.
 pub const DEFAULT_THUMBNAILER_GUARD_BYTES: u64 = 2 * 1024 * 1024;
+/// Default periodic local disk scan interval for `LowFreqClone` roots (`86,400s` = 24 hours).
+pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// Minimum allowed periodic scan interval (`60s`).
+pub const MIN_LOW_FREQ_SCAN_INTERVAL_SECS: u64 = 60;
+
+/// Persisted bandwidth rate limits (`0` = unlimited, in KiB/s) and `LowFreqClone` scan interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferRuntimeSettings {
+    pub max_upload_kbps: u64,
+    pub max_download_kbps: u64,
+    pub low_freq_scan_interval_secs: u64,
+}
+
+impl Default for TransferRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            max_upload_kbps: 0,
+            max_download_kbps: 0,
+            low_freq_scan_interval_secs: DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -52,6 +74,7 @@ pub enum SyncMode {
     ActiveTwoWay,
     LowFreqClone,
     OnlineOnly,
+    BackupUploadOnly,
 }
 
 impl SyncMode {
@@ -60,6 +83,7 @@ impl SyncMode {
             Self::ActiveTwoWay => "active_two_way",
             Self::LowFreqClone => "low_freq_clone",
             Self::OnlineOnly => "online_only",
+            Self::BackupUploadOnly => "backup_upload_only",
         }
     }
 
@@ -68,8 +92,32 @@ impl SyncMode {
             "active_two_way" => Ok(Self::ActiveTwoWay),
             "low_freq_clone" => Ok(Self::LowFreqClone),
             "online_only" => Ok(Self::OnlineOnly),
+            "backup_upload_only" => Ok(Self::BackupUploadOnly),
             other => Err(DbError::InvalidEnum(format!("sync_mode `{other}`"))),
         }
+    }
+
+    /// Parses CLI-friendly snake_case or kebab-case sync mode strings.
+    pub fn parse_cli(s: &str) -> Result<Self, DbError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active_two_way" | "active-two-way" => Ok(Self::ActiveTwoWay),
+            "low_freq_clone" | "low-freq-clone" => Ok(Self::LowFreqClone),
+            "online_only" | "online-only" => Ok(Self::OnlineOnly),
+            "backup_upload_only" | "backup-upload-only" | "backup_only" | "backup-only" => {
+                Ok(Self::BackupUploadOnly)
+            }
+            other => Err(DbError::InvalidEnum(format!("sync_mode `{other}`"))),
+        }
+    }
+
+    /// Returns `true` when this sync mode watches local filesystem mutations via `inotify`.
+    pub fn uses_inotify(self) -> bool {
+        matches!(self, Self::ActiveTwoWay)
+    }
+
+    /// Returns `true` when this sync mode strictly reads local files and never mutates local disk.
+    pub fn is_read_only_local(self) -> bool {
+        matches!(self, Self::BackupUploadOnly)
     }
 }
 
@@ -718,21 +766,42 @@ pub struct StateStore {
 impl StateStore {
     /// Opens (or initializes) the SQLite database inside `paths.db_path()`.
     pub fn open_in_app_paths(paths: &AppPaths) -> Result<Self, DbError> {
-        paths.ensure_dirs()?;
-        Self::open(&paths.db_path())
+        Self::open_in_app_paths_for_mode(paths, false)
+    }
+
+    /// Opens (or initializes) the SQLite database inside `paths.db_path()`, preserving `0755` on
+    /// `<state_root>` when `system_mode` is `true` while still locking `state.sqlite*` to `0600`.
+    pub fn open_in_app_paths_for_mode(
+        paths: &AppPaths,
+        system_mode: bool,
+    ) -> Result<Self, DbError> {
+        paths.ensure_dirs_for_mode(system_mode)?;
+        Self::open_with_parent_mode(&paths.db_path(), system_mode)
     }
 
     /// Opens (or initializes) the SQLite database at `path`, configuring `auto_vacuum = INCREMENTAL`,
     /// `WAL`, `foreign_keys = ON`, migrating legacy `sync_roots` `CHECK` constraints if needed,
     /// and creating all schema tables + ring-buffer trigger.
     pub fn open(path: &Path) -> Result<Self, DbError> {
+        Self::open_with_parent_mode(path, false)
+    }
+
+    fn open_with_parent_mode(path: &Path, preserve_public_parent: bool) -> Result<Self, DbError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                ensure_dir_0700(parent)?;
+                if preserve_public_parent {
+                    fs::create_dir_all(parent)?;
+                } else {
+                    ensure_dir_0700(parent)?;
+                }
             }
         }
 
         let mut conn = Connection::open(path)?;
+        #[cfg(unix)]
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
 
         // auto_vacuum must be configured BEFORE creating tables (or followed by VACUUM if tables exist).
         let current_auto_vacuum: i64 =
@@ -780,8 +849,18 @@ impl StateStore {
         }
 
         #[cfg(unix)]
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        {
+            if path.exists() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar);
+                if sidecar_path.exists() {
+                    let _ = fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600));
+                }
+            }
         }
 
         Ok(store)
@@ -1045,6 +1124,57 @@ impl StateStore {
 
     pub fn set_event_stream_position(&self, pos: &str) -> Result<(), DbError> {
         self.set_meta("event_stream_position", pos)
+    }
+
+    pub fn systemd_service_enabled(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("systemd_service_enabled")?.as_deref() == Some("true"))
+    }
+
+    pub fn set_systemd_service_enabled_meta(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_meta(
+            "systemd_service_enabled",
+            if enabled { "true" } else { "false" },
+        )
+    }
+
+    /// Loads persisted bandwidth limits (`0` = unlimited, KiB/s) and `LowFreqClone` scan interval.
+    pub fn transfer_runtime_settings(&self) -> Result<TransferRuntimeSettings, DbError> {
+        let max_upload_kbps = self
+            .get_meta("max_upload_kbps")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let max_download_kbps = self
+            .get_meta("max_download_kbps")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let low_freq_scan_interval_secs = self
+            .get_meta("low_freq_scan_interval_secs")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.max(MIN_LOW_FREQ_SCAN_INTERVAL_SECS))
+            .unwrap_or(DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS);
+        Ok(TransferRuntimeSettings {
+            max_upload_kbps,
+            max_download_kbps,
+            low_freq_scan_interval_secs,
+        })
+    }
+
+    /// Persists bandwidth limits (`0` = unlimited, KiB/s) and `LowFreqClone` scan interval.
+    pub fn set_transfer_runtime_settings(
+        &self,
+        settings: &TransferRuntimeSettings,
+    ) -> Result<TransferRuntimeSettings, DbError> {
+        let clamped_interval = settings
+            .low_freq_scan_interval_secs
+            .max(MIN_LOW_FREQ_SCAN_INTERVAL_SECS);
+        self.set_meta("max_upload_kbps", &settings.max_upload_kbps.to_string())?;
+        self.set_meta("max_download_kbps", &settings.max_download_kbps.to_string())?;
+        self.set_meta("low_freq_scan_interval_secs", &clamped_interval.to_string())?;
+        Ok(TransferRuntimeSettings {
+            max_upload_kbps: settings.max_upload_kbps,
+            max_download_kbps: settings.max_download_kbps,
+            low_freq_scan_interval_secs: clamped_interval,
+        })
     }
 
     // --- sync_roots ---
@@ -2038,7 +2168,9 @@ impl StateStore {
                     *other_id != root.id
                         && (other_p == &cand_path || other_p.starts_with(&cand_path))
                 });
-                let can_make_online_only = tracked_folders.contains(&rel) && !encloses_other_root;
+                let can_make_online_only = root.sync_mode != SyncMode::BackupUploadOnly
+                    && tracked_folders.contains(&rel)
+                    && !encloses_other_root;
                 let score = priority_boost
                     .saturating_add(agg.files as u64 * 10)
                     .saturating_add(agg.bytes / (1024 * 1024));
@@ -4794,7 +4926,7 @@ fn migrate_v1_sync_roots_if_needed(conn: &mut Connection) -> Result<(), DbError>
     let Some(sql) = existing_sql else {
         return Ok(());
     };
-    if sql.contains("'online_only'") {
+    if sql.contains("'online_only'") && sql.contains("'backup_upload_only'") {
         return Ok(());
     }
 
@@ -4807,7 +4939,7 @@ fn migrate_v1_sync_roots_if_needed(conn: &mut Connection) -> Result<(), DbError>
                 id                   INTEGER PRIMARY KEY AUTOINCREMENT,
                 box_folder_id        TEXT NOT NULL UNIQUE,
                 name                 TEXT NOT NULL,
-                sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only')),
+                sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only', 'backup_upload_only')),
                 local_path           TEXT NOT NULL UNIQUE,
                 local_override_path  TEXT,
                 root_marker_uuid     TEXT NOT NULL UNIQUE,
@@ -5177,7 +5309,7 @@ CREATE TABLE IF NOT EXISTS sync_roots (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     box_folder_id        TEXT NOT NULL UNIQUE,
     name                 TEXT NOT NULL,
-    sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only')),
+    sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only', 'backup_upload_only')),
     local_path           TEXT NOT NULL UNIQUE,
     local_override_path  TEXT,
     root_marker_uuid     TEXT NOT NULL UNIQUE,

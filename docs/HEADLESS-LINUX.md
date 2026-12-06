@@ -1,0 +1,283 @@
+# Headless Linux, SSH, HPC & Multi-User Backup Guide
+
+[← Back to README](../README.md) · [Installation](INSTALLATION.md) · [Box Auth Setup](BOX-AUTH.md) · [CLI & Config](CLI-AND-CONFIG.md) · [Architecture](../ARCHITECTURE.md)
+
+> **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** "Box" is a trademark of Box, Inc.  
+> **Provided "AS IS" without warranty** under `AGPL-3.0-or-later` (see [`../LICENSE`](../LICENSE)).
+
+The `openboxsync` daemon and CLI links **only minimal `glibc` runtime libraries** (`libc`, `libm`, `libgcc_s`, `ld-linux`) — zero Wayland, X11, OpenGL, Qt, GTK, `libdbus`, OpenSSL, or `libfuse`. You can run full Box synchronization, selective sync, conflict resolution, bandwidth rate limiting, `systemd` services, and read-only multi-user server backups over SSH, inside Docker/Apptainer containers, or on HPC data-transfer nodes without installing any desktop packages or `libfuse2`.
+
+---
+
+## 1. Standalone Headless Installation (`openboxsync-headless-<arch>.tar.gz`)
+
+Every release publishes standalone single-binary server archives alongside the desktop AppImages:
+
+- `openboxsync-headless-x86_64.tar.gz` (`x86_64` / `amd64`, `glibc >= 2.35`)
+- `openboxsync-headless-aarch64.tar.gz` (`aarch64` / `arm64`, `glibc >= 2.35`)
+
+```bash
+# Verify SHA-256 checksum before extracting
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# Extract and install into ~/.local/bin (or /usr/local/bin for system-wide use)
+tar -xzf openboxsync-headless-x86_64.tar.gz
+mkdir -p ~/.local/bin
+install -m 0755 openboxsync-headless-x86_64/openboxsync ~/.local/bin/openboxsync
+
+openboxsync --version
+```
+
+### State Directory Modes on Servers & Shared Clusters
+
+- **Standard user mode (default):** Stores `auth/`, `state.sqlite`, `run.sock`, and `logs/` inside `~/.local/share/openboxsync` (`0700`).
+- **Custom / HPC scratch or home-quota-safe mode (`--home` / `OPENBOXSYNC_HOME`):** Point state to any private directory (note: SQLite `WAL` mode requires a local or POSIX-locking filesystem, so keep `--home` on a node-local or POSIX home path even when syncing folders on `/scratch` orGPFS/Lustre):
+  ```bash
+  export OPENBOXSYNC_HOME="/srv/box-state/alice"
+  openboxsync health-check
+  ```
+- **Dedicated multi-user system backup mode (`--system` / `OPENBOXSYNC_SYSTEM=1`):** Uses `/var/lib/openboxsync` (`0755` root directory with `0700` `auth/`/`logs/`/`tmp/`/`backup-markers/` and `0600` `state.sqlite` & `run.sock`; see [Section 8](#8-multi-user-read-only-system-backup-service---system--backupuploadonly)).
+
+### Automatic `--headless` & Non-FUSE Operation
+
+- Passing `--headless` (or setting `OPENBOXSYNC_HEADLESS=1`) disables `StatusNotifierItem` D-Bus tray registration, FreeDesktop desktop notifications, and automatic `--ui` helper spawns with zero D-Bus connection attempts.
+- **Auto-detection:** When both `DISPLAY` and `WAYLAND_DISPLAY` are unset (standard SSH sessions, `systemd` services, cron jobs, SLURM/PBS batch & transfer nodes, containers), OpenBoxSync enables headless mode automatically.
+- **No `/dev/fuse` required:** `ActiveTwoWay`, `LowFreqClone`, and `BackupUploadOnly` sync roots operate strictly on plain directories and never require `/dev/fuse` or `fusermount3`. If an `OnlineOnly` root is present on a host without `/dev/fuse`, the daemon logs a clear warning, skips mounting that virtual root, and keeps syncing all disk-backed roots normally.
+
+---
+
+## 2. Headless & Unattended Box Authentication
+
+All credentials and rotating tokens are stored `0600` inside `<state_root>/auth/` with zero maintainer-operated auth relays.
+
+### Option A: Headless OAuth 2.0 Copy-Paste Flow (Personal, University SSO, Enterprise)
+
+Use your Box Custom App (**User Authentication — OAuth 2.0**, Redirect URI `http://127.0.0.1:53682/callback`; see [Box Auth Setup](BOX-AUTH.md)):
+
+1. **Interactive copy-paste over SSH (`--manual-code`):**
+   ```bash
+   openboxsync auth-test \
+     --login \
+     --manual-code \
+     --client-id "<YOUR_CLIENT_ID>" \
+     --client-secret "<YOUR_CLIENT_SECRET>"
+   ```
+   OpenBoxSync prints the Box authorization URL. Open it in a browser on your laptop, sign in (including 2FA / University SSO), and when the browser redirects to `http://127.0.0.1:53682/callback?code=...&state=...` (which may show *"Unable to connect"* on your laptop because nothing is listening locally there), copy the **entire URL** from your laptop browser's address bar and paste it into the SSH prompt. OpenBoxSync verifies the cryptographic CSRF `state` token and exchanges the code directly with Box.
+   - **Non-interactive scripting (`--auth-code`):** You can also pass `--auth-code "<FULL_REDIRECT_URL_OR_CODE>"` directly on the command line.
+2. **Alternative — SSH Local Port Forwarding:**
+   ```bash
+   # From your laptop:
+   ssh -L 53682:127.0.0.1:53682 user@remote-server
+   # Inside the SSH session:
+   openboxsync auth-test --login --client-id "<ID>" --client-secret "<SECRET>"
+   ```
+
+### Option B: Unattended Client Credentials Grant (`--provider ccg`)
+
+Ideal for automated servers, lab instruments, and enterprise service accounts (**Server Authentication — Client Credentials Grant** in the Box Developer Console, authorized by your Box Admin):
+
+```bash
+openboxsync auth-test \
+  --provider ccg \
+  --client-id "<YOUR_CLIENT_ID>" \
+  --client-secret "<YOUR_CLIENT_SECRET>" \
+  --subject-type enterprise \
+  --subject-id "<BOX_ENTERPRISE_ID>"
+```
+
+- For user-scoped CCG tokens, pass `--subject-type user --subject-id "<BOX_USER_ID>"`.
+- To act on behalf of a specific managed Box user (when *Make API calls using the as-user header* is enabled on the Box app), add `--as-user "<BOX_USER_ID>"`.
+
+### Option C: Unattended JWT Server Auth (`--provider jwt`)
+
+Supports Box Developer Console JSON exports (`*_config.json` containing `boxAppSettings.appAuth` with PBES2-encrypted PKCS#8 RSA or ECDSA keys; `RS256`, `RS384`, `RS512`, and `ES256` supported natively in pure Rust):
+
+```bash
+openboxsync auth-test \
+  --provider jwt \
+  --jwt-config /secure/path/to/123456_abcdef_config.json \
+  --subject-type enterprise
+```
+
+OpenBoxSync decrypts the private key in memory, saves the normalized server-auth config to `<state_root>/auth/jwt_config.json` (`0600`), verifies a live JWT assertion exchange against Box, and allows you to shred/delete the downloaded Developer Console JSON file afterward. Optional `--as-user "<BOX_USER_ID>"` is also supported.
+
+---
+
+## 3. Complete Headless CLI Lifecycle (`--json` Ready)
+
+Every setup, folder management, conflict, and recovery workflow available in the desktop GUI has a 1-to-1 CLI command (append `--json` to any command for scripting):
+
+```bash
+# 1. One-shot headless first-run setup (saves auth + initializes sync root)
+openboxsync --headless setup \
+  --default-root /data/box \
+  --sync-box-folder-id 0 \
+  --mode active-two-way
+
+# 2. Browse remote Box folders without mounting or syncing ("0" = All Files)
+openboxsync ls 0
+openboxsync ls <BOX_FOLDER_ID> --all --json
+
+# 3. Manage synced folders (`active-two-way`, `low-freq-clone`, `online-only`, `backup-upload-only`)
+openboxsync roots list
+openboxsync roots add --box-folder-id <BOX_FOLDER_ID> --path /data/project-a --mode low-freq-clone
+openboxsync roots set-mode 1 active-two-way
+openboxsync roots move 1 /mnt/nvme/project-a
+openboxsync roots remove 1 --dirty-policy abort
+
+# 4. Selectively skip a heavy cloud subfolder locally while keeping it safe on Box
+openboxsync deselect-subtree /data/box/RawArchives --dirty-policy abort
+openboxsync include-subtree --root-id 1 RawArchives
+
+# 5. Trigger on-demand sync or low-frequency local disk scan
+openboxsync sync
+openboxsync scan
+
+# 6. Inspect and resolve >= 500 MB large file conflicts
+openboxsync conflicts list
+openboxsync conflicts resolve <BOX_FILE_ID_OR_PATH> --choice keep-both
+
+# 7. Inspect and apply safety / mount / machine-ID / circuit-breaker recovery actions
+openboxsync recovery status
+openboxsync recovery apply accept-new-machine-id
+openboxsync recovery apply relink-root --root-id 1 --new-path /mnt/storage/Box
+openboxsync circuit-breaker restore --root-id 1
+```
+
+---
+
+## 4. Running as a Persistent `systemd --user` Service
+
+Install, inspect, or cleanly remove a hardened user service (`~/.config/systemd/user/openboxsync.service`) with a single command:
+
+```bash
+# Generate, enable, and start ~/.config/systemd/user/openboxsync.service
+openboxsync service install --start
+
+# Keep user services running after SSH logout (run once on headless servers)
+loginctl enable-linger "$USER"
+
+# Inspect service & linger status
+openboxsync service status
+
+# Preview unit file without writing to disk
+openboxsync service install --print-only
+
+# Stop, disable, and remove the unit file with zero leftovers
+openboxsync service uninstall
+```
+
+The generated unit runs `ExecStart=... --headless`, sets `Restart=on-failure` and `LimitNOFILE=65536`, preserves your configured `--home` and `--log-format`, and automatically heals `ExecStart=` on daemon startup if you relocate the `openboxsync` binary.
+
+---
+
+## 5. Health Monitoring Exit Codes, Alert Hooks & JSON Logs
+
+### Deterministic Health Probe (`status --check`)
+
+For `cron`, `systemd` health timers, Prometheus blackbox scripts, Nagios/Zabbix, or Uptime Kuma:
+
+```bash
+openboxsync status --check [--json] [--alert-cmd "/usr/local/bin/notify-ops.sh"]
+```
+
+| Exit Code | Code String | Meaning |
+| :---: | :--- | :--- |
+| `0` | `healthy` | Daemon is reachable and healthy (`Idle`, `Syncing`, or `Paused`) |
+| `2` | `daemon_unreachable` | Daemon is not running or `<state_root>/run.sock` is unreachable |
+| `3` | `setup_or_auth_required` | First-run setup incomplete or Box authentication needs attention |
+| `4` | `recovery_required` | Safety lock active (`PausedNeedsRecovery` or mass-delete circuit breaker tripped) |
+| `5` | `conflicts_pending` | One or more `>= 500 MB` file conflicts are waiting for resolution |
+
+When `--alert-cmd <CMD>` is supplied and the exit code is non-zero, OpenBoxSync runs `<CMD>` (with sanitized host `$HOME`) passing `OPENBOXSYNC_ALERT_EXIT`, `OPENBOXSYNC_ALERT_CODE`, and `OPENBOXSYNC_ALERT_REASON` in the environment.
+
+### Structured JSON Logging (`--log-format json`)
+
+Emit single-line structured JSON events (`ts`, `level`, `target`, `message`, plus structured fields) to `<state_root>/logs/openboxsync.log` (capped at `2 × 5 MB`) and `stderr`/`journald`:
+
+```bash
+openboxsync --headless --log-format json
+# Or via environment variable:
+OPENBOXSYNC_LOG_FORMAT=json openboxsync --headless
+```
+
+---
+
+## 6. Bandwidth Rate Limiting & Low-Impact HPC Tuning
+
+Prevent large transfers or periodic scans from saturating shared lab uplinks or parallel cluster filesystems:
+
+```bash
+# View current upload/download limits and LowFreqClone/BackupUploadOnly scan interval
+openboxsync bandwidth status
+
+# Cap uploads to 5 MiB/s (5120 KiB/s), downloads to 10 MiB/s (10240 KiB/s), and scan every 6 hours
+openboxsync bandwidth set \
+  --max-upload-kbps 5120 \
+  --max-download-kbps 10240 \
+  --low-freq-interval-secs 21600
+
+# Remove bandwidth caps (0 = unlimited)
+openboxsync bandwidth set --unlimited
+```
+
+Settings persist in SQLite `meta` across restarts and take effect immediately on a running daemon without dropping in-flight transfers. You can also pass `--max-upload-kbps`, `--max-download-kbps`, and `--low-freq-interval-secs` directly on the daemon command line.
+
+---
+
+## 7. HPC & Shared Filesystem Best Practices
+
+- **Prefer `low-freq-clone` or `backup-upload-only` on parallel filesystems (`Lustre`, `GPFS`/`Spectrum Scale`, `BeeGFS`, `NFS`):** Networked cluster filesystems generally do not propagate kernel `inotify` events across nodes and dislike thousands of directory watches. `low-freq-clone` and `backup-upload-only` use **zero `inotify` watches** and reconcile on your chosen `--low-freq-interval-secs` schedule or whenever a job finishes (`openboxsync scan`).
+- **Keep `--home` (`state.sqlite`) on POSIX local/home storage:** Place `--home` on a filesystem that supports standard POSIX file locking rather than lockless scratch mounts.
+- **Run transfers on dedicated Data Transfer Nodes (DTNs):** Avoid running long-lived daemons on shared login nodes if cluster policy forbids background daemons; run one-shot `openboxsync scan` inside a SLURM/PBS transfer job or run the user service on an approved DTN with `--max-upload-kbps`.
+
+---
+
+## 8. Multi-User Read-Only System Backup Service (`--system` + `BackupUploadOnly`)
+
+Need to back up `/home/*` or `/srv/lab-instruments/*` across multiple Linux users on a shared workstation or lab server into a central Box archive **without** running the sync engine as full `root` and **without ever modifying local files**?
+
+### Strict Read-Only Guarantees of `BackupUploadOnly` (`backup-upload-only`)
+
+1. **100% Zero Writes to Backed-Up Directories:** OpenBoxSync **never** downloads, overwrites, renames, `chmod`s, `chown`s, truncates, or unlinks any file or directory inside a `BackupUploadOnly` source root, and **never** writes `.openboxsync-root` or `.boxpart` files inside backed-up folders (even on `0555` read-only mounts).
+2. **Detached Root Markers:** Mount/directory safety markers are stored strictly inside `<state_root>/backup-markers/<uuid>.json` (`0600`).
+3. **One-Way Upload Archive:** New and modified local files upload to Box (`< 20 MB` single-shot or `>= 20 MB` chunked delta). Remote Box deletions or edits never propagate back to local disk, and local file deletions leave already-archived Box copies intact unless manually removed in Box.
+
+### Step-by-Step `--system` Setup (`CAP_DAC_READ_SEARCH`, Non-Root)
+
+```bash
+# 1. Install the standalone headless binary system-wide
+sudo install -m 0755 openboxsync /usr/local/bin/openboxsync
+
+# 2. Create a dedicated unprivileged system user and /var/lib/openboxsync state root
+sudo useradd --system --home-dir /var/lib/openboxsync --create-home --shell /usr/sbin/nologin openboxsync
+sudo chmod 0755 /var/lib/openboxsync
+
+# 3. Configure unattended Box Server Auth (CCG or JWT) inside /var/lib/openboxsync
+sudo -u openboxsync /usr/local/bin/openboxsync --system auth-test \
+  --provider ccg \
+  --client-id "<CLIENT_ID>" \
+  --client-secret "<CLIENT_SECRET>" \
+  --subject-type enterprise \
+  --subject-id "<ENTERPRISE_ID>"
+
+# 4. Complete system setup and register one or more read-only backup roots
+sudo -u openboxsync /usr/local/bin/openboxsync --system setup \
+  --default-root /home \
+  --sync-box-folder-id "<BOX_BACKUP_FOLDER_ID>" \
+  --sync-local-path /home \
+  --sync-name "Workstation Homes" \
+  --mode backup-upload-only
+
+# 5. Install and start /etc/systemd/system/openboxsync-system.service
+sudo /usr/local/bin/openboxsync --system service install
+sudo chown -R openboxsync:openboxsync /var/lib/openboxsync
+sudo systemctl daemon-reload
+sudo systemctl enable --now openboxsync-system.service
+```
+
+### Security Isolation of `openboxsync-system.service`
+
+- Runs as `User=openboxsync` (`Group=openboxsync`) with **`AmbientCapabilities=CAP_DAC_READ_SEARCH`**, **`CapabilityBoundingSet=CAP_DAC_READ_SEARCH`**, **`NoNewPrivileges=yes`**, **`ProtectSystem=strict`**, **`ProtectHome=read-only`**, and `ReadWritePaths=/var/lib/openboxsync`.
+- Even if compromised, the kernel enforces read-only access to `/home` while `auth/` (`0700`), `state.sqlite` (`0600`), and `run.sock` (`0600`) remain unreadable to ordinary local users.
+- Exports only sanitized health summary metrics (daemon state, last sync timestamp, active transfer count, root names/modes — zero tokens, file paths, or account emails) to `/var/lib/openboxsync/public-status.json` (`0644`), which desktop users can view automatically in the read-only **System Backup Service** monitor card inside `openboxsync --ui` (**Settings**).

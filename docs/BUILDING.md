@@ -53,8 +53,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 # and produce dist/OpenBoxSync-<arch>.AppImage + .sha256
 ./scripts/build-appimage.sh --arch x86_64
 
-# Optional cross-build for ARM64
+# Build standalone single-binary headless server archives (dist/openboxsync-headless-<arch>.tar.gz + .sha256)
+./scripts/build-headless-tarball.sh --arch x86_64
+
+# Optional cross-builds for ARM64
 ./scripts/build-appimage.sh --arch aarch64
+./scripts/build-headless-tarball.sh --arch aarch64
 ```
 
 > **Note on the daemon link gate:** `./scripts/build-appimage.sh` automatically runs `readelf -d` (and native `ldd`) on `target/release/openboxsync` and fails the build if Wayland, X11, OpenGL/EGL, Vulkan, GTK, Qt, `libdbus`, OpenSSL, or `libfuse` ever creep into the background daemon.

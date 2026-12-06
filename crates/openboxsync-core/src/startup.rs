@@ -4,7 +4,8 @@ use crate::db::{
     ACTIVITY_LOG_MAX_ROWS,
 };
 use crate::paths::{
-    sanitize_host_command_env, write_file_atomic_preserve_dir, AppPaths, RealUserHome,
+    ensure_dir_0700, sanitize_host_command_env, write_file_atomic_preserve_dir, AppPaths,
+    RealUserHome,
 };
 use crate::transfers::metadata_mtime_ns;
 use async_trait::async_trait;
@@ -108,6 +109,115 @@ pub fn read_root_marker(root_dir: &Path) -> Result<RootMarker, MarkerError> {
     Ok(marker)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedBackupMarker {
+    pub version: u32,
+    pub uuid: String,
+    pub box_folder_id: String,
+    pub local_path: String,
+    pub created_at: String,
+}
+
+/// Returns `<state_root>/backup-markers/<uuid>.json` used by `BackupUploadOnly` roots so read-only
+/// local source directories are never written to.
+pub fn detached_backup_marker_path(state_root: &Path, uuid: &str) -> PathBuf {
+    let safe_uuid: String = uuid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    state_root
+        .join("backup-markers")
+        .join(format!("{safe_uuid}.json"))
+}
+
+/// Writes `<state_root>/backup-markers/<uuid>.json` (`0600`) inside `<state_root>/backup-markers/` (`0700`).
+pub fn write_detached_backup_marker(
+    state_root: &Path,
+    root_dir: &Path,
+    marker: &RootMarker,
+) -> io::Result<PathBuf> {
+    let markers_dir = state_root.join("backup-markers");
+    ensure_dir_0700(&markers_dir)?;
+    let path = detached_backup_marker_path(state_root, &marker.uuid);
+    let payload = DetachedBackupMarker {
+        version: marker.version,
+        uuid: marker.uuid.clone(),
+        box_folder_id: marker.box_folder_id.clone(),
+        local_path: root_dir.to_string_lossy().into_owned(),
+        created_at: marker.created_at.clone(),
+    };
+    let json = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_file_atomic_preserve_dir(&path, &json, 0o600)?;
+    Ok(path)
+}
+
+/// Best-effort cleanup of `<state_root>/backup-markers/<uuid>.json` when a root is removed.
+pub fn remove_detached_backup_marker(state_root: &Path, uuid: &str) {
+    let path = detached_backup_marker_path(state_root, uuid);
+    let _ = fs::remove_file(path);
+}
+
+/// Reads and validates a root's identity marker:
+/// - For `ActiveTwoWay`, `LowFreqClone`, and `OnlineOnly` roots, reads `.openboxsync-root` inside `root_dir`.
+/// - For `BackupUploadOnly` roots, checks `.openboxsync-root` if already present, and otherwise
+///   validates `<state_root>/backup-markers/<uuid>.json` against `root_dir` with zero writes to `root_dir`.
+pub fn read_root_marker_for_root(
+    root: &SyncRoot,
+    root_dir: &Path,
+    state_root: Option<&Path>,
+) -> Result<RootMarker, MarkerError> {
+    if root.sync_mode != SyncMode::BackupUploadOnly {
+        return read_root_marker(root_dir);
+    }
+
+    match read_root_marker(root_dir) {
+        Ok(m) => return Ok(m),
+        Err(MarkerError::Invalid(d)) => return Err(MarkerError::Invalid(d)),
+        Err(MarkerError::Missing | MarkerError::Io(_)) => {}
+    }
+
+    let Some(sr) = state_root else {
+        return Ok(RootMarker {
+            version: 1,
+            uuid: root.root_marker_uuid.clone(),
+            box_folder_id: root.box_folder_id.clone(),
+            created_at: root.created_at.clone(),
+        });
+    };
+
+    let detached_path = detached_backup_marker_path(sr, &root.root_marker_uuid);
+    let raw = match fs::read(&detached_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(MarkerError::Missing),
+        Err(e) => return Err(MarkerError::Io(e)),
+    };
+    let detached: DetachedBackupMarker =
+        serde_json::from_slice(&raw).map_err(|e| MarkerError::Invalid(e.to_string()))?;
+    if detached.uuid.trim().is_empty() {
+        return Err(MarkerError::Invalid("empty uuid".to_string()));
+    }
+    if detached.version == 0 {
+        return Err(MarkerError::Invalid("version must be >= 1".to_string()));
+    }
+    let recorded = Path::new(&detached.local_path);
+    let same_lex = normalize_lexical_path(recorded) == normalize_lexical_path(root_dir);
+    let same_res = resolve_existing_prefix(recorded) == resolve_existing_prefix(root_dir);
+    if !same_lex && !same_res {
+        return Err(MarkerError::Invalid(format!(
+            "detached backup marker path '{}' does not match '{}'",
+            detached.local_path,
+            root_dir.display()
+        )));
+    }
+    Ok(RootMarker {
+        version: detached.version,
+        uuid: detached.uuid,
+        box_folder_id: detached.box_folder_id,
+        created_at: detached.created_at,
+    })
+}
+
 /// Returns the effective on-disk directory for a `SyncRoot` (`local_override_path` if set, else `local_path`).
 pub fn effective_sync_root_path(root: &SyncRoot) -> &Path {
     root.local_override_path
@@ -176,7 +286,7 @@ pub fn sync_root_paths_conflict(
     }
 
     let candidate_is_carved_child = candidate_mode == SyncMode::OnlineOnly
-        && other_mode != SyncMode::OnlineOnly
+        && matches!(other_mode, SyncMode::ActiveTwoWay | SyncMode::LowFreqClone)
         && is_strict_subpath(candidate_path, other_path);
     !candidate_is_carved_child
 }
@@ -199,7 +309,10 @@ pub fn sort_roots_deepest_first(roots: &mut [SyncRoot]) {
 /// Returns all `OnlineOnly` `SyncRoot`s strictly nested inside `parent_root`'s effective path,
 /// ordered **deepest-first**.
 pub fn nested_online_only_children(roots: &[SyncRoot], parent_root: &SyncRoot) -> Vec<SyncRoot> {
-    if parent_root.sync_mode == SyncMode::OnlineOnly {
+    if !matches!(
+        parent_root.sync_mode,
+        SyncMode::ActiveTwoWay | SyncMode::LowFreqClone
+    ) {
         return Vec::new();
     }
     let parent_eff = effective_sync_root_path(parent_root);
@@ -222,7 +335,7 @@ pub fn find_enclosing_disk_root(roots: &[SyncRoot], child_path: &Path) -> Option
     roots
         .iter()
         .filter(|r| {
-            r.sync_mode != SyncMode::OnlineOnly
+            matches!(r.sync_mode, SyncMode::ActiveTwoWay | SyncMode::LowFreqClone)
                 && is_strict_subpath(child_path, effective_sync_root_path(r))
         })
         .max_by_key(|r| path_depth_key(effective_sync_root_path(r)))
@@ -341,6 +454,7 @@ pub fn validate_cache_path_not_in_sync_roots(
         app_paths.auth_dir(),
         app_paths.logs_dir(),
         app_paths.tmp_dir(),
+        app_paths.backup_markers_dir(),
         app_paths.db_path(),
         app_paths.socket_path(),
     ] {
@@ -661,6 +775,7 @@ pub fn refresh_healthy_roots_for_new_machine(
     store: &StateStore,
     mount_table: &MountTable,
 ) -> Result<usize, StartupError> {
+    let state_root = store.state_root_dir();
     let mut refreshed = 0usize;
     for root in store.list_sync_roots()? {
         if !root.enabled {
@@ -675,7 +790,7 @@ pub fn refresh_healthy_roots_for_new_machine(
         if !root_dir.is_dir() {
             continue;
         }
-        match read_root_marker(root_dir) {
+        match read_root_marker_for_root(&root, root_dir, state_root.as_deref()) {
             Ok(marker) if marker.uuid == root.root_marker_uuid => {}
             _ => continue,
         }
@@ -800,73 +915,92 @@ pub fn move_sync_root_local_dir(
 
     let mut crossed_devices = false;
 
-    if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
-        if is_path_inside(new_dir, &old_dir) {
+    if root.sync_mode == SyncMode::BackupUploadOnly {
+        if !new_dir.is_dir() {
             return Err(StartupError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
+                io::ErrorKind::NotFound,
                 format!(
-                    "cannot move sync root {} inside itself ({})",
-                    old_dir.display(),
+                    "read-only backup source directory {} must already exist on disk",
                     new_dir.display()
                 ),
             )));
         }
-
-        if move_existing_files && old_dir.is_dir() {
-            if new_dir.exists() {
-                if !new_dir.is_dir() {
-                    return Err(StartupError::Io(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("destination path {} is not a directory", new_dir.display()),
-                    )));
-                }
-                if fs::read_dir(new_dir)?.next().is_some() {
-                    return Err(StartupError::Io(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!(
-                            "destination directory {} already exists and is not empty",
-                            new_dir.display()
-                        ),
-                    )));
-                }
-            } else if let Some(parent) = new_dir.parent() {
-                fs::create_dir_all(parent)?;
+        let marker = RootMarker {
+            version: 1,
+            uuid: root.root_marker_uuid.clone(),
+            box_folder_id: root.box_folder_id.clone(),
+            created_at: format_utc(Utc::now()),
+        };
+        write_detached_backup_marker(app_paths.root(), new_dir, &marker)?;
+    } else {
+        if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
+            if is_path_inside(new_dir, &old_dir) {
+                return Err(StartupError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "cannot move sync root {} inside itself ({})",
+                        old_dir.display(),
+                        new_dir.display()
+                    ),
+                )));
             }
 
-            match fs::rename(&old_dir, new_dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-                    crossed_devices = true;
-                    copy_dir_recursive(&old_dir, new_dir)?;
-                    let copied_marker = read_root_marker(new_dir).map_err(|e| {
-                        io::Error::other(format!("copied root marker verification failed: {e}"))
-                    })?;
-                    if copied_marker.uuid != root.root_marker_uuid {
-                        return Err(StartupError::Io(io::Error::other(
-                            "copied root marker UUID mismatch after cross-device move",
+            if move_existing_files && old_dir.is_dir() {
+                if new_dir.exists() {
+                    if !new_dir.is_dir() {
+                        return Err(StartupError::Io(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("destination path {} is not a directory", new_dir.display()),
                         )));
                     }
-                    fs::remove_dir_all(&old_dir)?;
+                    if fs::read_dir(new_dir)?.next().is_some() {
+                        return Err(StartupError::Io(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!(
+                                "destination directory {} already exists and is not empty",
+                                new_dir.display()
+                            ),
+                        )));
+                    }
+                } else if let Some(parent) = new_dir.parent() {
+                    fs::create_dir_all(parent)?;
                 }
-                Err(err) => return Err(StartupError::Io(err)),
+
+                match fs::rename(&old_dir, new_dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                        crossed_devices = true;
+                        copy_dir_recursive(&old_dir, new_dir)?;
+                        let copied_marker = read_root_marker(new_dir).map_err(|e| {
+                            io::Error::other(format!("copied root marker verification failed: {e}"))
+                        })?;
+                        if copied_marker.uuid != root.root_marker_uuid {
+                            return Err(StartupError::Io(io::Error::other(
+                                "copied root marker UUID mismatch after cross-device move",
+                            )));
+                        }
+                        fs::remove_dir_all(&old_dir)?;
+                    }
+                    Err(err) => return Err(StartupError::Io(err)),
+                }
+            } else {
+                fs::create_dir_all(new_dir)?;
             }
         } else {
             fs::create_dir_all(new_dir)?;
         }
-    } else {
-        fs::create_dir_all(new_dir)?;
-    }
 
-    match read_root_marker(new_dir) {
-        Ok(m) if m.uuid == root.root_marker_uuid => {}
-        _ => {
-            let marker = RootMarker {
-                version: 1,
-                uuid: root.root_marker_uuid.clone(),
-                box_folder_id: root.box_folder_id.clone(),
-                created_at: format_utc(Utc::now()),
-            };
-            write_root_marker(new_dir, &marker)?;
+        match read_root_marker(new_dir) {
+            Ok(m) if m.uuid == root.root_marker_uuid => {}
+            _ => {
+                let marker = RootMarker {
+                    version: 1,
+                    uuid: root.root_marker_uuid.clone(),
+                    box_folder_id: root.box_folder_id.clone(),
+                    created_at: format_utc(Utc::now()),
+                };
+                write_root_marker(new_dir, &marker)?;
+            }
         }
     }
 
@@ -1016,19 +1150,39 @@ pub fn relink_or_recreate_root_marker(
             ),
         )));
     }
-    fs::create_dir_all(&target_dir)?;
+    let marker_uuid = if root.sync_mode == SyncMode::BackupUploadOnly {
+        if !target_dir.is_dir() {
+            return Err(StartupError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "read-only backup source directory {} must already exist on disk",
+                    target_dir.display()
+                ),
+            )));
+        }
+        let marker = RootMarker {
+            version: 1,
+            uuid: root.root_marker_uuid.clone(),
+            box_folder_id: root.box_folder_id.clone(),
+            created_at: format_utc(Utc::now()),
+        };
+        write_detached_backup_marker(app_paths.root(), &target_dir, &marker)?;
+        marker.uuid
+    } else {
+        fs::create_dir_all(&target_dir)?;
 
-    let marker_uuid = match read_root_marker(&target_dir) {
-        Ok(existing) if existing.box_folder_id == root.box_folder_id => existing.uuid,
-        _ => {
-            let marker = RootMarker {
-                version: 1,
-                uuid: root.root_marker_uuid.clone(),
-                box_folder_id: root.box_folder_id.clone(),
-                created_at: format_utc(Utc::now()),
-            };
-            write_root_marker(&target_dir, &marker)?;
-            marker.uuid
+        match read_root_marker(&target_dir) {
+            Ok(existing) if existing.box_folder_id == root.box_folder_id => existing.uuid,
+            _ => {
+                let marker = RootMarker {
+                    version: 1,
+                    uuid: root.root_marker_uuid.clone(),
+                    box_folder_id: root.box_folder_id.clone(),
+                    created_at: format_utc(Utc::now()),
+                };
+                write_root_marker(&target_dir, &marker)?;
+                marker.uuid
+            }
         }
     };
 
@@ -1114,10 +1268,24 @@ pub fn initialize_sync_root(
             ),
         )));
     }
-    fs::create_dir_all(effective_dir)?;
-
     let marker = RootMarker::new(box_folder_id);
-    write_root_marker(effective_dir, &marker)?;
+    if sync_mode == SyncMode::BackupUploadOnly {
+        if !effective_dir.is_dir() {
+            return Err(StartupError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "read-only backup source directory {} must already exist on disk",
+                    effective_dir.display()
+                ),
+            )));
+        }
+        if let Some(sr) = store.state_root_dir() {
+            write_detached_backup_marker(&sr, effective_dir, &marker)?;
+        }
+    } else {
+        fs::create_dir_all(effective_dir)?;
+        write_root_marker(effective_dir, &marker)?;
+    }
 
     let (expected_mount_point, expected_device_id) =
         capture_mount_and_device(mount_table, effective_dir)?;
@@ -2232,7 +2400,10 @@ impl StartupValidator {
         let mut healthy_root_dirs = Vec::new();
         let mut skip_boxpart_dirs: Vec<PathBuf> = env.mount_table.virtual_fuse_mount_points();
         for root in &enabled_roots {
-            if root.sync_mode == SyncMode::OnlineOnly {
+            if matches!(
+                root.sync_mode,
+                SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+            ) {
                 skip_boxpart_dirs.push(effective_sync_root_path(root).to_path_buf());
             }
         }
@@ -2278,10 +2449,13 @@ impl StartupValidator {
                 }
             }
 
-            match read_root_marker(&effective_path) {
+            match read_root_marker_for_root(&root, &effective_path, Some(env.app_paths.root())) {
                 Ok(marker) if marker.uuid == root.root_marker_uuid => {
                     healthy_roots.push(root.id);
-                    if root.sync_mode != SyncMode::OnlineOnly {
+                    if !matches!(
+                        root.sync_mode,
+                        SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+                    ) {
                         healthy_root_dirs.push(effective_path);
                     }
                 }
@@ -2389,6 +2563,14 @@ impl StartupValidator {
             store.file_manager_badges_enabled()?,
             env.current_exec.as_deref(),
         );
+        if let Some(ref exec_path) = env.current_exec {
+            let _ = crate::service::heal_systemd_user_service_if_enabled(
+                store,
+                &env.real_user_home,
+                exec_path,
+                env.app_paths.root(),
+            );
+        }
 
         // 4. Optional Box auth check
         let auth_health = match auth {

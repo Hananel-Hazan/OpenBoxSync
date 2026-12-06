@@ -31,11 +31,19 @@ Zero external dependencies (no Node.js or `@box/cli` required). Works with **Per
    - Click **Save Changes**.
 4. Copy the **Client ID** and **Client Secret** from the Configuration tab, paste them into Step 2 of the OpenBoxSync Setup Wizard, and click **Sign In with Box**.
 
-### CLI Login Equivalent
+### CLI & Headless SSH Login Equivalents
 
 ```bash
+# Desktop terminal (opens local browser):
 ./OpenBoxSync-x86_64.AppImage auth-test \
   --login \
+  --client-id "<YOUR_CLIENT_ID>" \
+  --client-secret "<YOUR_CLIENT_SECRET>"
+
+# Headless / SSH copy-paste flow (prints authorize URL; paste back redirected URL or code):
+openboxsync auth-test \
+  --login \
+  --manual-code \
   --client-id "<YOUR_CLIENT_ID>" \
   --client-secret "<YOUR_CLIENT_SECRET>"
 ```
@@ -44,7 +52,33 @@ For **Box GovCloud**, add `--cloud-preset govcloud` (or choose the GovCloud pres
 
 ---
 
-## Option B: Official `@box/cli` Bridge Fallback
+## Option B: Native Unattended Box Server Auth (CCG & JWT — Servers / Automation)
+
+For headless servers, HPC transfer nodes, and multi-user `--system` backup services, OpenBoxSync natively supports Box's two unattended Server Authentication flows in pure Rust (zero Node.js or `@box/cli` required):
+
+1. **Client Credentials Grant (`--provider ccg`):**
+   ```bash
+   openboxsync auth-test \
+     --provider ccg \
+     --client-id "<CLIENT_ID>" \
+     --client-secret "<CLIENT_SECRET>" \
+     --subject-type enterprise \
+     --subject-id "<BOX_ENTERPRISE_ID>"
+   ```
+   *(Supports `--subject-type user --subject-id <USER_ID>` and optional `--as-user <USER_ID>` impersonation.)*
+2. **JWT Server Auth (`--provider jwt`):**
+   Import a Box Developer Console JSON configuration export (`*_config.json` with PBES2-encrypted PKCS#8 RSA `RS256`/`RS384`/`RS512` or ECDSA `ES256` private key) directly into `<state_root>/auth/jwt_config.json` (`0600`):
+   ```bash
+   openboxsync auth-test \
+     --provider jwt \
+     --jwt-config /secure/path/to/123456_abcdef_config.json
+   ```
+
+See [Headless Linux, SSH, HPC & Multi-User Backup](HEADLESS-LINUX.md) for full server setup examples.
+
+---
+
+## Option C: Official `@box/cli` Bridge Fallback
 
 If your organization's Box administrator blocks unpublished custom OAuth 2.0 apps, install Box's official first-party CLI (`@box/cli`) on your system and select **Box CLI Bridge (Enterprise)**.
 

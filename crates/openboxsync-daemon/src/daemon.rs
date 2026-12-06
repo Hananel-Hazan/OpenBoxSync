@@ -17,14 +17,18 @@ use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
     resolve_compile_time_default_credentials, NativeOAuth2Provider, OAuth2ClientConfig,
 };
-use openboxsync_core::auth::probe::probe_box_api;
+use openboxsync_core::auth::probe::probe_box_api_with_as_user;
+use openboxsync_core::auth::server_auth::{
+    CcgAuthProvider, CcgConfig, JwtAuthProvider, JwtServerConfig,
+};
 use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthProvider};
 use openboxsync_core::badges::{
     install_file_manager_badges, query_file_manager_badges_status, uninstall_file_manager_badges,
     BadgesInstallOptions,
 };
 use openboxsync_core::box_api::{
-    BoxApiClient, BoxApiConfig, BoxEvent, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
+    BandwidthLimiter, BoxApiClient, BoxApiConfig, BoxEvent, DEFAULT_BOX_API_BASE_URL,
+    DEFAULT_BOX_UPLOAD_BASE_URL,
 };
 use openboxsync_core::db::{
     format_utc, ActivityLevel, DirtyStagingState, ExclusionRule, ExclusionRuleType, ItemType,
@@ -49,7 +53,7 @@ use openboxsync_core::ipc::{
     IgnorePathTestResultDto, IgnoreRuleMutation, IgnoreRulesSnapshotDto,
     IgnoreRulesUpdateResultDto, IpcPayload, IpcRequest, IpcResponse, NoisyFolderAdvisorDto,
     PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary,
-    SystemCheckInfo, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
+    SystemCheckInfo, TransferSettingsDto, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
 };
 use openboxsync_core::paths::{
     open_url_on_host, spawn_detached_daemon_with_target, write_file_atomic_preserve_dir, AppPaths,
@@ -61,16 +65,18 @@ use openboxsync_core::reconciler::{
     unlink_local_path, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
     RemoteEventsCycleOutcome, SyncEngine, SyncProgressCallback, SyncRunReport,
 };
+use openboxsync_core::service::SystemBackupPublicStatus;
 use openboxsync_core::startup::{
     capture_mount_and_device, detect_unmounted_roots, effective_sync_root_path,
     find_enclosing_disk_root, format_waiting_mount_points, is_path_inside,
     is_waiting_for_drive_only, move_sync_root_local_dir, nested_online_only_children,
-    normalize_lexical_path, probe_fuse_available, read_root_marker,
+    normalize_lexical_path, probe_fuse_available, read_root_marker, read_root_marker_for_root,
     refresh_healthy_roots_for_new_machine, relative_subpath_str, relink_or_recreate_root_marker,
     set_autostart_enabled, set_desktop_shortcut_enabled, sweep_orphaned_fuse_mounts,
-    sync_root_paths_conflict, unmount_fuse_mountpoint, write_root_marker, AuthHealth,
-    AutostartAction, MountTable, RecoveryIssue, RootMarker, StartupEnvironment, StartupMode,
-    StartupValidator, LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
+    sync_root_paths_conflict, unmount_fuse_mountpoint, write_detached_backup_marker,
+    write_root_marker, AuthHealth, AutostartAction, MountTable, RecoveryIssue, RootMarker,
+    StartupEnvironment, StartupMode, StartupValidator, LEGACY_ROOT_MARKER_FILENAME,
+    ROOT_MARKER_FILENAME,
 };
 use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
 use openboxsync_core::updater::{
@@ -125,6 +131,11 @@ pub struct DaemonConfig {
     pub startup_env: StartupEnvironment,
     pub enable_tray: bool,
     pub enable_notifications: bool,
+    pub headless_mode: bool,
+    pub system_mode: bool,
+    pub initial_max_upload_kbps: Option<u64>,
+    pub initial_max_download_kbps: Option<u64>,
+    pub initial_low_freq_scan_interval_secs: Option<u64>,
     pub spawn_ui_on_startup: bool,
     pub settle_debounce: Duration,
     pub low_freq_check_interval: Duration,
@@ -154,6 +165,11 @@ impl DaemonConfig {
             startup_env,
             enable_tray: true,
             enable_notifications: true,
+            headless_mode: false,
+            system_mode: false,
+            initial_max_upload_kbps: None,
+            initial_max_download_kbps: None,
+            initial_low_freq_scan_interval_secs: None,
             spawn_ui_on_startup: false,
             settle_debounce: DEFAULT_SETTLE_DEBOUNCE,
             low_freq_check_interval: Duration::from_secs(60),
@@ -349,6 +365,10 @@ pub struct DaemonController {
     appimage_path_override: Option<PathBuf>,
     enable_tray: bool,
     enable_notifications: bool,
+    headless_mode: bool,
+    system_mode: bool,
+    bandwidth_limiter: Arc<BandwidthLimiter>,
+    low_freq_scan_interval_ms: AtomicU64,
     spawn_relaunch_after_shutdown: bool,
     last_notified_move_rejection_id: AtomicI64,
     pending_self_update_relaunch: StdMutex<Option<PendingSelfUpdateRelaunch>>,
@@ -494,13 +514,55 @@ impl DaemonHandle {
 }
 
 pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
-    config.paths.ensure_dirs()?;
+    config.paths.ensure_dirs_for_mode(config.system_mode)?;
 
     // Bind exclusive `run.sock` FIRST so duplicate invocations never disturb a live daemon's FUSE mounts.
     let socket_path = config.paths.socket_path();
     let listener = bind_ipc_listener(&socket_path).await?;
 
-    let store = Arc::new(StateStore::open_in_app_paths(&config.paths)?);
+    let store = Arc::new(StateStore::open_in_app_paths_for_mode(
+        &config.paths,
+        config.system_mode,
+    )?);
+
+    if config.initial_max_upload_kbps.is_some()
+        || config.initial_max_download_kbps.is_some()
+        || config.initial_low_freq_scan_interval_secs.is_some()
+    {
+        let mut cur = store.transfer_runtime_settings().unwrap_or_default();
+        if let Some(up) = config.initial_max_upload_kbps {
+            cur.max_upload_kbps = up;
+        }
+        if let Some(down) = config.initial_max_download_kbps {
+            cur.max_download_kbps = down;
+        }
+        if let Some(secs) = config.initial_low_freq_scan_interval_secs {
+            cur.low_freq_scan_interval_secs = secs;
+        }
+        let _ = store.set_transfer_runtime_settings(&cur)?;
+    }
+    let persisted_transfer_settings = store.transfer_runtime_settings().unwrap_or_default();
+    let has_persisted_low_freq = store
+        .get_meta("low_freq_scan_interval_secs")
+        .ok()
+        .flatten()
+        .is_some();
+    if has_persisted_low_freq {
+        config.reconcile_policy.low_freq_scan_interval = Duration::from_secs(
+            persisted_transfer_settings
+                .low_freq_scan_interval_secs
+                .max(1),
+        );
+    }
+    let initial_low_freq_ms = config
+        .reconcile_policy
+        .low_freq_scan_interval
+        .as_millis()
+        .clamp(1, u64::MAX as u128) as u64;
+    let bandwidth_limiter = Arc::new(BandwidthLimiter::new(
+        persisted_transfer_settings.max_upload_kbps,
+        persisted_transfer_settings.max_download_kbps,
+    ));
 
     // Cleanly recover any orphaned/leftover `fuse.openboxsync` mounts from an earlier crash before
     // `StartupValidator` inspects sync root directories and `.openboxsync-root` markers.
@@ -534,7 +596,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                 upload_base_url: effective_upload_url,
                 ..BoxApiConfig::default()
             };
-            let client = BoxApiClient::new(Arc::clone(provider), api_cfg)?;
+            let client = BoxApiClient::new(Arc::clone(provider), api_cfg)?
+                .with_bandwidth_limiter(Arc::clone(&bandwidth_limiter));
             let hyd = HydrationCacheManager::open(
                 config.paths.clone(),
                 Arc::clone(&store),
@@ -683,6 +746,11 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         appimage_path_override: config.appimage_path_override.clone(),
         enable_tray: config.enable_tray,
         enable_notifications: config.enable_notifications,
+        headless_mode: config.headless_mode
+            || (!config.enable_tray && !config.enable_notifications),
+        system_mode: config.system_mode,
+        bandwidth_limiter: Arc::clone(&bandwidth_limiter),
+        low_freq_scan_interval_ms: AtomicU64::new(initial_low_freq_ms),
         spawn_relaunch_after_shutdown: config.spawn_relaunch_after_shutdown,
         last_notified_move_rejection_id: AtomicI64::new(initial_activity_watermark),
         pending_self_update_relaunch: StdMutex::new(None),
@@ -1006,6 +1074,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         }));
     }
 
+    if controller.system_mode {
+        let _ = controller.build_status().await;
+    }
+
     tracing::info!(
         pid = std::process::id(),
         version = openboxsync_core::APP_VERSION,
@@ -1053,6 +1125,18 @@ impl DaemonController {
             st.recovery_issues.is_empty() && st.phase != DaemonPhase::NeedsFirstRunSetup
         };
         let roots = self.store.list_sync_roots()?;
+        if allow_mounts
+            && roots
+                .iter()
+                .any(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
+            && !probe_fuse_available()
+        {
+            tracing::warn!(
+                "skipping OnlineOnly FUSE mount(s): /dev/fuse + fusermount3 are unavailable on this host; disk-synced roots continue normally"
+            );
+            self.mount_manager.mark_initial_mounts_ready();
+            return Ok(());
+        }
         let deps = match (self.current_engine().await, self.current_hydration().await) {
             (Some(eng), Some(hyd)) => Some((Arc::new(eng.client.clone()), hyd)),
             _ => None,
@@ -1060,6 +1144,52 @@ impl DaemonController {
         self.mount_manager
             .sync_mounts(&roots, allow_mounts, deps)
             .await
+    }
+
+    fn current_transfer_settings_dto(&self) -> TransferSettingsDto {
+        let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Acquire) / 1000).max(1);
+        TransferSettingsDto {
+            max_upload_kbps: self.bandwidth_limiter.max_upload_bytes_per_sec() / 1024,
+            max_download_kbps: self.bandwidth_limiter.max_download_bytes_per_sec() / 1024,
+            low_freq_scan_interval_secs: low_freq_secs,
+        }
+    }
+
+    fn update_transfer_settings(
+        &self,
+        max_upload_kbps: Option<u64>,
+        max_download_kbps: Option<u64>,
+        low_freq_scan_interval_secs: Option<u64>,
+    ) -> Result<TransferSettingsDto, (&'static str, String)> {
+        let mut cur = self
+            .store
+            .transfer_runtime_settings()
+            .map_err(|e| ("db_error", e.to_string()))?;
+        if let Some(up) = max_upload_kbps {
+            cur.max_upload_kbps = up;
+        }
+        if let Some(down) = max_download_kbps {
+            cur.max_download_kbps = down;
+        }
+        if let Some(secs) = low_freq_scan_interval_secs {
+            cur.low_freq_scan_interval_secs = secs;
+        }
+        let updated = self
+            .store
+            .set_transfer_runtime_settings(&cur)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        self.bandwidth_limiter
+            .set_limits_kbps(updated.max_upload_kbps, updated.max_download_kbps);
+        if low_freq_scan_interval_secs.is_some() {
+            self.low_freq_scan_interval_ms.store(
+                updated
+                    .low_freq_scan_interval_secs
+                    .max(1)
+                    .saturating_mul(1000),
+                Ordering::Release,
+            );
+        }
+        Ok(self.current_transfer_settings_dto())
     }
 
     async fn run_hydration_maintenance_tick(&self) {
@@ -1597,6 +1727,16 @@ impl DaemonController {
         let rejected = self.store.list_all_rejected_uploads().unwrap_or_default();
         let rejected_uploads_count = rejected.len();
         let mut warnings: Vec<String> = Vec::new();
+        if roots
+            .iter()
+            .any(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
+            && !probe_fuse_available()
+        {
+            warnings.push(
+                "[FUSE Unavailable] Online-Only mount point(s) are skipped because /dev/fuse + fusermount3 are unavailable on this host. Disk-synced folders continue syncing normally."
+                    .to_string(),
+            );
+        }
         for r in rejected.iter().take(10) {
             warnings.push(format!(
                 "[{}] {}: {}",
@@ -1641,13 +1781,15 @@ impl DaemonController {
             eng_guard.as_ref().map(|e| e.client.telemetry_snapshot())
         };
 
-        DaemonStatus {
+        let status = DaemonStatus {
             pid: std::process::id(),
             version: Some(self.current_version.clone()),
             uptime_secs: self.started_at.elapsed().as_secs(),
             state_root: self.paths.root().display().to_string(),
             phase: st.phase,
             paused: st.paused,
+            headless_mode: self.headless_mode,
+            system_mode: self.system_mode,
             autostart_enabled,
             desktop_shortcut_enabled,
             badges_enabled,
@@ -1668,10 +1810,17 @@ impl DaemonController {
             circuit_breaker: load_circuit_breaker_report(&self.store),
             move_rejections,
             update_status,
+            transfer_settings: Some(self.current_transfer_settings_dto()),
             api_telemetry,
             last_sync_at: st.last_sync_at.clone(),
             last_error: st.last_error.clone(),
+        };
+        drop(st);
+        if self.system_mode {
+            let _ = SystemBackupPublicStatus::from_daemon_status(&status)
+                .write_to_app_paths(&self.paths);
         }
+        status
     }
 
     async fn build_tray_snapshot(&self) -> TraySnapshot {
@@ -1687,6 +1836,9 @@ impl DaemonController {
             guard.clone()
         };
         let Some(handle) = tray_opt else {
+            if self.system_mode {
+                let _ = self.build_status().await;
+            }
             return;
         };
         let next_snap = self.build_tray_snapshot().await;
@@ -2317,6 +2469,56 @@ impl DaemonController {
                     },
                 }
             }
+            IpcRequest::SetSyncRootMode { root_id, sync_mode } => {
+                let existing = match self.store.get_sync_root(root_id) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        return IpcResponse::Error {
+                            code: "not_found".to_string(),
+                            message: format!("Sync root #{root_id} not found"),
+                        };
+                    }
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            code: "db_error".to_string(),
+                            message: err.to_string(),
+                        };
+                    }
+                };
+                self.ops
+                    .submit_and_wait(
+                        DurableOpPayload::UpsertSyncRoot {
+                            box_folder_id: existing.box_folder_id,
+                            name: existing.name.clone(),
+                            sync_mode,
+                            local_path: existing.local_path,
+                            local_override_path: existing.local_override_path,
+                        },
+                        Some(format!("Set mode of '{}'", existing.name)),
+                    )
+                    .await
+            }
+            IpcRequest::GetTransferSettings => IpcResponse::Ok(IpcPayload::TransferSettings(
+                self.current_transfer_settings_dto(),
+            )),
+            IpcRequest::UpdateTransferSettings {
+                max_upload_kbps,
+                max_download_kbps,
+                low_freq_scan_interval_secs,
+            } => match self.update_transfer_settings(
+                max_upload_kbps,
+                max_download_kbps,
+                low_freq_scan_interval_secs,
+            ) {
+                Ok(dto) => {
+                    self.refresh_tray().await;
+                    IpcResponse::Ok(IpcPayload::TransferSettings(dto))
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
             IpcRequest::Quit => {
                 let status = self.build_status().await;
                 self.ops.cancel_active_for_shutdown();
@@ -2640,7 +2842,8 @@ impl DaemonController {
             ..BoxApiConfig::default()
         };
         let client = BoxApiClient::new(Arc::clone(&provider), api_cfg)
-            .map_err(|e| ("http_client_error", e.to_string()))?;
+            .map_err(|e| ("http_client_error", e.to_string()))?
+            .with_bandwidth_limiter(Arc::clone(&self.bandwidth_limiter));
         let new_hydration = HydrationCacheManager::open(
             self.paths.clone(),
             Arc::clone(&self.store),
@@ -2699,7 +2902,8 @@ impl DaemonController {
             }
         };
 
-        let probe_res = probe_box_api(&effective_api_url, &token).await;
+        let probe_res =
+            probe_box_api_with_as_user(&effective_api_url, &token, provider.as_user_id()).await;
         let (user_name, user_login, enterprise, auth_health) = match probe_res {
             Ok(rep) => (
                 Some(rep.user.name),
@@ -2989,6 +3193,15 @@ impl DaemonController {
             let old_mode = existing.sync_mode;
 
             // Transition A: `ActiveTwoWay` / `LowFreqClone` -> `OnlineOnly` (verify 0 dirty files, dehydrate, clear DB)
+            if old_mode == SyncMode::BackupUploadOnly && sync_mode == SyncMode::OnlineOnly {
+                return Err((
+                    "unsupported_mode",
+                    format!(
+                        "Cannot dehydrate read-only One-Way Backup folder '{}' directly to Online-Only; switch to Always Synced or Daily Archive first if you intend to replace local copies",
+                        existing.name
+                    ),
+                ));
+            }
             if old_mode != SyncMode::OnlineOnly && sync_mode == SyncMode::OnlineOnly {
                 let engine = self.current_engine().await.ok_or((
                     "auth_missing",
@@ -3176,6 +3389,16 @@ impl DaemonController {
                 .store
                 .update_sync_root_mode(existing.id, sync_mode)
                 .map_err(|e| ("db_error", e.to_string()))?;
+            if sync_mode == SyncMode::BackupUploadOnly {
+                let marker = RootMarker {
+                    version: 1,
+                    uuid: updated_mode.root_marker_uuid.clone(),
+                    box_folder_id: updated_mode.box_folder_id.clone(),
+                    created_at: format_utc(Utc::now()),
+                };
+                write_detached_backup_marker(self.paths.root(), Path::new(new_eff), &marker)
+                    .map_err(|e| ("root_update_failed", e.to_string()))?;
+            }
             if effective_sync_root_path(&updated_mode) != Path::new(new_eff) {
                 match move_sync_root_local_dir(
                     &self.store,
@@ -3184,7 +3407,8 @@ impl DaemonController {
                     updated_mode.id,
                     Path::new(new_eff),
                     local_override_path.is_some(),
-                    old_mode != SyncMode::OnlineOnly,
+                    !matches!(old_mode, SyncMode::OnlineOnly | SyncMode::BackupUploadOnly)
+                        && sync_mode != SyncMode::BackupUploadOnly,
                 ) {
                     Ok(moved) => moved,
                     Err(e) => {
@@ -3905,7 +4129,7 @@ impl DaemonController {
                         let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                         guard.suppress_root(root.id, Duration::from_secs(3));
                     }
-                    let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
+                    let scan_local = root.sync_mode.uses_inotify();
                     let hydrate_res = engine
                         .reconcile_subtree_from_box(&root, &trimmed, scan_local)
                         .await;
@@ -4081,9 +4305,7 @@ impl DaemonController {
                 .list_sync_roots()
                 .map(|roots| {
                     roots.iter().any(|r| {
-                        r.enabled
-                            && r.sync_mode == SyncMode::ActiveTwoWay
-                            && !watched.contains(&r.id)
+                        r.enabled && r.sync_mode.uses_inotify() && !watched.contains(&r.id)
                     })
                 })
                 .unwrap_or(true)
@@ -4746,7 +4968,7 @@ impl DaemonController {
         let Ok(Some(root)) = self.store.get_sync_root(trigger.root_id) else {
             return;
         };
-        if !root.enabled || root.sync_mode != SyncMode::ActiveTwoWay {
+        if !root.enabled || !root.sync_mode.uses_inotify() {
             return;
         }
         tracing::info!(
@@ -5002,11 +5224,20 @@ impl DaemonController {
         let Ok(roots) = self.store.list_sync_roots() else {
             return;
         };
+        let mut dyn_policy = self.reconcile_policy.clone();
+        dyn_policy.low_freq_scan_interval = Duration::from_millis(
+            self.low_freq_scan_interval_ms
+                .load(Ordering::Acquire)
+                .max(1),
+        );
         let now = Utc::now();
         for root in roots.into_iter().filter(|r| {
             r.enabled
-                && r.sync_mode == SyncMode::LowFreqClone
-                && is_low_freq_scan_due(r, now, &self.reconcile_policy)
+                && matches!(
+                    r.sync_mode,
+                    SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
+                )
+                && is_low_freq_scan_due(r, now, &dyn_policy)
         }) {
             let _ = self.ops.enqueue_low_freq_scan(root.id, &root.name);
         }
@@ -5024,7 +5255,12 @@ impl DaemonController {
         let Ok(Some(root)) = self.store.get_sync_root(root_id) else {
             return CoordinatedOutcome::BackgroundCompleted;
         };
-        if !root.enabled || root.sync_mode != SyncMode::LowFreqClone {
+        if !root.enabled
+            || !matches!(
+                root.sync_mode,
+                SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
+            )
+        {
             return CoordinatedOutcome::BackgroundCompleted;
         }
         self.set_syncing_phase(true).await;
@@ -8834,6 +9070,21 @@ impl DaemonController {
         };
 
         let rel_path = normalize_rel_path(&rel_raw);
+        if parent_root.sync_mode == SyncMode::BackupUploadOnly {
+            return Err((
+                "unsupported_mode",
+                format!(
+                    "Cannot carve out Online-Only subfolders inside read-only One-Way Backup folder '{}'",
+                    parent_root.name
+                ),
+            ));
+        }
+        if !probe_fuse_available() {
+            return Err((
+                "fuse_unavailable",
+                "Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)".to_string(),
+            ));
+        }
         if parent_root.sync_mode == SyncMode::OnlineOnly {
             if rel_path.is_empty() {
                 return Err((
@@ -9270,7 +9521,7 @@ impl DaemonController {
             let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             guard.suppress_root(parent_root.id, Duration::from_secs(3));
         }
-        let scan_local = parent_root.sync_mode == SyncMode::ActiveTwoWay;
+        let scan_local = parent_root.sync_mode.uses_inotify();
         let rep = engine
             .reconcile_subtree_from_box(&parent_root, &rel_in_parent, scan_local)
             .await
@@ -10514,10 +10765,13 @@ impl DaemonController {
                             .iter()
                             .find(|r| r.id == root_id)
                             .ok_or(("not_found", format!("Sync root #{root_id} not found")))?;
-                        if root.sync_mode == SyncMode::OnlineOnly {
+                        if matches!(
+                            root.sync_mode,
+                            SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+                        ) {
                             return Err((
                                 "unsupported_mode",
-                                "Online-Only mounts use global or per-folder ignore rules in Settings instead of a local .boxignore file".to_string(),
+                                "Online-Only and One-Way Backup folders use global or per-folder ignore rules instead of writing a local .boxignore file".to_string(),
                             ));
                         }
                         for raw_line in content.lines() {
@@ -10566,8 +10820,12 @@ impl DaemonController {
                         continue;
                     }
                     let root_dir = effective_sync_root_path(r);
-                    let marker_ok =
-                        read_root_marker(root_dir).is_ok_and(|m| m.uuid == r.root_marker_uuid);
+                    let marker_ok = read_root_marker_for_root(
+                        r,
+                        root_dir,
+                        store.state_root_dir().as_deref(),
+                    )
+                    .is_ok_and(|m| m.uuid == r.root_marker_uuid);
                     if !marker_ok {
                         // Skip unmounted external drives so `sub/.boxignore` `!negation` overrides
                         // on the unmounted filesystem are never mis-evaluated.
@@ -10589,7 +10847,7 @@ impl DaemonController {
                         .list_exclusion_rules(r.id)
                         .map_err(|e| ("db_error", e.to_string()))?;
 
-                    if r.sync_mode == SyncMode::ActiveTwoWay {
+                    if r.sync_mode.uses_inotify() {
                         let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some((bi_rid, _)) = &boxignore_upload_root {
                             if *bi_rid == r.id {
@@ -10666,7 +10924,7 @@ impl DaemonController {
                         affected_prefixes.sort();
                         affected_prefixes.dedup();
 
-                        if r.sync_mode == SyncMode::ActiveTwoWay {
+                        if r.sync_mode.uses_inotify() {
                             let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
                             if affected_prefixes.is_empty() {
                                 let _ = guard.update_root_exclusions_and_watch_subtree_with_global(
@@ -11195,7 +11453,7 @@ fn load_exclusions_by_root(
 ) -> HashMap<i64, Vec<ExclusionRule>> {
     let mut map = HashMap::with_capacity(roots.len());
     for root in roots {
-        if root.enabled && root.sync_mode == SyncMode::ActiveTwoWay {
+        if root.enabled && root.sync_mode.uses_inotify() {
             if let Ok(rules) = store.list_exclusion_rules(root.id) {
                 map.insert(root.id, rules);
             }
@@ -11590,7 +11848,7 @@ enum DeselectIpcOutcome {
     },
 }
 
-fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> {
+pub fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> {
     let mode_path = paths.auth_mode_path();
     if let Ok(Some(parsed)) = AuthModeConfig::load(&mode_path) {
         if parsed.mode.eq_ignore_ascii_case("cli") {
@@ -11599,6 +11857,43 @@ fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> {
                 cfg.bin_path = bin;
             }
             return Some(Arc::new(BoxCliBridgeProvider::new(cfg)));
+        }
+        if parsed.mode.eq_ignore_ascii_case("ccg") {
+            match CcgConfig::load(&paths.ccg_config_path())
+                .and_then(|cfg| CcgAuthProvider::new(cfg, paths.ccg_tokens_path()))
+            {
+                Ok(provider) => return Some(Arc::new(provider)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load saved CCG auth provider config");
+                    return None;
+                }
+            }
+        }
+        if parsed.mode.eq_ignore_ascii_case("jwt") {
+            match JwtServerConfig::load(&paths.jwt_config_path())
+                .and_then(|cfg| JwtAuthProvider::new(cfg, paths.jwt_tokens_path()))
+            {
+                Ok(provider) => return Some(Arc::new(provider)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to load saved JWT server auth provider config");
+                    return None;
+                }
+            }
+        }
+    }
+
+    if paths.ccg_config_path().exists() && !paths.oauth_tokens_path().exists() {
+        if let Ok(provider) = CcgConfig::load(&paths.ccg_config_path())
+            .and_then(|cfg| CcgAuthProvider::new(cfg, paths.ccg_tokens_path()))
+        {
+            return Some(Arc::new(provider));
+        }
+    }
+    if paths.jwt_config_path().exists() && !paths.oauth_tokens_path().exists() {
+        if let Ok(provider) = JwtServerConfig::load(&paths.jwt_config_path())
+            .and_then(|cfg| JwtAuthProvider::new(cfg, paths.jwt_tokens_path()))
+        {
+            return Some(Arc::new(provider));
         }
     }
 

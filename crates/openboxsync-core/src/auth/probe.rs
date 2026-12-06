@@ -56,6 +56,15 @@ pub async fn probe_box_api(
     api_base_url: &str,
     access_token: &str,
 ) -> Result<ProbeReport, AuthError> {
+    probe_box_api_with_as_user(api_base_url, access_token, None).await
+}
+
+/// Calls `GET /2.0/users/me` and `GET /2.0/folders/0` with an optional enterprise `As-User` header.
+pub async fn probe_box_api_with_as_user(
+    api_base_url: &str,
+    access_token: &str,
+    as_user_id: Option<&str>,
+) -> Result<ProbeReport, AuthError> {
     let base = api_base_url.trim_end_matches('/');
     let client = reqwest::Client::builder()
         .use_rustls_tls()
@@ -66,6 +75,7 @@ pub async fn probe_box_api(
         &client,
         &format!("{base}/2.0/users/me?fields=id,name,login,enterprise"),
         access_token,
+        as_user_id,
     )
     .await?;
 
@@ -73,6 +83,7 @@ pub async fn probe_box_api(
         &client,
         &format!("{base}/2.0/folders/0?limit=10&fields=id,name,item_collection"),
         access_token,
+        as_user_id,
     )
     .await?;
 
@@ -91,10 +102,13 @@ async fn get_json<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
     access_token: &str,
+    as_user_id: Option<&str>,
 ) -> Result<T, AuthError> {
-    let resp = client
-        .get(url)
-        .bearer_auth(access_token)
+    let mut req = client.get(url).bearer_auth(access_token);
+    if let Some(uid) = as_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("As-User", uid);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| AuthError::Http(crate::box_api::sanitize_reqwest_error(&e, access_token)))?;

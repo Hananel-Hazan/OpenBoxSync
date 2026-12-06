@@ -312,7 +312,7 @@ impl AdoptionModalState {
         root_name: String,
         sync_mode: SyncMode,
     ) -> Self {
-        let safe_mode = if sync_mode == SyncMode::OnlineOnly {
+        let safe_mode = if matches!(sync_mode, SyncMode::OnlineOnly | SyncMode::BackupUploadOnly) {
             SyncMode::ActiveTwoWay
         } else {
             sync_mode
@@ -1650,6 +1650,10 @@ pub struct UiAppState {
     pub last_ipc_error: Option<String>,
     pub daemon_starting_until: Option<std::time::Instant>,
     pub daemon_stopped_by_user: bool,
+    pub system_backup_status_cache: Option<(
+        std::time::Instant,
+        Option<openboxsync_core::service::SystemBackupPublicStatus>,
+    )>,
     pub setup: SetupWizardState,
 }
 
@@ -1715,8 +1719,36 @@ impl UiAppState {
             last_ipc_error: None,
             daemon_starting_until: None,
             daemon_stopped_by_user: false,
+            system_backup_status_cache: None,
             setup,
         }
+    }
+
+    /// Reads optional `/var/lib/openboxsync/public-status.json` (or `OPENBOXSYNC_SYSTEM_STATUS_PATH`)
+    /// at most once every 10 seconds (unless `force_refresh` is `true`).
+    pub fn system_backup_status(
+        &mut self,
+        force_refresh: bool,
+    ) -> Option<openboxsync_core::service::SystemBackupPublicStatus> {
+        let now = std::time::Instant::now();
+        if !force_refresh {
+            if let Some((fetched_at, ref cached)) = self.system_backup_status_cache {
+                if now.duration_since(fetched_at) < std::time::Duration::from_secs(10) {
+                    return cached.clone();
+                }
+            }
+        }
+        let status_path = std::env::var_os("OPENBOXSYNC_SYSTEM_STATUS_PATH")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(openboxsync_core::paths::DEFAULT_SYSTEM_STATE_ROOT)
+                    .join(openboxsync_core::paths::PUBLIC_SYSTEM_STATUS_FILENAME)
+            });
+        let fresh =
+            openboxsync_core::service::SystemBackupPublicStatus::load_from_path(&status_path);
+        self.system_backup_status_cache = Some((now, fresh.clone()));
+        fresh
     }
 
     /// Marks the background daemon as starting up for `grace` so the UI displays a calm
@@ -2842,6 +2874,8 @@ mod tests {
             state_root: "/opt/OpenBoxSync-x86_64.AppImage.home".to_string(),
             phase: openboxsync_core::ipc::DaemonPhase::Idle,
             paused: false,
+            headless_mode: false,
+            system_mode: false,
             autostart_enabled: false,
             desktop_shortcut_enabled: false,
             badges_enabled: true,
@@ -2862,6 +2896,7 @@ mod tests {
             circuit_breaker: None,
             move_rejections: Vec::new(),
             update_status: None,
+            transfer_settings: None,
             api_telemetry: None,
             last_sync_at: None,
             last_error: None,
@@ -3645,6 +3680,8 @@ mod tests {
             state_root: search_app.paths.root().display().to_string(),
             phase: openboxsync_core::ipc::DaemonPhase::Idle,
             paused: false,
+            headless_mode: false,
+            system_mode: false,
             autostart_enabled: false,
             desktop_shortcut_enabled: false,
             badges_enabled: false,
@@ -3677,6 +3714,7 @@ mod tests {
             circuit_breaker: None,
             move_rejections: Vec::new(),
             update_status: None,
+            transfer_settings: None,
             api_telemetry: None,
             last_sync_at: None,
             last_error: None,
@@ -3973,6 +4011,8 @@ mod tests {
             state_root: tmp.path().display().to_string(),
             phase: openboxsync_core::ipc::DaemonPhase::Idle,
             paused: false,
+            headless_mode: false,
+            system_mode: false,
             auth_configured: true,
             auth_health: openboxsync_core::startup::AuthHealth::Healthy,
             autostart_enabled: false,
@@ -3987,6 +4027,7 @@ mod tests {
             circuit_breaker: None,
             move_rejections: Vec::new(),
             update_status: None,
+            transfer_settings: None,
             api_telemetry: None,
             last_sync_at: None,
             last_error: None,

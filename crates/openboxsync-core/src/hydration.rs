@@ -834,6 +834,10 @@ impl HydrationCacheManager {
                 .bytes()
                 .await
                 .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
+            self.client
+                .bandwidth_limiter()
+                .acquire_download(raw.len())
+                .await;
             if raw.len() > expected_len {
                 raw.slice(..expected_len)
             } else {
@@ -845,7 +849,13 @@ impl HydrationCacheManager {
             if block_start > 0 && spec.etag.is_some() {
                 self.invalidate_file_blocks_except_etag(&spec.box_file_id, resp_etag.as_deref());
             }
-            extract_window_from_stream(resp, block_start, expected_len).await?
+            extract_window_from_stream(
+                resp,
+                block_start,
+                expected_len,
+                self.client.bandwidth_limiter(),
+            )
+            .await?
         };
 
         if data.is_empty() {
@@ -2935,6 +2945,7 @@ async fn extract_window_from_stream(
     resp: reqwest::Response,
     window_start: u64,
     window_len: usize,
+    limiter: &crate::box_api::BandwidthLimiter,
 ) -> Result<Bytes, HydrationError> {
     let mut out = BytesMut::with_capacity(window_len);
     let mut stream_pos = 0u64;
@@ -2944,6 +2955,7 @@ async fn extract_window_from_stream(
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res
             .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
+        limiter.acquire_download(chunk.len()).await;
         let chunk_start = stream_pos;
         let chunk_end = stream_pos + chunk.len() as u64;
         stream_pos = chunk_end;
@@ -3007,6 +3019,10 @@ async fn download_remote_to_local_verified(
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res
                 .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
+            client
+                .bandwidth_limiter()
+                .acquire_download(chunk.len())
+                .await;
             hasher.update(&chunk);
             actual_size += chunk.len() as u64;
             file.write_all(&chunk).await?;

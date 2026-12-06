@@ -7,6 +7,16 @@
 
 ---
 
+## [0.4.10] — 2026-12-04
+
+### Highlights
+- **Headless Linux, SSH, HPC & Standalone Server Tarballs:** Added explicit `--headless` mode (`OPENBOXSYNC_HEADLESS=1`) plus automatic headless detection when `DISPLAY` and `WAYLAND_DISPLAY` are unset (disabling D-Bus tray registration, desktop notifications, and automatic `--ui` launches with zero D-Bus noise), structured single-line JSON logging (`--log-format json`), graceful non-FUSE operation for disk-backed roots, and standalone `openboxsync-headless-x86_64.tar.gz` and `openboxsync-headless-aarch64.tar.gz` release archives requiring only `glibc >= 2.35` (zero `libfuse2` or GUI libraries).
+- **SSH Copy-Paste OAuth 2.0 & Native Box Enterprise Server Auth (CCG & JWT):** Added interactive and scripted `--manual-code` / `--auth-code` OAuth 2.0 sign-in for SSH sessions plus pure-Rust unattended Box **Client Credentials Grant** (`--provider ccg`, `enterprise` or `user` subject) and **JWT Server Auth** (`--provider jwt`, supporting `RS256`, `RS384`, `RS512`, and `ES256` with automatic Box Developer Console `boxAppSettings` PBES2-encrypted PKCS#8 private-key import into `0600` `<state_root>/auth/`) and optional `As-User` impersonation.
+- **Complete CLI Lifecycle, `systemd` Service Generator & Bandwidth Rate Limiting:** Added `--json`-ready CLI parity for `setup`, `ls`, `roots list|add|move|remove|set-mode`, `deselect-subtree`, `conflicts list|resolve`, `recovery status|apply`, and `bandwidth status|set`; `openboxsync service install|uninstall|status` for `~/.config/systemd/user/openboxsync.service` (with startup `ExecStart=` self-healing and zero-leftover uninstall) and `--system`; deterministic `status --check` monitoring exit codes (`0`/`2`/`3`/`4`/`5`) with `--alert-cmd`; live GCRA upload/download bandwidth limits (`--max-upload-kbps`, `--max-download-kbps`, `--low-freq-interval-secs`); and on-demand kernel `inotify` instance allocation (`0` `inotify` instances when no `ActiveTwoWay` folders are watched).
+- **Read-Only Multi-User System Backup Mode (`BackupUploadOnly` + `--system`):** Added `backup-upload-only` one-way (`local -> Box`) sync mode with detached root markers (`<state_root>/backup-markers/<uuid>.json`) guaranteeing **zero** local writes, downloads, overwrites, renames, or deletions inside backed-up directories (even on `0555` read-only mounts), paired with an isolated non-root `openboxsync-system.service` (`/var/lib/openboxsync`, `AmbientCapabilities=CAP_DAC_READ_SEARCH`, `ProtectHome=read-only`) and a sanitized read-only **System Backup Service** monitor card in **Settings**.
+
+---
+
 ## [0.4.9.2] — 2026-12-04
 
 ### Highlights

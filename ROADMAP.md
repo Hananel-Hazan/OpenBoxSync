@@ -7,7 +7,16 @@
 
 ---
 
-## Released / Current Baseline — `v0.4.9.2` (Box API Resilience, `@box/cli` Isolation & User-Configurable Ignore Rules)
+## Released / Current Baseline — `v0.4.10` (Headless Linux, Server, HPC & Multi-User Backup Mode)
+
+- [x] **Headless, SSH & Non-FUSE Server Operation:** Explicit `--headless` flag (`OPENBOXSYNC_HEADLESS=1`) plus automatic headless detection when `DISPLAY` and `WAYLAND_DISPLAY` are unset (zero D-Bus tray/notification/GUI calls), structured `--log-format json` logging, graceful non-FUSE operation for disk-backed roots, and standalone `openboxsync-headless-{x86_64,aarch64}.tar.gz` release binaries requiring only `glibc >= 2.35` (no `libfuse2` or desktop libraries).
+- [x] **SSH Copy-Paste OAuth 2.0 & Unattended Box Server Auth (CCG & JWT):** Interactive/scripted `--manual-code` / `--auth-code` OAuth 2.0 login over SSH plus native pure-Rust Box **Client Credentials Grant** (`ccg`) and **JWT Server Auth** (`jwt`, `RS256`/`RS384`/`RS512`/`ES256` with Box Developer Console `boxAppSettings` PBES2 private-key decryption into `0600` `<state_root>/auth/`) and optional `As-User` impersonation.
+- [x] **Complete CLI Lifecycle, `systemd` Service Generator & Bandwidth Controls:** Full `--json`-ready CLI parity (`setup`, `ls`, `roots list|add|move|remove|set-mode`, `deselect-subtree`, `conflicts list|resolve`, `recovery status|apply`, `bandwidth status|set`), `openboxsync service install|uninstall|status` (`systemd --user` with startup `ExecStart` self-healing + `--system`), deterministic `status --check` monitoring exit codes (`0`/`2`/`3`/`4`/`5`) with `--alert-cmd`, and live GCRA upload/download bandwidth rate limiting + configurable low-frequency scan intervals.
+- [x] **Read-Only Multi-User System Backup Mode (`BackupUploadOnly` + `--system`):** Strictly one-way `local -> Box` backup mode with detached markers (`<state_root>/backup-markers/<uuid>.json`) guaranteeing zero writes/downloads/renames/deletes inside backed-up directories, paired with a hardened non-root `openboxsync-system.service` (`AmbientCapabilities=CAP_DAC_READ_SEARCH`, `ProtectHome=read-only`, `/var/lib/openboxsync` isolation, and sanitized `0644` `public-status.json` desktop monitor).
+
+---
+
+## Previous Milestone — `v0.4.9.2` (Box API Resilience, `@box/cli` Isolation & User-Configurable Ignore Rules)
 
 - [x] **Stabilization & Edge-Case Hardening (`v0.4.9.2`):** Strict systemd D-Bus/keyring isolation and non-blocking lock cancellation for `@box/cli >= v4.9.0`, `< 20 MB` version-upload and `202`/`412` chunked-commit reconciliation, signed download URL redaction, literal-separator glob matching + nested `sub/.boxignore` parity across sync and `inotify` watches, burst-safe watcher prefix coalescing, serialized `UpdateIgnoreRules` with instant `OnlineOnly` FUSE cache invalidation, manual `SyncNow` support for `LowFreqClone` roots, and socket-error/shutdown hardening across GTK and KDE Dolphin badge plugins.
 - [x] **Box API Resilience & `@box/cli` Hardening (`v0.4.9`):** Shared actor-wide `429 Retry-After` pacing + jitter across concurrent workers, Box `request_id` diagnostics + atomic API call telemetry, multipart `Content-Disposition` filename sanitization + ambiguous write-timeout reconciliation, strict `@box/cli >= v4.9.0` keyring isolation inside `.AppImage.home` (`box-cli.lock` serialization, supported callback port auto-selection, OAuth 2.0 vs JWT/CCG token handling, post-login `users:get me` verification), runtime CLI capability probing (`Check CLI` in Setup + `auth-test --provider cli [--code]`), and weekly upstream `@box/cli` compatibility CI.
@@ -70,9 +79,8 @@
 
 ---
 
-## Upcoming & Future Exploration (`v0.5.0+`)
+## Upcoming & Future Exploration (`v0.6+`)
 
-- [ ] **Headless Linux, Server, HPC & Multi-User Backup Mode:** Native `--headless` mode (auto-detected when no display is present, zero D-Bus/GUI/FUSE requirement for disk sync), full CLI parity (`setup`, `ls`, `roots`, `conflicts`, `recovery` with `--json` and monitoring exit codes), SSH/copy-paste OAuth 2.0 plus unattended Box Enterprise Server Auth (Client Credentials Grant & JWT), `systemd --user` service installer (`openboxsync service`), optional isolated system backup mode (`BackupUploadOnly` + Linux `CAP_DAC_READ_SEARCH` for read-only multi-user file backups without overwriting local ownership/permissions), standalone headless `.tar.gz` binaries without `libfuse2`, and optional per-lane upload/download bandwidth rate limiting.
 - [ ] **Cross-Platform Core & Windows Support (`v0.6+`):** Platform-abstracted IPC (Named Pipes), portable `.exe.home` mode, Win32 tray & toast notifications, `WM_DEVICECHANGE` removable/VeraCrypt drive auto-resume, mandatory file-lock retries, and native Windows `OnlineOnly` sync & Explorer badges via the built-in Windows Cloud Files API (`CfApi`, no kernel driver required).
 - [ ] **Real-Hardware ARM64 (`aarch64`) Validation:** Community testing and polish on Raspberry Pi, Asahi Linux, and ARM64 laptops/SBCs.
 - [ ] Community compatibility feedback & distro-specific polish for GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`) emblem/context-menu extensions.
