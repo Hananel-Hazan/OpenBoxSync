@@ -308,16 +308,31 @@ async fn test_autostart_self_heal_and_zero_host_footprint() {
     assert_eq!(r1.autostart, AutostartAction::DisabledNoOp);
     assert_eq!(fs::read_dir(real_home.path()).unwrap().count(), 0);
 
-    // 2. Enabling autostart creates boxsync.desktop
+    // 2. Enabling autostart creates OS autostart entry (`.desktop` on Unix, HKCU Run on Windows)
     let created = set_autostart_enabled(&store, &real_home, &app_v1, true).unwrap();
-    assert_eq!(
-        created,
-        AutostartAction::Created(real_home.autostart_desktop_path())
-    );
-    let desktop_contents = fs::read_to_string(real_home.autostart_desktop_path()).unwrap();
-    assert!(desktop_contents.contains(&app_v1.display().to_string()));
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            created,
+            AutostartAction::Created(PathBuf::from(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenBoxSync"
+            ))
+        );
+        let reg_val = openboxsync_core::platform::read_windows_autostart_value()
+            .expect("Windows HKCU Run value must exist after enabling autostart");
+        assert!(reg_val.contains(&app_v1.display().to_string()));
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            created,
+            AutostartAction::Created(real_home.autostart_desktop_path())
+        );
+        let desktop_contents = fs::read_to_string(real_home.autostart_desktop_path()).unwrap();
+        assert!(desktop_contents.contains(&app_v1.display().to_string()));
+    }
 
-    // 3. Moving AppImage path self-heals Exec= on next startup
+    // 3. Moving executable path self-heals autostart on next startup
     let app_v2 = tmp.path().join("Applications/BoxSync-x86_64.AppImage");
     let env_moved = make_env(
         paths.clone(),
@@ -330,17 +345,39 @@ async fn test_autostart_self_heal_and_zero_host_footprint() {
         .await
         .unwrap();
     assert!(matches!(r2.autostart, AutostartAction::Updated { .. }));
-    let updated_contents = fs::read_to_string(real_home.autostart_desktop_path()).unwrap();
-    assert!(updated_contents.contains("Exec=/"));
-    assert!(updated_contents.contains(&app_v2.display().to_string()));
+    #[cfg(windows)]
+    {
+        let reg_val = openboxsync_core::platform::read_windows_autostart_value()
+            .expect("Windows HKCU Run value must exist after self-heal");
+        assert!(reg_val.contains(&app_v2.display().to_string()));
+    }
+    #[cfg(not(windows))]
+    {
+        let updated_contents = fs::read_to_string(real_home.autostart_desktop_path()).unwrap();
+        assert!(updated_contents.contains("Exec=/"));
+        assert!(updated_contents.contains(&app_v2.display().to_string()));
+    }
 
-    // 4. Disabling autostart removes boxsync.desktop
+    // 4. Disabling autostart removes autostart entry cleanly
     let removed = set_autostart_enabled(&store, &real_home, &app_v2, false).unwrap();
-    assert_eq!(
-        removed,
-        AutostartAction::Removed(real_home.autostart_desktop_path())
-    );
-    assert!(!real_home.autostart_desktop_path().exists());
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            removed,
+            AutostartAction::Removed(PathBuf::from(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenBoxSync"
+            ))
+        );
+        assert!(openboxsync_core::platform::read_windows_autostart_value().is_none());
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            removed,
+            AutostartAction::Removed(real_home.autostart_desktop_path())
+        );
+        assert!(!real_home.autostart_desktop_path().exists());
+    }
 }
 
 #[tokio::test]
@@ -579,7 +616,11 @@ async fn test_legacy_boxsync_root_marker_passes_startup_validator_and_opt_in_des
     );
     let shortcut_v1 = fs::read_to_string(real_home.application_desktop_path()).unwrap();
     assert!(shortcut_v1.contains("--ui --folders"));
-    assert!(shortcut_v1.contains(&app_v1.display().to_string()));
+    let expected_v1 = app_v1.display().to_string();
+    assert!(
+        shortcut_v1.contains(&expected_v1)
+            || shortcut_v1.contains(&expected_v1.replace('\\', "\\\\"))
+    );
 
     // 3. Moving AppImage self-heals ~/.local/share/applications/openboxsync.desktop on startup
     let app_v2 = tmp.path().join("Applications/OpenBoxSync-x86_64.AppImage");
@@ -598,7 +639,11 @@ async fn test_legacy_boxsync_root_marker_passes_startup_validator_and_opt_in_des
         AutostartAction::Updated { .. }
     ));
     let shortcut_v2 = fs::read_to_string(real_home.application_desktop_path()).unwrap();
-    assert!(shortcut_v2.contains(&app_v2.display().to_string()));
+    let expected_v2 = app_v2.display().to_string();
+    assert!(
+        shortcut_v2.contains(&expected_v2)
+            || shortcut_v2.contains(&expected_v2.replace('\\', "\\\\"))
+    );
     assert!(!shortcut_v2.contains("Apps v1"));
 
     // 4. Opting out removes ~/.local/share/applications/openboxsync.desktop cleanly

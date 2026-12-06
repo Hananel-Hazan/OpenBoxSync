@@ -216,7 +216,7 @@ jobs:
       - name: Run workspace unit and integration tests on Windows
         env:
           OPENBOXSYNC_DISABLE_DPAPI: "1"
-        run: cargo test --workspace -- --test-threads=4
+        run: cargo test --workspace --no-fail-fast -- --test-threads=4
 
       - name: Build release binaries and run isolated Windows smoke tests
         shell: pwsh
