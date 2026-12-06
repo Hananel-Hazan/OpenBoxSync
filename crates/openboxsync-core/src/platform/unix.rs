@@ -1,0 +1,332 @@
+use crate::paths::{
+    apply_file_permissions_with, ensure_dir_0700, sanitize_host_command_env, RealUserHome,
+};
+use crate::platform::fs_safety::FileIdentity;
+use std::ffi::{CStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::ptr;
+use std::time::Duration;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener, UnixStream};
+
+pub type IpcClientStream = UnixStream;
+pub type IpcClientReadHalf = OwnedReadHalf;
+pub type IpcClientWriteHalf = OwnedWriteHalf;
+
+pub type IpcServerStream = UnixStream;
+pub type IpcServerReadHalf = OwnedReadHalf;
+pub type IpcServerWriteHalf = OwnedWriteHalf;
+
+/// Splits a connected client IPC stream into owned read and write halves.
+pub fn split_ipc_client_stream(stream: IpcClientStream) -> (IpcClientReadHalf, IpcClientWriteHalf) {
+    stream.into_split()
+}
+
+/// Splits an accepted server IPC stream into owned read and write halves.
+pub fn split_ipc_server_stream(stream: IpcServerStream) -> (IpcServerReadHalf, IpcServerWriteHalf) {
+    stream.into_split()
+}
+
+/// Connects to the daemon's Unix domain socket at `endpoint_path`.
+pub async fn connect_ipc_stream(endpoint_path: &Path) -> io::Result<IpcClientStream> {
+    UnixStream::connect(endpoint_path).await
+}
+
+/// Returns `true` if a live daemon is currently accepting connections at `endpoint_path`.
+pub async fn probe_ipc_endpoint_alive(endpoint_path: &Path, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, UnixStream::connect(endpoint_path)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Cross-platform IPC listener backed by a `0600` Unix domain socket on Unix.
+pub struct IpcServerListener {
+    inner: UnixListener,
+}
+
+impl IpcServerListener {
+    pub async fn bind(endpoint_path: &Path) -> io::Result<Self> {
+        if let Some(parent) = endpoint_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if endpoint_path.exists() {
+            if probe_ipc_endpoint_alive(endpoint_path, Duration::from_millis(250)).await {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "another OpenBoxSync daemon is already listening on {}",
+                        endpoint_path.display()
+                    ),
+                ));
+            }
+            fs::remove_file(endpoint_path)?;
+        }
+        let inner = UnixListener::bind(endpoint_path)?;
+        fs::set_permissions(endpoint_path, fs::Permissions::from_mode(0o600))?;
+        Ok(Self { inner })
+    }
+
+    pub async fn accept(&self) -> io::Result<IpcServerStream> {
+        let (stream, _addr) = self.inner.accept().await?;
+        Ok(stream)
+    }
+
+    pub fn cleanup_endpoint_file(endpoint_path: &Path) {
+        let _ = fs::remove_file(endpoint_path);
+    }
+}
+
+/// Resolves the real user's home directory strictly from `/etc/passwd` (`getpwuid_r`).
+pub fn resolve_real_user_home_path() -> io::Result<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let mut buf_len: usize = 16384;
+
+    loop {
+        let mut buf: Vec<libc::c_char> = vec![0; buf_len];
+        let mut pwd = MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = ptr::null_mut();
+
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut result,
+            )
+        };
+
+        if rc == 0 {
+            if result.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no /etc/passwd entry for uid {uid}"),
+                ));
+            }
+            let pwd = unsafe { pwd.assume_init() };
+            if pwd.pw_dir.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("empty pw_dir in /etc/passwd for uid {uid}"),
+                ));
+            }
+            let dir_bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes().to_vec();
+            if dir_bytes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("empty home directory for uid {uid}"),
+                ));
+            }
+            return Ok(PathBuf::from(OsString::from_vec(dir_bytes)));
+        }
+
+        if rc == libc::ERANGE {
+            buf_len = buf_len.saturating_mul(2);
+            if buf_len > 1024 * 1024 {
+                return Err(io::Error::other("getpwuid_r buffer exceeded 1 MiB"));
+            }
+            continue;
+        }
+
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+}
+
+pub fn default_non_portable_state_root_for(real_home: &Path) -> PathBuf {
+    real_home.join(".local").join("share").join("openboxsync")
+}
+
+pub fn default_system_state_root_path() -> PathBuf {
+    PathBuf::from("/var/lib/openboxsync")
+}
+
+pub fn read_host_machine_id_platform() -> io::Result<String> {
+    let read_from = |path: &Path| -> io::Result<String> {
+        let raw = fs::read_to_string(path)?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("machine-id file is empty: {}", path.display()),
+            ));
+        }
+        Ok(trimmed)
+    };
+    match read_from(Path::new("/etc/machine-id")) {
+        Ok(id) => Ok(id),
+        Err(first_err) => read_from(Path::new("/var/lib/dbus/machine-id")).map_err(|_| first_err),
+    }
+}
+
+pub fn apply_owner_only_dir_acl(dir: &Path, strict: bool) -> io::Result<()> {
+    apply_file_permissions_with(0o700, strict, |m| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(m))
+    })
+}
+
+pub fn apply_owner_only_file_acl(path: &Path, strict: bool) -> io::Result<()> {
+    apply_file_permissions_with(0o600, strict, |m| {
+        fs::set_permissions(path, fs::Permissions::from_mode(m))
+    })
+}
+
+/// On Unix, secrets are protected by `0600` files inside a `0700` `<state_root>/auth/` directory.
+pub fn protect_secret_bytes(plaintext: &[u8]) -> io::Result<Vec<u8>> {
+    Ok(plaintext.to_vec())
+}
+
+/// On Unix, secret files are read directly after verifying `0600` filesystem isolation.
+pub fn unprotect_secret_bytes(stored: &[u8]) -> io::Result<Vec<u8>> {
+    Ok(stored.to_vec())
+}
+
+/// Returns POSIX `(dev, ino)` file identity when `ino > 0`.
+pub fn file_identity_for_path(path: &Path, meta: Option<&fs::Metadata>) -> Option<FileIdentity> {
+    let owned_meta;
+    let m = match meta {
+        Some(existing) => existing,
+        None => {
+            owned_meta = fs::symlink_metadata(path).ok()?;
+            &owned_meta
+        }
+    };
+    let ino = m.ino() as i64;
+    if ino > 0 {
+        Some(FileIdentity {
+            dev: m.dev() as i64,
+            ino,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn metadata_device_id(_path: &Path, meta: &fs::Metadata) -> Option<i64> {
+    Some(meta.dev() as i64)
+}
+
+pub fn open_url_on_host_platform(
+    url: &str,
+    real_home: &RealUserHome,
+    state_root: Option<&Path>,
+) -> io::Result<()> {
+    let mut cmd = Command::new("xdg-open");
+    sanitize_host_command_env(&mut cmd, real_home, state_root);
+    cmd.arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// On Unix, `openboxsync-ui` handles native folder pickers (`kdialog`/`zenity` with sanitized env).
+pub fn open_native_directory_picker_platform(
+    _title: &str,
+    _initial_dir: Option<&Path>,
+) -> Option<io::Result<Option<PathBuf>>> {
+    None
+}
+
+pub fn configure_detached_command(cmd: &mut Command) {
+    // SAFETY: `libc::setsid()` is async-signal-safe and called inside `pre_exec` immediately after `fork`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn terminate_child_process_tree(pid: u32) {
+    if pid > 0 {
+        // SAFETY: sending `SIGKILL` to the child's dedicated process group created via `setsid`.
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+/// Cross-process advisory exclusive file lock backed by `flock(LOCK_EX | LOCK_NB)`.
+pub struct AdvisoryFileLock {
+    file: File,
+}
+
+impl Drop for AdvisoryFileLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` holds a valid open file descriptor.
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+impl AdvisoryFileLock {
+    pub async fn acquire_exclusive(
+        lock_path: &Path,
+        mut cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    ) -> io::Result<Self> {
+        if let Some(parent) = lock_path.parent() {
+            ensure_dir_0700(parent)?;
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path)?;
+
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = io::Error::last_os_error();
+            let would_block = err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+                || err.kind() == io::ErrorKind::Interrupted;
+            if !would_block {
+                return Err(err);
+            }
+
+            if let Some(ref mut rx) = cancel {
+                if *rx.borrow() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "lock acquisition cancelled",
+                    ));
+                }
+                tokio::select! {
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "lock acquisition cancelled",
+                            ));
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+}

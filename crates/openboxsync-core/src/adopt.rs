@@ -6,6 +6,9 @@ use crate::db::{
 };
 use crate::ignore::{normalize_rel_path, GlobalIgnoreConfig, IgnoreFilter, BOXIGNORE_FILENAME};
 use crate::paths::AppPaths;
+use crate::platform::{
+    file_identity_for_path, remove_file_with_lock_retry, rename_with_lock_retry, to_os_fs_path,
+};
 use crate::queue::{TransferLane, TwoLaneExecutor};
 pub use crate::reconciler::CancelSignal;
 use crate::reconciler::{
@@ -763,7 +766,7 @@ impl CaseRenameFs for StdCaseRenameFs {
     }
 
     fn rename_in_dir(&self, dir: &Path, from_name: &str, to_name: &str) -> io::Result<()> {
-        fs::rename(dir.join(from_name), dir.join(to_name))
+        rename_with_lock_retry(&dir.join(from_name), &dir.join(to_name))
     }
 }
 
@@ -4349,10 +4352,10 @@ impl AdoptionExecutor {
         local_delete_files.sort();
         local_delete_files.dedup();
         for rel in local_delete_files {
-            let full = effective_dir.join(&rel);
+            let full = to_os_fs_path(&effective_dir.join(&rel));
             match fs::symlink_metadata(&full) {
                 Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-                    fs::remove_file(&full)?;
+                    remove_file_with_lock_retry(&full)?;
                     report.local_deletes += 1;
                 }
                 Ok(_) => {}
@@ -4810,18 +4813,15 @@ async fn execute_adopt_transfer_job(
                     fs::symlink_metadata(&old_path),
                     fs::symlink_metadata(&final_target),
                 ) {
-                    #[cfg(unix)]
-                    let is_distinct = {
-                        use std::os::unix::fs::MetadataExt;
-                        old_meta.dev() != dst_meta.dev() || old_meta.ino() != dst_meta.ino()
-                    };
-                    #[cfg(not(unix))]
-                    let is_distinct = {
-                        let _ = (&old_meta, &dst_meta);
-                        false
+                    let is_distinct = match (
+                        file_identity_for_path(&old_path, Some(&old_meta)),
+                        file_identity_for_path(&final_target, Some(&dst_meta)),
+                    ) {
+                        (Some(a), Some(b)) => a != b,
+                        _ => false,
                     };
                     if is_distinct {
-                        let _ = fs::remove_file(&stage_path);
+                        let _ = remove_file_with_lock_retry(&stage_path);
                         return Err(AdoptionError::Io(io::Error::new(
                             io::ErrorKind::AlreadyExists,
                             format!(
@@ -4832,11 +4832,11 @@ async fn execute_adopt_transfer_job(
                     }
                 }
                 if let Err(err) = unlink_local_path(&old_path) {
-                    let _ = fs::remove_file(&stage_path);
+                    let _ = remove_file_with_lock_retry(&stage_path);
                     return Err(AdoptionError::Io(err));
                 }
-                if let Err(err) = fs::rename(&stage_path, &final_target) {
-                    let _ = fs::remove_file(&stage_path);
+                if let Err(err) = rename_with_lock_retry(&stage_path, &final_target) {
+                    let _ = remove_file_with_lock_retry(&stage_path);
                     return Err(AdoptionError::Io(err));
                 }
                 let fresh_snap = snapshot_single_local_with_inodes(

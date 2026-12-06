@@ -1,4 +1,8 @@
 pub mod daemon;
+#[cfg(target_os = "linux")]
+pub mod fuse_mount;
+#[cfg(not(target_os = "linux"))]
+#[path = "fuse_mount_stub.rs"]
 pub mod fuse_mount;
 pub mod ipc_server;
 pub mod mount_watch;

@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
 use openboxsync_core::auth::{AuthError, AuthProvider};

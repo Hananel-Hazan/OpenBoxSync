@@ -4,25 +4,32 @@ use openboxsync_core::db::{
     ItemType, NewRejectedUpload, StateStore, SyncMode, SyncState, TrackedItem, TransferDirection,
     TransferSession, UploadRejectionReason,
 };
+#[cfg(target_os = "linux")]
+use openboxsync_core::ipc::{BadgesStatusDto, XATTR_OPENBOXSYNC_PIN, XATTR_OPENBOXSYNC_STATUS};
 use openboxsync_core::ipc::{
-    BadgesStatusDto, IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry,
-    PathBadgeStatus, XATTR_OPENBOXSYNC_PIN, XATTR_OPENBOXSYNC_STATUS,
+    IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry, PathBadgeStatus,
 };
 use openboxsync_core::paths::{AppPaths, RealUserHome};
 use openboxsync_core::startup::{
-    initialize_sync_root, probe_fuse_available, unmount_fuse_mountpoint, MountTable,
-    StartupEnvironment, DEFAULT_STALE_BOXPART_AGE,
+    initialize_sync_root, MountTable, StartupEnvironment, DEFAULT_STALE_BOXPART_AGE,
 };
+#[cfg(target_os = "linux")]
+use openboxsync_core::startup::{probe_fuse_available, unmount_fuse_mountpoint};
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
 use serde_json::json;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -147,6 +154,7 @@ async fn mount_idle_events_mock(server: &MockServer) {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 fn lgetxattr_string(path: &Path, name: &str) -> io::Result<String> {
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     let c_name = CString::new(name).unwrap();
@@ -166,6 +174,7 @@ fn lgetxattr_string(path: &Path, name: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[cfg(target_os = "linux")]
 fn llistxattr_names(path: &Path) -> io::Result<Vec<String>> {
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     let mut buf = vec![0u8; 1024];
@@ -181,6 +190,7 @@ fn llistxattr_names(path: &Path) -> io::Result<Vec<String>> {
         .collect())
 }
 
+#[cfg(target_os = "linux")]
 fn lsetxattr_bytes(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     let c_name = CString::new(name).unwrap();
@@ -200,6 +210,7 @@ fn lsetxattr_bytes(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn lremovexattr_name(path: &Path, name: &str) -> io::Result<()> {
     let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     let c_name = CString::new(name).unwrap();
@@ -215,6 +226,7 @@ fn badge_map(entries: Vec<PathBadgeEntry>) -> HashMap<String, PathBadgeEntry> {
     entries.into_iter().map(|e| (e.path.clone(), e)).collect()
 }
 
+#[cfg(target_os = "linux")]
 fn copy_dir_recursive(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).unwrap();
     for entry in fs::read_dir(src).unwrap() {
@@ -802,6 +814,7 @@ async fn test_query_path_badges_recursive_rollup_across_disk_roots_precedence() 
     daemon.wait().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_fuse_xattr_status_and_pin_read_write_remove_and_rollup() {
     if !probe_fuse_available() {
@@ -986,6 +999,7 @@ async fn test_fuse_xattr_status_and_pin_read_write_remove_and_rollup() {
     daemon.wait().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_python_filemanager_extension_ipc_and_gio_emblems() {
     if !probe_fuse_available() {
@@ -1172,6 +1186,7 @@ async fn test_python_filemanager_extension_ipc_and_gio_emblems() {
     daemon.wait().await;
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_cli_badges_install_status_uninstall_zero_leftovers_and_thunar_uca_preservation() {
     let tmp = TempDir::new().unwrap();
@@ -1287,6 +1302,7 @@ fn test_cli_badges_install_status_uninstall_zero_leftovers_and_thunar_uca_preser
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_dolphin_kf6_overlay_plugin_cmake_build_and_exported_symbols() {
     let kf6_header = Path::new("/usr/include/KF6/KIOCore/KOverlayIconPlugin");
@@ -1541,7 +1557,7 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
     raw_frame.push(b'\n');
 
     for _ in 0..16 {
-        if let Ok(mut s) = tokio::net::UnixStream::connect(&sock).await {
+        if let Ok(mut s) = openboxsync_core::platform::connect_ipc_stream(&sock).await {
             let _ = tokio::io::AsyncWriteExt::write_all(&mut s, &raw_frame).await;
             drop(s);
         }
@@ -1836,6 +1852,7 @@ async fn test_badge_stays_syncing_across_queued_watch_op_and_smart_sync_now_skip
     daemon.wait().await;
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_python_badge_cache_negative_entries_and_config_cache() {
     let tmp = TempDir::new().unwrap();

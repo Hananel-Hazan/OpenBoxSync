@@ -1,0 +1,514 @@
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// Threshold (in UTF-16 code units / characters) beyond which Windows paths are prefixed
+/// with `\\?\` (or `\\?\UNC\`) to avoid legacy 260-character `MAX_PATH` failures.
+pub const WINDOWS_EXTENDED_PATH_THRESHOLD: usize = 240;
+
+/// Activity log category recorded when a remote Box item cannot be materialized on Windows
+/// due to reserved device names, forbidden characters, or trailing dots/spaces.
+pub const ACTIVITY_CATEGORY_WINDOWS_NAME_INCOMPATIBLE: &str = "windows_name_incompatible";
+
+/// Backoff delays used when retrying filesystem operations blocked by transient Windows
+/// mandatory file locks (e.g., Office, antivirus real-time scan, Search Indexer).
+const LOCK_RETRY_DELAYS_MS: &[u64] = &[25, 50, 100, 200, 400];
+
+/// Cross-platform file identity (`(dev, ino)` on Unix, `(volume_serial, file_index)` on Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub dev: i64,
+    pub ino: i64,
+}
+
+/// Strictly normalizes a relative sync path to forward slashes (`/`), stripping leading/trailing
+/// separators and collapsing repeated slashes. Used across all platforms before storing or
+/// querying `rel_path` in SQLite.
+pub fn normalize_rel_path_slashes(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+/// Converts a `/`-normalized relative path into an OS-native path under `root`, applying
+/// Windows extended-length (`\\?\`) prefixing when needed on Windows.
+pub fn rel_path_to_local_path(root: &Path, rel_path: &str) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for seg in rel_path.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        out.push(seg);
+    }
+    to_os_fs_path(&out)
+}
+
+/// Pure, cross-platform formatter adding the Windows `\\?\` (or `\\?\UNC\`) extended-length prefix
+/// to an absolute Windows path when its length reaches `threshold` UTF-16 code units.
+///
+/// Leaves paths that already start with `\\?\` or `\\.\`, relative paths, and short paths untouched.
+pub fn apply_windows_extended_prefix_str(raw: &str, threshold: usize) -> String {
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+        return raw.to_string();
+    }
+
+    // Normalize forward slashes to backslashes for Windows path canonical form.
+    let normalized: String = raw
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect();
+
+    if normalized.encode_utf16().count() < threshold {
+        return raw.to_string();
+    }
+
+    // Check UNC path: `\\server\share\...`
+    if let Some(rest) = normalized.strip_prefix(r"\\") {
+        if !rest.is_empty() && !rest.starts_with('\\') {
+            return format!(r"\\?\UNC\{rest}");
+        }
+    }
+
+    // Check drive-rooted absolute path: `C:\...`
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return format!(r"\\?\{normalized}");
+    }
+
+    raw.to_string()
+}
+
+/// Returns a filesystem path safe for OS calls, applying `\\?\` extended-length prefixing on
+/// Windows when the path exceeds [`WINDOWS_EXTENDED_PATH_THRESHOLD`]. On Unix, returns `path` unchanged.
+pub fn to_os_fs_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let prefixed = apply_windows_extended_prefix_str(&raw, WINDOWS_EXTENDED_PATH_THRESHOLD);
+        if prefixed.as_str() == raw.as_ref() {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(prefixed)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Strips a leading `\\?\UNC\` or `\\?\` prefix for human-readable display/comparison on Windows.
+pub fn strip_windows_extended_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Reason a remote Box filename cannot be created on Windows filesystems.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsNameViolation {
+    Empty,
+    ForbiddenChar { component: String, ch: char },
+    ControlChar { component: String, code: u32 },
+    ReservedDeviceName { component: String, stem: String },
+    TrailingDotOrSpace { component: String },
+}
+
+impl std::fmt::Display for WindowsNameViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "path component is empty"),
+            Self::ForbiddenChar { component, ch } => write!(
+                f,
+                "name '{component}' contains Windows-forbidden character '{ch}'"
+            ),
+            Self::ControlChar { component, code } => write!(
+                f,
+                "name '{component}' contains Windows-forbidden control character (0x{code:02X})"
+            ),
+            Self::ReservedDeviceName { component, stem } => write!(
+                f,
+                "name '{component}' uses Windows reserved device name '{stem}'"
+            ),
+            Self::TrailingDotOrSpace { component } => write!(
+                f,
+                "name '{component}' ends with a dot or space, which Windows does not allow"
+            ),
+        }
+    }
+}
+
+const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Validates a single path segment (file or folder name) against Windows filename rules:
+/// - Forbidden characters: `< > : " / \ | ? *` and ASCII control chars `0x00..=0x1F`
+/// - Reserved DOS device names (case-insensitive, bare or with extension like `CON.txt` or `nul.tar.gz`)
+/// - Trailing ASCII space `' '` or dot `'.'`
+pub fn validate_windows_component_name(name: &str) -> Result<(), WindowsNameViolation> {
+    if name.is_empty() {
+        return Err(WindowsNameViolation::Empty);
+    }
+
+    for ch in name.chars() {
+        let code = ch as u32;
+        if code <= 0x1F {
+            return Err(WindowsNameViolation::ControlChar {
+                component: name.to_string(),
+                code,
+            });
+        }
+        if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+            return Err(WindowsNameViolation::ForbiddenChar {
+                component: name.to_string(),
+                ch,
+            });
+        }
+    }
+
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(WindowsNameViolation::TrailingDotOrSpace {
+            component: name.to_string(),
+        });
+    }
+
+    // Windows treats reserved names as invalid both bare (`CON`) and with any extension (`CON.txt`,
+    // `CON .txt`, `nul.tar.gz`). Strip trailing spaces/dots from the first dot-delimited stem.
+    let raw_stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper_stem = raw_stem.to_ascii_uppercase();
+    if WINDOWS_RESERVED_DEVICE_NAMES.contains(&upper_stem.as_str()) {
+        return Err(WindowsNameViolation::ReservedDeviceName {
+            component: name.to_string(),
+            stem: upper_stem,
+        });
+    }
+
+    Ok(())
+}
+
+/// Validates every segment of a `/`-separated relative Box path against Windows filename rules.
+pub fn validate_windows_rel_path(rel_path: &str) -> Result<(), WindowsNameViolation> {
+    let trimmed = rel_path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(WindowsNameViolation::Empty);
+    }
+    for segment in trimmed.split('/') {
+        validate_windows_component_name(segment)?;
+    }
+    Ok(())
+}
+
+/// Returns `true` when `err` represents a transient Windows file-sharing or mandatory lock error
+/// (`ERROR_SHARING_VIOLATION` = 32, `ERROR_LOCK_VIOLATION` = 33, or transient `ERROR_ACCESS_DENIED` = 5
+/// during Office saves / antivirus scans).
+pub fn is_transient_lock_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        if matches!(err.raw_os_error(), Some(32 | 33 | 5)) {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // Still recognize explicit raw codes in cross-platform unit tests if constructed.
+        let _ = err;
+    }
+    false
+}
+
+/// Pure helper testing whether a Windows raw Win32 error code is a transient sharing/lock error.
+pub fn is_windows_sharing_or_lock_code(code: i32) -> bool {
+    matches!(code, 32 | 33 | 5)
+}
+
+/// Retries a fallible filesystem operation on transient Windows mandatory file locks using
+/// bounded exponential backoff (`25ms -> 50ms -> 100ms -> 200ms -> 400ms`).
+pub fn retry_on_lock_io_with<T, F, P>(
+    mut op: F,
+    is_retryable: P,
+    delays_ms: &[u64],
+) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+    P: Fn(&io::Error) -> bool,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if attempt < delays_ms.len() && is_retryable(&err) => {
+                let ms = delays_ms[attempt];
+                attempt += 1;
+                if ms > 0 {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Retries a synchronous filesystem operation when Windows returns a transient sharing/lock error.
+pub fn retry_on_lock_io<T, F>(op: F) -> io::Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    retry_on_lock_io_with(op, is_transient_lock_error, LOCK_RETRY_DELAYS_MS)
+}
+
+/// Atomically renames `from` -> `to`, applying Windows `\\?\` extended-path prefixing and
+/// bounded retry around Windows mandatory file locks (Office / antivirus handles).
+pub fn rename_with_lock_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let src = to_os_fs_path(from);
+    let dst = to_os_fs_path(to);
+    retry_on_lock_io(|| fs::rename(&src, &dst))
+}
+
+/// Removes a file, applying Windows `\\?\` extended-path prefixing and bounded retry around
+/// transient Windows sharing/lock errors.
+pub fn remove_file_with_lock_retry(path: &Path) -> io::Result<()> {
+    let target = to_os_fs_path(path);
+    retry_on_lock_io(|| fs::remove_file(&target))
+}
+
+/// Removes a directory recursively, applying Windows `\\?\` extended-path prefixing and bounded
+/// retry around transient Windows sharing/lock errors.
+pub fn remove_dir_all_with_lock_retry(path: &Path) -> io::Result<()> {
+    let target = to_os_fs_path(path);
+    retry_on_lock_io(|| fs::remove_dir_all(&target))
+}
+
+/// Derives a deterministic, collision-resistant Windows Named Pipe path
+/// (`\\.\pipe\openboxsync-<24-hex>`) from an IPC endpoint / state-root `socket_path`.
+///
+/// Normalizes path separators and case (ASCII lowercase) so `C:\Users\Alice\state\run.sock`
+/// and `c:/users/alice/state/run.sock` always map to the exact same Named Pipe.
+pub fn windows_pipe_name_for_path(socket_path: &Path) -> String {
+    let mut normalized = PathBuf::new();
+    for comp in socket_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let canonical = strip_windows_extended_prefix(&normalized.to_string_lossy())
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let digest = Sha256::digest(canonical.as_bytes());
+    let short_hex = hex::encode(&digest[..12]);
+    format!(r"\\.\pipe\openboxsync-{short_hex}")
+}
+
+/// Checks if a portable `<exe>.home` directory exists beside `exe_path` (e.g.,
+/// `OpenBoxSync.exe.home\` beside `OpenBoxSync.exe`, or `openboxsync.exe.home\` beside
+/// `openboxsync.exe`), returning that directory when present on disk.
+pub fn detect_portable_exe_home_dir(exe_path: &Path) -> Option<PathBuf> {
+    let mut candidate = exe_path.as_os_str().to_os_string();
+    candidate.push(".home");
+    let direct = PathBuf::from(candidate);
+    if direct.is_dir() {
+        return Some(direct);
+    }
+
+    // Also support launching `openboxsync-ui.exe` next to `OpenBoxSync.exe.home` or `openboxsync.exe.home`.
+    if let Some(dir) = exe_path.parent() {
+        for shared_name in ["OpenBoxSync.exe.home", "openboxsync.exe.home"] {
+            let sibling = dir.join(shared_name);
+            if sibling.is_dir() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_rel_path_slashes_converts_backslashes_and_collapses() {
+        assert_eq!(normalize_rel_path_slashes(r"a\b\c.txt"), "a/b/c.txt");
+        assert_eq!(normalize_rel_path_slashes("/a//b/./c/"), "a/b/c");
+        assert_eq!(normalize_rel_path_slashes(r"\foo\\bar\"), "foo/bar");
+        assert_eq!(normalize_rel_path_slashes(""), "");
+    }
+
+    #[test]
+    fn test_windows_extended_path_prefixing() {
+        // Short paths are untouched
+        assert_eq!(
+            apply_windows_extended_prefix_str(r"C:\Users\Alice\Box\a.txt", 240),
+            r"C:\Users\Alice\Box\a.txt"
+        );
+        // Long drive-rooted path gets `\\?\`
+        let long_tail = "segment/".repeat(35);
+        let long_drive = format!(r"C:\Users\Alice\{long_tail}file.pdf");
+        let prefixed = apply_windows_extended_prefix_str(&long_drive, 240);
+        assert!(prefixed.starts_with(r"\\?\C:\Users\Alice\"));
+        assert!(!prefixed.contains('/'));
+        assert_eq!(
+            strip_windows_extended_prefix(&prefixed),
+            long_drive.replace('/', r"\")
+        );
+
+        // Long UNC path gets `\\?\UNC\`
+        let long_unc = format!(r"\\fileserver\share\{long_tail}file.pdf");
+        let prefixed_unc = apply_windows_extended_prefix_str(&long_unc, 240);
+        assert!(prefixed_unc.starts_with(r"\\?\UNC\fileserver\share\"));
+        assert_eq!(
+            strip_windows_extended_prefix(&prefixed_unc),
+            long_unc.replace('/', r"\")
+        );
+
+        // Already prefixed path is idempotent
+        assert_eq!(apply_windows_extended_prefix_str(&prefixed, 240), prefixed);
+    }
+
+    #[test]
+    fn test_validate_windows_component_and_rel_path_rules() {
+        // Valid names
+        assert!(validate_windows_rel_path("Documents/2026/report_final.pdf").is_ok());
+        assert!(validate_windows_rel_path("console/printer/com10.txt").is_ok());
+        assert!(validate_windows_rel_path("שלום/תיקייה/file (1).xlsx").is_ok());
+
+        // Reserved DOS device names (bare, lowercase, with extension, or trailing spaces before dot)
+        for bad in [
+            "CON",
+            "con.txt",
+            "Prn.pdf",
+            "AUX",
+            "nul.tar.gz",
+            "COM1",
+            "com9.log",
+            "LPT1.doc",
+            "lpt9",
+            "sub/NUL/file.txt",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_rel_path(bad),
+                    Err(WindowsNameViolation::ReservedDeviceName { .. })
+                ),
+                "expected ReservedDeviceName for '{bad}'"
+            );
+        }
+
+        // Forbidden characters
+        for bad in [
+            "a<b.txt",
+            "a>b.txt",
+            "12:30 meeting.txt",
+            r#"quote"name.txt"#,
+            "pipe|name.txt",
+            "what?.txt",
+            "star*.txt",
+            r"back\slash.txt",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_component_name(bad),
+                    Err(WindowsNameViolation::ForbiddenChar { .. })
+                ),
+                "expected ForbiddenChar for '{bad}'"
+            );
+        }
+
+        // Control chars
+        assert!(matches!(
+            validate_windows_component_name("line\nbreak.txt"),
+            Err(WindowsNameViolation::ControlChar { .. })
+        ));
+
+        // Trailing dot or space
+        for bad in ["trailing.", "trailing ", "sub/dir./file.txt", "sub/dir /a"] {
+            assert!(
+                matches!(
+                    validate_windows_rel_path(bad),
+                    Err(WindowsNameViolation::TrailingDotOrSpace { .. })
+                ),
+                "expected TrailingDotOrSpace for '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_retry_on_lock_io_retries_transient_errors_and_stops_on_fatal() {
+        let mut attempts = 0usize;
+        let result = retry_on_lock_io_with(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from_raw_os_error(32))
+                } else {
+                    Ok("succeeded")
+                }
+            },
+            |e| {
+                e.raw_os_error()
+                    .is_some_and(is_windows_sharing_or_lock_code)
+            },
+            &[0, 0, 0, 0],
+        )
+        .unwrap();
+        assert_eq!(result, "succeeded");
+        assert_eq!(attempts, 3);
+
+        // Non-lock error fails immediately on first attempt
+        let mut fatal_attempts = 0usize;
+        let fatal = retry_on_lock_io_with(
+            || -> io::Result<()> {
+                fatal_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            },
+            |e| {
+                e.raw_os_error()
+                    .is_some_and(is_windows_sharing_or_lock_code)
+            },
+            &[0, 0, 0],
+        );
+        assert!(fatal.is_err());
+        assert_eq!(fatal_attempts, 1);
+    }
+
+    #[test]
+    fn test_windows_pipe_name_is_deterministic_and_case_separator_insensitive() {
+        let p1 = windows_pipe_name_for_path(Path::new(r"C:\Users\Alice\OpenBoxSync\run.sock"));
+        let p2 = windows_pipe_name_for_path(Path::new("c:/users/alice/openboxsync/run.sock"));
+        let p3 = windows_pipe_name_for_path(Path::new(r"C:\Users\Bob\OpenBoxSync\run.sock"));
+        assert!(p1.starts_with(r"\\.\pipe\openboxsync-"));
+        assert_eq!(p1, p2);
+        assert_ne!(p1, p3);
+    }
+
+    #[test]
+    fn test_detect_portable_exe_home_dir_finds_exe_home_and_sibling_home() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let exe = tmp.path().join("OpenBoxSync.exe");
+        let ui_exe = tmp.path().join("openboxsync-ui.exe");
+        let portable = tmp.path().join("OpenBoxSync.exe.home");
+
+        assert_eq!(detect_portable_exe_home_dir(&exe), None);
+        fs::create_dir_all(&portable).unwrap();
+        assert_eq!(detect_portable_exe_home_dir(&exe), Some(portable.clone()));
+        assert_eq!(detect_portable_exe_home_dir(&ui_exe), Some(portable));
+    }
+}

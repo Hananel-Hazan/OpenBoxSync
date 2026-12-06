@@ -13,6 +13,7 @@ use openboxsync_daemon::ipc_server::IpcServerError;
 use openboxsync_daemon::notifications::{NotificationUrgency, Notifier};
 use serde_json::json;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -109,8 +110,11 @@ async fn test_ipc_socket_permissions_pause_resume_duplicate_guard_and_quit() {
     let sock = daemon.socket_path.clone();
     assert!(sock.exists());
 
-    let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     // Ping & Status
     let ping = IpcClient::send(&sock, &IpcRequest::Ping).await.unwrap();
@@ -1105,9 +1109,9 @@ async fn test_top_level_cross_folder_moves_use_shallow_scan_and_pair_without_cra
         openboxsync_core::transfers::metadata_mtime_ns(&fs::symlink_metadata(p).unwrap())
     };
     let dev_ino = |p: &std::path::Path| {
-        use std::os::unix::fs::MetadataExt;
-        let m = fs::symlink_metadata(p).unwrap();
-        (Some(m.dev() as i64), Some(m.ino() as i64))
+        openboxsync_core::platform::file_identity_for_path(p, None)
+            .map(|id| (Some(id.dev), Some(id.ino)))
+            .unwrap_or((None, None))
     };
 
     let (dest_dev, dest_ino) = dev_ino(&dest_dir);
@@ -1367,9 +1371,9 @@ async fn test_collaborated_403_move_rollback_notifies_suppresses_echo_and_copies
 
     let now = format_utc(Utc::now());
     let dev_ino = |p: &std::path::Path| {
-        use std::os::unix::fs::MetadataExt;
-        let m = fs::symlink_metadata(p).unwrap();
-        (Some(m.dev() as i64), Some(m.ino() as i64))
+        openboxsync_core::platform::file_identity_for_path(p, None)
+            .map(|id| (Some(id.dev), Some(id.ino)))
+            .unwrap_or((None, None))
     };
     let mtime_ns = openboxsync_core::transfers::metadata_mtime_ns(
         &fs::symlink_metadata(&shared_file).unwrap(),
@@ -1671,6 +1675,7 @@ async fn test_self_update_ipc_rejects_tampered_checksum_and_atomically_swaps_ver
 
     let installed_appimage = tmp.path().join(asset_name);
     fs::write(&installed_appimage, &old_bytes).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&installed_appimage, fs::Permissions::from_mode(0o755)).unwrap();
 
     let store = StateStore::open_in_app_paths(&paths).unwrap();

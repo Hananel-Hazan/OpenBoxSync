@@ -9,6 +9,7 @@ use crate::ignore::{
     normalize_rel_path, validate_user_ignore_pattern, GlobalIgnoreRule, IgnoreFilter,
     IgnorePathEvaluation, IgnorePresetId, BOXIGNORE_FILENAME, PROTECTED_BUILTIN_PATTERNS,
 };
+use crate::platform::{connect_ipc_stream, probe_ipc_endpoint_alive, split_ipc_client_stream};
 use crate::queue::QueueMetricsSnapshot;
 use crate::reconciler::{ConflictResolutionChoice, DeselectDirtyPolicy};
 use crate::startup::{effective_sync_root_path, AuthHealth, RecoveryIssue};
@@ -25,7 +26,6 @@ use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 pub const MAX_IPC_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BADGE_QUERY_PATHS: usize = 2048;
@@ -1581,14 +1581,14 @@ impl IpcClient {
     ) -> Result<IpcResponse, IpcError> {
         tokio::time::timeout(timeout, async {
             let stream =
-                UnixStream::connect(socket_path)
+                connect_ipc_stream(socket_path)
                     .await
                     .map_err(|source| IpcError::Connect {
                         path: socket_path.display().to_string(),
                         source,
                     })?;
 
-            let (reader, mut writer) = stream.into_split();
+            let (reader, mut writer) = split_ipc_client_stream(stream);
             let mut line = serde_json::to_vec(request)?;
             line.push(b'\n');
             writer.write_all(&line).await?;
@@ -1611,10 +1611,7 @@ impl IpcClient {
 
 /// Checks whether a live daemon is actively listening on `socket_path`.
 pub async fn is_socket_alive(socket_path: &Path) -> bool {
-    matches!(
-        tokio::time::timeout(SOCKET_PING_TIMEOUT, UnixStream::connect(socket_path)).await,
-        Ok(Ok(_))
-    )
+    probe_ipc_endpoint_alive(socket_path, SOCKET_PING_TIMEOUT).await
 }
 
 pub async fn read_line_capped<R: AsyncBufReadExt + Unpin>(

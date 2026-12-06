@@ -79,8 +79,9 @@
 
 ---
 
-## Upcoming & Future Exploration (`v0.6+`)
+## Upcoming & In-Progress (`v0.6+`)
 
-- [ ] **Cross-Platform Core & Windows Support (`v0.6+`):** Platform-abstracted IPC (Named Pipes), portable `.exe.home` mode, Win32 tray & toast notifications, `WM_DEVICECHANGE` removable/VeraCrypt drive auto-resume, mandatory file-lock retries, and native Windows `OnlineOnly` sync & Explorer badges via the built-in Windows Cloud Files API (`CfApi`, no kernel driver required).
+- [x] **Cross-Platform Core Abstraction & Windows Two-Way Sync:** Isolated OS-specific primitives behind platform seams (`run.sock` vs current-user-DACL Windows Named Pipes, `getpwuid_r` vs Known Folders + portable `<exe>.home\`, `/etc/machine-id` vs `MachineGuid`, `chmod 0600` vs NTFS owner-only ACLs + DPAPI token protection, `.desktop` vs `HKCU\...\Run` autostart, `ksni`/`zbus` vs Win32 `Shell_NotifyIconW` tray + Toast notifications, and `/proc/self/mountinfo` vs `WM_DEVICECHANGE` volume monitoring), hardened Windows sync safety (strict `/` SQLite `rel_path`s, `\\?\` extended-length paths, reserved/forbidden filename validation, mandatory file-lock retries, and NTFS file-index move detection), and added a `windows-latest` CI gate.
+- [ ] **Windows Native `OnlineOnly` (`CfApi`), Explorer Badges & Windows Packaging (`v0.6.x`):** Built-in Windows Cloud Files API (`CfApi` / `cldapi.dll`) virtual placeholders, Explorer cloud badges/menus, and `OpenBoxSync-windows-x86_64.zip` release packaging.
 - [ ] **Real-Hardware ARM64 (`aarch64`) Validation:** Community testing and polish on Raspberry Pi, Asahi Linux, and ARM64 laptops/SBCs.
 - [ ] Community compatibility feedback & distro-specific polish for GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`) emblem/context-menu extensions.

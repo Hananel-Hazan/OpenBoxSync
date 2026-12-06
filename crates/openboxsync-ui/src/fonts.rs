@@ -1,5 +1,6 @@
 use ab_glyph::{Font as _, FontRef, GlyphId};
 use egui::{FontData, FontDefinitions, FontFamily};
+#[cfg(not(windows))]
 use openboxsync_core::paths::RealUserHome;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -31,6 +32,8 @@ const HOST_FALLBACK_SPECS: &[HostFallbackSpec] = &[
             "dejavusans.ttf",
             "freesans.ttf",
             "liberationsans-regular.ttf",
+            "segoeui.ttf",
+            "arial.ttf",
         ],
         required_char: 'Ж',
         proportional: true,
@@ -172,16 +175,36 @@ pub fn build_unicode_font_definitions(search_dirs: &[PathBuf]) -> FontDefinition
 
 fn default_host_font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    // Resolve real OS user home via `/etc/passwd` (`getpwuid_r`) rather than `$HOME` so portable
-    // `.AppImage.home` mode still discovers `~/.local/share/fonts` and `~/.fonts` cleanly.
-    if let Ok(real_home) = RealUserHome::resolve() {
-        dirs.push(real_home.path().join(".local/share/fonts"));
-        dirs.push(real_home.path().join(".fonts"));
+    #[cfg(windows)]
+    {
+        if let Some(windir) = std::env::var_os("WINDIR").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(windir).join("Fonts"));
+        } else {
+            dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
+        return dirs;
     }
-    dirs.push(PathBuf::from("/usr/local/share/fonts"));
-    dirs.push(PathBuf::from("/usr/share/fonts"));
-    dirs.push(PathBuf::from("/run/current-system/sw/share/X11/fonts"));
-    dirs
+    #[cfg(not(windows))]
+    {
+        // Resolve real OS user home via `/etc/passwd` (`getpwuid_r`) rather than `$HOME` so portable
+        // `.AppImage.home` mode still discovers `~/.local/share/fonts` and `~/.fonts` cleanly.
+        if let Ok(real_home) = RealUserHome::resolve() {
+            dirs.push(real_home.path().join(".local/share/fonts"));
+            dirs.push(real_home.path().join(".fonts"));
+        }
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/run/current-system/sw/share/X11/fonts"));
+        dirs
+    }
 }
 
 fn index_host_font_files(roots: &[PathBuf]) -> HashMap<String, PathBuf> {

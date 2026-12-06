@@ -1,8 +1,9 @@
 use crate::paths::{ensure_dir_0700, AppPaths};
+use crate::platform::{apply_owner_only_file_acl, rename_with_lock_retry};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt as stdfmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 
 /// Maximum size of a single log file (5 MiB).
 pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -28,7 +29,7 @@ struct RotatingFileState {
     logs_dir: PathBuf,
     file_name: String,
     max_file_bytes: u64,
-    file: File,
+    file: Option<File>,
     current_size: u64,
 }
 
@@ -48,27 +49,27 @@ impl RotatingFileState {
         opts.mode(0o600);
 
         let file = opts.open(path)?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        apply_owner_only_file_acl(path, cfg!(unix))?;
         let size = file.metadata()?.len();
         Ok((file, size))
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        self.file.flush()?;
+        if let Some(mut f) = self.file.take() {
+            f.flush()?;
+            // Drop `f` before renaming so Windows does not reject rename with ERROR_SHARING_VIOLATION.
+            drop(f);
+        }
         let active = self.active_path();
         let backup = self.backup_path();
 
-        // Open a temporary dummy handle only after renaming? We replace `self.file` right below,
-        // so first flush and rename, then open the fresh active file.
         if active.exists() {
-            fs::rename(&active, &backup)?;
-            #[cfg(unix)]
-            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600))?;
+            rename_with_lock_retry(&active, &backup)?;
+            apply_owner_only_file_acl(&backup, cfg!(unix))?;
         }
 
         let (new_file, size) = Self::open_active_file(&active)?;
-        self.file = new_file;
+        self.file = Some(new_file);
         self.current_size = size;
         Ok(())
     }
@@ -90,7 +91,15 @@ impl RotatingFileState {
             self.rotate()?;
         }
 
-        self.file.write_all(to_write)?;
+        if self.file.is_none() {
+            let (new_file, size) = Self::open_active_file(&self.active_path())?;
+            self.file = Some(new_file);
+            self.current_size = size;
+        }
+
+        if let Some(ref mut f) = self.file {
+            f.write_all(to_write)?;
+        }
         self.current_size += to_write.len() as u64;
         Ok(buf.len())
     }
@@ -127,7 +136,7 @@ impl RotatingFileWriter {
             logs_dir,
             file_name,
             max_file_bytes,
-            file,
+            file: Some(file),
             current_size,
         };
 
@@ -165,7 +174,10 @@ impl Write for RotatingFileWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.file.flush()
+        if let Some(ref mut f) = guard.file {
+            f.flush()?;
+        }
+        Ok(())
     }
 }
 
@@ -425,6 +437,7 @@ pub fn init_daemon_logging_with_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;

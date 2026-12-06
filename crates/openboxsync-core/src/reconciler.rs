@@ -9,6 +9,11 @@ use crate::ignore::{
     BOXIGNORE_FILENAME,
 };
 use crate::ipc::{save_circuit_breaker_report, CircuitBreakerFolderSummary, CircuitBreakerReport};
+use crate::platform::{
+    file_identity_for_path, metadata_device_id, rel_path_to_local_path,
+    remove_file_with_lock_retry, rename_with_lock_retry, to_os_fs_path, validate_windows_rel_path,
+    ACTIVITY_CATEGORY_WINDOWS_NAME_INCOMPATIBLE,
+};
 use crate::queue::{TransferLane, TwoLaneExecutor};
 use crate::startup::{
     effective_sync_root_path, is_virtual_fuse_fstype, nested_online_only_children,
@@ -31,9 +36,6 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::Notify;
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 pub const DEFAULT_LARGE_CONFLICT_BYTES: u64 = 500 * 1024 * 1024;
 pub const DEFAULT_MAX_LOCAL_DELETES_PER_BATCH: usize = 50;
@@ -704,7 +706,7 @@ where
             .unwrap_or(&norm_start)
             .to_string();
         let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-        let (dev, ino) = extract_dev_ino(&meta, trust_posix_inodes);
+        let (dev, ino) = extract_dev_ino(&full_start, &meta, trust_posix_inodes);
 
         entries.push(LocalSnapshotEntry {
             rel_path: norm_start.clone(),
@@ -910,7 +912,7 @@ fn read_and_filter_dir_children(
         }
 
         let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-        let (dev, ino) = extract_dev_ino(&meta, trust_posix_inodes);
+        let (dev, ino) = extract_dev_ino(&full_path, &meta, trust_posix_inodes);
         let case_key = name.to_lowercase();
 
         by_case_key.entry(case_key).or_default().push(RawDirChild {
@@ -957,10 +959,9 @@ fn read_and_filter_dir_children(
                     .and_then(|m| m.created().ok())
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
-                #[cfg(unix)]
-                let raw_ino = meta_opt.as_ref().map(|m| m.ino() as i64).filter(|&i| i > 0);
-                #[cfg(not(unix))]
-                let raw_ino: Option<i64> = None;
+                let raw_ino = file_identity_for_path(&c.full_path, meta_opt.as_ref())
+                    .map(|id| id.ino)
+                    .filter(|&i| i > 0);
                 (c, created_ns, raw_ino)
             })
             .collect();
@@ -1011,25 +1012,51 @@ fn read_and_filter_dir_children(
     Ok((kept, collisions))
 }
 
-fn extract_dev_ino(meta: &fs::Metadata, trust_posix_inodes: bool) -> (Option<i64>, Option<i64>) {
+fn extract_dev_ino(
+    path: &Path,
+    meta: &fs::Metadata,
+    trust_posix_inodes: bool,
+) -> (Option<i64>, Option<i64>) {
     if !trust_posix_inodes {
         return (None, None);
     }
-    #[cfg(unix)]
-    {
-        let dev = meta.dev() as i64;
-        let ino = meta.ino() as i64;
-        if ino <= 0 {
-            (None, None)
-        } else {
-            (Some(dev), Some(ino))
-        }
+    file_identity_for_path(path, Some(meta))
+        .map(|id| (Some(id.dev), Some(id.ino)))
+        .unwrap_or((None, None))
+}
+
+fn check_windows_incompatible_remote_path(
+    store: &StateStore,
+    root_id: i64,
+    box_id: &str,
+    rel_path: &str,
+    enforce_windows_rules: bool,
+) -> bool {
+    if !enforce_windows_rules {
+        return false;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        (None, None)
-    }
+    let Err(violation) = validate_windows_rel_path(rel_path) else {
+        return false;
+    };
+    let msg = format!(
+        "Skipped remote Box item '{rel_path}' on Windows: {violation}. Rename this item on Box to sync it on Windows."
+    );
+    tracing::warn!(root_id, box_id, rel_path, reason = %violation, "skipping Windows-incompatible Box filename");
+    let _ = store.log_activity(&NewActivityEntry {
+        level: ActivityLevel::Warn,
+        category: ACTIVITY_CATEGORY_WINDOWS_NAME_INCOMPATIBLE.to_string(),
+        sync_root_id: Some(root_id),
+        box_id: Some(box_id.to_string()),
+        rel_path: Some(rel_path.to_string()),
+        message: msg,
+        details_json: Some(
+            serde_json::json!({
+                "reason": violation.to_string(),
+            })
+            .to_string(),
+        ),
+    });
+    true
 }
 
 /// Loads ancestor `.boxignore` files along `rel_prefix` on top of `base_ignore`.
@@ -2337,6 +2364,7 @@ pub struct SyncEngine {
     pub policy: ReconcilePolicy,
     pub mount_table_override: Option<MountTable>,
     pub local_write_hook: Option<LocalWriteHook>,
+    pub enforce_windows_filename_rules: bool,
 }
 
 impl SyncEngine {
@@ -2355,7 +2383,13 @@ impl SyncEngine {
             policy,
             mount_table_override: None,
             local_write_hook: None,
+            enforce_windows_filename_rules: cfg!(windows),
         }
+    }
+
+    pub fn with_windows_filename_rules(mut self, enforce: bool) -> Self {
+        self.enforce_windows_filename_rules = enforce;
+        self
     }
 
     pub fn with_mount_table(mut self, mount_table: MountTable) -> Self {
@@ -2390,6 +2424,7 @@ impl SyncEngine {
             policy,
             mount_table_override: self.mount_table_override.clone(),
             local_write_hook: self.local_write_hook.clone(),
+            enforce_windows_filename_rules: self.enforce_windows_filename_rules,
         }
     }
 
@@ -5834,7 +5869,16 @@ impl SyncEngine {
         }
         for remote in create_local_folders {
             check_cancelled(cancel)?;
-            let local_path = root_dir.join(&remote.rel_path);
+            if check_windows_incompatible_remote_path(
+                &self.store,
+                root.id,
+                &remote.box_id,
+                &remote.rel_path,
+                self.enforce_windows_filename_rules,
+            ) {
+                continue;
+            }
+            let local_path = rel_path_to_local_path(root_dir, &remote.rel_path);
             fs::create_dir_all(&local_path)?;
             folder_id_map.insert(remote.rel_path.clone(), remote.box_id.clone());
             self.store
@@ -5865,14 +5909,23 @@ impl SyncEngine {
                 also_download,
             } = mv
             {
-                let src = root_dir.join(&from_rel_path);
-                let dst = root_dir.join(&to_rel_path);
+                if check_windows_incompatible_remote_path(
+                    &self.store,
+                    root.id,
+                    &box_id,
+                    &to_rel_path,
+                    self.enforce_windows_filename_rules,
+                ) {
+                    continue;
+                }
+                let src = rel_path_to_local_path(root_dir, &from_rel_path);
+                let dst = rel_path_to_local_path(root_dir, &to_rel_path);
                 let mut effective_also_download = also_download;
                 if src.exists() {
                     if let Some(parent) = dst.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::rename(&src, &dst)?;
+                    rename_with_lock_retry(&src, &dst)?;
                     local_move_count += 1;
                 } else if !dst.exists() {
                     if item_type == ItemType::Folder {
@@ -6766,6 +6819,17 @@ impl SyncEngine {
                         continue;
                     }
                 }
+                SyncAction::DownloadFile { ref remote }
+                    if check_windows_incompatible_remote_path(
+                        &self.store,
+                        root.id,
+                        &remote.box_id,
+                        &remote.rel_path,
+                        self.enforce_windows_filename_rules,
+                    ) =>
+                {
+                    continue;
+                }
                 _ => {}
             }
             runnable_transfers.push(action);
@@ -7387,7 +7451,7 @@ impl SyncEngine {
                 );
                 let conflict_path = root_dir.join(&conflict_rel);
                 if local_path.exists() {
-                    fs::rename(&local_path, &conflict_path)?;
+                    rename_with_lock_retry(&local_path, &conflict_path)?;
                 }
 
                 let dl = download_file_resumable(
@@ -9247,7 +9311,7 @@ async fn resolve_small_conflict_transfer(
     if let Some(parent) = conflict_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::rename(&local_path, &conflict_path)?;
+    rename_with_lock_retry(&local_path, &conflict_path)?;
 
     let dl = download_file_resumable(
         client,
@@ -9574,25 +9638,23 @@ pub fn unlink_local_path(target: &Path) -> io::Result<()> {
             ),
         ));
     }
-    let meta = match fs::symlink_metadata(target) {
+    let os_target = to_os_fs_path(target);
+    let meta = match fs::symlink_metadata(&os_target) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     if meta.is_dir() && !meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        let root_dev = Some(meta.dev());
-        #[cfg(not(unix))]
-        let root_dev = None;
-        remove_dir_mount_safe(target, root_dev, live_mounts.as_ref())
+        let root_dev = metadata_device_id(&os_target, &meta);
+        remove_dir_mount_safe(&os_target, root_dev, live_mounts.as_ref())
     } else {
-        fs::remove_file(target)
+        remove_file_with_lock_retry(&os_target)
     }
 }
 
 fn remove_dir_mount_safe(
     dir: &Path,
-    expected_dev: Option<u64>,
+    expected_dev: Option<i64>,
     live_mounts: Option<&MountTable>,
 ) -> io::Result<()> {
     if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(dir)) {
@@ -9606,7 +9668,7 @@ fn remove_dir_mount_safe(
     }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let child = entry.path();
+        let child = to_os_fs_path(&entry.path());
         if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(&child)) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -9624,7 +9686,7 @@ fn remove_dir_mount_safe(
         if meta.is_dir() && !meta.file_type().is_symlink() {
             #[cfg(unix)]
             if let Some(root_dev) = expected_dev {
-                if meta.dev() != root_dev {
+                if metadata_device_id(&child, &meta).is_some_and(|d| d != root_dev) {
                     let fresh_mt = MountTable::from_proc_mountinfo().ok();
                     let mt_ref = fresh_mt.as_ref().or(live_mounts);
                     let is_virtual_fuse_or_unknown = match mt_ref {
@@ -9647,10 +9709,10 @@ fn remove_dir_mount_safe(
             }
             remove_dir_mount_safe(&child, expected_dev, live_mounts)?;
         } else {
-            fs::remove_file(&child)?;
+            remove_file_with_lock_retry(&child)?;
         }
     }
-    fs::remove_dir(dir)
+    crate::platform::retry_on_lock_io(|| fs::remove_dir(dir))
 }
 
 /// Scans `root_dir/rel_prefix` for any local symlinks or non-built-in ignored files (e.g.,
@@ -10069,7 +10131,7 @@ pub(crate) fn snapshot_single_local_with_inodes(
         .unwrap_or(rel_path)
         .to_string();
     let is_dir = meta.is_dir();
-    let (dev, ino) = extract_dev_ino(&meta, trust_inodes);
+    let (dev, ino) = extract_dev_ino(path, &meta, trust_inodes);
     Ok(LocalSnapshotEntry {
         rel_path: rel_path.to_string(),
         name,
@@ -10473,8 +10535,10 @@ fn any_inode_present_in_root(
                 if dir_ignore.should_ignore_local(&rel_path, is_dir) {
                     continue;
                 }
-                if needles.contains(&(meta.dev() as i64, meta.ino() as i64)) {
-                    return true;
+                if let Some(id) = file_identity_for_path(&full_path, Some(&meta)) {
+                    if needles.contains(&(id.dev, id.ino)) {
+                        return true;
+                    }
                 }
                 if is_dir {
                     stack.push((full_path, rel_path, dir_ignore.clone()));

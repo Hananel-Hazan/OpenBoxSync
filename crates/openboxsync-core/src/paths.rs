@@ -1,3 +1,11 @@
+use crate::platform::{
+    apply_owner_only_dir_acl, configure_detached_command, daemon_binary_name,
+    default_non_portable_state_root_for, default_system_state_root_path, open_url_on_host_platform,
+    protect_secret_bytes, rename_with_lock_retry, resolve_real_user_home_path,
+    unprotect_secret_bytes,
+};
+#[cfg(windows)]
+use crate::platform::{apply_owner_only_file_acl, detect_portable_exe_home_dir};
 use rand::RngCore;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -7,12 +15,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[cfg(unix)]
-use std::ffi::CStr;
-#[cfg(unix)]
-use std::os::unix::ffi::OsStringExt;
-#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 
 /// Environment variable that explicitly opts into allowing OpenBoxSync to run as `root` (`uid 0`),
@@ -80,14 +84,21 @@ pub fn is_headless_environment_with(
 /// Returns `true` when OpenBoxSync should run in headless mode (no tray, no notifications, no GUI spawns).
 pub fn is_headless_environment(explicit_flag: bool) -> bool {
     let headless_env = env::var(HEADLESS_ENV_VAR).ok();
-    let display = env::var_os("DISPLAY");
-    let wayland = env::var_os("WAYLAND_DISPLAY");
-    is_headless_environment_with(
-        explicit_flag,
-        headless_env.as_deref(),
-        display.as_deref(),
-        wayland.as_deref(),
-    )
+    #[cfg(windows)]
+    {
+        explicit_flag || parse_env_truthy(headless_env.as_deref()) == Some(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let display = env::var_os("DISPLAY");
+        let wayland = env::var_os("WAYLAND_DISPLAY");
+        is_headless_environment_with(
+            explicit_flag,
+            headless_env.as_deref(),
+            display.as_deref(),
+            wayland.as_deref(),
+        )
+    }
 }
 
 /// Pure check for `--system` multi-user backup profile (`--system` or `OPENBOXSYNC_SYSTEM=1`).
@@ -107,20 +118,10 @@ pub fn is_system_mode_enabled(explicit_flag: bool) -> bool {
 pub struct RealUserHome(PathBuf);
 
 impl RealUserHome {
-    /// Resolves the real user's home directory strictly from `/etc/passwd` on Unix.
+    /// Resolves the real user's home directory strictly from `/etc/passwd` on Unix or
+    /// `SHGetKnownFolderPath(FOLDERID_Profile)` / `%USERPROFILE%` on Windows.
     pub fn resolve() -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            resolve_real_user_home_unix()
-        }
-        #[cfg(not(unix))]
-        {
-            env::var_os("HOME")
-                .or_else(|| env::var_os("USERPROFILE"))
-                .filter(|v| !v.is_empty())
-                .map(|v| Self(PathBuf::from(v)))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "user home is not set"))
-        }
+        resolve_real_user_home_path().map(Self)
     }
 
     /// Creates a `RealUserHome` from an explicit path (useful in isolated tests).
@@ -137,9 +138,10 @@ impl RealUserHome {
         self.0.join("Box")
     }
 
-    /// Default standard-mode (non-portable) state directory (`~/.local/share/openboxsync`).
+    /// Default standard-mode (non-portable) state directory (`~/.local/share/openboxsync` on Unix,
+    /// `%LOCALAPPDATA%\OpenBoxSync` on Windows).
     pub fn default_non_portable_state_root(&self) -> PathBuf {
-        self.0.join(".local").join("share").join("openboxsync")
+        default_non_portable_state_root_for(&self.0)
     }
 
     /// Real user's XDG autostart directory (`~/.config/autostart`).
@@ -170,66 +172,6 @@ impl RealUserHome {
     /// Real user's `systemd --user` service unit (`~/.config/systemd/user/openboxsync.service`).
     pub fn systemd_user_service_path(&self) -> PathBuf {
         self.systemd_user_dir().join("openboxsync.service")
-    }
-}
-
-#[cfg(unix)]
-fn resolve_real_user_home_unix() -> io::Result<RealUserHome> {
-    use std::ffi::OsString;
-    use std::mem::MaybeUninit;
-    use std::ptr;
-
-    let uid = unsafe { libc::getuid() };
-    let mut buf_len: usize = 16384;
-
-    loop {
-        let mut buf: Vec<libc::c_char> = vec![0; buf_len];
-        let mut pwd = MaybeUninit::<libc::passwd>::uninit();
-        let mut result: *mut libc::passwd = ptr::null_mut();
-
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut result,
-            )
-        };
-
-        if rc == 0 {
-            if result.is_null() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("no /etc/passwd entry for uid {uid}"),
-                ));
-            }
-            let pwd = unsafe { pwd.assume_init() };
-            if pwd.pw_dir.is_null() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("empty pw_dir in /etc/passwd for uid {uid}"),
-                ));
-            }
-            let dir_bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes().to_vec();
-            if dir_bytes.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("empty home directory for uid {uid}"),
-                ));
-            }
-            return Ok(RealUserHome(PathBuf::from(OsString::from_vec(dir_bytes))));
-        }
-
-        if rc == libc::ERANGE {
-            buf_len = buf_len.saturating_mul(2);
-            if buf_len > 1024 * 1024 {
-                return Err(io::Error::other("getpwuid_r buffer exceeded 1 MiB"));
-            }
-            continue;
-        }
-
-        return Err(io::Error::from_raw_os_error(rc));
     }
 }
 
@@ -265,9 +207,36 @@ impl AppPaths {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let env_home = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let real_home = RealUserHome::resolve().ok();
+
+        #[cfg(windows)]
+        if home_override
+            .as_deref()
+            .is_none_or(|p| p.as_os_str().is_empty())
+            && openboxsync_home
+                .as_deref()
+                .is_none_or(|p| p.as_os_str().is_empty())
+            && !system_mode
+            && legacy_boxsync_home
+                .as_deref()
+                .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            if let Ok(exe) = env::current_exe() {
+                if let Some(portable_home) = detect_portable_exe_home_dir(&exe) {
+                    return Ok(Self {
+                        root: portable_home,
+                    });
+                }
+            }
+            if let Some(ref rh) = real_home {
+                return Ok(Self {
+                    root: rh.default_non_portable_state_root(),
+                });
+            }
+        }
 
         Self::resolve_with_env_and_system(
             home_override,
@@ -315,7 +284,7 @@ impl AppPaths {
         } else if let Some(val) = openboxsync_home.filter(|p| !p.as_os_str().is_empty()) {
             val
         } else if system_mode {
-            PathBuf::from(DEFAULT_SYSTEM_STATE_ROOT)
+            default_system_state_root_path()
         } else if let Some(val) = legacy_boxsync_home.filter(|p| !p.as_os_str().is_empty()) {
             val
         } else {
@@ -487,17 +456,13 @@ pub fn ensure_dir_0700(dir: &Path) -> io::Result<()> {
 /// on `chmod` is tolerated; inside `<state_root>` (`strict_permissions == true`) it is enforced.
 pub fn ensure_dir_0700_with_policy(dir: &Path, strict_permissions: bool) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    apply_file_permissions_with(0o700, strict_permissions, |m| {
-        fs::set_permissions(dir, fs::Permissions::from_mode(m))
-    })?;
-    #[cfg(not(unix))]
-    let _ = strict_permissions;
+    apply_owner_only_dir_acl(dir, strict_permissions)?;
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` via a sibling temporary file with strict `0600` permissions on Unix.
-/// Strictly enforced inside `.AppImage.home` (fails if `chmod 0600` is rejected).
+/// Atomically writes `bytes` to `path` via a sibling temporary file with owner-only permissions
+/// (`0600` on Unix, owner-only NTFS DACL on Windows).
+/// Strictly enforced inside `.AppImage.home` / `<exe>.home`.
 pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
@@ -507,6 +472,20 @@ pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })?;
     ensure_dir_0700(parent)?;
     write_file_atomic_in_existing_dir(parent, path, bytes, 0o600, true)
+}
+
+/// Atomically writes auth/credential secret `plaintext` to `path` with owner-only permissions
+/// (`0600` on Unix; NTFS owner-only ACL + optional DPAPI `CryptProtectData` envelope on Windows).
+pub fn write_secret_file_atomic(path: &Path, plaintext: &[u8]) -> io::Result<()> {
+    let protected = protect_secret_bytes(plaintext)?;
+    write_file_atomic_0600(path, &protected)
+}
+
+/// Reads an auth/credential secret file written by [`write_secret_file_atomic`], transparently
+/// unwrapping Windows DPAPI envelopes when present while accepting plaintext JSON as well.
+pub fn read_secret_file(path: &Path) -> io::Result<Vec<u8>> {
+    let stored = fs::read(path)?;
+    unprotect_secret_bytes(&stored)
 }
 
 /// Atomically writes `bytes` to `path` via a sibling temporary file without altering `parent` permissions.
@@ -584,13 +563,17 @@ fn write_file_atomic_in_existing_dir(
         let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        // Close handle before applying ACL / renaming so Windows never fails with sharing violation.
+        drop(file);
         #[cfg(unix)]
         apply_file_permissions_with(mode, strict_permissions, |m| {
             fs::set_permissions(&tmp_path, fs::Permissions::from_mode(m))
         })?;
         #[cfg(not(unix))]
-        let _ = strict_permissions;
-        fs::rename(&tmp_path, path)?;
+        if mode == 0o600 {
+            apply_owner_only_file_acl(&tmp_path, strict_permissions)?;
+        }
+        rename_with_lock_retry(&tmp_path, path)?;
         Ok(())
     })();
 
@@ -770,21 +753,11 @@ pub fn sanitize_host_command_env_from_vars<I, K, V>(
     }
 }
 
-/// Spawns `xdg-open <url>` on the host desktop with a sanitized `RealUserHome` environment
-/// and reaps the child asynchronously on a helper thread so no zombie process remains.
+/// Opens `url` (or a local folder path) in the host desktop's default browser / file manager
+/// (`xdg-open` with sanitized `RealUserHome` env on Unix; `ShellExecuteW` on Windows).
 pub fn open_url_on_host(url: &str, state_root: Option<&Path>) -> io::Result<()> {
     let real_home = RealUserHome::resolve()?;
-    let mut cmd = Command::new("xdg-open");
-    sanitize_host_command_env(&mut cmd, &real_home, state_root);
-    cmd.arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    open_url_on_host_platform(url, &real_home, state_root)
 }
 
 /// Pure, testable check ensuring OpenBoxSync is not accidentally invoked as `root` (`euid == 0`).
@@ -890,17 +863,24 @@ pub fn resolve_daemon_executable_with(
         }
     }
 
+    let bin_name = daemon_binary_name();
     if let Some(exe) = current_exe {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("openboxsync");
-            if sibling.is_file() {
-                return DaemonLaunchExecutable {
-                    program: sibling,
-                    is_appimage: false,
-                };
+            for candidate_name in [bin_name, "openboxsync"] {
+                let sibling = dir.join(candidate_name);
+                if sibling.is_file() {
+                    return DaemonLaunchExecutable {
+                        program: sibling,
+                        is_appimage: false,
+                    };
+                }
             }
         }
-        if exe.file_name() == Some(OsStr::new("openboxsync")) && exe.is_file() {
+        if matches!(
+            exe.file_name().and_then(|n| n.to_str()),
+            Some(n) if n == bin_name || n == "openboxsync"
+        ) && exe.is_file()
+        {
             return DaemonLaunchExecutable {
                 program: exe.to_path_buf(),
                 is_appimage: false,
@@ -909,7 +889,7 @@ pub fn resolve_daemon_executable_with(
     }
 
     DaemonLaunchExecutable {
-        program: PathBuf::from("openboxsync"),
+        program: PathBuf::from(bin_name),
         is_appimage: false,
     }
 }
@@ -1016,16 +996,7 @@ pub fn spawn_detached_daemon_with_target(
         real_home.as_ref(),
     );
 
-    #[cfg(unix)]
-    // SAFETY: `libc::setsid()` is async-signal-safe and called inside `pre_exec` immediately after `fork`.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    configure_detached_command(&mut cmd);
 
     let mut child = cmd.spawn()?;
     let pid = child.id();
@@ -1207,10 +1178,15 @@ mod tests {
         assert!(real.path().is_absolute());
         assert!(real.path().is_dir());
         assert_eq!(real.default_sync_root(), real.path().join("Box"));
+        #[cfg(unix)]
         assert_eq!(
             real.default_non_portable_state_root(),
             real.path().join(".local").join("share").join("openboxsync")
         );
+        #[cfg(windows)]
+        assert!(real
+            .default_non_portable_state_root()
+            .ends_with("OpenBoxSync"));
         assert_eq!(
             real.autostart_desktop_path(),
             real.path()
@@ -1305,6 +1281,7 @@ mod tests {
         assert_eq!(p5.root(), Path::new("/home/alice/.local/share/openboxsync"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_sanitize_host_command_env_restores_real_home_and_strips_appimage_pollution() {
         let tmp = TempDir::new().unwrap();
@@ -1562,7 +1539,7 @@ mod tests {
 
         // 4. Fallback to PATH when nothing exists
         let res4 = resolve_daemon_executable_with(None, None, None);
-        assert_eq!(res4.program, PathBuf::from("openboxsync"));
+        assert_eq!(res4.program, PathBuf::from(daemon_binary_name()));
         assert!(!res4.is_appimage);
     }
 

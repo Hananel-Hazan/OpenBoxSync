@@ -880,7 +880,7 @@ pub fn classify_known_noisy_folder_name(folder_name: &str) -> Option<(&'static s
 }
 
 pub fn normalize_rel_path(rel: &str) -> String {
-    rel.trim_matches('/').to_string()
+    crate::platform::normalize_rel_path_slashes(rel)
 }
 
 fn rel_basename(norm_rel: &str) -> &str {

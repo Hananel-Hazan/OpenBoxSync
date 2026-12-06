@@ -1978,6 +1978,17 @@ pub fn run_native_dir_picker_with(
 }
 
 fn run_native_dir_picker(initial_dir: &Path, state_root: &Path) -> NativeDirPickOutcome {
+    if let Some(platform_res) = openboxsync_core::platform::open_native_directory_picker_platform(
+        "Select Sync Folder — OpenBoxSync",
+        Some(initial_dir),
+    ) {
+        return match platform_res {
+            Ok(Some(path)) => NativeDirPickOutcome::Selected(path),
+            Ok(None) => NativeDirPickOutcome::Cancelled,
+            Err(_) => NativeDirPickOutcome::Unavailable,
+        };
+    }
+
     let Ok(real_home) = RealUserHome::resolve() else {
         return NativeDirPickOutcome::Unavailable;
     };
@@ -2088,6 +2099,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_run_native_dir_picker_with_sanitizes_home_and_handles_cancel_and_unavailable() {
         #[cfg(unix)]
@@ -2157,6 +2169,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_ipc_bridge_streamed_cli_login_emits_live_lines_url_and_cancels_cleanly() {
         #[cfg(unix)]
@@ -2315,11 +2328,11 @@ sleep 60
     #[test]
     fn test_ipc_bridge_serializes_status_actions_fifo_retries_sync_busy_and_honors_cancel() {
         use openboxsync_core::ipc::{DaemonPhase, QueueMetricsDto};
+        use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener};
         use openboxsync_core::startup::AuthHealth;
         use std::sync::atomic::AtomicUsize;
         use tempfile::TempDir;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::UnixListener;
 
         let tmp = TempDir::new().unwrap();
         let state_root = tmp.path().join("state");
@@ -2345,18 +2358,18 @@ sleep 60
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let srv_handle = srv_rt.spawn(async move {
-            let listener = UnixListener::bind(&sock_for_srv).unwrap();
+            let listener = IpcServerListener::bind(&sock_for_srv).await.unwrap();
             let _ = ready_tx.send(());
             let mut item3_attempts = 0usize;
 
             for _ in 0..3 {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok(stream) = listener.accept().await else {
                     break;
                 };
                 let active_now = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
                 max_in_flight_srv.fetch_max(active_now, Ordering::SeqCst);
 
-                let (r, mut w) = stream.into_split();
+                let (r, mut w) = split_ipc_server_stream(stream);
                 let mut reader = BufReader::new(r);
                 let mut line = String::new();
                 reader.read_line(&mut line).await.unwrap();

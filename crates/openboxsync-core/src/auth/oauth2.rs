@@ -2,14 +2,13 @@ use crate::auth::{
     format_loopback_bind_error, AuthError, AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
 };
 use crate::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
-use crate::paths::write_file_atomic_0600;
+use crate::paths::{read_secret_file, write_secret_file_atomic};
 use async_trait::async_trait;
 use chrono::Utc;
 use rand::distributions::Alphanumeric;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -200,9 +199,9 @@ impl OAuth2ClientConfig {
     }
 
     pub fn load(path: &Path) -> Result<Self, AuthError> {
-        match fs::read_to_string(path) {
+        match read_secret_file(path) {
             Ok(raw) => {
-                let mut parsed: Self = serde_json::from_str(&raw)?;
+                let mut parsed: Self = serde_json::from_slice(&raw)?;
                 parsed.client_id = sanitize_oauth_input(&parsed.client_id);
                 parsed.client_secret = sanitize_oauth_input(&parsed.client_secret);
                 parsed.redirect_uri = {
@@ -253,7 +252,7 @@ impl OAuth2ClientConfig {
 
     pub fn save(&self, path: &Path) -> Result<(), AuthError> {
         let bytes = serde_json::to_vec_pretty(self)?;
-        write_file_atomic_0600(path, &bytes)?;
+        write_secret_file_atomic(path, &bytes)?;
         Ok(())
     }
 }
@@ -289,8 +288,8 @@ impl StoredOAuth2Tokens {
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>, AuthError> {
-        match fs::read_to_string(path) {
-            Ok(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+        match read_secret_file(path) {
+            Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(AuthError::Io(e)),
         }
@@ -298,7 +297,7 @@ impl StoredOAuth2Tokens {
 
     pub fn save(&self, path: &Path) -> Result<(), AuthError> {
         let bytes = serde_json::to_vec_pretty(self)?;
-        write_file_atomic_0600(path, &bytes)?;
+        write_secret_file_atomic(path, &bytes)?;
         Ok(())
     }
 }
@@ -895,6 +894,7 @@ async fn send_http_html(stream: &mut tokio::net::TcpStream, status: &str, title:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};

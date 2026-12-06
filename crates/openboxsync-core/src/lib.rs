@@ -8,6 +8,7 @@ pub mod ignore;
 pub mod ipc;
 pub mod logging;
 pub mod paths;
+pub mod platform;
 pub mod queue;
 pub mod reconciler;
 pub mod service;

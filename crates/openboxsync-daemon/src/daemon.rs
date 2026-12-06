@@ -5,7 +5,7 @@ use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, N
 use crate::ops::{
     DurableOpPayload, OperationCoordinator, PreemptReason, MAX_BACKGROUND_OP_ATTEMPTS,
 };
-use crate::tray::{spawn_tray, OpenBoxSyncTray, TrayCommand, TraySnapshot};
+use crate::tray::{spawn_tray, TrayCommand, TrayHandle, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
 use chrono::Utc;
 use openboxsync_core::adopt::{
@@ -203,15 +203,18 @@ pub fn resolve_ui_binary_path() -> PathBuf {
             return candidate;
         }
     }
+    let ui_name = openboxsync_core::platform::ui_binary_name();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("openboxsync-ui");
-            if sibling.is_file() {
-                return sibling;
+            for candidate in [ui_name, "openboxsync-ui"] {
+                let sibling = dir.join(candidate);
+                if sibling.is_file() {
+                    return sibling;
+                }
             }
         }
     }
-    PathBuf::from("openboxsync-ui")
+    PathBuf::from(ui_name)
 }
 
 struct RuntimeState {
@@ -352,7 +355,7 @@ pub struct DaemonController {
     executor: TwoLaneExecutor,
     watcher: Arc<StdMutex<ActiveFolderWatcher>>,
     notifier: Arc<dyn Notifier>,
-    tray_handle: Arc<Mutex<Option<ksni::Handle<OpenBoxSyncTray>>>>,
+    tray_handle: Arc<Mutex<Option<TrayHandle>>>,
     state: Arc<Mutex<RuntimeState>>,
     sync_lock: Arc<Mutex<()>>,
     ops: Arc<OperationCoordinator>,
@@ -470,7 +473,7 @@ impl DaemonHandle {
         {
             tracing::warn!(error = %err, "failed to record clean daemon shutdown state");
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        openboxsync_core::platform::IpcServerListener::cleanup_endpoint_file(&self.socket_path);
 
         let pending_relaunch = self
             .controller
@@ -1842,11 +1845,7 @@ impl DaemonController {
             return;
         };
         let next_snap = self.build_tray_snapshot().await;
-        let _ = handle
-            .update(move |tray| {
-                tray.snapshot = next_snap;
-            })
-            .await;
+        handle.update_snapshot(next_snap).await;
     }
 
     pub async fn handle_ipc_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
@@ -2763,10 +2762,13 @@ impl DaemonController {
     }
 
     async fn system_info(&self) -> SystemCheckInfo {
+        #[cfg(target_os = "linux")]
         let inotify_max_user_watches =
             std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok());
+        #[cfg(not(target_os = "linux"))]
+        let inotify_max_user_watches: Option<u64> = None;
         let appimage_path = std::env::var_os("APPIMAGE")
             .filter(|v| !v.is_empty())
             .map(|v| PathBuf::from(v).display().to_string());

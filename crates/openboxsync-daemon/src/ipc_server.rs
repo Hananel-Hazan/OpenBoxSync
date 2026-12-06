@@ -1,5 +1,5 @@
-use openboxsync_core::ipc::{is_socket_alive, read_line_capped, IpcRequest, IpcResponse};
-use std::fs;
+use openboxsync_core::ipc::{read_line_capped, IpcRequest, IpcResponse};
+use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener, IpcServerStream};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,12 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 128;
@@ -28,26 +24,18 @@ pub enum IpcServerError {
     Io(#[from] io::Error),
 }
 
-pub async fn bind_ipc_listener(socket_path: &Path) -> Result<UnixListener, IpcServerError> {
-    if let Some(parent) = socket_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    if socket_path.exists() {
-        if is_socket_alive(socket_path).await {
-            return Err(IpcServerError::AlreadyRunning(socket_path.to_path_buf()));
+pub async fn bind_ipc_listener(socket_path: &Path) -> Result<IpcServerListener, IpcServerError> {
+    match IpcServerListener::bind(socket_path).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+            Err(IpcServerError::AlreadyRunning(socket_path.to_path_buf()))
         }
-        fs::remove_file(socket_path)?;
+        Err(err) => Err(IpcServerError::Io(err)),
     }
-
-    let listener = UnixListener::bind(socket_path)?;
-    #[cfg(unix)]
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
 }
 
 pub fn spawn_ipc_server<F, Fut>(
-    listener: UnixListener,
+    listener: IpcServerListener,
     _socket_path: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
     handler: F,
@@ -69,10 +57,10 @@ where
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
-                        Ok((stream, _addr)) => {
+                        Ok(stream) => {
                             let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
                                 tokio::spawn(async move {
-                                    let (_, mut writer) = stream.into_split();
+                                    let (_, mut writer) = split_ipc_server_stream(stream);
                                     let resp = IpcResponse::Error {
                                         code: "daemon_busy".to_string(),
                                         message: "Too many concurrent IPC requests; retry shortly".to_string(),
@@ -111,14 +99,14 @@ where
 }
 
 async fn handle_connection<F, Fut>(
-    stream: UnixStream,
+    stream: IpcServerStream,
     handler: std::sync::Arc<F>,
 ) -> Result<(), io::Error>
 where
     F: Fn(IpcRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = IpcResponse> + Send + 'static,
 {
-    let (reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = split_ipc_server_stream(stream);
     let mut buf_reader = BufReader::new(reader);
     let mut req_buf = Vec::new();
 

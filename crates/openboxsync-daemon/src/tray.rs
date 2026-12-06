@@ -1,5 +1,7 @@
 use chrono::{DateTime, Utc};
+#[cfg(unix)]
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
+#[cfg(unix)]
 use ksni::{Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
 use openboxsync_core::db::{StateStore, TransferDirection};
 use openboxsync_core::ipc::{
@@ -10,10 +12,13 @@ use openboxsync_core::startup::format_waiting_mount_points;
 use openboxsync_core::transfers::format_human_bytes;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+#[cfg(unix)]
 const MAX_INLINE_ACTIVE_TRANSFERS: usize = 3;
+#[cfg(unix)]
 const MAX_TRAY_RECENT_TRANSFERS: usize = 15;
 
 pub const STATUS_NOTIFIER_WATCHER_BUS_NAMES: &[&str] = &[
@@ -29,35 +34,44 @@ pub fn has_status_notifier_watcher_name<S: AsRef<str>>(names: &[S]) -> bool {
     })
 }
 
-/// Probes the user D-Bus session bus (pure-Rust `zbus`, zero `libdbus` C dependency)
-/// to determine whether a `StatusNotifierWatcher` system tray host is available.
+/// Probes whether a system tray host is available on the current OS:
+/// - **Unix:** Probes D-Bus session bus (pure-Rust `zbus`, zero `libdbus` C dependency) for
+///   `StatusNotifierWatcher`.
+/// - **Windows:** Always `true` (native Explorer notification area).
 pub async fn probe_tray_watcher_available() -> bool {
-    let probe = async {
-        let conn = zbus::Connection::session().await.ok()?;
-        let dbus = zbus::fdo::DBusProxy::new(&conn).await.ok()?;
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(unix)]
+    {
+        let probe = async {
+            let conn = zbus::Connection::session().await.ok()?;
+            let dbus = zbus::fdo::DBusProxy::new(&conn).await.ok()?;
 
-        for &raw_name in STATUS_NOTIFIER_WATCHER_BUS_NAMES {
-            if let Ok(bus_name) = zbus::names::BusName::try_from(raw_name) {
-                if dbus.name_has_owner(bus_name).await.unwrap_or(false) {
+            for &raw_name in STATUS_NOTIFIER_WATCHER_BUS_NAMES {
+                if let Ok(bus_name) = zbus::names::BusName::try_from(raw_name) {
+                    if dbus.name_has_owner(bus_name).await.unwrap_or(false) {
+                        return Some(true);
+                    }
+                }
+            }
+
+            if let Ok(activatable) = dbus.list_activatable_names().await {
+                let as_strs: Vec<&str> = activatable.iter().map(|n| n.as_str()).collect();
+                if has_status_notifier_watcher_name(&as_strs) {
                     return Some(true);
                 }
             }
-        }
 
-        if let Ok(activatable) = dbus.list_activatable_names().await {
-            let as_strs: Vec<&str> = activatable.iter().map(|n| n.as_str()).collect();
-            if has_status_notifier_watcher_name(&as_strs) {
-                return Some(true);
-            }
-        }
+            Some(false)
+        };
 
-        Some(false)
-    };
-
-    matches!(
-        tokio::time::timeout(Duration::from_millis(750), probe).await,
-        Ok(Some(true))
-    )
+        matches!(
+            tokio::time::timeout(Duration::from_millis(750), probe).await,
+            Ok(Some(true))
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,12 +314,14 @@ pub enum TrayCommand {
     Quit,
 }
 
+#[cfg(unix)]
 pub struct OpenBoxSyncTray {
     pub snapshot: TraySnapshot,
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
     store: Option<Arc<StateStore>>,
 }
 
+#[cfg(unix)]
 impl OpenBoxSyncTray {
     pub fn new(snapshot: TraySnapshot, cmd_tx: mpsc::UnboundedSender<TrayCommand>) -> Self {
         Self {
@@ -348,6 +364,7 @@ impl OpenBoxSyncTray {
     }
 }
 
+#[cfg(unix)]
 impl Tray for OpenBoxSyncTray {
     const MENU_ON_ACTIVATE: bool = true;
 
@@ -722,20 +739,75 @@ impl Tray for OpenBoxSyncTray {
     }
 }
 
+/// Cross-platform system tray handle (`ksni` StatusNotifierItem on Unix, Win32 `Shell_NotifyIconW` on Windows).
+#[derive(Clone)]
+pub struct TrayHandle {
+    #[cfg(unix)]
+    inner: ksni::Handle<OpenBoxSyncTray>,
+    #[cfg(windows)]
+    inner: windows_tray::Win32TrayHandle,
+}
+
+impl TrayHandle {
+    pub async fn update_snapshot(&self, next_snap: TraySnapshot) {
+        #[cfg(unix)]
+        {
+            let _ = self
+                .inner
+                .update(move |tray| {
+                    tray.snapshot = next_snap;
+                })
+                .await;
+        }
+        #[cfg(windows)]
+        {
+            self.inner.update_snapshot(next_snap);
+        }
+    }
+
+    pub async fn shutdown(self) {
+        #[cfg(unix)]
+        {
+            self.inner.shutdown().await;
+        }
+        #[cfg(windows)]
+        {
+            self.inner.shutdown();
+        }
+    }
+}
+
 pub async fn spawn_tray(
     initial: TraySnapshot,
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
     store: Option<Arc<StateStore>>,
-) -> Option<ksni::Handle<OpenBoxSyncTray>> {
-    let tray = OpenBoxSyncTray::with_store(initial, cmd_tx, store);
-    match tray.assume_sni_available(true).spawn().await {
-        Ok(handle) => {
-            tracing::info!("registered StatusNotifierItem system tray icon");
-            Some(handle)
+) -> Option<TrayHandle> {
+    #[cfg(unix)]
+    {
+        let tray = OpenBoxSyncTray::with_store(initial, cmd_tx, store);
+        match tray.assume_sni_available(true).spawn().await {
+            Ok(handle) => {
+                tracing::info!("registered StatusNotifierItem system tray icon");
+                Some(TrayHandle { inner: handle })
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to register StatusNotifierItem tray; continuing headless");
+                None
+            }
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to register StatusNotifierItem tray; continuing headless");
-            None
+    }
+    #[cfg(windows)]
+    {
+        let _ = store;
+        match windows_tray::spawn_win32_tray(initial, cmd_tx) {
+            Ok(handle) => {
+                tracing::info!("registered Windows Shell_NotifyIconW system tray icon");
+                Some(TrayHandle { inner: handle })
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to register Windows tray icon; continuing headless");
+                None
+            }
         }
     }
 }
@@ -747,6 +819,7 @@ fn transfer_direction_arrow(dir: TransferDirection) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn transfer_direction_icon(dir: TransferDirection) -> &'static str {
     match dir {
         TransferDirection::Upload => "go-up",
@@ -775,6 +848,7 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
 
 /// DBusMenu treats single `_` characters as mnemonic access keys and hides them;
 /// doubling `_` -> `__` preserves literal underscores in filenames.
+#[cfg(unix)]
 fn escape_dbusmenu_label(label: &str) -> String {
     label.replace('_', "__")
 }
@@ -786,6 +860,7 @@ fn percentage_done(completed: u64, total: u64) -> u64 {
     completed.saturating_mul(100).min(total.saturating_mul(100)) / total
 }
 
+#[cfg(unix)]
 fn format_relative_age(raw_rfc3339: &str, now: DateTime<Utc>) -> String {
     let Ok(parsed) = DateTime::parse_from_rfc3339(raw_rfc3339.trim()) else {
         return String::new();
@@ -802,6 +877,7 @@ fn format_relative_age(raw_rfc3339: &str, now: DateTime<Utc>) -> String {
     }
 }
 
+#[cfg(unix)]
 fn format_active_transfer_label(active: &ActiveTransferSummary) -> String {
     let arrow = transfer_direction_arrow(active.direction);
     let verb = match active.direction {
@@ -830,6 +906,7 @@ fn format_active_transfer_label(active: &ActiveTransferSummary) -> String {
     }
 }
 
+#[cfg(unix)]
 fn format_recent_transfer_label(rec: &RecentTransferSummary, now: DateTime<Utc>) -> String {
     let arrow = transfer_direction_arrow(rec.direction);
     let name = truncate_label(leaf_display_name(&rec.rel_path), 42);
@@ -847,6 +924,7 @@ fn format_recent_transfer_label(rec: &RecentTransferSummary, now: DateTime<Utc>)
 
 /// Renders crisp 4x4-supersampled 32x32 and 64x64 ARGB32 (network byte order) 3D open-box icons
 /// with state-specific status symbol badges (`✓`, `⇄`, `‖`, `+`, `!`).
+#[cfg(unix)]
 pub fn render_tray_icon(state: TrayVisualState) -> Vec<Icon> {
     vec![
         render_tray_icon_at_size(state, 32),
@@ -854,7 +932,18 @@ pub fn render_tray_icon(state: TrayVisualState) -> Vec<Icon> {
     ]
 }
 
+#[cfg(unix)]
 fn render_tray_icon_at_size(state: TrayVisualState, size: i32) -> Icon {
+    Icon {
+        width: size,
+        height: size,
+        data: render_tray_icon_argb32(state, size),
+    }
+}
+
+/// Renders a crisp 4x4-supersampled `size x size` ARGB32 (big-endian `[A, R, G, B]`) 3D open-box
+/// tray icon buffer with state-specific status symbol badges.
+pub fn render_tray_icon_argb32(state: TrayVisualState, size: i32) -> Vec<u8> {
     let mut data = vec![0u8; (size * size * 4) as usize];
     let inv_size = 1.0 / (size as f32);
 
@@ -890,11 +979,7 @@ fn render_tray_icon_at_size(state: TrayVisualState, size: i32) -> Icon {
         }
     }
 
-    Icon {
-        width: size,
-        height: size,
-        data,
-    }
+    data
 }
 
 fn sample_open_box_icon(u: f32, v: f32, state: TrayVisualState) -> Option<[u8; 3]> {
@@ -1080,10 +1165,439 @@ fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
     ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
 }
 
+#[cfg(windows)]
+mod windows_tray {
+    use super::{render_tray_icon_argb32, TrayCommand, TraySnapshot, TrayVisualState};
+    use openboxsync_core::ipc::DaemonPhase;
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HBITMAP,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, ICONINFO,
+        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_RBUTTONUP, WNDCLASSW,
+    };
+
+    const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+    const WM_TRAY_REFRESH: u32 = WM_APP + 2;
+    const TRAY_UID: u32 = 1;
+
+    const CMD_OPEN_UI: usize = 1001;
+    const CMD_SYNC_NOW: usize = 1002;
+    const CMD_TOGGLE_PAUSE: usize = 1003;
+    const CMD_FOLDERS: usize = 1004;
+    const CMD_RECOVERY: usize = 1005;
+    const CMD_SETUP: usize = 1006;
+    const CMD_AUTOSTART: usize = 1007;
+    const CMD_QUIT: usize = 1008;
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn write_tip_utf16(dst: &mut [u16; 128], text: &str) {
+        dst.fill(0);
+        for (slot, code_unit) in dst.iter_mut().take(127).zip(text.encode_utf16()) {
+            *slot = code_unit;
+        }
+    }
+
+    fn create_hicon_from_state(state: TrayVisualState) -> HICON {
+        let size = 32i32;
+        let argb = render_tray_icon_argb32(state, size);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [unsafe { std::mem::zeroed() }],
+        };
+        let mut bits: *mut std::ffi::c_void = ptr::null_mut();
+        let color_bmp: HBITMAP = unsafe {
+            CreateDIBSection(
+                ptr::null_mut(),
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if color_bmp.is_null() || bits.is_null() {
+            return ptr::null_mut();
+        }
+        // Convert big-endian [A, R, G, B] to Windows BGRA [B, G, R, A]
+        let bgra_slice = unsafe {
+            std::slice::from_raw_parts_mut(bits.cast::<u8>(), (size * size * 4) as usize)
+        };
+        for (src, dst) in argb.chunks_exact(4).zip(bgra_slice.chunks_exact_mut(4)) {
+            dst[0] = src[3]; // B
+            dst[1] = src[2]; // G
+            dst[2] = src[1]; // R
+            dst[3] = src[0]; // A
+        }
+        let mask_bmp: HBITMAP = unsafe { CreateBitmap(size, size, 1, 1, ptr::null()) };
+        let icon_info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let hicon = unsafe { CreateIconIndirect(&icon_info) };
+        unsafe {
+            DeleteObject(color_bmp);
+            if !mask_bmp.is_null() {
+                DeleteObject(mask_bmp);
+            }
+        }
+        hicon
+    }
+
+    struct TrayWindowState {
+        snapshot: Arc<Mutex<TraySnapshot>>,
+        cmd_tx: mpsc::UnboundedSender<TrayCommand>,
+        current_icon: HICON,
+    }
+
+    #[derive(Clone)]
+    pub struct Win32TrayHandle {
+        hwnd_raw: Arc<AtomicIsize>,
+        snapshot: Arc<Mutex<TraySnapshot>>,
+    }
+
+    impl Win32TrayHandle {
+        pub fn update_snapshot(&self, next: TraySnapshot) {
+            if let Ok(mut guard) = self.snapshot.lock() {
+                *guard = next;
+            }
+            let raw = self.hwnd_raw.load(Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    PostMessageW(raw as HWND, WM_TRAY_REFRESH, 0, 0);
+                }
+            }
+        }
+
+        pub fn shutdown(self) {
+            let raw = self.hwnd_raw.load(Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
+        let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+
+        let header = to_wide_null(&format!(
+            "OpenBoxSync v{} — {}",
+            openboxsync_core::APP_VERSION,
+            snap.status_line()
+        ));
+        AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, header.as_ptr());
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+
+        let open_lbl = to_wide_null("Open OpenBoxSync");
+        AppendMenuW(hmenu, MF_STRING, CMD_OPEN_UI, open_lbl.as_ptr());
+        let folders_lbl = to_wide_null("Select Folders...");
+        AppendMenuW(hmenu, MF_STRING, CMD_FOLDERS, folders_lbl.as_ptr());
+        let sync_lbl = to_wide_null("Sync Now");
+        AppendMenuW(hmenu, MF_STRING, CMD_SYNC_NOW, sync_lbl.as_ptr());
+        let pause_lbl = to_wide_null(if snap.paused {
+            "Resume Syncing"
+        } else {
+            "Pause Syncing"
+        });
+        AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PAUSE, pause_lbl.as_ptr());
+
+        if snap.phase == DaemonPhase::NeedsFirstRunSetup {
+            let setup_lbl = to_wide_null("Run Setup Wizard...");
+            AppendMenuW(hmenu, MF_STRING, CMD_SETUP, setup_lbl.as_ptr());
+        }
+        if snap.recovery_issues_count > 0 {
+            let rec_lbl = to_wide_null("Open Recovery...");
+            AppendMenuW(hmenu, MF_STRING, CMD_RECOVERY, rec_lbl.as_ptr());
+        }
+
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+        let autostart_lbl = to_wide_null("Start on Login");
+        let autostart_flags = if snap.autostart_enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(
+            hmenu,
+            autostart_flags,
+            CMD_AUTOSTART,
+            autostart_lbl.as_ptr(),
+        );
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+
+        let quit_lbl = to_wide_null("Quit OpenBoxSync");
+        AppendMenuW(hmenu, MF_STRING, CMD_QUIT, quit_lbl.as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        DestroyMenu(hmenu);
+
+        let cmd = match chosen {
+            CMD_OPEN_UI => Some(TrayCommand::OpenUi("--ui")),
+            CMD_FOLDERS => Some(TrayCommand::OpenUi("--folders")),
+            CMD_SYNC_NOW => Some(TrayCommand::SyncNow),
+            CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),
+            CMD_SETUP => Some(TrayCommand::OpenUi("--setup")),
+            CMD_RECOVERY => Some(TrayCommand::OpenUi("--recovery")),
+            CMD_AUTOSTART => Some(TrayCommand::SetAutostart(!snap.autostart_enabled)),
+            CMD_QUIT => Some(TrayCommand::Quit),
+            _ => None,
+        };
+        if let Some(c) = cmd {
+            let _ = state.cmd_tx.send(c);
+        }
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let user_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowState;
+        match msg {
+            WM_TRAY_CALLBACK if !user_ptr.is_null() => {
+                let event = (lparam as u32) & 0xFFFF;
+                let state = &*user_ptr;
+                if event == WM_RBUTTONUP {
+                    show_context_menu(hwnd, state);
+                } else if event == WM_LBUTTONDBLCLK {
+                    let _ = state.cmd_tx.send(TrayCommand::OpenUi("--folders"));
+                }
+                0
+            }
+            WM_TRAY_REFRESH if !user_ptr.is_null() => {
+                let state = &mut *user_ptr;
+                let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+                let new_icon = create_hicon_from_state(snap.visual_state());
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = TRAY_UID;
+                nid.uFlags = NIF_TIP | if !new_icon.is_null() { NIF_ICON } else { 0 };
+                if !new_icon.is_null() {
+                    nid.hIcon = new_icon;
+                }
+                write_tip_utf16(
+                    &mut nid.szTip,
+                    &format!("OpenBoxSync — {}", snap.status_line()),
+                );
+                Shell_NotifyIconW(NIM_MODIFY, &nid);
+                if !new_icon.is_null() {
+                    if !state.current_icon.is_null() {
+                        DestroyIcon(state.current_icon);
+                    }
+                    state.current_icon = new_icon;
+                }
+                0
+            }
+            WM_CLOSE => {
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = TRAY_UID;
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn spawn_win32_tray(
+        initial: TraySnapshot,
+        cmd_tx: mpsc::UnboundedSender<TrayCommand>,
+    ) -> io::Result<Win32TrayHandle> {
+        let snapshot = Arc::new(Mutex::new(initial.clone()));
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<io::Result<()>>();
+
+        let snap_for_thread = Arc::clone(&snapshot);
+        let hwnd_for_thread = Arc::clone(&hwnd_raw);
+
+        std::thread::Builder::new()
+            .name("obs-win32-tray".to_string())
+            .spawn(move || {
+                let class_name = to_wide_null("OpenBoxSyncTrayWindowClass");
+                let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(tray_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: ptr::null_mut(),
+                    hCursor: ptr::null_mut(),
+                    hbrBackground: ptr::null_mut(),
+                    lpszMenuName: ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                };
+                unsafe {
+                    RegisterClassW(&wc);
+                }
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        class_name.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        hinstance,
+                        ptr::null(),
+                    )
+                };
+                if hwnd.is_null() {
+                    let _ = ready_tx.send(Err(io::Error::last_os_error()));
+                    return;
+                }
+
+                let initial_icon = create_hicon_from_state(initial.visual_state());
+                let state = Box::new(TrayWindowState {
+                    snapshot: snap_for_thread,
+                    cmd_tx,
+                    current_icon: initial_icon,
+                });
+                let state_ptr = Box::into_raw(state);
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+                }
+
+                let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = TRAY_UID;
+                nid.uFlags =
+                    NIF_MESSAGE | NIF_TIP | if !initial_icon.is_null() { NIF_ICON } else { 0 };
+                nid.uCallbackMessage = WM_TRAY_CALLBACK;
+                nid.hIcon = initial_icon;
+                write_tip_utf16(
+                    &mut nid.szTip,
+                    &format!("OpenBoxSync — {}", initial.status_line()),
+                );
+                let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+                if added == 0 {
+                    let err = io::Error::last_os_error();
+                    unsafe {
+                        DestroyWindow(hwnd);
+                        let boxed = Box::from_raw(state_ptr);
+                        if !boxed.current_icon.is_null() {
+                            DestroyIcon(boxed.current_icon);
+                        }
+                    }
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+
+                hwnd_for_thread.store(hwnd as isize, Ordering::SeqCst);
+                let _ = ready_tx.send(Ok(()));
+
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+                    unsafe {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                hwnd_for_thread.store(0, Ordering::SeqCst);
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let boxed = Box::from_raw(state_ptr);
+                    if !boxed.current_icon.is_null() {
+                        DestroyIcon(boxed.current_icon);
+                    }
+                }
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Win32TrayHandle { hwnd_raw, snapshot }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(io::Error::other("Win32 tray thread exited during startup")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_tray_icon_argb32_cross_platform_rendering() {
+        let idle = render_tray_icon_argb32(TrayVisualState::Idle, 32);
+        let syncing = render_tray_icon_argb32(TrayVisualState::Syncing, 32);
+        let attention = render_tray_icon_argb32(TrayVisualState::Attention, 32);
+        assert_eq!(idle.len(), 32 * 32 * 4);
+        assert_eq!(&idle[0..4], &[0, 0, 0, 0]);
+        assert_ne!(idle, syncing);
+        assert_ne!(idle, attention);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn test_tray_icons_valid_argb32_and_distinct_per_state() {
         let idle = render_tray_icon(TrayVisualState::Idle);
@@ -1117,6 +1631,7 @@ mod tests {
         assert_ne!(paused[0].data, needs_setup[0].data);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_tray_passive_auto_tuck_and_pin_override() {
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -1174,6 +1689,7 @@ mod tests {
         assert_eq!(pinned_idle_tray.status(), Status::Active);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_tray_menu_reflects_attention_and_pause_states() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1253,6 +1769,7 @@ mod tests {
         ]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_tray_active_and_recent_transfers_submenu_escaping_and_open_path() {
         use openboxsync_core::db::{
@@ -1417,6 +1934,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_tray_waiting_for_drive_is_calm_paused_state_with_check_drives_action() {
         let (tx, mut rx) = mpsc::unbounded_channel();

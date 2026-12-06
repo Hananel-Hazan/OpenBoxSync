@@ -15,6 +15,7 @@ use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,10 +96,12 @@ impl Drop for DaemonShutdownGuard {
     }
 }
 
+#[cfg(unix)]
 struct ChmodRestoreGuard {
     paths: Vec<PathBuf>,
 }
 
+#[cfg(unix)]
 impl Drop for ChmodRestoreGuard {
     fn drop(&mut self) {
         for p in self.paths.iter().rev() {
@@ -738,19 +741,22 @@ async fn test_backup_upload_only_zero_local_writes_on_0555_source_and_system_per
     fs::write(&report_path, b"local-instrument-v2").unwrap();
     fs::write(&sample_path, b"binary-measurement-payload").unwrap();
 
-    // Lock files and directories to read-only (0444 / 0555) so ANY local write,
+    // Lock files and directories to read-only (0444 / 0555) on Unix so ANY local write,
     // rename, `.openboxsync-root`, `.boxpart`, or unlink would fail with EACCES!
-    fs::set_permissions(&report_path, fs::Permissions::from_mode(0o444)).unwrap();
-    fs::set_permissions(&sample_path, fs::Permissions::from_mode(0o444)).unwrap();
-    fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o555)).unwrap();
-    fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o555)).unwrap();
-    let _chmod_guard = ChmodRestoreGuard {
-        paths: vec![
-            source_dir.clone(),
-            sub_dir.clone(),
-            report_path.clone(),
-            sample_path.clone(),
-        ],
+    #[cfg(unix)]
+    let _chmod_guard = {
+        fs::set_permissions(&report_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&sample_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&sub_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&source_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        ChmodRestoreGuard {
+            paths: vec![
+                source_dir.clone(),
+                sub_dir.clone(),
+                report_path.clone(),
+                sample_path.clone(),
+            ],
+        }
     };
 
     // Initialize `--system` mode state root (`0755` root with `0700`/`0600` private children).
@@ -762,26 +768,29 @@ async fn test_backup_upload_only_zero_local_writes_on_0555_source_and_system_per
     store.set_machine_id(&real_machine_id).unwrap();
     store.set_event_stream_position("900").unwrap();
 
-    assert_eq!(
-        fs::metadata(paths.root()).unwrap().permissions().mode() & 0o777,
-        0o755
-    );
-    assert_eq!(
-        fs::metadata(paths.auth_dir()).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-    assert_eq!(
-        fs::metadata(paths.backup_markers_dir())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
-    assert_eq!(
-        fs::metadata(paths.db_path()).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(paths.root()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(paths.auth_dir()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(paths.backup_markers_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(paths.db_path()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     let mounts = MountTable::from_mount_points(["/"]);
     let env = make_test_env(
@@ -807,6 +816,7 @@ async fn test_backup_upload_only_zero_local_writes_on_0555_source_and_system_per
         .backup_markers_dir()
         .join(format!("{}.json", root.root_marker_uuid));
     assert!(detached.is_file());
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&detached).unwrap().permissions().mode() & 0o777,
         0o600
@@ -948,6 +958,7 @@ async fn test_backup_upload_only_zero_local_writes_on_0555_source_and_system_per
     // Verify sanitized `public-status.json` (`0644`) was written for read-only desktop monitoring.
     let pub_path = paths.public_status_path();
     assert!(pub_path.is_file());
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777,
         0o644

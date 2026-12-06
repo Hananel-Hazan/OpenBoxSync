@@ -926,10 +926,11 @@ async fn test_reload_auth_deselect_subtree_and_malformed_ipc_requests() {
     ));
     assert!(!sub_dir.exists());
 
-    // Malformed JSON sent directly to run.sock returns structured invalid_json error
+    // Malformed JSON sent directly to IPC endpoint returns structured invalid_json error
+    use openboxsync_core::platform::{connect_ipc_stream, split_ipc_client_stream};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
-    let (reader, mut writer) = stream.into_split();
+    let stream = connect_ipc_stream(&sock).await.unwrap();
+    let (reader, mut writer) = split_ipc_client_stream(stream);
     writer.write_all(b"{not-valid-json\n").await.unwrap();
     writer.flush().await.unwrap();
     let mut line = String::new();

@@ -998,19 +998,7 @@ impl AuthProvider for BoxCliBridgeProvider {
 
 struct BoxCliLockGuard {
     _proc_guard: tokio::sync::OwnedMutexGuard<()>,
-    _file: Option<std::fs::File>,
-}
-
-#[cfg(unix)]
-impl Drop for BoxCliLockGuard {
-    fn drop(&mut self) {
-        if let Some(ref f) = self._file {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                let _ = libc::flock(f.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
-    }
+    _file_lock: crate::platform::AdvisoryFileLock,
 }
 
 async fn acquire_box_cli_lock(
@@ -1027,54 +1015,17 @@ async fn acquire_box_cli_lock(
     ensure_dir_0700(&tmp_dir)?;
     let lock_path = tmp_dir.join("box-cli.lock");
 
-    #[cfg(unix)]
-    let locked_file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-
-        // Open `lock_path` directly in place (never atomic-rename over `box-cli.lock`, which would
-        // replace the inode and allow concurrent `flock` holders into the critical section) and
-        // poll non-blocking `LOCK_EX | LOCK_NB` so future cancellation exits in 0 ms without
-        // stranding any `spawn_blocking` OS thread on UI shutdown.
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(&lock_path)?;
-
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                break file;
-            }
-            let err = std::io::Error::last_os_error();
-            let would_block = err.kind() == ErrorKind::WouldBlock
-                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                || err.raw_os_error() == Some(libc::EAGAIN)
-                || err.kind() == ErrorKind::Interrupted;
-            if !would_block {
-                return Err(AuthError::Io(err));
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(AuthError::LoginTimedOut(timeout_secs));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-
-    #[cfg(not(unix))]
-    let locked_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+    let file_lock = tokio::time::timeout_at(
+        deadline,
+        crate::platform::AdvisoryFileLock::acquire_exclusive(&lock_path, None),
+    )
+    .await
+    .map_err(|_| AuthError::LoginTimedOut(timeout_secs))?
+    .map_err(AuthError::Io)?;
 
     Ok(BoxCliLockGuard {
         _proc_guard: proc_guard,
-        _file: Some(locked_file),
+        _file_lock: file_lock,
     })
 }
 
@@ -1552,13 +1503,8 @@ pub fn extract_auth_url_from_text(line: &str) -> Option<String> {
 }
 
 async fn kill_cli_child(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
     if let Some(pid) = child.id() {
-        if pid > 0 {
-            unsafe {
-                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
-        }
+        crate::platform::terminate_child_process_tree(pid);
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -1592,6 +1538,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_box_cli_isolated_env_keyring_strip_and_caching() {
         let tmp = TempDir::new().unwrap();
@@ -1681,6 +1628,7 @@ echo "cli-token-$count"
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_oauth20_vs_jwt_token_retrieval_and_cross_process_lock_serialization() {
         let tmp = TempDir::new().unwrap();
@@ -1818,6 +1766,7 @@ exit 2
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_version_capability_probes_port_fallback_and_exit_0_silent_failure_detection() {
         let tmp = TempDir::new().unwrap();
@@ -1969,6 +1918,7 @@ exit 1
         assert!(matches!(err, AuthError::CliNotFound(_)));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_stream_login_captures_live_url_intercepts_xdg_open_and_supports_cancel_and_timeout(
     ) {
@@ -2223,6 +2173,7 @@ fi
         assert!(!state_root.join(".config/google-chrome").exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_reauthorize_retains_name_honors_default_env_and_nonblocking_lock_cancel() {
         let tmp = TempDir::new().unwrap();

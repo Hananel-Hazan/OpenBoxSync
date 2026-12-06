@@ -7,6 +7,7 @@ use crate::db::{
     format_utc, ActivityLevel, DbError, NewActivityEntry, StateStore, TransferDirection,
     TransferSession,
 };
+use crate::platform::{file_identity_for_path, rename_with_lock_retry, to_os_fs_path};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use bytes::Bytes;
@@ -26,9 +27,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 pub const DEFAULT_CHUNKED_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_HASH_BUFFER_BYTES: usize = 256 * 1024;
@@ -1179,13 +1177,14 @@ pub async fn download_file_resumable(
     store: &StateStore,
     req: &DownloadRequest<'_>,
 ) -> Result<DownloadOutcome, TransferError> {
-    if let Some(parent) = req.target_path.parent() {
+    let target_os_path = to_os_fs_path(req.target_path);
+    if let Some(parent) = target_os_path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await?;
         }
     }
 
-    let boxpart_path = boxpart_path_for(req.target_path);
+    let boxpart_path = to_os_fs_path(&boxpart_path_for(req.target_path));
     let existing_len = match tokio::fs::symlink_metadata(&boxpart_path).await {
         Ok(m) if m.is_file() => m.len(),
         Ok(_) => {
@@ -1297,7 +1296,11 @@ pub async fn download_file_resumable(
         }
     }
 
-    tokio::fs::rename(&boxpart_path, req.target_path).await?;
+    let src_for_rename = boxpart_path.clone();
+    let dst_for_rename = target_os_path.clone();
+    tokio::task::spawn_blocking(move || rename_with_lock_retry(&src_for_rename, &dst_for_rename))
+        .await
+        .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
     let _ = store.delete_transfer_session(&session_id);
     let _ = store.log_activity(&NewActivityEntry {
         level: ActivityLevel::Info,
@@ -1313,12 +1316,11 @@ pub async fn download_file_resumable(
         details_json: Some(serde_json::json!({ "size": actual_size }).to_string()),
     });
 
-    let meta = fs::symlink_metadata(req.target_path)?;
+    let meta = fs::symlink_metadata(&target_os_path)?;
     let local_mtime_ns = metadata_mtime_ns(&meta);
-    #[cfg(unix)]
-    let (local_dev, local_ino) = (Some(meta.dev() as i64), Some(meta.ino() as i64));
-    #[cfg(not(unix))]
-    let (local_dev, local_ino) = (None, None);
+    let (local_dev, local_ino) = file_identity_for_path(&target_os_path, Some(&meta))
+        .map(|id| (Some(id.dev), Some(id.ino)))
+        .unwrap_or((None, None));
 
     Ok(DownloadOutcome {
         size: actual_size,

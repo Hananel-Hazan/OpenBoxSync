@@ -1,4 +1,4 @@
-name: Linux CI Gate
+name: Cross-Platform CI Gate
 
 on:
   push:
@@ -190,3 +190,50 @@ jobs:
           test -f "$SO_PATH"
           nm -D "$SO_PATH" | grep -Fq "qt_plugin_instance"
           nm -D "$SO_PATH" | grep -Fq "qt_plugin_query_metadata_v2"
+
+  windows-test-clippy:
+    name: Windows Test, Clippy & Headless Smoke Gate (windows-latest)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with clippy and rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting across workspace
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy with -D warnings across all targets on Windows
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit and integration tests on Windows
+        env:
+          OPENBOXSYNC_DISABLE_DPAPI: "1"
+        run: cargo test --workspace -- --test-threads=4
+
+      - name: Build release binaries and run isolated Windows smoke tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --workspace
+          $stage = Join-Path $env:RUNNER_TEMP ("obs-win-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          try {
+            $tmpHome = Join-Path $stage "smoke.home"
+            & ".\target\release\openboxsync.exe" --version
+            & ".\target\release\openboxsync.exe" --headless --home $tmpHome health-check
+            & ".\target\release\openboxsync.exe" --headless --home $tmpHome cache status
+            & ".\target\release\openboxsync-ui.exe" --home $tmpHome --smoke-check
+            if (-not (Test-Path (Join-Path $tmpHome "state.sqlite"))) {
+              throw "Expected isolated state.sqlite inside $tmpHome"
+            }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+          }

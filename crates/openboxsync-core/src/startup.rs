@@ -3,9 +3,12 @@ use crate::db::{
     format_utc, DbError, ItemType, NewSyncRoot, StateStore, SyncMode, SyncRoot,
     ACTIVITY_LOG_MAX_ROWS,
 };
-use crate::paths::{
-    ensure_dir_0700, sanitize_host_command_env, write_file_atomic_preserve_dir, AppPaths,
-    RealUserHome,
+#[cfg(unix)]
+use crate::paths::sanitize_host_command_env;
+use crate::paths::{ensure_dir_0700, write_file_atomic_preserve_dir, AppPaths, RealUserHome};
+use crate::platform::{
+    file_identity_for_path, metadata_device_id, read_host_machine_id_platform,
+    remove_file_with_lock_retry,
 };
 use crate::transfers::metadata_mtime_ns;
 use async_trait::async_trait;
@@ -21,7 +24,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::FileTypeExt;
 
 pub const ROOT_MARKER_FILENAME: &str = ".openboxsync-root";
 pub const LEGACY_ROOT_MARKER_FILENAME: &str = ".boxsync-root";
@@ -532,16 +535,14 @@ pub fn capture_mount_and_device(
     let expected_mount_point = mount_table
         .underlying_mount_point_for(dir)
         .map(|p| p.to_string_lossy().into_owned());
-    #[cfg(unix)]
     let expected_device_id = if !mount_table.has_openboxsync_fuse_mount_at(dir)
         && mount_table.supports_reliable_posix_inodes(dir)
     {
-        Some(fs::metadata(dir)?.dev() as i64)
+        let meta = fs::metadata(dir)?;
+        metadata_device_id(dir, &meta)
     } else {
         None
     };
-    #[cfg(not(unix))]
-    let expected_device_id = None;
     Ok((expected_mount_point, expected_device_id))
 }
 
@@ -724,19 +725,13 @@ pub fn refresh_root_tracked_inodes(
         if meta.file_type().is_symlink() {
             continue;
         }
-        #[cfg(unix)]
         let (new_dev, new_ino) = if trust_inodes {
-            let ino = meta.ino() as i64;
-            if ino > 0 {
-                (Some(meta.dev() as i64), Some(ino))
-            } else {
-                (None, None)
-            }
+            file_identity_for_path(&full_path, Some(&meta))
+                .map(|id| (Some(id.dev), Some(id.ino)))
+                .unwrap_or((None, None))
         } else {
             (None, None)
         };
-        #[cfg(not(unix))]
-        let (new_dev, new_ino): (Option<i64>, Option<i64>) = (None, None);
 
         let new_mtime_ns = if refresh_matching_size_mtime
             && item.item_type == ItemType::File
@@ -1363,16 +1358,48 @@ pub fn fstype_has_reliable_posix_inodes(fstype: &str) -> bool {
     )
 }
 
-/// Parsed Linux mount table from `/proc/self/mountinfo`.
+/// Returns `true` when `fstype` supports stable file identity numbers on the current OS:
+/// - On Unix, delegates to [`fstype_has_reliable_posix_inodes`].
+/// - On Windows, native `NTFS` and `ReFS` provide stable 64-bit file reference numbers via
+///   `GetFileInformationByHandle`, whereas `exFAT`, `FAT32`, and network shares do not.
+pub fn fstype_has_reliable_file_ids(fstype: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let lc = fstype.trim().to_ascii_lowercase();
+        if lc.is_empty() {
+            return true;
+        }
+        matches!(lc.as_str(), "ntfs" | "refs")
+    }
+    #[cfg(not(windows))]
+    {
+        fstype_has_reliable_posix_inodes(fstype)
+    }
+}
+
+/// Parsed OS mount/volume table (`/proc/self/mountinfo` on Linux; Win32 logical volumes on Windows).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MountTable {
     entries: Vec<MountEntry>,
 }
 
 impl MountTable {
+    /// Captures the live host mount/volume table for the current OS.
+    pub fn from_host() -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let entries = crate::platform::enumerate_windows_mount_entries()?;
+            Ok(Self::from_entries(entries))
+        }
+        #[cfg(not(windows))]
+        {
+            let content = fs::read_to_string("/proc/self/mountinfo")?;
+            Ok(Self::parse(&content))
+        }
+    }
+
     pub fn from_proc_mountinfo() -> io::Result<Self> {
-        let content = fs::read_to_string("/proc/self/mountinfo")?;
-        Ok(Self::parse(&content))
+        Self::from_host()
     }
 
     pub fn from_mount_points<I, P>(points: I) -> Self
@@ -1506,11 +1533,12 @@ impl MountTable {
             .and_then(|e| e.fstype.as_deref())
     }
 
-    /// Returns `true` when `path` resides on a filesystem with stable POSIX `(dev, ino)` semantics.
-    /// Returns `false` on `exFAT`, `vfat`, `NTFS`, `FUSE`, `CIFS`/`SMB`, etc.
+    /// Returns `true` when `path` resides on a filesystem with stable file identity semantics
+    /// (POSIX `(dev, ino)` on Unix, or native NTFS/ReFS `(volume_serial, file_index)` on Windows).
+    /// Returns `false` on `exFAT`, `vfat`, `FAT32`, Linux `ntfs-3g`/`fuseblk`, `FUSE`, `CIFS`/`SMB`.
     pub fn supports_reliable_posix_inodes(&self, path: &Path) -> bool {
         self.fstype_for(path)
-            .is_none_or(fstype_has_reliable_posix_inodes)
+            .is_none_or(fstype_has_reliable_file_ids)
     }
 
     /// Returns all normalized mount points whose `fstype` is a Linux FUSE filesystem (`fuse*`).
@@ -1595,22 +1623,29 @@ fn unescape_mountinfo_field(raw: &str) -> PathBuf {
 }
 
 pub fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string("/proc/self/mountinfo") else {
-        return Vec::new();
-    };
-    if !content.contains(FUSE_OPENBOXSYNC_FSTYPE) {
-        return Vec::new();
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
     }
-    MountTable::parse(&content)
-        .entries
-        .into_iter()
-        .filter(|e| {
-            e.fstype
-                .as_deref()
-                .is_some_and(|fs| fs.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE))
-        })
-        .map(|e| normalize_lexical_path(&e.mount_point))
-        .collect()
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(content) = fs::read_to_string("/proc/self/mountinfo") else {
+            return Vec::new();
+        };
+        if !content.contains(FUSE_OPENBOXSYNC_FSTYPE) {
+            return Vec::new();
+        }
+        MountTable::parse(&content)
+            .entries
+            .into_iter()
+            .filter(|e| {
+                e.fstype
+                    .as_deref()
+                    .is_some_and(|fs| fs.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE))
+            })
+            .map(|e| normalize_lexical_path(&e.mount_point))
+            .collect()
+    }
 }
 
 pub fn resolve_existing_prefix_with_fuse_mounts(path: &Path, fuse_mounts: &[PathBuf]) -> PathBuf {
@@ -1679,14 +1714,9 @@ pub fn read_machine_id_from(path: &Path) -> io::Result<String> {
     Ok(trimmed)
 }
 
-/// Reads the host machine ID from `/etc/machine-id` (fallback `/var/lib/dbus/machine-id`).
+/// Reads the host machine ID (`/etc/machine-id` on Linux, `MachineGuid` registry value on Windows).
 pub fn read_host_machine_id() -> io::Result<String> {
-    match read_machine_id_from(Path::new("/etc/machine-id")) {
-        Ok(id) => Ok(id),
-        Err(first_err) => {
-            read_machine_id_from(Path::new("/var/lib/dbus/machine-id")).map_err(|_| first_err)
-        }
-    }
+    read_host_machine_id_platform()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1837,8 +1867,9 @@ fn heal_desktop_file(
     })
 }
 
-/// Checks and self-heals `~/.config/autostart/openboxsync.desktop` when `enabled == true`.
-/// When `enabled == false`, performs zero filesystem writes outside `.AppImage.home`.
+/// Checks and self-heals autostart when `enabled == true`
+/// (`~/.config/autostart/openboxsync.desktop` on Unix; `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenBoxSync` on Windows).
+/// When `enabled == false`, performs zero writes outside the state root.
 pub fn heal_autostart_entry(
     real_home: &RealUserHome,
     enabled: bool,
@@ -1852,13 +1883,39 @@ pub fn heal_autostart_entry(
         return Ok(AutostartAction::SkippedNoExecPath);
     };
 
-    let desktop_path = real_home.autostart_desktop_path();
-    let expected_exec = format_desktop_exec_value(exec_path);
-    let rendered = render_autostart_desktop(exec_path);
-    heal_desktop_file(desktop_path, expected_exec, None, rendered)
+    #[cfg(windows)]
+    {
+        let _ = real_home;
+        let expected_cmd = format!("\"{}\" --no-ui-on-startup", exec_path.display());
+        let reg_marker =
+            PathBuf::from(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenBoxSync");
+        match crate::platform::read_windows_autostart_value() {
+            None => {
+                crate::platform::write_windows_autostart_value(&expected_cmd)?;
+                Ok(AutostartAction::Created(reg_marker))
+            }
+            Some(existing) if existing == expected_cmd => Ok(AutostartAction::UpToDate(reg_marker)),
+            Some(existing) => {
+                crate::platform::write_windows_autostart_value(&expected_cmd)?;
+                Ok(AutostartAction::Updated {
+                    path: reg_marker,
+                    old_exec: Some(existing),
+                    new_exec: expected_cmd,
+                })
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let desktop_path = real_home.autostart_desktop_path();
+        let expected_exec = format_desktop_exec_value(exec_path);
+        let rendered = render_autostart_desktop(exec_path);
+        heal_desktop_file(desktop_path, expected_exec, None, rendered)
+    }
 }
 
-/// Explicitly toggles "Start on Login" in SQLite and creates/updates or removes `openboxsync.desktop`.
+/// Explicitly toggles "Start on Login" in SQLite and creates/updates or removes the OS autostart entry.
 pub fn set_autostart_enabled(
     store: &StateStore,
     real_home: &RealUserHome,
@@ -1869,12 +1926,26 @@ pub fn set_autostart_enabled(
     if enabled {
         Ok(heal_autostart_entry(real_home, true, Some(exec_path))?)
     } else {
-        let desktop_path = real_home.autostart_desktop_path();
-        if desktop_path.exists() {
-            fs::remove_file(&desktop_path)?;
-            Ok(AutostartAction::Removed(desktop_path))
-        } else {
-            Ok(AutostartAction::DisabledNoOp)
+        #[cfg(windows)]
+        {
+            let _ = (real_home, exec_path);
+            let reg_marker =
+                PathBuf::from(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenBoxSync");
+            if crate::platform::remove_windows_autostart_value()? {
+                Ok(AutostartAction::Removed(reg_marker))
+            } else {
+                Ok(AutostartAction::DisabledNoOp)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let desktop_path = real_home.autostart_desktop_path();
+            if desktop_path.exists() {
+                fs::remove_file(&desktop_path)?;
+                Ok(AutostartAction::Removed(desktop_path))
+            } else {
+                Ok(AutostartAction::DisabledNoOp)
+            }
         }
     }
 }
@@ -2135,7 +2206,7 @@ pub fn sweep_stale_boxparts_with_ignores(
                 continue;
             }
 
-            match fs::remove_file(&path) {
+            match remove_file_with_lock_retry(&path) {
                 Ok(()) => result.removed_files.push(path),
                 Err(e) => result
                     .errors
@@ -2428,7 +2499,6 @@ impl StartupValidator {
                 continue;
             }
 
-            #[cfg(unix)]
             if !env
                 .mount_table
                 .has_openboxsync_fuse_mount_at(&effective_path)
@@ -2437,14 +2507,16 @@ impl StartupValidator {
                     .supports_reliable_posix_inodes(&effective_path)
             {
                 if let Some(expected_dev) = root.expected_device_id {
-                    let actual_dev = fs::metadata(&effective_path)?.dev() as i64;
-                    if actual_dev != expected_dev {
-                        issues.push(RecoveryIssue::SyncRootUnmounted {
-                            root_id: root.id,
-                            path: effective_path,
-                            expected_mount_point: root.expected_mount_point.map(PathBuf::from),
-                        });
-                        continue;
+                    let meta = fs::metadata(&effective_path)?;
+                    if let Some(actual_dev) = metadata_device_id(&effective_path, &meta) {
+                        if actual_dev != expected_dev {
+                            issues.push(RecoveryIssue::SyncRootUnmounted {
+                                root_id: root.id,
+                                path: effective_path,
+                                expected_mount_point: root.expected_mount_point.map(PathBuf::from),
+                            });
+                            continue;
+                        }
                     }
                 }
             }
