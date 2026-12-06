@@ -357,14 +357,37 @@ pub fn default_system_state_root_path() -> PathBuf {
 fn read_registry_string(root: HKEY, subkey: &str, value_name: &str) -> io::Result<String> {
     let subkey_w = to_wide_null(subkey);
     let value_w = to_wide_null(value_name);
-    let mut size_bytes: u32 = 0;
-
-    let rc = unsafe {
-        RegGetValueW(
+    let mut hkey: HKEY = ptr::null_mut();
+    let open_rc = unsafe {
+        RegOpenKeyExW(
             root,
             subkey_w.as_ptr(),
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if open_rc != 0 {
+        return Err(io::Error::from_raw_os_error(open_rc as i32));
+    }
+
+    struct HkeyGuard(HKEY);
+    impl Drop for HkeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = HkeyGuard(hkey);
+
+    let mut size_bytes: u32 = 0;
+    let rc = unsafe {
+        RegGetValueW(
+            hkey,
+            ptr::null(),
             value_w.as_ptr(),
-            RRF_RT_REG_SZ | (KEY_WOW64_64KEY as u32),
+            RRF_RT_REG_SZ,
             ptr::null_mut(),
             ptr::null_mut(),
             &mut size_bytes,
@@ -380,10 +403,10 @@ fn read_registry_string(root: HKEY, subkey: &str, value_name: &str) -> io::Resul
     let mut buf = vec![0u16; (size_bytes as usize).div_ceil(2)];
     let rc = unsafe {
         RegGetValueW(
-            root,
-            subkey_w.as_ptr(),
+            hkey,
+            ptr::null(),
             value_w.as_ptr(),
-            RRF_RT_REG_SZ | (KEY_WOW64_64KEY as u32),
+            RRF_RT_REG_SZ,
             ptr::null_mut(),
             buf.as_mut_ptr().cast(),
             &mut size_bytes,

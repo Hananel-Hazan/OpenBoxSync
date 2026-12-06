@@ -10494,63 +10494,55 @@ fn any_inode_present_in_root(
     if needles.is_empty() {
         return false;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (root_dir, base_ignore);
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        let mut stack: Vec<(PathBuf, String, IgnoreFilter)> =
-            vec![(root_dir.to_path_buf(), String::new(), base_ignore.clone())];
-        while let Some((dir_path, dir_rel, mut dir_ignore)) = stack.pop() {
-            if !dir_rel.is_empty() {
-                if let Ok(content) = fs::read_to_string(dir_path.join(BOXIGNORE_FILENAME)) {
-                    dir_ignore.add_boxignore_file(&dir_rel, &content);
-                }
-            }
-            let Ok(rd) = fs::read_dir(&dir_path) else {
-                continue;
-            };
-            for child_res in rd {
-                let Ok(child) = child_res else {
-                    continue;
-                };
-                let file_name_os = child.file_name();
-                let Some(name) = file_name_os.to_str() else {
-                    continue;
-                };
-                let full_path = child.path();
-                let Ok(meta) = fs::symlink_metadata(&full_path) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                let is_dir = meta.is_dir();
-                if !is_dir && !meta.is_file() {
-                    continue;
-                }
-                let rel_path = if dir_rel.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{dir_rel}/{name}")
-                };
-                if dir_ignore.should_ignore_local(&rel_path, is_dir) {
-                    continue;
-                }
-                if let Some(id) = file_identity_for_path(&full_path, Some(&meta)) {
-                    if needles.contains(&(id.dev, id.ino)) {
-                        return true;
-                    }
-                }
-                if is_dir {
-                    stack.push((full_path, rel_path, dir_ignore.clone()));
-                }
+    let mut stack: Vec<(PathBuf, String, IgnoreFilter)> =
+        vec![(root_dir.to_path_buf(), String::new(), base_ignore.clone())];
+    while let Some((dir_path, dir_rel, mut dir_ignore)) = stack.pop() {
+        if !dir_rel.is_empty() {
+            if let Ok(content) = fs::read_to_string(dir_path.join(BOXIGNORE_FILENAME)) {
+                dir_ignore.add_boxignore_file(&dir_rel, &content);
             }
         }
-        false
+        let Ok(rd) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for child_res in rd {
+            let Ok(child) = child_res else {
+                continue;
+            };
+            let file_name_os = child.file_name();
+            let Some(name) = file_name_os.to_str() else {
+                continue;
+            };
+            let full_path = child.path();
+            let Ok(meta) = fs::symlink_metadata(&full_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let is_dir = meta.is_dir();
+            if !is_dir && !meta.is_file() {
+                continue;
+            }
+            let rel_path = if dir_rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+            if dir_ignore.should_ignore_local(&rel_path, is_dir) {
+                continue;
+            }
+            if let Some(id) = file_identity_for_path(&full_path, Some(&meta)) {
+                if needles.contains(&(id.dev, id.ino)) {
+                    return true;
+                }
+            }
+            if is_dir {
+                stack.push((full_path, rel_path, dir_ignore.clone()));
+            }
+        }
     }
+    false
 }
 
 pub(crate) fn compute_sha1_hex_sync(path: &Path) -> io::Result<String> {
