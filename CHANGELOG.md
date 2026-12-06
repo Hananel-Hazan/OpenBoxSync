@@ -7,6 +7,16 @@
 
 ---
 
+## [0.4.9.2] — 2026-12-04
+
+### Highlights
+- **Strict `@box/cli` Desktop Keyring Isolation & Cancellable Lock Handling:** Blocks systemd `$XDG_RUNTIME_DIR/bus` session D-Bus fallback on `@box/cli` subprocesses so `@github/keytar` (`v4.9.0+`) always writes credentials strictly inside `<state_root>/.box/`, retains `--name` during `--reauthorize`, respects the active `default` CLI environment, and switches `box-cli.lock` acquisition to non-blocking cancellable polling.
+- **Ambiguous Upload Version & Session Commit Reconciliation:** Reconciles `< 20 MB` file version uploads (`412`/`5xx`/timeouts) and chunked upload session commits (`202 Accepted` + `409`/`412` size and SHA-1 verification) against Box without creating duplicate uploads, records `400` invalid/overlong item-name rejections cleanly, honors fractional and `0`-second `Retry-After` headers safely, and redacts signed download CDN paths across error diagnostics.
+- **Subdirectory `.boxignore` Parity, Watcher Burst Safety & Live FUSE Cache Updates:** Compiles ignore globs with strict path-separator boundaries (`*` never crosses `/`), loads nested `sub/.boxignore` files consistently across local/remote sync, untracking, and `inotify` directory watches (with zero extra startup `stat` calls and retry-safe cache commits), preserves deep folder edits during `40+` top-level file bursts, serializes ignore updates through `OperationCoordinator` with immediate **Online-Only** FUSE directory cache invalidation, and includes `LowFreqClone` roots in manual **Sync Now**.
+- **Settings UI & File-Manager Badge Hardening (`Dolphin`, `Nautilus`, `Nemo`, `Caja`):** Separates draft ignore-rule previews from the **Live Path Tester**, refreshes the **Heavy & Noisy Folder Advisor** after **Online-Only** conversions, prevents temporary daemon restarts or socket timeouts from caching folders as untracked for 15 seconds, dispatches GTK badge invalidations on the main loop with automatic 2-second `"syncing"` refresh, and wakes the KDE Dolphin badge worker immediately on window close.
+
+---
+
 ## [0.4.9] — 2026-12-04
 
 ### Highlights

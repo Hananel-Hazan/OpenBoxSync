@@ -7,8 +7,7 @@ use crate::db::{
 };
 use crate::ignore::{
     normalize_rel_path, validate_user_ignore_pattern, GlobalIgnoreRule, IgnoreFilter,
-    IgnorePathEvaluation, IgnorePresetId, IgnoreRuleLayer, BOXIGNORE_FILENAME,
-    PROTECTED_BUILTIN_PATTERNS,
+    IgnorePathEvaluation, IgnorePresetId, BOXIGNORE_FILENAME, PROTECTED_BUILTIN_PATTERNS,
 };
 use crate::queue::QueueMetricsSnapshot;
 use crate::reconciler::{ConflictResolutionChoice, DeselectDirtyPolicy};
@@ -1085,21 +1084,31 @@ pub fn evaluate_ignore_path_test(
     }
     let effective_is_dir = is_dir || raw_trimmed.ends_with('/');
 
-    let build_filter_for_root = |r: Option<&SyncRoot>| -> Result<IgnoreFilter, String> {
+    let build_filter_for_root = |r: Option<&SyncRoot>,
+                                 cfg: &crate::ignore::GlobalIgnoreConfig,
+                                 draft_root_glob: Option<(i64, &str)>|
+     -> Result<IgnoreFilter, String> {
         match r {
             Some(root) => {
-                let ex = store
+                let mut ex = store
                     .list_exclusion_rules(root.id)
                     .map_err(|e| e.to_string())?;
+                if let Some((drid, dpat)) = draft_root_glob {
+                    if drid == root.id {
+                        ex.push(crate::db::ExclusionRule {
+                            id: 0,
+                            sync_root_id: root.id,
+                            rule_type: crate::db::ExclusionRuleType::Glob,
+                            pattern: dpat.to_string(),
+                            created_at: String::new(),
+                        });
+                    }
+                }
                 if root.sync_mode == SyncMode::OnlineOnly {
-                    Ok(IgnoreFilter::from_global_and_exclusion_rules(
-                        &global_cfg,
-                        &ex,
-                    ))
+                    Ok(IgnoreFilter::from_global_and_exclusion_rules(cfg, &ex))
                 } else {
                     let root_dir = effective_sync_root_path(root);
-                    let mut base =
-                        IgnoreFilter::load_from_root_with_global(root_dir, &global_cfg, &ex);
+                    let mut base = IgnoreFilter::load_from_root_with_global(root_dir, cfg, &ex);
                     // Honor any ancestor subdirectory `.boxignore` files along `norm_sample`.
                     let mut accum = String::new();
                     let parts: Vec<&str> =
@@ -1123,36 +1132,39 @@ pub fn evaluate_ignore_path_test(
                     Ok(base)
                 }
             }
-            None => Ok(IgnoreFilter::from_global_and_exclusion_rules(
-                &global_cfg,
-                &[],
-            )),
+            None => Ok(IgnoreFilter::from_global_and_exclusion_rules(cfg, &[])),
         }
     };
 
-    let base_filter = build_filter_for_root(inferred_root)?;
+    let base_filter = build_filter_for_root(inferred_root, &global_cfg, None)?;
     let current = base_filter.evaluate_local_detailed(&norm_sample, effective_is_dir);
 
     let clean_draft = draft_pattern.map(str::trim).filter(|s| !s.is_empty());
     let (draft_evaluation, draft_tracked_preview, validated_draft) = if let Some(dp) = clean_draft {
         let validated = validate_user_ignore_pattern(dp).map_err(|e| e.to_string())?;
-        let draft_layer = if draft_root_id.is_some() {
-            IgnoreRuleLayer::RootGlobRule
-        } else {
-            IgnoreRuleLayer::GlobalRule
-        };
-
-        let mut draft_sample_filter = base_filter.clone();
-        if draft_root_id.is_none() || draft_root_id == inferred_root.map(|r| r.id) {
-            draft_sample_filter.add_custom_pattern(&validated, draft_layer.clone());
+        let mut draft_global = global_cfg.clone();
+        if draft_root_id.is_none() {
+            draft_global
+                .custom_rules
+                .push(crate::ignore::GlobalIgnoreRule {
+                    id: 0,
+                    pattern: validated.clone(),
+                    enabled: true,
+                    created_at: String::new(),
+                });
         }
+        let draft_root_glob = draft_root_id.map(|rid| (rid, validated.as_str()));
+
+        let draft_sample_filter =
+            build_filter_for_root(inferred_root, &draft_global, draft_root_glob)?;
         let draft_eval = if norm_sample.is_empty() {
             None
         } else {
             Some(draft_sample_filter.evaluate_local_detailed(&norm_sample, effective_is_dir))
         };
 
-        // Preview how many currently tracked items would become NEWLY ignored by `validated`.
+        // Preview how many currently tracked items would become NEWLY ignored by `validated`,
+        // placing the draft rule in its true layer BEFORE `.boxignore`!
         let mut preview_roots: Vec<(i64, String, IgnoreFilter)> = Vec::new();
         for r in &all_roots {
             if !r.enabled || r.sync_mode == SyncMode::OnlineOnly {
@@ -1163,12 +1175,22 @@ pub fn evaluate_ignore_path_test(
                     continue;
                 }
             }
-            let ex = store
+            let mut ex = store
                 .list_exclusion_rules(r.id)
                 .map_err(|e| e.to_string())?;
+            if let Some((drid, dpat)) = draft_root_glob {
+                if drid == r.id {
+                    ex.push(crate::db::ExclusionRule {
+                        id: 0,
+                        sync_root_id: r.id,
+                        rule_type: crate::db::ExclusionRuleType::Glob,
+                        pattern: dpat.to_string(),
+                        created_at: String::new(),
+                    });
+                }
+            }
             let r_dir = effective_sync_root_path(r);
-            let mut f = IgnoreFilter::load_from_root_with_global(r_dir, &global_cfg, &ex);
-            f.add_custom_pattern(&validated, draft_layer.clone());
+            let f = IgnoreFilter::load_from_root_with_global(r_dir, &draft_global, &ex);
             preview_roots.push((r.id, r.name.clone(), f));
         }
         let preview = store
@@ -1778,7 +1800,7 @@ mod tests {
 
         let status = DaemonStatus {
             pid: 4242,
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            version: Some(crate::APP_VERSION.to_string()),
             uptime_secs: 120,
             state_root: "/tmp/box.home".to_string(),
             phase: DaemonPhase::Idle,

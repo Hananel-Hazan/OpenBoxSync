@@ -97,20 +97,22 @@ async fn get_json<T: DeserializeOwned>(
         .bearer_auth(access_token)
         .send()
         .await
-        .map_err(|e| AuthError::Http(e.to_string()))?;
+        .map_err(|e| AuthError::Http(crate::box_api::sanitize_reqwest_error(&e, access_token)))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
-        .map_err(|e| AuthError::Http(e.to_string()))?;
+        .map_err(|e| AuthError::Http(crate::box_api::sanitize_reqwest_error(&e, access_token)))?;
 
     if !status.is_success() {
-        let snippet = crate::truncate_utf8(&body, 240);
+        let clean_body = crate::box_api::redact_urls_and_tokens(&body, access_token);
+        let snippet = crate::truncate_utf8(&clean_body, 240);
+        let safe_url = crate::box_api::redact_urls_and_tokens(url, access_token);
         return Err(AuthError::Http(format!(
             "Box API returned HTTP {} for {}: {}",
             status.as_u16(),
-            url,
+            safe_url,
             snippet
         )));
     }

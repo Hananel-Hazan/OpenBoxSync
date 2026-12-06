@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import weakref
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 MAX_IPC_BYTES = 1024 * 1024
@@ -202,14 +203,19 @@ def _read_xattr_fallback(path: str) -> Optional[Dict[str, object]]:
         return None
 
 
-def query_path_badges(
+def query_path_badges_with_status(
     socket_path: str,
     paths: Sequence[str],
     timeout: float = 0.5,
-) -> Dict[str, Dict[str, object]]:
+) -> Tuple[Dict[str, Dict[str, object]], bool]:
+    """Queries badge statuses over IPC, returning `(items_by_path, ipc_ok)`.
+
+    When `ipc_ok` is `False` (daemon offline, socket timeout, or `daemon_busy`),
+    callers MUST NOT negative-cache missing paths as `"untracked"` for 15s.
+    """
     clean_paths = [os.path.normpath(p) for p in paths if p]
     if not clean_paths:
-        return {}
+        return {}, True
 
     out: Dict[str, Dict[str, object]] = {}
     all_ok = True
@@ -235,8 +241,8 @@ def query_path_badges(
             all_ok = False
             break
 
-    if all_ok and out:
-        return out
+    if all_ok:
+        return out, True
 
     for path in clean_paths:
         if path in out:
@@ -244,6 +250,15 @@ def query_path_badges(
         fb = _read_xattr_fallback(path)
         if fb is not None:
             out[path] = fb
+    return out, False
+
+
+def query_path_badges(
+    socket_path: str,
+    paths: Sequence[str],
+    timeout: float = 0.5,
+) -> Dict[str, Dict[str, object]]:
+    out, _ = query_path_badges_with_status(socket_path, paths, timeout=timeout)
     return out
 
 
@@ -356,6 +371,10 @@ class BadgeCache:
             else:
                 norm = os.path.normpath(path)
                 self._entries.pop(norm, None)
+                prefix = norm.rstrip(os.sep) + os.sep
+                descendants = [k for k in self._entries if k.startswith(prefix)]
+                for child_key in descendants:
+                    self._entries.pop(child_key, None)
                 parent = os.path.dirname(norm)
                 while parent and parent != norm:
                     self._entries.pop(parent, None)
@@ -502,6 +521,67 @@ if _GOBJECT is not None and _FM is not None:
         and hasattr(_FM, "OperationResult")
         and hasattr(_FM.InfoProvider, "update_complete_invoke")
     )
+    _SYNCING_REFS: Dict[str, object] = {}
+    _SYNCING_TIMER_ACTIVE = False
+
+    def _invalidate_file_info_on_main_loop(fobj: object) -> None:
+        def _do_invalidate(target: object) -> bool:
+            try:
+                target.invalidate_extension_info()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            return False
+
+        if _GLIB is not None:
+            _GLIB.idle_add(_do_invalidate, fobj)
+        else:
+            _do_invalidate(fobj)
+
+    def _track_syncing_file_info(norm_path: str, file_info: object) -> None:
+        global _SYNCING_TIMER_ACTIVE
+        if _GLIB is None:
+            return
+        try:
+            _SYNCING_REFS[norm_path] = weakref.ref(file_info)
+        except TypeError:
+            _SYNCING_REFS[norm_path] = lambda: file_info
+        if not _SYNCING_TIMER_ACTIVE:
+            _SYNCING_TIMER_ACTIVE = True
+            _GLIB.timeout_add_seconds(max(1, int(SYNCING_CACHE_TTL_SECS)), _poll_syncing_refs)
+
+    def _poll_syncing_refs() -> bool:
+        global _SYNCING_TIMER_ACTIVE
+        if not _SYNCING_REFS:
+            _SYNCING_TIMER_ACTIVE = False
+            return False
+
+        dead_or_settled: List[str] = []
+        to_recheck: List[object] = []
+        for norm_path, ref in list(_SYNCING_REFS.items()):
+            fobj = ref() if callable(ref) else None
+            if fobj is None:
+                dead_or_settled.append(norm_path)
+                continue
+            cached = _CACHE.get(norm_path)
+            if cached is not None and str(cached.get("status", "")).strip().lower() != "syncing":
+                dead_or_settled.append(norm_path)
+                continue
+            _CACHE.invalidate(norm_path)
+            to_recheck.append(fobj)
+
+        for k in dead_or_settled:
+            _SYNCING_REFS.pop(k, None)
+
+        for fobj in to_recheck:
+            try:
+                fobj.invalidate_extension_info()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+        if not _SYNCING_REFS:
+            _SYNCING_TIMER_ACTIVE = False
+            return False
+        return True
 
     class _AsyncBadgeBatcher:
         """Coalesces GTK file-manager badge misses onto a single background worker thread."""
@@ -530,25 +610,37 @@ if _GOBJECT is not None and _FM is not None:
 
         def _run_loop(self) -> None:
             while True:
-                with self._cond:
-                    while not self._pending:
-                        self._cond.wait()
-                    deadline = time.monotonic() + ASYNC_COALESCE_DELAY_SECS
-                    while len(self._pending) < MAX_BADGE_QUERY_PATHS:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            break
-                        self._cond.wait(timeout=rem)
-                    batch = self._pending[:MAX_BADGE_QUERY_PATHS]
-                    del self._pending[:MAX_BADGE_QUERY_PATHS]
+                batch: List[Tuple[str, object, object, object, object]] = []
+                try:
+                    with self._cond:
+                        while not self._pending:
+                            self._cond.wait()
+                        deadline = time.monotonic() + ASYNC_COALESCE_DELAY_SECS
+                        while len(self._pending) < MAX_BADGE_QUERY_PATHS:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            self._cond.wait(timeout=rem)
+                        batch = self._pending[:MAX_BADGE_QUERY_PATHS]
+                        del self._pending[:MAX_BADGE_QUERY_PATHS]
 
-                unique_paths = list(dict.fromkeys(item[0] for item in batch))
-                cfg = resolve_runtime_config()
-                fetched = query_path_badges(cfg["socket_path"], unique_paths, timeout=0.5)
-                _CACHE.put_many(fetched, requested_paths=unique_paths)
-
-                if _GLIB is not None:
-                    _GLIB.idle_add(self._complete_on_main_loop, batch)
+                    unique_paths = list(dict.fromkeys(item[0] for item in batch))
+                    cfg = resolve_runtime_config()
+                    fetched, ipc_ok = query_path_badges_with_status(
+                        cfg["socket_path"], unique_paths, timeout=0.5
+                    )
+                    _CACHE.put_many(
+                        fetched,
+                        requested_paths=unique_paths if ipc_ok else None,
+                    )
+                except Exception:
+                    pass
+                finally:
+                    if batch and _GLIB is not None:
+                        try:
+                            _GLIB.idle_add(self._complete_on_main_loop, batch)
+                        except Exception:
+                            pass
 
         @staticmethod
         def _complete_on_main_loop(
@@ -556,12 +648,17 @@ if _GOBJECT is not None and _FM is not None:
         ) -> bool:
             for norm_path, provider, handle, closure, file_info in batch:
                 entry = _CACHE.get(norm_path)
-                emblem = status_to_emblem(str(entry.get("status", "")) if entry else None)
+                status_str = str(entry.get("status", "")).strip().lower() if entry else ""
+                emblem = status_to_emblem(status_str if status_str else None)
                 if emblem:
                     try:
                         file_info.add_emblem(emblem)  # type: ignore[attr-defined]
                     except Exception:
                         pass
+                if status_str == "syncing":
+                    _track_syncing_file_info(norm_path, file_info)
+                else:
+                    _SYNCING_REFS.pop(norm_path, None)
                 try:
                     _FM.InfoProvider.update_complete_invoke(
                         closure,
@@ -597,9 +694,12 @@ if _GOBJECT is not None and _FM is not None:
                     return _FM.OperationResult.COMPLETE
                 entry = _CACHE.get(local_path)
                 if entry is not None:
-                    emblem = status_to_emblem(str(entry.get("status", "")))
+                    status_str = str(entry.get("status", "")).strip().lower()
+                    emblem = status_to_emblem(status_str)
                     if emblem:
                         file_info.add_emblem(emblem)
+                    if status_str == "syncing":
+                        _track_syncing_file_info(os.path.normpath(local_path), file_info)
                     return _FM.OperationResult.COMPLETE
                 if _BATCHER is not None:
                     _BATCHER.enqueue(local_path, provider, handle, closure, file_info)
@@ -615,8 +715,13 @@ if _GOBJECT is not None and _FM is not None:
                 entry = _CACHE.get(local_path)
                 if entry is None:
                     cfg = resolve_runtime_config()
-                    fetched = query_path_badges(cfg["socket_path"], [local_path], timeout=0.25)
-                    _CACHE.put_many(fetched, requested_paths=[local_path])
+                    fetched, ipc_ok = query_path_badges_with_status(
+                        cfg["socket_path"], [local_path], timeout=0.25
+                    )
+                    _CACHE.put_many(
+                        fetched,
+                        requested_paths=[local_path] if ipc_ok else None,
+                    )
                     entry = _CACHE.get(local_path)
                 if not entry:
                     return
@@ -640,9 +745,12 @@ if _GOBJECT is not None and _FM is not None:
             cfg = resolve_runtime_config()
             missing = [p for p, _ in selected_paths if _CACHE.get(p) is None]
             if missing:
+                fetched, ipc_ok = query_path_badges_with_status(
+                    cfg["socket_path"], missing, timeout=0.25
+                )
                 _CACHE.put_many(
-                    query_path_badges(cfg["socket_path"], missing, timeout=0.25),
-                    requested_paths=missing,
+                    fetched,
+                    requested_paths=missing if ipc_ok else None,
                 )
 
             online_only_items: List[Tuple[str, object, Dict[str, object]]] = []
@@ -742,10 +850,7 @@ if _GOBJECT is not None and _FM is not None:
                 cfg = resolve_runtime_config()
                 convert_subtree_mode(cfg["socket_path"], path, restore_local, timeout=120.0)
                 _CACHE.invalidate(path)
-                try:
-                    fobj.invalidate_extension_info()  # type: ignore[attr-defined]
-                except Exception:
-                    pass
+                _invalidate_file_info_on_main_loop(fobj)
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -762,10 +867,7 @@ if _GOBJECT is not None and _FM is not None:
                 for path, fobj in target_list:
                     set_path_pinned(cfg["socket_path"], path, pinned, timeout=30.0)
                     _CACHE.invalidate(path)
-                    try:
-                        fobj.invalidate_extension_info()
-                    except Exception:
-                        pass
+                    _invalidate_file_info_on_main_loop(fobj)
 
             threading.Thread(target=_worker, daemon=True).start()
 

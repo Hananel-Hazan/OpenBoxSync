@@ -223,8 +223,11 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("OpenBoxSync v{}", env!("CARGO_PKG_VERSION")))
-                            .strong(),
+                        egui::RichText::new(format!(
+                            "OpenBoxSync v{}",
+                            openboxsync_core::APP_VERSION
+                        ))
+                        .strong(),
                     );
                     if let Some(ref sys) = state.system_info {
                         muted_text(
@@ -737,8 +740,14 @@ fn render_ignore_rules_and_advisor_card(
             );
 
             let formatted_opt = state.ignore_ui.formatted_draft_pattern();
-            let can_add =
-                daemon_connected && !state.ignore_ui.busy && formatted_opt.is_some();
+            let local_draft_err = formatted_opt
+                .as_deref()
+                .and_then(|pat| openboxsync_core::ignore::validate_user_ignore_pattern(pat).err());
+            let can_add = daemon_connected
+                && !state.ignore_ui.busy
+                && formatted_opt.is_some()
+                && local_draft_err.is_none()
+                && state.ignore_ui.draft_preview_error.is_none();
             let enter_pressed =
                 edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
@@ -765,29 +774,30 @@ fn render_ignore_rules_and_advisor_card(
 
         // Auto-preview how many currently tracked items match the draft pattern before saving.
         if let Some(draft_pat) = state.ignore_ui.formatted_draft_pattern() {
+            let local_err = openboxsync_core::ignore::validate_user_ignore_pattern(&draft_pat)
+                .map_err(|e| e.to_string())
+                .err();
             let key = (state.ignore_ui.scope_root_id, draft_pat.clone());
-            if daemon_connected
-                && !state.ignore_ui.test_in_flight
+            if local_err.is_none()
+                && daemon_connected
+                && !state.ignore_ui.draft_preview_in_flight
                 && state.ignore_ui.last_previewed_draft.as_ref() != Some(&key)
             {
                 state.ignore_ui.last_previewed_draft = Some(key);
-                state.ignore_ui.test_in_flight = true;
-                bridge.test_ignore_path(
-                    state.ignore_ui.test_root_id.or(state.ignore_ui.scope_root_id),
-                    state.ignore_ui.test_sample_path.clone(),
-                    state.ignore_ui.test_is_dir,
-                    Some(draft_pat.clone()),
-                    state.ignore_ui.scope_root_id,
-                );
+                state.ignore_ui.draft_preview_in_flight = true;
+                bridge.preview_ignore_draft(state.ignore_ui.scope_root_id, draft_pat.clone());
             }
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 muted_text(ui, palette, "Rule to save:");
                 ui.monospace(&draft_pat);
-                if let Some(ref err) = state.ignore_ui.test_error {
+                if let Some(err) = local_err
+                    .as_deref()
+                    .or(state.ignore_ui.draft_preview_error.as_deref())
+                {
                     ui.colored_label(palette.danger, err);
-                } else if let Some(ref res) = state.ignore_ui.last_test_result {
+                } else if let Some(ref res) = state.ignore_ui.draft_preview_result {
                     if res.draft_pattern.as_deref() == Some(draft_pat.as_str()) {
                         if let Some(ref prev) = res.draft_tracked_preview {
                             let total = prev.matched_files + prev.matched_folders;
@@ -814,6 +824,10 @@ fn render_ignore_rules_and_advisor_card(
                     }
                 }
             });
+        } else {
+            state.ignore_ui.last_previewed_draft = None;
+            state.ignore_ui.draft_preview_result = None;
+            state.ignore_ui.draft_preview_error = None;
         }
 
         // 3. Active Custom Rules List
@@ -880,6 +894,7 @@ fn render_ignore_rules_and_advisor_card(
             "Type any file or folder path to see immediately whether OpenBoxSync will sync or skip it and which rule matched.",
         );
         ui.add_space(4.0);
+        let prev_test_root_id = state.ignore_ui.test_root_id;
         ui.horizontal_wrapped(|ui| {
             let test_root_label = match state.ignore_ui.test_root_id {
                 None => "Global rules only".to_string(),
@@ -916,6 +931,7 @@ fn render_ignore_rules_and_advisor_card(
                     }
                 });
 
+            let root_changed = state.ignore_ui.test_root_id != prev_test_root_id;
             let sample_resp = ui.add(
                 egui::TextEdit::singleline(&mut state.ignore_ui.test_sample_path)
                     .hint_text("e.g. Project/__pycache__/model.pyc or Docs/notes.txt")
@@ -932,12 +948,15 @@ fn render_ignore_rules_and_advisor_card(
                     egui::Button::new("Check Path"),
                 )
                 .clicked();
-            let auto_trigger = (sample_resp.changed() || dir_changed)
+            let auto_trigger = (sample_resp.changed() || dir_changed || root_changed)
                 && !state.ignore_ui.test_sample_path.trim().is_empty();
 
             if daemon_connected && (run_clicked || auto_trigger) {
                 state.ignore_ui.test_in_flight = true;
-                let draft = state.ignore_ui.formatted_draft_pattern();
+                let draft = state
+                    .ignore_ui
+                    .formatted_draft_pattern()
+                    .filter(|pat| openboxsync_core::ignore::validate_user_ignore_pattern(pat).is_ok());
                 bridge.test_ignore_path(
                     state.ignore_ui.test_root_id,
                     state.ignore_ui.test_sample_path.clone(),
@@ -949,7 +968,10 @@ fn render_ignore_rules_and_advisor_card(
         });
 
         if !state.ignore_ui.test_sample_path.trim().is_empty() {
-            if let Some(ref res) = state.ignore_ui.last_test_result {
+            if let Some(ref err) = state.ignore_ui.test_error {
+                ui.add_space(4.0);
+                ui.colored_label(palette.danger, err);
+            } else if let Some(ref res) = state.ignore_ui.last_test_result {
                 if !res.sample_path.is_empty() {
                     ui.add_space(4.0);
                     let tone = if res.current.ignored {

@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG_VER="${GITHUB_REF_NAME#v}"
-          CARGO_VER="$(python3 -c 'import re, pathlib; m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()); assert m; print(m.group(1))')"
+          CARGO_VER="$(python3 -c 'import re, pathlib; m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()); assert m; raw = m.group(1); print(re.sub(r"\+(\d+)$", r".\1", raw))')"
           if [ "$TAG_VER" != "$CARGO_VER" ]; then
             echo "ERROR: tag '${GITHUB_REF_NAME}' (version '${TAG_VER}') does not match Cargo.toml version '${CARGO_VER}'" >&2
             exit 1

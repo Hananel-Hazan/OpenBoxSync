@@ -833,7 +833,7 @@ impl HydrationCacheManager {
             let raw = resp
                 .bytes()
                 .await
-                .map_err(|e| BoxApiError::Http(e.to_string()))?;
+                .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
             if raw.len() > expected_len {
                 raw.slice(..expected_len)
             } else {
@@ -1727,6 +1727,28 @@ impl HydrationCacheManager {
                     message: warn_msg,
                 })
             }
+            Err(TransferError::Api(BoxApiError::Api {
+                status: 400,
+                code: Some(ref code),
+                ref message,
+                ..
+            })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+                let warn_msg = format!(
+                    "Cannot upload '{}': Box rejected the file name (HTTP 400 {code}: {message}). Local staged edits remain locked against eviction until renamed.",
+                    dirty.rel_path
+                );
+                self.record_dirty_rejection(
+                    &dirty,
+                    disk_size,
+                    disk_mtime_ns,
+                    UploadRejectionReason::NameConflict,
+                    &warn_msg,
+                )?;
+                Ok(DirtyFlushOutcome::Rejected {
+                    reason: UploadRejectionReason::NameConflict,
+                    message: warn_msg,
+                })
+            }
             Err(TransferError::Api(BoxApiError::PreconditionFailed { message, .. })) => {
                 self.handle_precondition_conflict_dirty_upload(
                     dirty,
@@ -1787,6 +1809,13 @@ impl HydrationCacheManager {
         let mut results = Vec::new();
         for (idx, row) in rows.into_iter().enumerate() {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Ok((results, true));
+            }
+            if !self
+                .client
+                .wait_for_rate_limit_cooldown_cancellable(cancel)
+                .await
+            {
                 return Ok((results, true));
             }
             if let Some(cb) = progress {
@@ -2913,7 +2942,8 @@ async fn extract_window_from_stream(
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| BoxApiError::Http(e.to_string()))?;
+        let chunk = chunk_res
+            .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
         let chunk_start = stream_pos;
         let chunk_end = stream_pos + chunk.len() as u64;
         stream_pos = chunk_end;
@@ -2975,7 +3005,8 @@ async fn download_remote_to_local_verified(
 
     let stream_res: Result<(), HydrationError> = async {
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| BoxApiError::Http(e.to_string()))?;
+            let chunk = chunk_res
+                .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
             hasher.update(&chunk);
             actual_size += chunk.len() as u64;
             file.write_all(&chunk).await?;

@@ -46,7 +46,7 @@ use std::time::Duration;
 #[derive(Parser, Debug)]
 #[command(
     name = "openboxsync",
-    version,
+    version = openboxsync_core::APP_VERSION,
     about = "Unofficial Portable Linux Sync Client for Box (Headless Daemon, System Tray & CLI)",
     after_help = UNOFFICIAL_NOTICE
 )]
@@ -823,19 +823,23 @@ async fn run_daemon_entrypoint(paths: AppPaths, cli: &Cli) -> Result<()> {
     cfg.api_base_url = cli.api_base_url.clone();
     cfg.upload_base_url = cli.upload_base_url.clone();
 
-    let handle = start_daemon(cfg)
-        .await
-        .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
-    let shutdown_tx = handle.shutdown_sender();
-    let ctrl_socket = handle.socket_path.clone();
+    // Register SIGTERM/SIGINT signal handlers BEFORE `start_daemon` mounts FUSE roots or runs
+    // startup validation so an early stop signal unmounts cleanly and removes `run.sock`.
+    let (ext_shutdown_tx, ext_shutdown_rx) = tokio::sync::watch::channel(false);
+    let ctrl_socket = paths.socket_path();
     tokio::spawn(async move {
         wait_for_termination_signal().await;
         tracing::info!(
             socket = %ctrl_socket.display(),
             "received termination signal; shutting down daemon"
         );
-        let _ = shutdown_tx.send(true);
+        let _ = ext_shutdown_tx.send(true);
     });
+    cfg.external_shutdown_rx = Some(ext_shutdown_rx);
+
+    let handle = start_daemon(cfg)
+        .await
+        .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
     handle.wait().await;
 
     Ok(())
@@ -2332,7 +2336,7 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
             }
             load_cached_update_status(
                 &store,
-                env!("CARGO_PKG_VERSION"),
+                openboxsync_core::APP_VERSION,
                 args.appimage_path.as_deref(),
             )
         };
@@ -2375,7 +2379,7 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
         check_for_updates(
             &store,
             &cfg,
-            env!("CARGO_PKG_VERSION"),
+            openboxsync_core::APP_VERSION,
             args.appimage_path.as_deref(),
             true,
         )
@@ -2490,7 +2494,7 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
         let outcome = download_verify_and_swap_appimage(
             &cfg,
             release,
-            env!("CARGO_PKG_VERSION"),
+            openboxsync_core::APP_VERSION,
             &target_appimage,
         )
         .await?;
@@ -2694,10 +2698,22 @@ fn apply_offline_ignore_mutation(
     store: &StateStore,
     mutation: IgnoreRuleMutation,
 ) -> Result<IgnoreRulesUpdateResultDto> {
+    use openboxsync_core::db::{
+        NewPendingOperation, OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_INCREMENTAL_SYNC,
+    };
+    use openboxsync_core::ignore::{
+        classify_boxignore_diff, BoxignoreDiffKind, BOXIGNORE_FILENAME,
+    };
+    use openboxsync_core::startup::read_root_marker;
+    use openboxsync_daemon::ops::DurableOpPayload;
+
     let mut target_root_id: Option<i64> = None;
+    let mut is_relaxing = false;
+    let mut boxignore_saved_root: Option<(i64, String)> = None;
     let summary = match mutation {
         IgnoreRuleMutation::SetPreset { preset, enabled } => {
             store.set_ignore_preset_enabled(preset, enabled)?;
+            is_relaxing = !enabled;
             format!(
                 "{} ignore preset '{}'",
                 if enabled { "Enabled" } else { "Disabled" },
@@ -2707,6 +2723,9 @@ fn apply_offline_ignore_mutation(
         IgnoreRuleMutation::AddGlobalRule { pattern } => {
             let clean = validate_user_ignore_pattern(&pattern)?;
             store.add_global_ignore_rule(&clean)?;
+            if clean.starts_with('!') {
+                is_relaxing = true;
+            }
             format!("Added global ignore rule '{clean}'")
         }
         IgnoreRuleMutation::RemoveGlobalRule { id_or_pattern } => {
@@ -2717,6 +2736,9 @@ fn apply_offline_ignore_mutation(
                 .find(|r| trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed)
                 .ok_or_else(|| anyhow::anyhow!("Global ignore rule '{trimmed}' not found"))?;
             store.remove_global_ignore_rule(matched.id)?;
+            if !matched.pattern.starts_with('!') {
+                is_relaxing = true;
+            }
             format!("Removed global ignore rule '{}'", matched.pattern)
         }
         IgnoreRuleMutation::ReplaceGlobalRules { patterns } => {
@@ -2728,6 +2750,7 @@ fn apply_offline_ignore_mutation(
                 }
             }
             store.replace_global_ignore_rules(&cleaned)?;
+            is_relaxing = true;
             format!("Updated {} global ignore rule(s)", cleaned.len())
         }
         IgnoreRuleMutation::AddRootRule { root_id, pattern } => {
@@ -2736,6 +2759,9 @@ fn apply_offline_ignore_mutation(
             }
             let clean = validate_user_ignore_pattern(&pattern)?;
             store.add_exclusion_rule(root_id, ExclusionRuleType::Glob, &clean)?;
+            if clean.starts_with('!') {
+                is_relaxing = true;
+            }
             target_root_id = Some(root_id);
             format!("Added ignore rule '{clean}' to root #{root_id}")
         }
@@ -2753,6 +2779,9 @@ fn apply_offline_ignore_mutation(
                     anyhow::anyhow!("Folder ignore rule '{trimmed}' not found on root #{root_id}")
                 })?;
             store.remove_exclusion_rule(matched.id)?;
+            if !matched.pattern.starts_with('!') {
+                is_relaxing = true;
+            }
             target_root_id = Some(root_id);
             format!(
                 "Removed ignore rule '{}' from root #{root_id}",
@@ -2763,6 +2792,11 @@ fn apply_offline_ignore_mutation(
             let root = store
                 .get_sync_root(root_id)?
                 .ok_or_else(|| anyhow::anyhow!("Sync root #{root_id} not found"))?;
+            if root.sync_mode == SyncMode::OnlineOnly {
+                bail!(
+                    "Online-Only mounts use global or per-folder ignore rules in Settings instead of a local .boxignore file"
+                );
+            }
             for raw_line in content.lines() {
                 let trimmed = raw_line.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with('#') {
@@ -2770,12 +2804,19 @@ fn apply_offline_ignore_mutation(
                 }
             }
             let eff = effective_sync_root_path(&root);
+            let bi_path = eff.join(BOXIGNORE_FILENAME);
+            let old_txt = std::fs::read_to_string(&bi_path).ok();
+            is_relaxing = matches!(
+                classify_boxignore_diff("", old_txt.as_deref(), Some(content.as_str())),
+                BoxignoreDiffKind::RelaxedOrReordered
+            );
             openboxsync_core::paths::write_file_atomic_preserve_dir(
-                &eff.join(".boxignore"),
+                &bi_path,
                 content.as_bytes(),
                 0o644,
             )?;
             target_root_id = Some(root_id);
+            boxignore_saved_root = Some((root.id, root.name.clone()));
             format!("Saved .boxignore in '{}'", root.name)
         }
     };
@@ -2783,16 +2824,62 @@ fn apply_offline_ignore_mutation(
     let mut untracked_files = 0usize;
     let mut untracked_folders = 0usize;
     let mut untracked_bytes = 0u64;
+    let mut queued_rescans = 0usize;
     for r in store.list_sync_roots()? {
-        if r.enabled
-            && r.sync_mode != SyncMode::OnlineOnly
-            && target_root_id.is_none_or(|tid| tid == r.id)
-        {
-            let rep =
-                store.untrack_ignored_items_for_root(r.id, effective_sync_root_path(&r), &[])?;
+        if r.sync_mode == SyncMode::OnlineOnly || target_root_id.is_some_and(|tid| tid != r.id) {
+            continue;
+        }
+        let eff = effective_sync_root_path(&r);
+        if read_root_marker(eff).is_ok_and(|m| m.uuid == r.root_marker_uuid) {
+            let rep = store.untrack_ignored_items_for_root(r.id, eff, &[])?;
             untracked_files += rep.untracked_files;
             untracked_folders += rep.untracked_folders;
             untracked_bytes = untracked_bytes.saturating_add(rep.untracked_bytes);
+        }
+        if r.enabled {
+            if let Some((bi_rid, ref bi_name)) = boxignore_saved_root {
+                if bi_rid == r.id {
+                    let payload = DurableOpPayload::LocalWatchSync {
+                        root_id: r.id,
+                        dirty_prefixes: Vec::new(),
+                        shallow_dirs: Vec::new(),
+                        boxignore_dirs: vec![String::new()],
+                        shallow_root_scan: false,
+                        full_root_scan: false,
+                    };
+                    let label = format!("Sync local changes in '{bi_name}'");
+                    let new_op = NewPendingOperation {
+                        priority: OP_PRIORITY_INCREMENTAL_SYNC,
+                        op_kind: payload.op_kind().to_string(),
+                        dedup_key: format!("local_watch:root={}", r.id),
+                        sync_root_id: Some(r.id),
+                        label: label.clone(),
+                        payload_json: payload.to_json(),
+                    };
+                    let _ = store.enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
+                        (incoming.to_string(), label.clone())
+                    });
+                    queued_rescans += 1;
+                }
+            }
+            if is_relaxing {
+                let payload = DurableOpPayload::SyncNow {
+                    root_id: Some(r.id),
+                };
+                let label = format!("Sync relaxed ignore rules in '{}'", r.name);
+                let new_op = NewPendingOperation {
+                    priority: OP_PRIORITY_HEAVY_BACKGROUND,
+                    op_kind: payload.op_kind().to_string(),
+                    dedup_key: format!("bg_sync_now:root={}", r.id),
+                    sync_root_id: Some(r.id),
+                    label: label.clone(),
+                    payload_json: payload.to_json(),
+                };
+                let _ = store.enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
+                    (incoming.to_string(), label.clone())
+                });
+                queued_rescans += 1;
+            }
         }
     }
 
@@ -2803,7 +2890,7 @@ fn apply_offline_ignore_mutation(
         untracked_folders,
         untracked_bytes,
         unwatched_dirs: 0,
-        queued_rescans: 0,
+        queued_rescans,
         message: summary,
         status: None,
     })

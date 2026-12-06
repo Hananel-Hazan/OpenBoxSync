@@ -1877,3 +1877,136 @@ async fn test_self_update_ipc_rejects_tampered_checksum_and_atomically_swaps_ver
         "run.sock must be unlinked cleanly before relaunching upgraded AppImage"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_manual_sync_now_syncs_low_freq_clone_and_early_shutdown_signal_cleans_up() {
+    let server = MockServer::start().await;
+    let payload = b"low-freq-local-note";
+    let payload_sha1 = {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(payload);
+        hex::encode(h.finalize())
+    };
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "folder",
+            "id": "0",
+            "name": "All Files",
+            "etag": "1"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 0,
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "500",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "entries": [{
+                "type": "file",
+                "id": "f-lf-1",
+                "name": "note.txt",
+                "etag": "1",
+                "size": payload.len(),
+                "sha1": payload_sha1,
+                "parent": { "type": "folder", "id": "0", "name": "All Files" },
+                "content_modified_at": "2026-12-04T12:00:00Z"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let lf_dir = tmp.path().join("LowFreqArchive");
+    fs::create_dir_all(&lf_dir).unwrap();
+    fs::write(lf_dir.join("note.txt"), payload).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("m-lf-sync").unwrap();
+    store.set_event_stream_position("500").unwrap();
+    let mounts = MountTable::from_mount_points(["/"]);
+    let lf_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "LowFreqArchive",
+        SyncMode::LowFreqClone,
+        &lf_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home.clone(), "m-lf-sync");
+    let mut cfg = DaemonConfig::new(paths.clone(), env.clone());
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // Manual `SyncNow` must sync `LowFreqClone` roots rather than skipping them!
+    let sync_resp = IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+        .await
+        .unwrap();
+    assert!(matches!(sync_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+
+    let _ = IpcClient::send(&sock, &IpcRequest::Quit).await;
+    daemon.wait().await;
+
+    let verify_store = StateStore::open_in_app_paths(&paths).unwrap();
+    assert!(
+        verify_store
+            .get_tracked_item_by_rel_path(lf_root.id, "note.txt")
+            .unwrap()
+            .is_some(),
+        "manual SyncNow must upload local files in LowFreqClone root"
+    );
+    drop(verify_store);
+
+    // Also verify early external shutdown signal before/during `start_daemon` exits cleanly,
+    // records `clean_shutdown`, and removes `run.sock`!
+    let (ext_tx, ext_rx) = tokio::sync::watch::channel(true);
+    let _ = ext_tx;
+    let mut early_cfg = DaemonConfig::new(paths.clone(), env);
+    early_cfg.enable_tray = false;
+    early_cfg.enable_notifications = false;
+    early_cfg.spawn_ui_on_startup = false;
+    early_cfg.auth_override = Some(Arc::new(DummyAuth));
+    early_cfg.external_shutdown_rx = Some(ext_rx);
+
+    let early_handle = start_daemon(early_cfg).await.unwrap();
+    let early_sock = early_handle.socket_path.clone();
+    tokio::time::timeout(Duration::from_secs(5), early_handle.wait())
+        .await
+        .expect("early external shutdown signal must exit start_daemon + wait() promptly");
+    assert!(!early_sock.exists(), "early shutdown must remove run.sock");
+}

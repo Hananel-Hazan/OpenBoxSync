@@ -60,10 +60,14 @@ private:
     static QStringList statusToOverlays(const QString &status, const QString &realHome);
     static QHash<QString, BatchItemResult> querySocketBatch(
         const QString &socketPath,
-        const QStringList &paths);
+        const QStringList &paths,
+        int wakeFd,
+        bool *ipcOk);
     static QHash<QString, BatchItemResult> querySocketSingleChunk(
         const QString &socketPath,
-        const QStringList &paths);
+        const QStringList &paths,
+        int wakeFd,
+        bool *ipcOk);
     static QString readStatusXattrFallback(const QString &localPath);
 
     QString m_realHome;
@@ -82,6 +86,7 @@ private:
     std::condition_variable m_workerCv;
     std::vector<QPair<QString, QList<QUrl>>> m_workQueue;
     std::atomic<bool> m_shuttingDown{false};
+    int m_wakePipe[2] = {-1, -1};
     std::thread m_workerThread;
 };
 

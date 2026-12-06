@@ -57,9 +57,9 @@ use openboxsync_core::paths::{
 };
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
-    find_newly_unignored_local_prefixes, is_low_freq_scan_due, unlink_local_path,
-    DeselectDirtyPolicy, ReconcileError, ReconcilePolicy, RemoteEventsCycleOutcome, SyncEngine,
-    SyncProgressCallback, SyncRunReport,
+    find_newly_unignored_local_prefixes_with_old_boxignores, is_low_freq_scan_due,
+    unlink_local_path, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
+    RemoteEventsCycleOutcome, SyncEngine, SyncProgressCallback, SyncRunReport,
 };
 use openboxsync_core::startup::{
     capture_mount_and_device, detect_unmounted_roots, effective_sync_root_path,
@@ -144,6 +144,7 @@ pub struct DaemonConfig {
     pub current_version_override: Option<String>,
     pub appimage_path_override: Option<PathBuf>,
     pub spawn_relaunch_after_shutdown: bool,
+    pub external_shutdown_rx: Option<watch::Receiver<bool>>,
 }
 
 impl DaemonConfig {
@@ -172,6 +173,7 @@ impl DaemonConfig {
             current_version_override: None,
             appimage_path_override: None,
             spawn_relaunch_after_shutdown: true,
+            external_shutdown_rx: None,
         }
     }
 }
@@ -302,6 +304,7 @@ enum CoordinatedOutcome {
         entry: PathBadgeEntry,
         message: String,
     },
+    InteractiveIgnoreRulesUpdated(Box<IgnoreRulesUpdateResultDto>),
     InteractiveError {
         code: String,
         message: String,
@@ -639,7 +642,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     let effective_current_version = config
         .current_version_override
         .clone()
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        .unwrap_or_else(|| openboxsync_core::APP_VERSION.to_string());
 
     let ops = Arc::new(OperationCoordinator::new(Arc::clone(&store)));
     let controller = Arc::new(DaemonController {
@@ -704,12 +707,34 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         },
     ));
 
-    if !matches!(
-        initial_phase,
-        DaemonPhase::WaitingForDrive
-            | DaemonPhase::PausedNeedsRecovery
-            | DaemonPhase::NeedsFirstRunSetup
-    ) {
+    if let Some(mut ext_rx) = config.external_shutdown_rx.take() {
+        if *ext_rx.borrow() {
+            controller.ops.cancel_active_for_shutdown();
+            let _ = shutdown_tx.send(true);
+        } else {
+            let tx_ext = shutdown_tx.clone();
+            let ops_ext = Arc::clone(&controller.ops);
+            let mut int_rx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = ext_rx.wait_for(|v| *v) => {
+                        ops_ext.cancel_active_for_shutdown();
+                        let _ = tx_ext.send(true);
+                    }
+                    _ = int_rx.wait_for(|v| *v) => {}
+                }
+            }));
+        }
+    }
+
+    if !*shutdown_rx.borrow()
+        && !matches!(
+            initial_phase,
+            DaemonPhase::WaitingForDrive
+                | DaemonPhase::PausedNeedsRecovery
+                | DaemonPhase::NeedsFirstRunSetup
+        )
+    {
         tokio::join!(controller.sync_watcher_from_store_async(), async {
             if let Err(err) = controller.sync_online_only_mounts().await {
                 tracing::error!(
@@ -718,6 +743,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                 );
             }
         });
+    } else {
+        controller.mount_manager.mark_initial_mounts_ready();
     }
 
     if initial_phase == DaemonPhase::WaitingForDrive {
@@ -981,7 +1008,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     tracing::info!(
         pid = std::process::id(),
-        version = env!("CARGO_PKG_VERSION"),
+        version = openboxsync_core::APP_VERSION,
         socket = %socket_path.display(),
         phase = ?initial_phase,
         "OpenBoxSync headless daemon started"
@@ -2255,13 +2282,9 @@ impl DaemonController {
                 },
             },
             IpcRequest::UpdateIgnoreRules { mutation } => {
-                match self.update_ignore_rules(mutation).await {
-                    Ok(res) => IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(Box::new(res))),
-                    Err((code, message)) => IpcResponse::Error {
-                        code: code.to_string(),
-                        message,
-                    },
-                }
+                self.ops
+                    .submit_and_wait(DurableOpPayload::UpdateIgnoreRules { mutation }, None)
+                    .await
             }
             IpcRequest::TestIgnorePath {
                 root_id,
@@ -2296,6 +2319,7 @@ impl DaemonController {
             }
             IpcRequest::Quit => {
                 let status = self.build_status().await;
+                self.ops.cancel_active_for_shutdown();
                 let _ = self.shutdown_tx.send(true);
                 IpcResponse::Ok(IpcPayload::Ack {
                     message: "Daemon shutting down".to_string(),
@@ -4602,7 +4626,7 @@ impl DaemonController {
                     } else {
                         for root in targets
                             .iter()
-                            .filter(|r| r.sync_mode == SyncMode::ActiveTwoWay)
+                            .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
                         {
                             let sync_res = if has_cursor && root.last_full_scan_at.is_some() {
                                 engine
@@ -4644,7 +4668,7 @@ impl DaemonController {
             }
         } else {
             for root in &targets {
-                let scan_local = root.sync_mode == SyncMode::ActiveTwoWay;
+                let scan_local = root.sync_mode != SyncMode::OnlineOnly;
                 match engine
                     .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
                     .await
@@ -4766,7 +4790,7 @@ impl DaemonController {
         let Ok(Some(root)) = self.store.get_sync_root(root_id) else {
             return CoordinatedOutcome::BackgroundCompleted;
         };
-        if !root.enabled || root.sync_mode != SyncMode::ActiveTwoWay {
+        if !root.enabled || root.sync_mode == SyncMode::OnlineOnly {
             return CoordinatedOutcome::BackgroundCompleted;
         }
 
@@ -4775,6 +4799,7 @@ impl DaemonController {
         let mut merged_dirty_prefixes: Vec<String> = dirty_prefixes.to_vec();
         let merged_shallow_dirs: Vec<String> = shallow_dirs.to_vec();
         let mut merged_shallow_root = shallow_root_scan;
+        let mut pending_bi_cache_updates: HashMap<String, Option<String>> = HashMap::new();
 
         // Zero-crawl `.boxignore` handling: when `.boxignore` is edited without `full_root_scan`,
         // compare old vs new rules in `ActiveFolderWatcher`:
@@ -4818,13 +4843,16 @@ impl DaemonController {
                                 })
                                 .collect();
                         for r_dir in &outcome.relaxed_dirs {
-                            if let Ok((pfxs, sr)) = find_newly_unignored_local_prefixes(
-                                root_dir,
-                                r_dir,
-                                old_f,
-                                new_f,
-                                &nested_online,
-                            ) {
+                            if let Ok((pfxs, sr)) =
+                                find_newly_unignored_local_prefixes_with_old_boxignores(
+                                    root_dir,
+                                    r_dir,
+                                    old_f,
+                                    new_f,
+                                    &outcome.old_boxignore_overrides,
+                                    &nested_online,
+                                )
+                            {
                                 relaxed_local_prefixes.extend(pfxs);
                                 relaxed_shallow_root |= sr;
                             }
@@ -4848,6 +4876,14 @@ impl DaemonController {
                         .await
                     {
                         Ok((untrack_rep, bi_rep)) => {
+                            {
+                                let mut guard =
+                                    self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.commit_boxignore_cache_updates(
+                                    root.id,
+                                    &outcome.pending_cache_updates,
+                                );
+                            }
                             if untrack_rep.untracked_files + untrack_rep.untracked_folders > 0 {
                                 let _ = self.store.log_activity(&NewActivityEntry {
                                     level: ActivityLevel::Info,
@@ -4879,6 +4915,7 @@ impl DaemonController {
                         return CoordinatedOutcome::BackgroundCompleted;
                     }
                 } else {
+                    pending_bi_cache_updates = outcome.pending_cache_updates;
                     // `.boxignore` was relaxed: untrack any newly-added rules first, then reconcile
                     // ONLY `.boxignore` itself + newly un-ignored prefixes!
                     let store_ut = Arc::clone(&self.store);
@@ -4900,6 +4937,11 @@ impl DaemonController {
                     merged_shallow_root |= relaxed_sr;
 
                     if merged_dirty_prefixes.is_empty() && !merged_shallow_root {
+                        {
+                            let mut guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .commit_boxignore_cache_updates(root.id, &pending_bi_cache_updates);
+                        }
                         self.finish_sync_cycle().await;
                         return CoordinatedOutcome::BackgroundCompleted;
                     }
@@ -4934,6 +4976,10 @@ impl DaemonController {
             };
         match reconcile_res {
             Ok(rep) => {
+                if !pending_bi_cache_updates.is_empty() {
+                    let mut guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.commit_boxignore_cache_updates(root.id, &pending_bi_cache_updates);
+                }
                 self.process_sync_report(root.id, rep).await;
                 self.finish_sync_cycle().await;
                 CoordinatedOutcome::BackgroundCompleted
@@ -5336,6 +5382,16 @@ impl DaemonController {
                         );
                     }
                 }
+                CoordinatedOutcome::InteractiveIgnoreRulesUpdated(dto) => {
+                    let _ = self.store.complete_pending_operation(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                    if self.ops.has_live_waiter(op.id) {
+                        self.ops.resolve_waiter(
+                            op.id,
+                            IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(dto)),
+                        );
+                    }
+                }
                 CoordinatedOutcome::InteractiveError { code, message } => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
@@ -5460,10 +5516,16 @@ impl DaemonController {
                 match self.sync_now(root_id, Some(cancel), Some(progress)).await {
                     Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
                     Err(SyncOpError::Cancelled) => CoordinatedOutcome::PreemptedOrCancelled,
-                    Err(SyncOpError::User(code, message)) => CoordinatedOutcome::InteractiveError {
-                        code: code.to_string(),
-                        message,
-                    },
+                    Err(SyncOpError::User(code, message)) => {
+                        if self.ops.has_live_waiter(op.id) {
+                            CoordinatedOutcome::InteractiveError {
+                                code: code.to_string(),
+                                message,
+                            }
+                        } else {
+                            CoordinatedOutcome::BackgroundTransientError(message)
+                        }
+                    }
                 }
             }
             DurableOpPayload::ScanLocalNow { root_id } => {
@@ -5687,6 +5749,17 @@ impl DaemonController {
             DurableOpPayload::ApplyRecovery { action } => {
                 match self.apply_recovery(action, cancel, progress).await {
                     Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
+                    Err((code, message)) => CoordinatedOutcome::InteractiveError {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            DurableOpPayload::UpdateIgnoreRules { mutation } => {
+                self.ops
+                    .update_active_detail(op.id, "Updating ignore rules...");
+                match self.update_ignore_rules(mutation).await {
+                    Ok(dto) => CoordinatedOutcome::InteractiveIgnoreRulesUpdated(Box::new(dto)),
                     Err((code, message)) => CoordinatedOutcome::InteractiveError {
                         code: code.to_string(),
                         message,
@@ -7047,9 +7120,7 @@ impl DaemonController {
                         .get(&root_owned.id)
                         .unwrap_or(&empty_nested);
                     let is_watched = watched_root_ids.contains(&root_owned.id);
-                    let watcher_dirty = watcher_dirty_by_root
-                        .get(&root_owned.id)
-                        .is_some_and(|w| w.overlaps_rel_path(&norm_rel_owned));
+                    let watcher_summary = watcher_dirty_by_root.get(&root_owned.id);
 
                     let res = evaluate_disk_badge_slot_sync(
                         raw_owned,
@@ -7058,7 +7129,7 @@ impl DaemonController {
                         ignore_ref,
                         nested_children,
                         is_watched,
-                        watcher_dirty,
+                        watcher_summary,
                         snap,
                     );
                     disk_out.push((idx, res));
@@ -7150,15 +7221,24 @@ impl DaemonController {
                                 &owned_ignore
                             }
                         };
-                        self.query_online_only_badge_headless(
-                            raw,
-                            &root,
-                            &rel_path,
-                            ignore,
-                            engine.as_deref(),
-                            hyd.as_deref(),
-                        )
-                        .await
+                        if root.enabled
+                            && !self.mount_manager.is_initial_mounts_ready()
+                            && probe_fuse_available()
+                        {
+                            self.query_online_only_badge_fast_mounting(
+                                raw, &root, &rel_path, ignore,
+                            )
+                        } else {
+                            self.query_online_only_badge_headless(
+                                raw,
+                                &root,
+                                &rel_path,
+                                ignore,
+                                engine.as_deref(),
+                                hyd.as_deref(),
+                            )
+                            .await
+                        }
                     };
                     final_entries[idx] = Some(entry);
                 }
@@ -7246,6 +7326,86 @@ impl DaemonController {
                 is_dir: false,
                 detail: None,
             })
+    }
+
+    fn query_online_only_badge_fast_mounting(
+        &self,
+        raw_path: &str,
+        root: &SyncRoot,
+        rel_path: &str,
+        ignore: &IgnoreFilter,
+    ) -> PathBadgeEntry {
+        let norm_rel = rel_path.trim_matches('/');
+        if norm_rel.is_empty() {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::OnlineOnly,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: true,
+                detail: None,
+            };
+        }
+        if ignore.should_ignore_local(norm_rel, false) {
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status: PathBadgeStatus::Ignored,
+                pinned: false,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: false,
+                detail: None,
+            };
+        }
+        if let Ok(Some(dirty)) = self.store.get_dirty_staging_by_rel_path(root.id, norm_rel) {
+            let pinned = self
+                .store
+                .is_item_pinned(root.id, dirty.box_file_id.as_deref(), norm_rel)
+                .unwrap_or(false);
+            let (status, detail) = match dirty.dirty_state {
+                DirtyStagingState::PendingUpload | DirtyStagingState::Uploading => {
+                    (PathBadgeStatus::Syncing, None)
+                }
+                DirtyStagingState::Rejected | DirtyStagingState::Conflict => {
+                    (PathBadgeStatus::Error, dirty.last_error)
+                }
+            };
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status,
+                pinned,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: false,
+                detail,
+            };
+        }
+        if let Ok(Some(pin)) = self.store.get_pinned_item_by_rel_path(root.id, norm_rel) {
+            let status = if pin.hydrated || pin.expected_size == Some(0) {
+                PathBadgeStatus::Offline
+            } else {
+                PathBadgeStatus::OnlineOnly
+            };
+            return PathBadgeEntry {
+                path: raw_path.to_string(),
+                status,
+                pinned: true,
+                sync_mode: Some(root.sync_mode),
+                sync_root_id: Some(root.id),
+                is_dir: pin.item_type == ItemType::Folder,
+                detail: None,
+            };
+        }
+        PathBadgeEntry {
+            path: raw_path.to_string(),
+            status: PathBadgeStatus::OnlineOnly,
+            pinned: false,
+            sync_mode: Some(root.sync_mode),
+            sync_root_id: Some(root.id),
+            is_dir: false,
+            detail: None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10160,11 +10320,13 @@ impl DaemonController {
     ) -> Result<IgnoreRulesUpdateResultDto, (&'static str, String)> {
         struct IgnoreMutationWork {
             snapshot: IgnoreRulesSnapshotDto,
+            target_root_id: Option<i64>,
             untracked_files: usize,
             untracked_folders: usize,
             untracked_bytes: u64,
             unwatched_dirs: usize,
             rescans_to_enqueue: Vec<(i64, String, Vec<String>, bool)>,
+            cloud_syncs_to_enqueue: Vec<(i64, String)>,
             boxignore_upload_root: Option<(i64, String)>,
             action_summary: String,
         }
@@ -10174,11 +10336,13 @@ impl DaemonController {
 
         let IgnoreMutationWork {
             snapshot,
+            target_root_id,
             untracked_files,
             untracked_folders,
             untracked_bytes,
             unwatched_dirs,
             rescans_to_enqueue,
+            cloud_syncs_to_enqueue,
             boxignore_upload_root,
             action_summary,
         } = tokio::task::spawn_blocking(
@@ -10199,7 +10363,7 @@ impl DaemonController {
                     }
                 }
 
-                // Snapshot pre-mutation filters for affected disk roots so relaxing rules can
+                // Snapshot pre-mutation filters for affected mounted disk roots so relaxing rules can
                 // pinpoint newly un-ignored local paths without crawling unrelated subtrees.
                 let mut old_filters: HashMap<i64, IgnoreFilter> = HashMap::new();
                 for r in &all_roots {
@@ -10208,15 +10372,20 @@ impl DaemonController {
                         && target_root_id.is_none_or(|tid| tid == r.id)
                     {
                         let r_dir = effective_sync_root_path(r);
-                        if let Ok(f) = store.load_root_ignore_filter(r.id, r_dir) {
-                            old_filters.insert(r.id, f);
+                        if read_root_marker(r_dir).is_ok_and(|m| m.uuid == r.root_marker_uuid) {
+                            if let Ok(f) = store.load_root_ignore_filter(r.id, r_dir) {
+                                old_filters.insert(r.id, f);
+                            }
                         }
                     }
                 }
 
                 let mut is_relaxing = false;
+                let mut added_negation_pattern: Option<String> = None;
                 let mut concrete_prefix: Option<String> = None;
                 let mut boxignore_upload_root: Option<(i64, String)> = None;
+                let mut old_boxignore_by_root: HashMap<i64, HashMap<String, Option<String>>> =
+                    HashMap::new();
 
                 let action_summary = match mutation {
                     IgnoreRuleMutation::SetPreset { preset, enabled } => {
@@ -10238,6 +10407,7 @@ impl DaemonController {
                             .map_err(|e| ("db_error", e.to_string()))?;
                         if clean.starts_with('!') {
                             is_relaxing = true;
+                            added_negation_pattern = Some(clean.clone());
                             concrete_prefix = extract_concrete_pattern_prefix(&clean);
                         }
                         format!("Added global ignore rule '{clean}'")
@@ -10293,6 +10463,7 @@ impl DaemonController {
                             .map_err(|e| ("db_error", e.to_string()))?;
                         if clean.starts_with('!') {
                             is_relaxing = true;
+                            added_negation_pattern = Some(clean.clone());
                             concrete_prefix = extract_concrete_pattern_prefix(&clean);
                         }
                         let r_name = all_roots
@@ -10363,6 +10534,9 @@ impl DaemonController {
                         let diff =
                             classify_boxignore_diff("", old_txt.as_deref(), Some(content.as_str()));
                         is_relaxing = matches!(diff, BoxignoreDiffKind::RelaxedOrReordered);
+                        let mut ov = HashMap::new();
+                        ov.insert(String::new(), old_txt);
+                        old_boxignore_by_root.insert(root.id, ov);
 
                         {
                             let guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
@@ -10383,15 +10557,22 @@ impl DaemonController {
                 let mut total_untracked_bytes = 0u64;
                 let mut total_unwatched_dirs = 0usize;
                 let mut rescans: Vec<(i64, String, Vec<String>, bool)> = Vec::new();
+                let mut cloud_syncs: Vec<(i64, String)> = Vec::new();
 
                 for r in &all_roots {
-                    if !r.enabled
-                        || r.sync_mode == SyncMode::OnlineOnly
+                    if r.sync_mode == SyncMode::OnlineOnly
                         || target_root_id.is_some_and(|tid| tid != r.id)
                     {
                         continue;
                     }
                     let root_dir = effective_sync_root_path(r);
+                    let marker_ok =
+                        read_root_marker(root_dir).is_ok_and(|m| m.uuid == r.root_marker_uuid);
+                    if !marker_ok {
+                        // Skip unmounted external drives so `sub/.boxignore` `!negation` overrides
+                        // on the unmounted filesystem are never mis-evaluated.
+                        continue;
+                    }
                     let rep = store
                         .untrack_ignored_items_for_root(r.id, root_dir, &[])
                         .map_err(|e| ("db_error", e.to_string()))?;
@@ -10399,6 +10580,10 @@ impl DaemonController {
                     total_untracked_folders += rep.untracked_folders;
                     total_untracked_bytes =
                         total_untracked_bytes.saturating_add(rep.untracked_bytes);
+
+                    if !r.enabled {
+                        continue;
+                    }
 
                     let exclusions = store
                         .list_exclusion_rules(r.id)
@@ -10414,6 +10599,10 @@ impl DaemonController {
                                     &new_global,
                                     &exclusions,
                                     &[String::new()],
+                                );
+                                guard.commit_boxignore_cache_updates(
+                                    r.id,
+                                    &bi_out.pending_cache_updates,
                                 );
                                 total_unwatched_dirs += bi_out.unwatched_dirs;
                             } else {
@@ -10458,13 +10647,18 @@ impl DaemonController {
                                         )
                                     })
                                     .collect();
-                            if let Ok((pfxs, sr)) = find_newly_unignored_local_prefixes(
-                                root_dir,
-                                "",
-                                old_filter,
-                                &new_filter,
-                                &nested_online,
-                            ) {
+                            let empty_ov = HashMap::new();
+                            let bi_ov = old_boxignore_by_root.get(&r.id).unwrap_or(&empty_ov);
+                            if let Ok((pfxs, sr)) =
+                                find_newly_unignored_local_prefixes_with_old_boxignores(
+                                    root_dir,
+                                    "",
+                                    old_filter,
+                                    &new_filter,
+                                    bi_ov,
+                                    &nested_online,
+                                )
+                            {
                                 affected_prefixes.extend(pfxs);
                                 shallow_root |= sr;
                             }
@@ -10498,6 +10692,33 @@ impl DaemonController {
 
                         if !affected_prefixes.is_empty() || shallow_root {
                             rescans.push((r.id, r.name.clone(), affected_prefixes, shallow_root));
+                        } else {
+                            // Only queue a cloud sync when `old_filter` could actually have ignored
+                            // matching remote items (skipping preventive `!keep.ext` additions made
+                            // before any broader ignore rule exists).
+                            let could_unignore_remote = match (
+                                added_negation_pattern.as_deref(),
+                                old_filters.get(&r.id),
+                            ) {
+                                (Some(neg_pat), Some(old_f)) => {
+                                    let rest = neg_pat.trim_start_matches('!');
+                                    let is_dir = rest.ends_with('/');
+                                    let body = rest.trim_matches('/');
+                                    if body.is_empty() || body.contains(['*', '?', '[']) {
+                                        true
+                                    } else {
+                                        old_f.should_ignore_local(body, is_dir)
+                                            || old_f.should_ignore_local(
+                                                &format!("__probe_dir__/{body}"),
+                                                is_dir,
+                                            )
+                                    }
+                                }
+                                _ => true,
+                            };
+                            if could_unignore_remote {
+                                cloud_syncs.push((r.id, r.name.clone()));
+                            }
                         }
                     }
                 }
@@ -10506,11 +10727,13 @@ impl DaemonController {
                     build_ignore_rules_snapshot(&store).map_err(|e| ("db_error", e.to_string()))?;
                 Ok(IgnoreMutationWork {
                     snapshot: snap,
+                    target_root_id,
                     untracked_files: total_untracked_files,
                     untracked_folders: total_untracked_folders,
                     untracked_bytes: total_untracked_bytes,
                     unwatched_dirs: total_unwatched_dirs,
                     rescans_to_enqueue: rescans,
+                    cloud_syncs_to_enqueue: cloud_syncs,
                     boxignore_upload_root,
                     action_summary,
                 })
@@ -10518,6 +10741,10 @@ impl DaemonController {
         )
         .await
         .map_err(|e| ("internal_error", e.to_string()))??;
+
+        self.mount_manager
+            .invalidate_for_ignore_change(target_root_id)
+            .await;
 
         let mut queued_rescans = 0usize;
         if self.ensure_sync_allowed().await.is_ok() {
@@ -10551,6 +10778,11 @@ impl DaemonController {
                     )
                     .is_ok()
                 {
+                    queued_rescans += 1;
+                }
+            }
+            for (rid, rname) in cloud_syncs_to_enqueue {
+                if self.ops.enqueue_background_sync_now(rid, &rname).is_ok() {
                     queued_rescans += 1;
                 }
             }
@@ -10618,9 +10850,10 @@ fn evaluate_disk_badge_slot_sync(
     ignore_owned: &IgnoreFilter,
     nested_online_children: &[(i64, String)],
     is_watched_by_inotify: bool,
-    watcher_dirty: bool,
+    watcher_summary: Option<&crate::watcher::PendingWatchSummary>,
     snap: &openboxsync_core::db::DiskRootBadgeBatchSnapshot,
 ) -> DiskSlotResult {
+    let watcher_dirty = watcher_summary.is_some_and(|w| w.overlaps_rel_path(norm_rel));
     let root_dir = effective_sync_root_path(root_owned);
     let full_path = if norm_rel.is_empty() {
         root_dir.to_path_buf()
@@ -10767,7 +11000,13 @@ fn evaluate_disk_badge_slot_sync(
         });
     }
 
-    if watcher_dirty
+    let dir_watcher_dirty = if tracked_exact.is_some() {
+        watcher_summary.is_some_and(|w| w.overlaps_rel_path_for_tracked_dir(norm_rel))
+    } else {
+        watcher_dirty
+    };
+
+    if dir_watcher_dirty
         || snap
             .active_transfer_rels
             .iter()

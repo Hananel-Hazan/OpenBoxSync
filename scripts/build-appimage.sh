@@ -6,7 +6,26 @@ cd "$ROOT_DIR"
 
 if [ -d "$HOME/.cargo/bin" ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
+else
+  REAL_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+  if [ -n "$REAL_HOME" ] && [ -d "$REAL_HOME/.cargo/bin" ]; then
+    export RUSTUP_HOME="${RUSTUP_HOME:-$REAL_HOME/.rustup}"
+    export CARGO_HOME="${CARGO_HOME:-$REAL_HOME/.cargo}"
+    export PATH="$REAL_HOME/.cargo/bin:$PATH"
+  fi
 fi
+
+KF6_STAGE=""
+APPDIR_STAGE=""
+SQUASHFS_FILE=""
+RUNTIME_TMP=""
+cleanup_build_staging() {
+  [ -n "$KF6_STAGE" ] && rm -rf "$KF6_STAGE" || true
+  [ -n "$APPDIR_STAGE" ] && rm -rf "$APPDIR_STAGE" || true
+  [ -n "$SQUASHFS_FILE" ] && rm -f "$SQUASHFS_FILE" || true
+  [ -n "$RUNTIME_TMP" ] && rm -f "$RUNTIME_TMP" || true
+}
+trap cleanup_build_staging EXIT
 
 usage() {
   cat <<'EOF'
@@ -327,8 +346,10 @@ chmod 0755 "$APPDIR_STAGE/AppRun"
 RUNTIME_BIN="${APPIMAGE_RUNTIME:-$TOOLS_DIR/runtime-${ARCH}}"
 if [ ! -f "$RUNTIME_BIN" ]; then
   echo "==> Downloading AppImage Type-2 runtime for $ARCH..."
-  curl -fsSL -L -o "${RUNTIME_BIN}.tmp" "$RUNTIME_URL"
-  mv -f "${RUNTIME_BIN}.tmp" "$RUNTIME_BIN"
+  RUNTIME_TMP="${RUNTIME_BIN}.tmp"
+  curl -fsSL -L -o "$RUNTIME_TMP" "$RUNTIME_URL"
+  mv -f "$RUNTIME_TMP" "$RUNTIME_BIN"
+  RUNTIME_TMP=""
 fi
 chmod 0755 "$RUNTIME_BIN"
 verify_elf_machine "$RUNTIME_BIN" "AppImage Type-2 runtime ($ARCH)"
@@ -347,11 +368,19 @@ mksquashfs "$APPDIR_STAGE" "$SQUASHFS_FILE" "${COMP_ARGS[@]}" -root-owned -noapp
 cat "$RUNTIME_BIN" "$SQUASHFS_FILE" > "$OUT_APPIMAGE"
 chmod 0755 "$OUT_APPIMAGE"
 
+rm -rf "$APPDIR_STAGE" "$SQUASHFS_FILE"
+APPDIR_STAGE=""
+SQUASHFS_FILE=""
+
 (
   cd "$DIST_DIR"
   sha256sum "$APPIMAGE_FILENAME" > "${APPIMAGE_FILENAME}.sha256"
   sha256sum -c "${APPIMAGE_FILENAME}.sha256" >/dev/null
 )
+
+if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT_DIR/scripts/prune-build-cache.py" ]; then
+  PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT_DIR/scripts/prune-build-cache.py" "$ROOT_DIR/target"
+fi
 
 echo "==> Built AppImage: $OUT_APPIMAGE"
 ls -lh "$OUT_APPIMAGE" "$OUT_SHA256"

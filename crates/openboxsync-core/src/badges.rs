@@ -722,7 +722,7 @@ pub fn install_file_manager_badges(
     // 6. Runtime discovery config (`~/.config/openboxsync/badges.json`)
     let runtime_cfg = BadgesRuntimeConfig {
         version: 1,
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: crate::APP_VERSION.to_string(),
         socket_path: app_paths.socket_path().to_string_lossy().into_owned(),
         exec_path: exec_path.to_string_lossy().into_owned(),
         state_root: app_paths.root().to_string_lossy().into_owned(),
@@ -893,7 +893,7 @@ pub fn heal_file_manager_badges(
         if let Ok(existing) = serde_json::from_str::<BadgesRuntimeConfig>(&raw) {
             if existing.exec_path == exec_path.to_string_lossy()
                 && existing.socket_path == app_paths.socket_path().to_string_lossy()
-                && existing.app_version == env!("CARGO_PKG_VERSION")
+                && existing.app_version == crate::APP_VERSION
                 && kde_service_menu_path(real_home).is_file()
             {
                 return Ok(false);

@@ -1113,3 +1113,281 @@ async fn test_cli_ignore_subcommands_analyze_root_and_cross_mode_adoption_and_fu
     let _ = IpcClient::send(&sock, &IpcRequest::Quit).await;
     daemon.wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_draft_precedence_sub_boxignore_untrack_nested_advisor_and_cloud_relaxation() {
+    use openboxsync_core::ipc::evaluate_ignore_path_test;
+
+    let server = MockServer::start().await;
+    let cloud_bytes = b"cloud-only-previously-ignored-log";
+    let cloud_sha1 = {
+        use sha1::{Digest, Sha1};
+        let mut h = Sha1::new();
+        h.update(cloud_bytes);
+        hex::encode(h.finalize())
+    };
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "folder",
+            "id": "0",
+            "name": "All Files",
+            "etag": "1"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 2,
+            "entries": [
+                {
+                    "type": "folder",
+                    "id": "d-sub",
+                    "name": "SubProj",
+                    "etag": "1",
+                    "parent": { "type": "folder", "id": "0", "name": "All Files" }
+                },
+                {
+                    "type": "file",
+                    "id": "f-cloud-log",
+                    "name": "audit.log",
+                    "etag": "1",
+                    "size": cloud_bytes.len(),
+                    "sha1": cloud_sha1,
+                    "parent": { "type": "folder", "id": "0", "name": "All Files" },
+                    "content_modified_at": "2026-12-04T12:00:00Z"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/d-sub/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 0,
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "entries": [{
+                "type": "file",
+                "id": "f-bi-up",
+                "name": ".boxignore",
+                "etag": "1",
+                "size": 10,
+                "sha1": sha1_hex(b"!keep.log\n"),
+                "parent": { "type": "folder", "id": "0", "name": "All Files" },
+                "content_modified_at": "2026-12-04T12:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-cloud-log/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(cloud_bytes.as_slice()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "777",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let sync_dir = tmp.path().join("Box");
+    fs::create_dir_all(sync_dir.join("SubProj/CarvedOnline")).unwrap();
+    fs::write(sync_dir.join(".boxignore"), "!keep.log\n").unwrap();
+    // Untracked `SubProj/.boxignore` on disk inside tracked `SubProj` folder!
+    fs::write(sync_dir.join("SubProj/.boxignore"), "*.cache\n").unwrap();
+    fs::write(sync_dir.join("SubProj/stale.cache"), b"cached").unwrap();
+    fs::write(sync_dir.join("SubProj/dataset.bin"), b"stub").unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("m-ig-edge").unwrap();
+    store.set_event_stream_position("777").unwrap();
+    store.add_global_ignore_rule("*.log").unwrap();
+
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    // Nested OnlineOnly carve-out inside `SubProj/CarvedOnline` (disabled so no FUSE mount needed here).
+    let carved = store
+        .insert_sync_root(&openboxsync_core::db::NewSyncRoot {
+            box_folder_id: "d-carved".to_string(),
+            name: "CarvedOnline".to_string(),
+            sync_mode: SyncMode::OnlineOnly,
+            local_path: sync_dir.join("SubProj/CarvedOnline").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "u-carved".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: false,
+        })
+        .unwrap();
+    let _ = carved;
+    store
+        .add_exclusion_rule(
+            root.id,
+            openboxsync_core::db::ExclusionRuleType::RelPath,
+            "SubProj/CarvedOnline",
+        )
+        .unwrap();
+
+    let now_s = format_utc(Utc::now());
+    let mut big_item = make_tracked_item(
+        "f-big",
+        root.id,
+        "d-sub",
+        ItemType::File,
+        "SubProj/dataset.bin",
+        &sync_dir.join("SubProj/dataset.bin"),
+        &now_s,
+    );
+    big_item.size = 300 * 1024 * 1024;
+    store
+        .bulk_upsert_tracked_items(&[
+            make_tracked_item(
+                "d-sub",
+                root.id,
+                "0",
+                ItemType::Folder,
+                "SubProj",
+                &sync_dir.join("SubProj"),
+                &now_s,
+            ),
+            make_tracked_item(
+                "f-stale-cache",
+                root.id,
+                "d-sub",
+                ItemType::File,
+                "SubProj/stale.cache",
+                &sync_dir.join("SubProj/stale.cache"),
+                &now_s,
+            ),
+            big_item,
+        ])
+        .unwrap();
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
+        .unwrap();
+
+    // 1. Draft global rule `*.log` is evaluated BEFORE `.boxignore`'s `!keep.log` override!
+    let draft_eval = evaluate_ignore_path_test(
+        &store,
+        Some(root.id),
+        "keep.log",
+        false,
+        Some("*.log"),
+        None,
+    )
+    .unwrap();
+    let with_draft = draft_eval
+        .draft_evaluation
+        .expect("expected draft evaluation");
+    assert!(
+        !with_draft.ignored && with_draft.kept_by_negation,
+        "`.boxignore` `!keep.log` must override draft global `*.log`, got: {with_draft:?}"
+    );
+    // `!negation` draft must preview 0 newly ignored items.
+    let neg_eval = evaluate_ignore_path_test(
+        &store,
+        Some(root.id),
+        "keep.log",
+        false,
+        Some("!SubProj/dataset.bin"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(neg_eval.draft_tracked_preview.unwrap().matched_files, 0);
+
+    // 2. Advisor marks `SubProj` (`300 MiB`) as `can_make_online_only == false` because it encloses
+    //    nested sync root `SubProj/CarvedOnline`!
+    let adv = store.analyze_noisy_folders(Some(root.id), 20).unwrap();
+    let sub_cand = adv
+        .iter()
+        .find(|c| c.rel_path == "SubProj")
+        .expect("expected SubProj heavy candidate");
+    assert!(
+        !sub_cand.can_make_online_only,
+        "folder enclosing a nested sync root must not offer direct Online-Only conversion"
+    );
+
+    // 3. `untrack_ignored_items_for_root` discovers untracked `SubProj/.boxignore` (`*.cache`)!
+    let ut_rep = store
+        .untrack_ignored_items_for_root(root.id, &sync_dir, &[])
+        .unwrap();
+    assert_eq!(ut_rep.untracked_files, 1);
+    assert!(store
+        .get_tracked_item_by_rel_path(root.id, "SubProj/stale.cache")
+        .unwrap()
+        .is_none());
+    // Clean up synthetic 300 MiB advisor test row before starting live daemon sync.
+    store.delete_tracked_item("f-big").unwrap();
+    fs::remove_file(sync_dir.join("SubProj/dataset.bin")).unwrap();
+    drop(store);
+
+    // 4. Removing global `*.log` when NO local `.log` file exists queues a background cloud sync
+    //    and downloads `audit.log` from Box!
+    let env = make_test_env(paths.clone(), real_home, "m-ig-edge");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.reconcile_policy = make_test_policy();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let _guard = DaemonShutdownGuard(daemon.shutdown_sender());
+    let sock = daemon.socket_path.clone();
+    wait_for_daemon_idle(&sock).await;
+
+    let rem_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::UpdateIgnoreRules {
+            mutation: IgnoreRuleMutation::RemoveGlobalRule {
+                id_or_pattern: "*.log".to_string(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(rem_dto)) = rem_resp else {
+        panic!("expected IgnoreRulesUpdated");
+    };
+    assert_eq!(rem_dto.queued_rescans, 1);
+
+    wait_for_daemon_idle(&sock).await;
+    assert_eq!(
+        fs::read(sync_dir.join("audit.log")).unwrap(),
+        cloud_bytes,
+        "relaxing ignore rule with zero local matches must download cloud-only Box item"
+    );
+
+    let _ = IpcClient::send(&sock, &IpcRequest::Quit).await;
+    daemon.wait().await;
+}

@@ -1,8 +1,6 @@
 use crate::auth::oauth2::DEFAULT_OAUTH_LOGIN_TIMEOUT;
 use crate::auth::{AuthError, AuthProvider};
-use crate::paths::{
-    ensure_dir_0700, open_url_on_host, write_file_atomic_0600, write_file_atomic_preserve_dir,
-};
+use crate::paths::{ensure_dir_0700, open_url_on_host, write_file_atomic_preserve_dir};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -26,6 +24,12 @@ const MAX_LINE_BYTES: usize = 2048;
 const RECENT_TAIL_CAP: usize = 12;
 const FAST_PRELOGIN_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const DEFAULT_EXPLICIT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULT_CLI_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Explicit non-existent D-Bus address passed to `@box/cli` subprocesses so GLib `GDBus` and
+/// `libdbus` (`libsecret-1` in `@github/keytar`) fail fast with `ENOTDIR` instead of falling back
+/// to `unix:path=$XDG_RUNTIME_DIR/bus` (`/run/user/<uid>/bus`) or X11 `dbus-launch --autolaunch`.
+pub const DISABLED_DBUS_SESSION_ADDRESS: &str = "unix:path=/dev/null/openboxsync-no-dbus";
 
 /// Default isolated `@box/cli` environment profile name inside `<state_root>/.box/`.
 pub const DEFAULT_BOX_CLI_ENV_NAME: &str = "openboxsync";
@@ -213,29 +217,44 @@ impl BoxCliBridgeProvider {
         ensure_dir_0700(&self.config.state_root)?;
         let xdg_cfg = self.config.state_root.join(".config");
         let xdg_cache = self.config.state_root.join(".cache");
+        let xdg_data = self.config.state_root.join(".local").join("share");
+        let xdg_state = self.config.state_root.join(".local").join("state");
         ensure_dir_0700(&xdg_cfg)?;
         ensure_dir_0700(&xdg_cache)?;
+        ensure_dir_0700(&xdg_data)?;
+        ensure_dir_0700(&xdg_state)?;
 
         let mut cmd = Command::new(&self.config.bin_path);
         cmd.env("HOME", &self.config.state_root)
             .env("XDG_CONFIG_HOME", xdg_cfg)
             .env("XDG_CACHE_HOME", xdg_cache)
+            .env("XDG_DATA_HOME", xdg_data)
+            .env("XDG_STATE_HOME", xdg_state)
             .env("NO_COLOR", "1")
             .env("FORCE_COLOR", "0")
             .env("BOX_CLI_DISABLE_AUTOUPDATE", "1")
             .env("OCLIF_DISABLE_UPDATE_MESSAGE", "1")
-            // Strip desktop Secret Service / Keyring env vars so `@box/cli >= v4.9.0`
-            // (`@github/keytar` + `libsecret`) always uses isolated `<state_root>/.box/`
-            // file storage rather than leaking or colliding in host KWallet / GNOME Keyring.
-            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            // Explicitly poison `DBUS_SESSION_BUS_ADDRESS` and strip `XDG_RUNTIME_DIR` + keyring
+            // sockets so `@box/cli >= v4.9.0` (`@github/keytar` + `libsecret`) cannot fall back to
+            // `$XDG_RUNTIME_DIR/bus` (`/run/user/<uid>/bus`) or X11 autolaunch and always writes
+            // tokens strictly inside `<state_root>/.box/`.
+            .env("DBUS_SESSION_BUS_ADDRESS", DISABLED_DBUS_SESSION_ADDRESS)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .env_remove("GNOME_KEYRING_CONTROL")
-            .env_remove("KEYRING_SOCKET");
+            .env_remove("KEYRING_SOCKET")
+            .env_remove("APPDIR")
+            .env_remove("APPIMAGE")
+            .env_remove("OWD")
+            .env_remove("ARGV0")
+            .env_remove("LD_LIBRARY_PATH");
         Ok(cmd)
     }
 
     /// Probes `box --version` and `box login --help` inside the isolated `state_root` environment.
+    /// Does not acquire `box-cli.lock` because `--version` and `--help` are strictly read-only.
     pub async fn probe_version_and_capabilities(&self) -> Result<BoxCliVersionInfo, AuthError> {
-        let _lock = acquire_box_cli_lock(&self.config.state_root, &self.cli_proc_mutex).await?;
         self.probe_version_and_capabilities_unlocked(DEFAULT_EXPLICIT_PROBE_TIMEOUT)
             .await
     }
@@ -414,12 +433,12 @@ impl BoxCliBridgeProvider {
         } else {
             None
         };
-        let env_already_exists =
-            has_named_environment(&self.config.state_root, &self.config.environment_name);
+        let oauth_env_already_exists =
+            has_named_oauth20_environment(&self.config.state_root, &self.config.environment_name);
         let login_args = build_login_args(
             &caps,
             &self.config.environment_name,
-            env_already_exists,
+            oauth_env_already_exists,
             selected_port,
             true,
         );
@@ -572,13 +591,13 @@ impl BoxCliBridgeProvider {
         } else {
             None
         };
-        let env_already_exists =
-            has_named_environment(&self.config.state_root, &self.config.environment_name);
+        let oauth_env_already_exists =
+            has_named_oauth20_environment(&self.config.state_root, &self.config.environment_name);
         let login_args = match probed_caps.as_ref() {
             Some(caps) => build_login_args(
                 caps,
                 &self.config.environment_name,
-                env_already_exists,
+                oauth_env_already_exists,
                 selected_port,
                 false,
             ),
@@ -998,35 +1017,51 @@ async fn acquire_box_cli_lock(
     state_root: &Path,
     in_proc_mutex: &Arc<Mutex<()>>,
 ) -> Result<BoxCliLockGuard, AuthError> {
-    let proc_guard = Arc::clone(in_proc_mutex).lock_owned().await;
+    let deadline = tokio::time::Instant::now() + DEFAULT_CLI_LOCK_TIMEOUT;
+    let timeout_secs = DEFAULT_CLI_LOCK_TIMEOUT.as_secs().max(1);
+    let proc_guard = tokio::time::timeout_at(deadline, Arc::clone(in_proc_mutex).lock_owned())
+        .await
+        .map_err(|_| AuthError::LoginTimedOut(timeout_secs))?;
+
     let tmp_dir = state_root.join("tmp");
     ensure_dir_0700(&tmp_dir)?;
     let lock_path = tmp_dir.join("box-cli.lock");
-    if !lock_path.exists() {
-        let _ = write_file_atomic_0600(&lock_path, b"");
-    }
 
     #[cfg(unix)]
     let locked_file = {
-        let lock_path_bg = lock_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<std::fs::File, std::io::Error> {
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::io::AsRawFd;
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(&lock_path_bg)?;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                return Err(std::io::Error::last_os_error());
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        // Open `lock_path` directly in place (never atomic-rename over `box-cli.lock`, which would
+        // replace the inode and allow concurrent `flock` holders into the critical section) and
+        // poll non-blocking `LOCK_EX | LOCK_NB` so future cancellation exits in 0 ms without
+        // stranding any `spawn_blocking` OS thread on UI shutdown.
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                break file;
             }
-            Ok(file)
-        })
-        .await
-        .map_err(|e| AuthError::Io(std::io::Error::other(e.to_string())))??
+            let err = std::io::Error::last_os_error();
+            let would_block = err.kind() == ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+                || err.kind() == ErrorKind::Interrupted;
+            if !would_block {
+                return Err(AuthError::Io(err));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AuthError::LoginTimedOut(timeout_secs));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     };
 
     #[cfg(not(unix))]
@@ -1067,21 +1102,20 @@ pub fn select_free_callback_port_from(candidates: &[u16]) -> Result<u16, AuthErr
 fn build_login_args(
     caps: &BoxCliVersionInfo,
     env_name: &str,
-    env_already_exists: bool,
+    oauth_env_already_exists: bool,
     selected_port: Option<u16>,
     use_code_flow: bool,
 ) -> Vec<String> {
     let mut args = vec!["login".to_string(), "-d".to_string()];
-    if env_already_exists && caps.supports_reauthorize {
+    if oauth_env_already_exists && caps.supports_reauthorize {
         args.push("--reauthorize".to_string());
     }
     if caps.supports_no_color {
         args.push("--no-color".to_string());
     }
-    if caps.supports_name
-        && !env_name.trim().is_empty()
-        && !(env_already_exists && caps.supports_reauthorize)
-    {
+    // Upstream `@box/cli` (`src/commands/login.js`) requires `--name <ENV>` EVEN when
+    // `--reauthorize` is passed whenever the environment is not named `"default"`/`"oauth"`.
+    if caps.supports_name && !env_name.trim().is_empty() {
         args.push("--name".to_string());
         args.push(env_name.trim().to_string());
     }
@@ -1112,8 +1146,17 @@ fn load_environments_file(state_root: &Path) -> Option<BoxEnvironmentsFile> {
     serde_json::from_slice::<BoxEnvironmentsFile>(&raw).ok()
 }
 
-fn has_named_environment(state_root: &Path, env_name: &str) -> bool {
-    load_environments_file(state_root).is_some_and(|f| f.environments.contains_key(env_name))
+fn has_named_oauth20_environment(state_root: &Path, env_name: &str) -> bool {
+    let Some(parsed) = load_environments_file(state_root) else {
+        return false;
+    };
+    let Some(rec) = parsed.environments.get(env_name) else {
+        return false;
+    };
+    match rec.auth_method.as_deref() {
+        Some(m) => m.eq_ignore_ascii_case("oauth20"),
+        None => token_cache_path(state_root, env_name).is_file(),
+    }
 }
 
 fn resolve_active_cli_environment(
@@ -1121,13 +1164,15 @@ fn resolve_active_cli_environment(
     preferred_env: &str,
 ) -> Option<(String, Option<String>)> {
     let parsed = load_environments_file(state_root)?;
-    if let Some(rec) = parsed.environments.get(preferred_env) {
-        return Some((preferred_env.to_string(), rec.auth_method.clone()));
-    }
+    // `@box/cli` subcommands (`users:get me`, `tokens:get`, `tokens:exchange`) always act on
+    // `parsed.default`, so honor `parsed.default` first when valid, falling back to `preferred_env`.
     if let Some(ref def_name) = parsed.default {
         if let Some(rec) = parsed.environments.get(def_name) {
             return Some((def_name.clone(), rec.auth_method.clone()));
         }
+    }
+    if let Some(rec) = parsed.environments.get(preferred_env) {
+        return Some((preferred_env.to_string(), rec.auth_method.clone()));
     }
     if parsed.environments.len() == 1 {
         let (name, rec) = parsed.environments.into_iter().next()?;
@@ -1568,8 +1613,12 @@ if [[ "$XDG_CONFIG_HOME" != "$expected_home/.config" ]]; then
   echo "XDG_CONFIG_HOME mismatch: $XDG_CONFIG_HOME" >&2
   exit 9
 fi
-if [[ -n "${{DBUS_SESSION_BUS_ADDRESS:-}}" || -n "${{GNOME_KEYRING_CONTROL:-}}" ]]; then
-  echo "Keyring D-Bus env leaked into @box/cli!" >&2
+if [[ "$XDG_DATA_HOME" != "$expected_home/.local/share" || "$XDG_STATE_HOME" != "$expected_home/.local/state" ]]; then
+  echo "XDG_DATA/STATE_HOME mismatch: $XDG_DATA_HOME / $XDG_STATE_HOME" >&2
+  exit 9
+fi
+if [[ "${{DBUS_SESSION_BUS_ADDRESS:-}}" != "{disabled_dbus}" || -n "${{XDG_RUNTIME_DIR:-}}" || -n "${{GNOME_KEYRING_CONTROL:-}}" ]]; then
+  echo "Keyring D-Bus / XDG_RUNTIME_DIR env leaked into @box/cli!" >&2
   exit 10
 fi
 mkdir -p "$HOME/.box"
@@ -1587,6 +1636,7 @@ echo "(node:999) ExperimentalWarning: CommonJS module warning"
 echo "cli-token-$count"
 "#,
             expected_home = state_root.display(),
+            disabled_dbus = DISABLED_DBUS_SESSION_ADDRESS,
             args_log = args_log.display(),
             counter = counter_path.display()
         );
@@ -1938,7 +1988,7 @@ exit 1
         let script_ok = format!(
             r#"#!/usr/bin/env bash
 set -euo pipefail
-if [[ -n "${{DBUS_SESSION_BUS_ADDRESS:-}}" || -n "${{GNOME_KEYRING_CONTROL:-}}" ]]; then
+if [[ "${{DBUS_SESSION_BUS_ADDRESS:-}}" != "{disabled_dbus}" || -n "${{XDG_RUNTIME_DIR:-}}" || -n "${{GNOME_KEYRING_CONTROL:-}}" ]]; then
   echo "keyring env leaked!" >&2
   exit 15
 fi
@@ -1986,7 +2036,8 @@ if [[ "${{1:-}}" == "users:get" ]]; then
   exit 0
 fi
 exit 3
-"#
+"#,
+            disabled_dbus = DISABLED_DBUS_SESSION_ADDRESS,
         );
         write_executable(&mock_ok, &script_ok);
 
@@ -2170,5 +2221,137 @@ fi
         );
         assert!(!state_root.join(".mozilla").exists());
         assert!(!state_root.join(".config/google-chrome").exists());
+    }
+
+    #[tokio::test]
+    async fn test_reauthorize_retains_name_honors_default_env_and_nonblocking_lock_cancel() {
+        let tmp = TempDir::new().unwrap();
+        let state_root = tmp.path().join("reauth.home");
+        fs::create_dir_all(state_root.join(".box")).unwrap();
+
+        let caps = BoxCliVersionInfo {
+            raw_version_output: "@box/cli/4.10.1".to_string(),
+            semver: Some((4, 10, 1)),
+            platform: Some("linux-x64".to_string()),
+            node_version: Some("node-v20.18.0".to_string()),
+            supports_default_app: true,
+            supports_port: true,
+            supports_name: true,
+            supports_reauthorize: true,
+            supports_no_color: true,
+            supports_code: true,
+            status: BoxCliCompatibilityStatus::Supported,
+            warning_or_error: None,
+        };
+
+        // 1. Reauthorizing an existing OAuth20 environment MUST pass BOTH `--reauthorize` AND `--name openboxsync`!
+        let reauth_args = build_login_args(&caps, "openboxsync", true, Some(3001), false);
+        assert_eq!(
+            reauth_args,
+            vec![
+                "login",
+                "-d",
+                "--reauthorize",
+                "--no-color",
+                "--name",
+                "openboxsync",
+                "--port",
+                "3001"
+            ]
+        );
+
+        // 2. If `"openboxsync"` is a JWT server-auth environment, `has_named_oauth20_environment` is false,
+        //    AND if `default` points to `"corp_jwt"` while `"openboxsync"` is stale OAuth20,
+        //    `resolve_active_cli_environment` honors `default` (`"corp_jwt"`) first!
+        fs::write(
+            state_root.join(".box/box_environments.json"),
+            r#"{
+              "default": "corp_jwt",
+              "environments": {
+                "openboxsync": {
+                  "name": "openboxsync",
+                  "authMethod": "jwt",
+                  "clientId": "jwt-1"
+                },
+                "corp_jwt": {
+                  "name": "corp_jwt",
+                  "authMethod": "jwt",
+                  "clientId": "jwt-2"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        assert!(!has_named_oauth20_environment(&state_root, "openboxsync"));
+        assert_eq!(
+            resolve_active_cli_environment(&state_root, "openboxsync"),
+            Some(("corp_jwt".to_string(), Some("jwt".to_string())))
+        );
+
+        // 3. When an external process holds `box-cli.lock`, read-only `probe_version_and_capabilities`
+        //    must succeed without blocking, and cancelling `stream_login` must abort immediately!
+        let mock_bin = tmp.path().join("mock-box-lock");
+        write_executable(
+            &mock_bin,
+            "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo \"@box/cli/4.10.1 linux-x64 node-v20.18.0\"; exit 0; fi\necho \"-d --port --name --reauthorize --no-color --code\"\n",
+        );
+        let provider = Arc::new(BoxCliBridgeProvider::new(BoxCliConfig {
+            bin_path: mock_bin,
+            state_root: state_root.clone(),
+            environment_name: "openboxsync".to_string(),
+            refresh_interval_secs: 3000,
+            exchange_scopes: None,
+        }));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            ensure_dir_0700(&state_root.join("tmp")).unwrap();
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(state_root.join("tmp/box-cli.lock"))
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+
+            // Read-only probe must complete immediately even while `box-cli.lock` is held!
+            let probed = tokio::time::timeout(
+                Duration::from_secs(2),
+                provider.probe_version_and_capabilities(),
+            )
+            .await
+            .expect("read-only CLI probe must not block on box-cli.lock")
+            .unwrap();
+            assert_eq!(probed.semver, Some((4, 10, 1)));
+
+            // `stream_login` waiting on `box-cli.lock` must abort in < 100ms on cancel!
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let prov_c = Arc::clone(&provider);
+            let waiter = tokio::spawn(async move {
+                prov_c
+                    .stream_login_with_opener(
+                        Duration::from_secs(30),
+                        false,
+                        Some(cancel_rx),
+                        |_| {},
+                        |_, _| {},
+                    )
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_tx.send(true).unwrap();
+            let cancelled = tokio::time::timeout(Duration::from_millis(250), waiter)
+                .await
+                .expect("non-blocking flock loop must exit promptly on cancel")
+                .unwrap();
+            assert!(matches!(cancelled, Err(AuthError::LoginCancelled)));
+
+            let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+        }
     }
 }

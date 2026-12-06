@@ -1223,3 +1223,53 @@ async fn dirty_24mb_file_flushes_via_chunked_plan_delta_and_412_conflict_preserv
     }
     assert_eq!(store.count_dirty_staging_files().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn test_dirty_staging_item_name_invalid_records_rejection_and_clears_idle_hint() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+    let client = make_client(&server);
+    let mgr = HydrationCacheManager::open(
+        app_paths,
+        Arc::clone(&store),
+        client,
+        HydrationConfig::default(),
+    )
+    .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "type": "error",
+            "status": 400,
+            "code": "item_name_invalid",
+            "message": "Item name contains unsupported characters"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let wr = mgr
+        .open_writable_new(root.id, &root.box_folder_id, "bad:name.txt", false)
+        .await
+        .unwrap();
+    wr.write_at(0, b"payload").unwrap();
+    wr.sync_and_close().unwrap();
+    assert!(store.may_have_dirty_staging());
+
+    let out = mgr.flush_dirty_file(root.id, "bad:name.txt").await.unwrap();
+    match out {
+        DirtyFlushOutcome::Rejected { reason, .. } => {
+            assert_eq!(reason, UploadRejectionReason::NameConflict);
+        }
+        other => panic!("expected DirtyFlushOutcome::Rejected, got {other:?}"),
+    }
+
+    // Once only `Rejected` rows remain, `list_all_dirty_staging_files` clears `may_have_dirty_staging`
+    // so the 5-second idle maintenance sweeper stops querying SQLite!
+    let all_rows = store.list_all_dirty_staging_files().unwrap();
+    assert_eq!(all_rows.len(), 1);
+    assert_eq!(all_rows[0].dirty_state, DirtyStagingState::Rejected);
+    assert!(!store.may_have_dirty_staging());
+}

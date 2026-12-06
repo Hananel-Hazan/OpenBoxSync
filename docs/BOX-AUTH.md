@@ -63,7 +63,7 @@ If your organization's Box administrator blocks unpublished custom OAuth 2.0 app
 
 ### How OpenBoxSync Isolates & Hardens `@box/cli`
 
-- **Strict `.AppImage.home` & Keyring Isolation (`v4.9.0+` safe):** Starting in `@box/cli v4.9.0`, upstream `@github/keytar` attempts to store OAuth tokens inside your desktop's OS keyring (`libsecret` / KDE KWallet / GNOME Keyring) over D-Bus. OpenBoxSync pins `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` inside `<state_root>` **and** strips `DBUS_SESSION_BUS_ADDRESS` and `GNOME_KEYRING_CONTROL` on `@box/cli` subprocesses, keeping 100% of environments (`--name openboxsync`) and `<state_root>/.box/openboxsync_token_cache.json` self-contained and portable.
+- **Strict `.AppImage.home` & Keyring Isolation (`v4.9.0+` safe):** Starting in `@box/cli v4.9.0`, upstream `@github/keytar` attempts to store OAuth tokens inside your desktop's OS keyring (`libsecret` / KDE KWallet / GNOME Keyring) over D-Bus (including `GDBus`'s automatic `$XDG_RUNTIME_DIR/bus` fallback). OpenBoxSync pins `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME` inside `<state_root>`, sets `DBUS_SESSION_BUS_ADDRESS` to an explicit disabled path (`unix:path=/dev/null/openboxsync-no-dbus`), and strips `XDG_RUNTIME_DIR` and `GNOME_KEYRING_CONTROL` on `@box/cli` subprocesses, keeping 100% of environments (`--name openboxsync`) and `<state_root>/.box/openboxsync_token_cache.json` self-contained and portable.
 - **Browser Isolation:** Browser opens triggered by `box login -d` are intercepted via a `0700` local shim and launched through your real OS `$HOME`, so Firefox/Chrome never create empty profiles inside `.AppImage.home`.
 - **Automatic Free Callback Port Selection & Post-Login Verification:** OpenBoxSync automatically probes `@box/cli`'s five supported callback ports (`3000, 3001, 4000, 5000, 8080`) so a local dev server on port `3000` never blocks sign-in, serializes concurrent CLI calls via `<state_root>/tmp/box-cli.lock`, and verifies `box users:get me --json --fields id,name,login` after `box login -d` exits so silent callback timeouts are caught immediately.
 
@@ -79,9 +79,10 @@ If your organization's Box administrator blocks unpublished custom OAuth 2.0 app
   ./OpenBoxSync-x86_64.AppImage auth-test --provider cli --login --code
   ```
 - **Enterprise Server Auth (JWT or Client Credentials Grant via `@box/cli`):**
-  Configure an environment inside OpenBoxSync's isolated `<state_root>` (keeping `DBUS_SESSION_BUS_ADDRESS` unset so credentials stay on disk inside `<state_root>/.box/`), then verify with `auth-test --provider cli`:
+  Configure an environment inside OpenBoxSync's isolated `<state_root>` (blocking D-Bus keyring fallback so credentials stay on disk inside `<state_root>/.box/`), then verify with `auth-test --provider cli`:
   ```bash
-  env -u DBUS_SESSION_BUS_ADDRESS -u GNOME_KEYRING_CONTROL \
+  env -u XDG_RUNTIME_DIR -u GNOME_KEYRING_CONTROL \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null/openboxsync-no-dbus" \
     HOME="<state_root>" XDG_CONFIG_HOME="<state_root>/.config" \
     box configure:environments:add /path/to/box_jwt_config.json --name openboxsync
   ./OpenBoxSync-x86_64.AppImage --home "<state_root>" auth-test --provider cli

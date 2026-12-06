@@ -1,5 +1,5 @@
 use crate::db::{ExclusionRule, ExclusionRuleType};
-use globset::{Glob, GlobMatcher};
+use globset::{Glob, GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -366,7 +366,12 @@ impl IgnoreFilter {
         }
     }
 
-    /// Appends a single ad-hoc pattern rule (useful for draft live pattern previews).
+    /// Returns true if `box_id` is explicitly excluded on this root via `ExclusionRuleType::BoxItemId`.
+    pub fn is_box_id_excluded(&self, box_id: &str) -> bool {
+        self.excluded_box_ids.contains(box_id)
+    }
+
+    /// Appends a single ad-hoc pattern rule (useful for unit tests and ad-hoc filters).
     pub fn add_custom_pattern(&mut self, raw_pattern: &str, layer: IgnoreRuleLayer) -> bool {
         let trimmed = raw_pattern.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -410,16 +415,18 @@ impl IgnoreFilter {
         if norm.split('/').any(is_builtin_local_ignored_name) {
             return true;
         }
+        let name = rel_basename(&norm);
+        if is_remote_virtual_item("file", name) {
+            return true;
+        }
         if self.matches_rel_path_exclusion(&norm) {
             return true;
         }
-        if !self.pattern_rules.is_empty() {
-            let name = rel_basename(&norm);
-            if self.matches_pattern_rules(&norm, name, false)
-                && self.matches_pattern_rules(&norm, name, true)
-            {
-                return true;
-            }
+        if !self.pattern_rules.is_empty()
+            && self.matches_pattern_rules(&norm, name, false)
+            && self.matches_pattern_rules(&norm, name, true)
+        {
+            return true;
         }
         false
     }
@@ -434,10 +441,13 @@ impl IgnoreFilter {
         if norm.split('/').any(is_builtin_local_ignored_name) {
             return true;
         }
+        let name = rel_basename(&norm);
+        if !is_dir && is_remote_virtual_item("file", name) {
+            return true;
+        }
         if self.matches_rel_path_exclusion(&norm) {
             return true;
         }
-        let name = rel_basename(&norm);
         self.matches_pattern_rules(&norm, name, is_dir)
     }
 
@@ -668,15 +678,19 @@ pub fn validate_user_ignore_pattern(raw: &str) -> Result<String, IgnorePatternEr
             "..boxsync-root.tmp.1",
             ".noindex",
             "part.boxpart",
+            "note.boxnote",
             ".obs-case-tmp-1",
             ".obs-adopt-dl-1",
         ];
-        if is_critical_internal_safety_name(base) || is_builtin_local_ignored_name(base) {
+        if is_critical_internal_safety_name(base)
+            || is_builtin_local_ignored_name(base)
+            || is_remote_virtual_item("file", base)
+        {
             return Err(IgnorePatternError::ProtectedBuiltinCannotBeDisabled(
                 base.to_string(),
             ));
         }
-        if let Ok(g) = Glob::new(candidate) {
+        if let Ok(g) = build_literal_sep_glob(candidate) {
             let m = g.compile_matcher();
             for &protected in &probe_names[1..] {
                 // Only block broad catch-all negations if they target internal markers specifically;
@@ -692,7 +706,7 @@ pub fn validate_user_ignore_pattern(raw: &str) -> Result<String, IgnorePatternEr
     }
 
     let sig = compile_rule_signature("", trimmed)?;
-    Glob::new(&sig.final_pattern).map_err(|e| IgnorePatternError::InvalidGlob {
+    build_literal_sep_glob(&sig.final_pattern).map_err(|e| IgnorePatternError::InvalidGlob {
         pattern: trimmed.to_string(),
         reason: e.to_string(),
     })?;
@@ -853,7 +867,8 @@ pub fn classify_known_noisy_folder_name(folder_name: &str) -> Option<(&'static s
         ".gradle" => Some(("Gradle build cache", ".gradle/")),
         ".next" => Some(("Next.js build cache", ".next/")),
         ".nuxt" => Some(("Nuxt build cache", ".nuxt/")),
-        ".cmake" | "CMakeFiles" => Some(("CMake build metadata", "CMakeFiles/")),
+        ".cmake" => Some(("CMake build metadata", ".cmake/")),
+        "CMakeFiles" => Some(("CMake build metadata", "CMakeFiles/")),
         ".idea" => Some(("JetBrains IDE workspace metadata", ".idea/")),
         ".vscode" => Some(("VS Code workspace metadata", ".vscode/")),
         ".vs" => Some(("Visual Studio workspace cache", ".vs/")),
@@ -872,8 +887,14 @@ fn rel_basename(norm_rel: &str) -> &str {
     norm_rel.rsplit('/').next().unwrap_or(norm_rel)
 }
 
+fn build_literal_sep_glob(pattern: &str) -> Result<Glob, globset::Error> {
+    GlobBuilder::new(pattern).literal_separator(true).build()
+}
+
 fn compile_glob_matcher(pattern: &str) -> Option<GlobMatcher> {
-    Glob::new(pattern).ok().map(|g| g.compile_matcher())
+    build_literal_sep_glob(pattern)
+        .ok()
+        .map(|g| g.compile_matcher())
 }
 
 fn parse_boxignore_signatures(prefix: &str, content: &str) -> Vec<CompiledRuleSig> {
@@ -884,7 +905,7 @@ fn parse_boxignore_signatures(prefix: &str, content: &str) -> Vec<CompiledRuleSi
             continue;
         }
         if let Ok(sig) = compile_rule_signature(prefix, trimmed) {
-            if Glob::new(&sig.final_pattern).is_ok() {
+            if build_literal_sep_glob(&sig.final_pattern).is_ok() {
                 out.push(sig);
             }
         }
@@ -1210,5 +1231,47 @@ build/
                 "expected `{kept_path}` NOT to be ignored"
             );
         }
+    }
+
+    #[test]
+    fn test_literal_separator_single_star_boxnote_protection_and_cmake_suggestion() {
+        let mut filter = IgnoreFilter::from_global_and_exclusion_rules(
+            &GlobalIgnoreConfig {
+                enabled_presets: Vec::new(),
+                custom_rules: vec![GlobalIgnoreRule {
+                    id: 1,
+                    pattern: "docs/*/secret.txt".to_string(),
+                    enabled: true,
+                    created_at: String::new(),
+                }],
+            },
+            &[ExclusionRule {
+                id: 10,
+                sync_root_id: 1,
+                rule_type: ExclusionRuleType::BoxItemId,
+                pattern: "box-excl-99".to_string(),
+                created_at: String::new(),
+            }],
+        );
+        filter.add_boxignore_file("", "sub/*.log\n");
+
+        // Single `*` matches within one path segment, never across `/`.
+        assert!(filter.should_ignore_local("docs/q1/secret.txt", false));
+        assert!(!filter.should_ignore_local("docs/q1/q2/secret.txt", false));
+        assert!(filter.should_ignore_local("sub/app.log", false));
+        assert!(!filter.should_ignore_local("sub/deep/app.log", false));
+
+        // `BoxItemId` exclusion lookup and `*.boxnote` virtual file protection.
+        assert!(filter.is_box_id_excluded("box-excl-99"));
+        assert!(!filter.is_box_id_excluded("box-other"));
+        assert!(filter.matches_builtin_or_db_exclusion_local("Notes/Meeting.boxnote"));
+        assert!(validate_user_ignore_pattern("!*.boxnote").is_err());
+        assert!(validate_user_ignore_pattern("!Meeting.boxnote").is_err());
+
+        // Distinct noisy folder suggestions for `.cmake` vs `CMakeFiles`.
+        let (_, sug_dot_cmake) = classify_known_noisy_folder_name(".cmake").unwrap();
+        let (_, sug_cmake_files) = classify_known_noisy_folder_name("CMakeFiles").unwrap();
+        assert_eq!(sug_dot_cmake, ".cmake/");
+        assert_eq!(sug_cmake_files, "CMakeFiles/");
     }
 }

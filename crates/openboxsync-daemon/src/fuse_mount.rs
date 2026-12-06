@@ -25,7 +25,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -810,6 +810,44 @@ impl MetadataTable {
 
     fn invalidate_all_dirs(&mut self) {
         self.dir_cache.clear();
+    }
+
+    fn invalidate_for_ignore_change(&mut self, ignore: &IgnoreFilter) {
+        self.dir_cache.clear();
+        let to_evict: Vec<u64> = self
+            .inodes
+            .values()
+            .filter_map(|r| {
+                if r.ino == FUSE_ROOT_ID || r.open_handles > 0 {
+                    return None;
+                }
+                let (is_dir, box_id) = match &r.backing {
+                    NodeBacking::RemoteFolder { box_id, .. } => (true, box_id.as_str()),
+                    NodeBacking::RemoteFile { box_id, .. } => (false, box_id.as_str()),
+                    _ => return None,
+                };
+                let mut ignored = ignore.should_ignore_local(&r.rel_path, is_dir)
+                    || ignore.is_box_id_excluded(box_id);
+                if !ignored {
+                    let mut scan = r.rel_path.as_str();
+                    while let Some((anc, _)) = scan.rsplit_once('/') {
+                        if !anc.is_empty() && ignore.should_ignore_local(anc, true) {
+                            ignored = true;
+                            break;
+                        }
+                        scan = anc;
+                    }
+                }
+                if ignored {
+                    Some(r.ino)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for ino in to_evict {
+            self.remove_inode_completely(ino);
+        }
     }
 }
 
@@ -4273,6 +4311,16 @@ impl OnlineOnlyMountHandle {
         self.fs.apply_box_events(&[], true).await;
     }
 
+    pub async fn invalidate_for_ignore_change(&self) {
+        let ignore = self
+            .fs
+            .store
+            .load_online_root_ignore_filter(self.root_id, None)
+            .unwrap_or_default();
+        let mut meta = self.fs.meta.lock().await;
+        meta.invalidate_for_ignore_change(&ignore);
+    }
+
     pub async fn cancel_hydration(&self, box_file_id: &str) -> bool {
         self.fs.cancel_hydration(box_file_id).await
     }
@@ -4317,6 +4365,9 @@ pub struct OnlineOnlyMountManager {
     store: Arc<StateStore>,
     notifier: Arc<dyn Notifier>,
     config: OnlineOnlyMountConfig,
+    lifecycle_lock: Mutex<()>,
+    shutting_down: AtomicBool,
+    initial_mounts_ready: AtomicBool,
     mounts: Mutex<HashMap<i64, OnlineOnlyMountHandle>>,
 }
 
@@ -4332,8 +4383,19 @@ impl OnlineOnlyMountManager {
             store,
             notifier,
             config,
+            lifecycle_lock: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            initial_mounts_ready: AtomicBool::new(false),
             mounts: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn mark_initial_mounts_ready(&self) {
+        self.initial_mounts_ready.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_initial_mounts_ready(&self) -> bool {
+        self.initial_mounts_ready.load(Ordering::SeqCst)
     }
 
     pub async fn mounted_root_ids(&self) -> Vec<i64> {
@@ -4363,6 +4425,12 @@ impl OnlineOnlyMountManager {
         allow_mounts: bool,
         client_and_hydration: Option<(Arc<BoxApiClient>, Arc<HydrationCacheManager>)>,
     ) -> Result<(), FuseMountError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
         let desired: HashMap<i64, SyncRoot> = if allow_mounts && client_and_hydration.is_some() {
             roots
                 .iter()
@@ -4393,13 +4461,16 @@ impl OnlineOnlyMountManager {
         unmount_handles_parallel_deepest_first(to_unmount).await;
 
         let Some((client, hydration)) = client_and_hydration else {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
             return Ok(());
         };
         if !allow_mounts || desired.is_empty() {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
             return Ok(());
-        }
+        };
         if !probe_fuse_available() {
             tracing::warn!("skipping OnlineOnly mount: /dev/fuse or fusermount3 unavailable");
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
             return Ok(());
         }
 
@@ -4459,20 +4530,30 @@ impl OnlineOnlyMountManager {
                 }
             }
             if !mounted_batch.is_empty() {
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    let handles: Vec<OnlineOnlyMountHandle> =
+                        mounted_batch.into_iter().map(|(_, h)| h).collect();
+                    unmount_handles_parallel_deepest_first(handles).await;
+                    self.initial_mounts_ready.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
                 let mut guard = self.mounts.lock().await;
                 for (rid, handle) in mounted_batch {
                     guard.insert(rid, handle);
                 }
             }
             if let Some(err) = first_err {
+                self.initial_mounts_ready.store(true, Ordering::SeqCst);
                 return Err(err);
             }
         }
 
+        self.initial_mounts_ready.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     pub async fn unmount_root(&self, root_id: i64) -> io::Result<bool> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let removed = self.mounts.lock().await.remove(&root_id);
         if let Some(h) = removed {
             h.unmount().await?;
@@ -4483,6 +4564,8 @@ impl OnlineOnlyMountManager {
     }
 
     pub async fn unmount_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let all: Vec<OnlineOnlyMountHandle> = {
             let mut guard = self.mounts.lock().await;
             guard.drain().map(|(_, h)| h).collect()
@@ -4494,6 +4577,15 @@ impl OnlineOnlyMountManager {
         let guard = self.mounts.lock().await;
         if let Some(h) = guard.get(&root_id) {
             h.invalidate_all_metadata().await;
+        }
+    }
+
+    pub async fn invalidate_for_ignore_change(&self, target_root_id: Option<i64>) {
+        let guard = self.mounts.lock().await;
+        for (&rid, h) in guard.iter() {
+            if target_root_id.is_none_or(|tid| tid == rid) {
+                h.invalidate_for_ignore_change().await;
+            }
         }
     }
 

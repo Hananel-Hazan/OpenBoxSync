@@ -15,6 +15,7 @@ pub mod transfers;
 pub mod updater;
 
 pub const APP_NAME: &str = "OpenBoxSync";
+pub const APP_VERSION: &str = env!("OPENBOXSYNC_APP_VERSION");
 pub const UNOFFICIAL_NOTICE: &str =
     "Unofficial — not affiliated with Box, Inc. Provided AS IS without warranty (AGPL-3.0-or-later).";
 

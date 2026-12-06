@@ -175,6 +175,7 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
                     state.active_tab = ActiveTab::Settings;
                     state.ignore_ui.advisor_expanded = true;
                     if state.daemon_status.is_some() {
+                        state.ignore_ui.busy = true;
                         bridge.refresh_ignore_rules();
                         state.ignore_ui.advisor_in_flight = true;
                         bridge.analyze_noisy_folders(state.ignore_ui.advisor_root_id, 20);

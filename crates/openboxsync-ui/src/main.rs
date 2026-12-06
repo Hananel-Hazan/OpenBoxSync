@@ -30,7 +30,7 @@ const DAEMON_START_GRACE_SECS: u64 = 45;
 #[derive(Parser, Debug)]
 #[command(
     name = "openboxsync-ui",
-    version,
+    version = openboxsync_core::APP_VERSION,
     about = "On-demand GUI helper for OpenBoxSync (Unofficial — not affiliated with Box, Inc.)",
     after_help = UNOFFICIAL_NOTICE
 )]
@@ -101,7 +101,7 @@ fn main() -> Result<()> {
         .auto_close_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
-    let window_title = format!("OpenBoxSync v{}", env!("CARGO_PKG_VERSION"));
+    let window_title = format!("OpenBoxSync v{}", openboxsync_core::APP_VERSION);
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 710.0])
@@ -579,8 +579,7 @@ impl OpenBoxSyncUiApp {
                 UiEvent::IgnoreRulesUpdated(Ok(res)) => {
                     self.state.ignore_ui.busy = false;
                     self.state.ignore_ui.boxignore_editor_dirty = false;
-                    self.state.ignore_ui.pattern_input.clear();
-                    self.state.ignore_ui.last_previewed_draft = None;
+                    self.state.ignore_ui.clear_draft();
                     self.state.ignore_ui.apply_snapshot(res.snapshot);
                     if let Some(status) = res.status {
                         self.state.folder_cache.sync_root_assignments(&status.roots);
@@ -603,6 +602,9 @@ impl OpenBoxSyncUiApp {
                             None,
                         );
                     }
+                    if res.untracked_files > 0 {
+                        self.bridge.refresh_conflicts();
+                    }
                     self.bridge.refresh_activity();
                     let visible = self.state.collect_visible_badge_query_paths();
                     if !visible.is_empty() {
@@ -613,6 +615,15 @@ impl OpenBoxSyncUiApp {
                     self.state.ignore_ui.busy = false;
                     self.state.banner =
                         Some((true, format!("Could not update ignore rules: {err}")));
+                }
+                UiEvent::IgnoreDraftPreviewed(Ok(res)) => {
+                    self.state.ignore_ui.draft_preview_in_flight = false;
+                    self.state.ignore_ui.draft_preview_error = None;
+                    self.state.ignore_ui.draft_preview_result = Some(*res);
+                }
+                UiEvent::IgnoreDraftPreviewed(Err(err)) => {
+                    self.state.ignore_ui.draft_preview_in_flight = false;
+                    self.state.ignore_ui.draft_preview_error = Some(err);
                 }
                 UiEvent::IgnorePathTested(Ok(res)) => {
                     self.state.ignore_ui.test_in_flight = false;
@@ -669,6 +680,12 @@ impl OpenBoxSyncUiApp {
                 self.state.daemon_status = Some(*status);
                 let _ = root;
                 self.state.action_queue.mark_succeeded(id, summary);
+                if self.state.ignore_ui.advisor.is_some() && !self.state.ignore_ui.advisor_in_flight
+                {
+                    self.state.ignore_ui.advisor_in_flight = true;
+                    self.bridge
+                        .analyze_noisy_folders(self.state.ignore_ui.advisor_root_id, 20);
+                }
                 refresh_badges = true;
                 refresh_hydration = true;
                 refresh_activity = true;
@@ -1259,7 +1276,7 @@ impl eframe::App for OpenBoxSyncUiApp {
                             .size(density.section_title_size() + 2.0)
                             .strong(),
                     );
-                    let ui_ver = env!("CARGO_PKG_VERSION");
+                    let ui_ver = openboxsync_core::APP_VERSION;
                     let daemon_ver = self
                         .state
                         .daemon_status
@@ -1286,7 +1303,7 @@ impl eframe::App for OpenBoxSyncUiApp {
                     .as_ref()
                     .and_then(|s| s.version.as_deref())
                 {
-                    if dv != env!("CARGO_PKG_VERSION") {
+                    if dv != openboxsync_core::APP_VERSION {
                         ui.add_space(4.0);
                         status_pill(ui, palette, Tone::Warning, format!("Service v{dv}"));
                     }
@@ -1562,7 +1579,7 @@ impl eframe::App for OpenBoxSyncUiApp {
                     ui.label(
                         egui::RichText::new(format!(
                             "OpenBoxSync v{} • Unofficial — not affiliated with Box, Inc. • Provided AS IS without warranty • GNU AGPL-3.0-or-later",
-                            env!("CARGO_PKG_VERSION")
+                            openboxsync_core::APP_VERSION
                         ))
                         .color(palette.text_muted)
                         .small(),

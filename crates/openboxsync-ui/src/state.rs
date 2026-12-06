@@ -1186,6 +1186,9 @@ pub struct IgnoreRulesUiState {
     pub scope_root_id: Option<i64>,
     pub pattern_input: String,
     pub last_previewed_draft: Option<(Option<i64>, String)>,
+    pub draft_preview_result: Option<IgnorePathTestResultDto>,
+    pub draft_preview_in_flight: bool,
+    pub draft_preview_error: Option<String>,
     pub test_sample_path: String,
     pub test_is_dir: bool,
     pub test_root_id: Option<i64>,
@@ -1203,6 +1206,24 @@ pub struct IgnoreRulesUiState {
 
 impl IgnoreRulesUiState {
     pub fn apply_snapshot(&mut self, snap: IgnoreRulesSnapshotDto) {
+        let has_root = |rid: i64| snap.per_root_rules.iter().any(|r| r.root_id == rid);
+        if self.scope_root_id.is_some_and(|rid| !has_root(rid)) {
+            self.scope_root_id = None;
+        }
+        if self.test_root_id.is_some_and(|rid| !has_root(rid)) {
+            self.test_root_id = None;
+        }
+        if self.advisor_root_id.is_some_and(|rid| !has_root(rid)) {
+            self.advisor_root_id = None;
+        }
+        if self
+            .boxignore_editor_root_id
+            .is_some_and(|rid| !has_root(rid))
+        {
+            self.boxignore_editor_root_id = None;
+            self.boxignore_editor_text.clear();
+            self.boxignore_editor_dirty = false;
+        }
         if let Some(ed_rid) = self.boxignore_editor_root_id {
             if !self.boxignore_editor_dirty {
                 if let Some(root_dto) = snap.per_root_rules.iter().find(|r| r.root_id == ed_rid) {
@@ -1212,6 +1233,14 @@ impl IgnoreRulesUiState {
             }
         }
         self.snapshot = Some(snap);
+    }
+
+    pub fn clear_draft(&mut self) {
+        self.pattern_input.clear();
+        self.last_previewed_draft = None;
+        self.draft_preview_result = None;
+        self.draft_preview_error = None;
+        self.draft_preview_in_flight = false;
     }
 
     pub fn formatted_draft_pattern(&self) -> Option<String> {
@@ -2808,7 +2837,7 @@ mod tests {
 
         app.daemon_status = Some(DaemonStatus {
             pid: 1234,
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            version: Some(openboxsync_core::APP_VERSION.to_string()),
             uptime_secs: 30,
             state_root: "/opt/OpenBoxSync-x86_64.AppImage.home".to_string(),
             phase: openboxsync_core::ipc::DaemonPhase::Idle,
@@ -3611,7 +3640,7 @@ mod tests {
         // Scoped mount-point browse state & badge path collection for non-root synced folders
         search_app.daemon_status = Some(DaemonStatus {
             pid: 42,
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            version: Some(openboxsync_core::APP_VERSION.to_string()),
             uptime_secs: 10,
             state_root: search_app.paths.root().display().to_string(),
             phase: openboxsync_core::ipc::DaemonPhase::Idle,
@@ -4015,5 +4044,39 @@ mod tests {
                 .as_deref(),
             Some("!keep.tmp")
         );
+
+        // Verify draft preview state is isolated from Live Path Tester state and stale roots reset.
+        let mut ig = IgnoreRulesUiState {
+            scope_root_id: Some(99),
+            test_root_id: Some(99),
+            advisor_root_id: Some(99),
+            boxignore_editor_root_id: Some(99),
+            boxignore_editor_text: "stale".to_string(),
+            boxignore_editor_dirty: true,
+            pattern_input: "pyc".to_string(),
+            last_previewed_draft: Some((None, "*.pyc".to_string())),
+            draft_preview_error: Some("bad draft".to_string()),
+            test_sample_path: "src/app.py".to_string(),
+            test_error: Some("tester error".to_string()),
+            ..IgnoreRulesUiState::default()
+        };
+        ig.clear_draft();
+        assert!(ig.pattern_input.is_empty());
+        assert!(ig.draft_preview_error.is_none());
+        assert_eq!(ig.test_sample_path, "src/app.py");
+        assert_eq!(ig.test_error.as_deref(), Some("tester error"));
+
+        ig.apply_snapshot(IgnoreRulesSnapshotDto {
+            protected_builtin_patterns: Vec::new(),
+            presets: Vec::new(),
+            global_rules: Vec::new(),
+            per_root_rules: Vec::new(),
+        });
+        assert!(ig.scope_root_id.is_none());
+        assert!(ig.test_root_id.is_none());
+        assert!(ig.advisor_root_id.is_none());
+        assert!(ig.boxignore_editor_root_id.is_none());
+        assert!(ig.boxignore_editor_text.is_empty());
+        assert!(!ig.boxignore_editor_dirty);
     }
 }

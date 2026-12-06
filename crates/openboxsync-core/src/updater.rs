@@ -130,6 +130,7 @@ pub struct SemVer {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    pub tweak: u64,
     pub prerelease: Option<String>,
 }
 
@@ -140,17 +141,17 @@ impl SemVer {
             .strip_prefix('v')
             .or_else(|| trimmed.strip_prefix('V'))
             .unwrap_or(trimmed);
-        let without_build = without_v
-            .split_once('+')
-            .map(|(lhs, _)| lhs)
-            .unwrap_or(without_build_noop(without_v));
+        let (without_build, build_meta) = match without_v.split_once('+') {
+            Some((lhs, rhs)) => (lhs, Some(rhs.trim())),
+            None => (without_build_noop(without_v), None),
+        };
         let (core, prerelease) = match without_build.split_once('-') {
             Some((c, pre)) if !pre.trim().is_empty() => (c, Some(pre.trim().to_string())),
             Some((c, _)) => (c, None),
             None => (without_build, None),
         };
         let parts: Vec<&str> = core.split('.').collect();
-        if parts.len() != 3 {
+        if parts.len() != 3 && parts.len() != 4 {
             return Err(UpdateError::InvalidVersion(raw.to_string()));
         }
         let major = parts[0]
@@ -162,18 +163,40 @@ impl SemVer {
         let patch = parts[2]
             .parse::<u64>()
             .map_err(|_| UpdateError::InvalidVersion(raw.to_string()))?;
+        let tweak = if parts.len() == 4 {
+            parts[3]
+                .parse::<u64>()
+                .map_err(|_| UpdateError::InvalidVersion(raw.to_string()))?
+        } else if let Some(bm) = build_meta {
+            if !bm.is_empty() && bm.chars().all(|c| c.is_ascii_digit()) {
+                bm.parse::<u64>().unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         Ok(Self {
             major,
             minor,
             patch,
+            tweak,
             prerelease,
         })
     }
 
     pub fn normalized_string(&self) -> String {
+        let core = if self.tweak > 0 {
+            format!(
+                "{}.{}.{}.{}",
+                self.major, self.minor, self.patch, self.tweak
+            )
+        } else {
+            format!("{}.{}.{}", self.major, self.minor, self.patch)
+        };
         match &self.prerelease {
-            Some(pre) => format!("{}.{}.{}-{pre}", self.major, self.minor, self.patch),
-            None => format!("{}.{}.{}", self.major, self.minor, self.patch),
+            Some(pre) => format!("{core}-{pre}"),
+            None => core,
         }
     }
 }
@@ -189,6 +212,7 @@ impl Ord for SemVer {
             .cmp(&other.major)
             .then_with(|| self.minor.cmp(&other.minor))
             .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| self.tweak.cmp(&other.tweak))
             .then_with(|| match (&self.prerelease, &other.prerelease) {
                 (None, None) => Ordering::Equal,
                 // Stable release is strictly newer than pre-release of the same M.m.p.
@@ -840,7 +864,7 @@ fn build_updater_http_client(timeout: Duration) -> Result<reqwest::Client, reqwe
     reqwest::Client::builder()
         .user_agent(format!(
             "OpenBoxSync/{} (+https://github.com/Hananel-Hazan/OpenBoxSync)",
-            env!("CARGO_PKG_VERSION")
+            crate::APP_VERSION
         ))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
@@ -884,6 +908,18 @@ mod tests {
         assert!(v050_rc1 > v045);
         assert!(v050 > v050_rc1);
         assert_eq!(v050.normalized_string(), "0.5.0");
+
+        let v049 = SemVer::parse("v0.4.9").unwrap();
+        let v0491 = SemVer::parse("0.4.9.1").unwrap();
+        let v0492 = SemVer::parse("v0.4.9.2").unwrap();
+        let v0492_plus = SemVer::parse("0.4.9+2").unwrap();
+        let v0410 = SemVer::parse("0.4.10").unwrap();
+        assert!(v0491 > v049);
+        assert!(v0492 > v0491);
+        assert_eq!(v0492, v0492_plus);
+        assert_eq!(v0492.normalized_string(), "0.4.9.2");
+        assert!(v0410 > v0492);
+
         assert!(SemVer::parse("not-a-version").is_err());
     }
 

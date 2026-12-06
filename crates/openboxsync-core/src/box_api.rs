@@ -1187,7 +1187,8 @@ impl BoxApiClient {
         None
     }
 
-    /// Uploads a new version of an existing file (`< 20 MB` recommended) with `If-Match` safety.
+    /// Uploads a new version of an existing file (`< 20 MB` recommended) with `If-Match` safety,
+    /// reconciling ambiguous timeout/`5xx` retries if Box already committed the new version.
     pub async fn upload_file_version(
         &self,
         file_id: &str,
@@ -1208,14 +1209,15 @@ impl BoxApiClient {
         let safe_header_filename = sanitize_multipart_filename(file_name);
         let headers = if_match_headers(if_match_etag)?;
         let upload_timeout = self.upload_timeout_for_bytes(bytes.len());
+        let had_ambiguous = AtomicBool::new(false);
 
-        let parsed: EntryOrEntries = self
+        let res: Result<EntryOrEntries, BoxApiError> = self
             .execute_json_with_policy(
                 RequestRetryPolicy {
                     allow_416: false,
                     idempotent: false,
                     total_timeout: Some(upload_timeout),
-                    ambiguous_write_tracker: None,
+                    ambiguous_write_tracker: Some(&had_ambiguous),
                 },
                 || {
                     // Box requires `attributes` BEFORE `file` in multipart uploads.
@@ -1230,8 +1232,60 @@ impl BoxApiClient {
                     Ok(req)
                 },
             )
-            .await?;
-        parsed.into_single()
+            .await;
+
+        match res {
+            Ok(parsed) => parsed.into_single(),
+            Err(err) if had_ambiguous.load(Ordering::SeqCst) => {
+                if let Some(entry) = self
+                    .reconcile_ambiguous_file_version_upload(file_id, &bytes, &err)
+                    .await
+                {
+                    tracing::info!(
+                        box_id = %entry.id,
+                        file_name,
+                        "reconciled file version upload across ambiguous timeout/5xx retry"
+                    );
+                    return Ok(entry);
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn reconcile_ambiguous_file_version_upload(
+        &self,
+        file_id: &str,
+        bytes: &Bytes,
+        err: &BoxApiError,
+    ) -> Option<BoxEntry> {
+        if !matches!(
+            err,
+            BoxApiError::PreconditionFailed { .. }
+                | BoxApiError::Conflict { .. }
+                | BoxApiError::Http(_)
+                | BoxApiError::Api {
+                    status: 500..=599,
+                    ..
+                }
+        ) {
+            return None;
+        }
+        let expected_size = bytes.len() as u64;
+        let expected_sha1 = sha1_hex_bytes(bytes);
+        let entry = self.get_file_info(file_id).await.ok()?;
+        if entry.item_type == "file"
+            && entry.size == Some(expected_size)
+            && entry
+                .sha1
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&expected_sha1))
+        {
+            Some(entry)
+        } else {
+            None
+        }
     }
 
     pub async fn create_upload_session(
@@ -1384,6 +1438,7 @@ impl BoxApiClient {
             HeaderValue::from_str(&digest).map_err(|e| BoxApiError::Http(e.to_string()))?,
         );
 
+        let expected_size: u64 = parts.iter().map(|p| p.size).sum();
         let had_ambiguous = AtomicBool::new(false);
         let max_accepted_polls = 10usize;
         for poll in 0..=max_accepted_polls {
@@ -1414,10 +1469,11 @@ impl BoxApiClient {
                         for c in conflicts {
                             if c.item_type == "file" && !c.id.is_empty() {
                                 if let Ok(entry) = self.get_file_info(&c.id).await {
-                                    if entry
-                                        .sha1
-                                        .as_deref()
-                                        .is_some_and(|s| s.eq_ignore_ascii_case(&expected_hex))
+                                    if entry.size == Some(expected_size)
+                                        && entry
+                                            .sha1
+                                            .as_deref()
+                                            .is_some_and(|s| s.eq_ignore_ascii_case(&expected_hex))
                                     {
                                         tracing::info!(
                                             box_id = %entry.id,
@@ -1436,6 +1492,9 @@ impl BoxApiClient {
 
             let status = resp.status();
             if status == StatusCode::ACCEPTED {
+                // Once Box returns `202 Accepted`, server-side assembly is underway and a later
+                // poll may observe `409`/`412`/`404` if assembly finishes between polls.
+                had_ambiguous.store(true, Ordering::SeqCst);
                 let retry_secs = parse_retry_after(resp.headers()).unwrap_or(1);
                 let header_request_id = parse_box_request_id(resp.headers(), "");
                 if poll == max_accepted_polls {
@@ -1747,6 +1806,7 @@ impl BoxApiClient {
                     .rate_limited_total
                     .fetch_add(1, Ordering::Relaxed);
                 let cooldown = retry_after
+                    .filter(|&s| s > 0)
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt))
                     .min(MAX_RATE_LIMIT_COOLDOWN);
@@ -1756,6 +1816,7 @@ impl BoxApiClient {
             if mapped.is_transient_http_error(status) && attempt < self.config.max_retries {
                 self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
                 let delay = retry_after
+                    .filter(|&s| s > 0)
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt));
                 let max_cap = if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1867,12 +1928,22 @@ fn decode_sha1_base64_to_hex(raw_b64: &str) -> Option<String> {
     (decoded.len() == 20).then(|| hex::encode(decoded))
 }
 
-fn sanitize_url_for_diagnostics(url: &Url) -> String {
-    // Strip query parameters (such as realtime channel tokens or signed download parameters)
-    // and fragment tokens; keep only scheme, host, and bounded path.
+pub fn sanitize_url_for_diagnostics(url: &Url) -> String {
+    // Strip query parameters (such as realtime channel tokens or signed S3/CDN download params)
+    // and fragment tokens; also redact capability paths on Box download CDNs (`public.boxcloud.com/d/...`).
     let host = url.host_str().unwrap_or("box");
+    let host_lc = host.to_ascii_lowercase();
     let path = url.path();
-    let safe_path = if path.contains("/shared_files/") || path.contains("/public/") {
+    let is_signed_download_host = host_lc.ends_with(".boxcloud.com")
+        || host_lc == "boxcloud.com"
+        || host_lc.contains("amazonaws.com")
+        || host_lc.contains("cloudflarestorage.com");
+    let safe_path = if is_signed_download_host
+        || path.starts_with("/d/")
+        || path.contains("/d/")
+        || path.contains("/shared_files/")
+        || path.contains("/public/")
+    {
         "/[redacted-download-path]"
     } else {
         path
@@ -2050,10 +2121,16 @@ pub(crate) fn map_error_status_with_request_id(
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(float_secs) = raw.parse::<f64>() {
+        if float_secs.is_finite() && float_secs >= 0.0 {
+            return Some(float_secs.ceil() as u64);
+        }
+    }
+    None
 }
 
 fn backoff_delay(base: Duration, attempt: usize) -> Duration {
@@ -2093,6 +2170,12 @@ fn is_transient_transport_error(err: &reqwest::Error, idempotent: bool) -> bool 
     idempotent && !err.is_builder() && !err.is_redirect() && (err.is_request() || err.is_body())
 }
 
+/// Formats a `reqwest::Error` (and up to 8 nested `source()` causes) while redacting OAuth Bearer
+/// tokens, query-string channel/signature secrets, and Box CDN download capability paths (`/d/...`).
+pub fn sanitize_reqwest_error(err: &reqwest::Error, token: &str) -> String {
+    format_reqwest_error(err, token)
+}
+
 fn format_reqwest_error(err: &reqwest::Error, token: &str) -> String {
     use std::error::Error as StdError;
 
@@ -2108,7 +2191,48 @@ fn format_reqwest_error(err: &reqwest::Error, token: &str) -> String {
         }
         current = src.source();
     }
-    redact_token(&parts.join(": "), token)
+    redact_urls_and_tokens(&parts.join(": "), token)
+}
+
+pub(crate) fn redact_urls_and_tokens(input: &str, token: &str) -> String {
+    let token_clean = redact_token(input, token);
+    let mut out = String::with_capacity(token_clean.len());
+    let mut rest = token_clean.as_str();
+
+    while let Some(pos) = rest
+        .find("https://")
+        .into_iter()
+        .chain(rest.find("http://"))
+        .min()
+    {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let mut end = after.len();
+        for (idx, ch) in after.char_indices() {
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | '>' | ']' | ',') {
+                end = idx;
+                break;
+            }
+            if ch == ')' {
+                // `reqwest::Error` formats `for url (https://...)` with a closing `)`.
+                end = idx;
+                break;
+            }
+        }
+        let raw_url = &after[..end];
+        let sanitized = match Url::parse(raw_url) {
+            Ok(parsed) => sanitize_url_for_diagnostics(&parsed),
+            Err(_) => raw_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("[redacted-url]")
+                .to_string(),
+        };
+        out.push_str(&sanitized);
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn redact_token(input: &str, token: &str) -> String {

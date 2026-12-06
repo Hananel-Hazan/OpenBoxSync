@@ -657,3 +657,129 @@ async fn test_ambiguous_write_reconciliation_prevents_duplicates_across_folder_f
         .unwrap();
     assert_eq!(direct_committed.id, "file-chunked-committed");
 }
+
+#[tokio::test]
+async fn test_upload_file_version_ambiguous_502_then_412_reconciliation_and_url_redaction() {
+    use openboxsync_core::box_api::sanitize_url_for_diagnostics;
+
+    // Capability `/d/` and `boxcloud.com` / S3 presigned URLs must never leak tokens or paths.
+    assert_eq!(
+        sanitize_url_for_diagnostics(
+            &reqwest::Url::parse(
+                "https://dl.boxcloud.com/d/1/secret-cap-token-xyz/download?access_token=abc"
+            )
+            .unwrap()
+        ),
+        "https://dl.boxcloud.com/[redacted-download-path]"
+    );
+    assert_eq!(
+        sanitize_url_for_diagnostics(
+            &reqwest::Url::parse("https://api.box.com/d/1/secret-cap-token-xyz/content").unwrap()
+        ),
+        "https://api.box.com/[redacted-download-path]"
+    );
+
+    let server = MockServer::start().await;
+    let payload = b"updated-version-payload-after-502";
+    let payload_sha1 = sha1_hex(payload);
+
+    // Simulate first `POST /api/2.0/files/f-ver-1/content` succeeding on Box behind a 502 gateway
+    // drop, so the retry with `If-Match: 1` receives `412 Precondition Failed` and reconciles via
+    // `GET /2.0/files/f-ver-1` verifying both `size` and `sha1`!
+    let ver_attempts = Arc::new(AtomicUsize::new(0));
+    struct AmbiguousVersionUpload(Arc<AtomicUsize>);
+    impl Respond for AmbiguousVersionUpload {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(502).set_body_string("Bad Gateway")
+            } else {
+                ResponseTemplate::new(412).set_body_json(json!({
+                    "type": "error",
+                    "status": 412,
+                    "code": "precondition_failed",
+                    "message": "The resource has been modified"
+                }))
+            }
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-ver-1/content"))
+        .respond_with(AmbiguousVersionUpload(Arc::clone(&ver_attempts)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-ver-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "f-ver-1",
+            "type": "file",
+            "name": "spec.md",
+            "size": payload.len(),
+            "sha1": payload_sha1,
+            "etag": "2"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Also verify `Retry-After: 0` on 429 falls back to `base_retry_delay` rather than 0ms spin.
+    let rl_attempts = Arc::new(AtomicUsize::new(0));
+    struct ZeroRetryAfter429(Arc<AtomicUsize>);
+    impl Respond for ZeroRetryAfter429 {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("Too Many Requests")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "f-rl-ok",
+                    "type": "file",
+                    "name": "ok.txt",
+                    "size": 2,
+                    "etag": "1"
+                }))
+            }
+        }
+    }
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-rl-ok"))
+        .respond_with(ZeroRetryAfter429(Arc::clone(&rl_attempts)))
+        .mount(&server)
+        .await;
+
+    let client = BoxApiClient::new(
+        Arc::new(TestBearerAuth::new("tok")),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 2,
+            base_retry_delay: Duration::from_millis(35),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+
+    let reconciled = client
+        .upload_file_version(
+            "f-ver-1",
+            "spec.md",
+            bytes::Bytes::from_static(payload),
+            None,
+            Some("1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconciled.id, "f-ver-1");
+    assert_eq!(reconciled.etag.as_deref(), Some("2"));
+
+    let t0 = std::time::Instant::now();
+    let rl_entry = client.get_file_info("f-rl-ok").await.unwrap();
+    assert_eq!(rl_entry.id, "f-rl-ok");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(25),
+        "Retry-After: 0 must fall back to non-zero base_retry_delay"
+    );
+}

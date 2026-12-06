@@ -507,9 +507,30 @@ async fn upload_file_chunked_delta(
     {
         Ok(e) => e,
         Err(api_err) if api_err.is_non_retried_transfer_rejection() => {
-            let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-            let _ = store.delete_transfer_session(&session_id);
-            return Err(TransferError::Api(api_err));
+            if matches!(
+                api_err,
+                BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
+            ) {
+                if let Some(reconciled) = reconcile_committed_session_entry(
+                    client,
+                    req,
+                    file_name,
+                    total_size,
+                    &manifest.file_sha1_hex,
+                )
+                .await
+                {
+                    reconciled
+                } else {
+                    let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+                    let _ = store.delete_transfer_session(&session_id);
+                    return Err(TransferError::Api(api_err));
+                }
+            } else {
+                let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+                let _ = store.delete_transfer_session(&session_id);
+                return Err(TransferError::Api(api_err));
+            }
         }
         Err(BoxApiError::NotFound(msg)) => {
             if let Some(reconciled) = reconcile_committed_session_entry(
@@ -637,13 +658,46 @@ async fn upload_file_chunked_delta(
             {
                 Ok(e) => e,
                 Err(err) if err.is_non_retried_transfer_rejection() => {
-                    let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-                    let _ = store.delete_transfer_session(&session_id);
-                    return Err(TransferError::Api(err));
+                    if matches!(
+                        err,
+                        BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
+                    ) {
+                        if let Some(reconciled) = reconcile_committed_session_entry(
+                            client,
+                            req,
+                            file_name,
+                            total_size,
+                            &manifest.file_sha1_hex,
+                        )
+                        .await
+                        {
+                            reconciled
+                        } else {
+                            let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+                            let _ = store.delete_transfer_session(&session_id);
+                            return Err(TransferError::Api(err));
+                        }
+                    } else {
+                        let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+                        let _ = store.delete_transfer_session(&session_id);
+                        return Err(TransferError::Api(err));
+                    }
                 }
                 Err(BoxApiError::NotFound(msg)) => {
-                    let _ = store.delete_transfer_session(&session_id);
-                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                    if let Some(reconciled) = reconcile_committed_session_entry(
+                        client,
+                        req,
+                        file_name,
+                        total_size,
+                        &manifest.file_sha1_hex,
+                    )
+                    .await
+                    {
+                        reconciled
+                    } else {
+                        let _ = store.delete_transfer_session(&session_id);
+                        return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                    }
                 }
                 Err(err) => return Err(TransferError::Api(err)),
             }
@@ -1325,7 +1379,8 @@ async fn stream_response_to_file(
 
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| BoxApiError::Http(e.to_string()))?;
+        let chunk = chunk_res
+            .map_err(|e| BoxApiError::Http(crate::box_api::sanitize_reqwest_error(&e, "")))?;
         file.write_all(&chunk).await?;
     }
     file.flush().await?;

@@ -384,7 +384,7 @@ impl Tray for OpenBoxSyncTray {
         ToolTip {
             icon_name: String::new(),
             icon_pixmap: Vec::new(),
-            title: format!("OpenBoxSync v{}", env!("CARGO_PKG_VERSION")),
+            title: format!("OpenBoxSync v{}", openboxsync_core::APP_VERSION),
             description: self.snapshot.status_line(),
         }
     }
@@ -401,7 +401,7 @@ impl Tray for OpenBoxSyncTray {
             StandardItem {
                 label: escape_dbusmenu_label(&format!(
                     "OpenBoxSync v{} — {}",
-                    env!("CARGO_PKG_VERSION"),
+                    openboxsync_core::APP_VERSION,
                     self.snapshot.status_line()
                 )),
                 enabled: false,
@@ -1209,11 +1209,12 @@ mod tests {
 
         assert_eq!(
             tray.tool_tip().title,
-            format!("OpenBoxSync v{}", env!("CARGO_PKG_VERSION"))
+            format!("OpenBoxSync v{}", openboxsync_core::APP_VERSION)
         );
-        assert!(labels.first().is_some_and(
-            |l| l.starts_with(&format!("OpenBoxSync v{} — ", env!("CARGO_PKG_VERSION")))
-        ));
+        assert!(labels.first().is_some_and(|l| l.starts_with(&format!(
+            "OpenBoxSync v{} — ",
+            openboxsync_core::APP_VERSION
+        ))));
         assert!(labels.iter().any(|l| l == "Resume Sync"));
         assert!(labels.iter().any(|l| l == "Resolve Conflicts (2)..."));
         assert!(labels.iter().any(|l| l == "Open Recovery..."));

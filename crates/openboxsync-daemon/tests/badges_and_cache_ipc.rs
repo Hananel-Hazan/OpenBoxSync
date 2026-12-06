@@ -1869,6 +1869,21 @@ cache.put_many(
 assert cache.get("/box/synced.txt")["status"] == "offline"
 neg = cache.get("/downloads/outside.zip")
 assert neg is not None and neg["status"] == "untracked", f"expected cached negative entry, got {{neg}}"
+
+# Descendant invalidation when invalidating a folder path:
+cache.put_many({{
+    "/box/folder": {{"path": "/box/folder", "status": "offline", "pinned": True}},
+    "/box/folder/child.txt": {{"path": "/box/folder/child.txt", "status": "offline", "pinned": True}},
+}})
+cache.invalidate("/box/folder")
+assert cache.get("/box/folder") is None
+assert cache.get("/box/folder/child.txt") is None, "invalidating folder must evict descendant keys"
+
+# Daemon-down / missing socket must return ipc_ok == False and NEVER poison cache as untracked:
+items_down, ipc_ok = b.query_path_badges_with_status("/tmp/nonexistent-openboxsync-test.sock", ["/box/new.txt"], timeout=0.05)
+assert ipc_ok is False
+cache.put_many(items_down, requested_paths=["/box/new.txt"] if ipc_ok else None)
+assert cache.get("/box/new.txt") is None, "daemon-down failure must not negative-cache path as untracked"
 "#,
         script_dir = script_dir.display().to_string(),
         home = fake_home.display().to_string(),

@@ -1497,17 +1497,24 @@ impl StateStore {
 
         let base_ignore = IgnoreFilter::load_from_root_with_global(root_dir, &global, &exclusions);
 
-        // Discover any subdirectory `.boxignore` files from tracked rows + `extra_boxignore_dirs`
-        // so nested `!negation` overrides are respected with zero 30K-folder disk crawl.
+        // Discover any subdirectory `.boxignore` files from tracked rows (including tracked folders
+        // whose `.boxignore` may not yet be uploaded) + `extra_boxignore_dirs` so nested `!negation`
+        // overrides are respected with zero 30K-folder disk crawl.
         let suffix = format!("/{BOXIGNORE_FILENAME}");
         let mut sub_bi_dirs: Vec<String> = Vec::new();
         for (_, item_type, rel_path, _) in &rows {
-            if *item_type == ItemType::File {
-                if let Some(dir_rel) = rel_path.strip_suffix(&suffix) {
-                    if !dir_rel.is_empty() {
-                        sub_bi_dirs.push(dir_rel.to_string());
+            match *item_type {
+                ItemType::File => {
+                    if let Some(dir_rel) = rel_path.strip_suffix(&suffix) {
+                        if !dir_rel.is_empty() {
+                            sub_bi_dirs.push(dir_rel.to_string());
+                        }
                     }
                 }
+                ItemType::Folder if !rel_path.is_empty() => {
+                    sub_bi_dirs.push(rel_path.clone());
+                }
+                _ => {}
             }
         }
         for extra in extra_boxignore_dirs {
@@ -1561,7 +1568,9 @@ impl StateStore {
                     .map(|(_, f)| f)
                     .unwrap_or(&base_ignore)
             };
-            if active_filter.should_ignore_local(&rel_path, item_type == ItemType::Folder) {
+            if active_filter.is_box_id_excluded(&box_id)
+                || active_filter.should_ignore_local(&rel_path, item_type == ItemType::Folder)
+            {
                 to_untrack.push((box_id, rel_path, item_type, size.max(0) as u64));
             }
         }
@@ -1631,13 +1640,26 @@ impl StateStore {
         })
     }
 
-    /// Counts how many currently tracked items across `filters_by_root` would become ignored under
-    /// a candidate filter set (used by the Live Pattern Tester before saving).
+    /// Counts how many currently tracked items across `filters_by_root` would become newly ignored
+    /// under a candidate filter set (used by the Live Pattern Tester before saving).
     pub fn preview_matching_tracked_items(
         &self,
         filters_by_root: &[(i64, String, IgnoreFilter)],
         sample_limit: usize,
     ) -> Result<TrackedIgnorePreview, DbError> {
+        let roots_map: HashMap<i64, SyncRoot> = self
+            .list_sync_roots()?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+        let global_cur = self.load_global_ignore_config()?;
+        let mut cur_exclusions: HashMap<i64, Vec<ExclusionRule>> = HashMap::new();
+        for (rid, _, _) in filters_by_root {
+            if let Ok(ex) = self.list_exclusion_rules(*rid) {
+                cur_exclusions.insert(*rid, ex);
+            }
+        }
+
         let mut preview = TrackedIgnorePreview::default();
         let multi_root = filters_by_root.len() > 1;
         let conn = self.lock_conn();
@@ -1648,32 +1670,140 @@ impl StateStore {
              ORDER BY rel_path ASC;",
         )?;
 
-        for (root_id, root_name, filter) in filters_by_root {
+        let suffix = format!("/{BOXIGNORE_FILENAME}");
+        for (root_id, root_name, draft_base_filter) in filters_by_root {
+            let root_dir_opt = roots_map
+                .get(root_id)
+                .map(|r| PathBuf::from(r.local_override_path.as_deref().unwrap_or(&r.local_path)));
+            let cur_base_opt = root_dir_opt.as_ref().map(|rd| {
+                let ex = cur_exclusions
+                    .get(root_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                IgnoreFilter::load_from_root_with_global(rd, &global_cur, ex)
+            });
+
+            let mut root_rows = Vec::new();
             let mut rows = stmt.query([*root_id])?;
             while let Some(r) = rows.next()? {
                 let it_str: String = r.get(0)?;
                 let item_type = ItemType::parse(&it_str)?;
                 let rel_path: String = r.get(1)?;
                 let size: i64 = r.get(2)?;
-                if filter.should_ignore_local(&rel_path, item_type == ItemType::Folder) {
-                    match item_type {
+                root_rows.push((item_type, rel_path, size));
+            }
+
+            let mut draft_sub_ignores: Vec<(String, IgnoreFilter)> = Vec::new();
+            let mut cur_sub_ignores: Vec<(String, IgnoreFilter)> = Vec::new();
+            if let Some(ref rd) = root_dir_opt {
+                let mut sub_bi_dirs: Vec<String> = Vec::new();
+                for (it, rel, _) in &root_rows {
+                    match *it {
                         ItemType::File => {
-                            preview.matched_files += 1;
-                            preview.matched_bytes =
-                                preview.matched_bytes.saturating_add(size.max(0) as u64);
+                            if let Some(dir_rel) = rel.strip_suffix(&suffix) {
+                                if !dir_rel.is_empty() {
+                                    sub_bi_dirs.push(dir_rel.to_string());
+                                }
+                            }
                         }
-                        ItemType::Folder => {
-                            preview.matched_folders += 1;
+                        ItemType::Folder if !rel.is_empty() => {
+                            sub_bi_dirs.push(rel.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                sub_bi_dirs.sort_by(|a, b| {
+                    a.bytes()
+                        .filter(|&c| c == b'/')
+                        .count()
+                        .cmp(&b.bytes().filter(|&c| c == b'/').count())
+                        .then_with(|| a.cmp(b))
+                });
+                sub_bi_dirs.dedup();
+
+                for dir_rel in sub_bi_dirs {
+                    if let Ok(content) =
+                        fs::read_to_string(rd.join(&dir_rel).join(BOXIGNORE_FILENAME))
+                    {
+                        let mut d_inh = draft_sub_ignores
+                            .iter()
+                            .rev()
+                            .find(|(anc, _)| {
+                                dir_rel
+                                    .strip_prefix(anc.as_str())
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                            })
+                            .map(|(_, f)| f.clone())
+                            .unwrap_or_else(|| draft_base_filter.clone());
+                        d_inh.add_boxignore_file(&dir_rel, &content);
+                        draft_sub_ignores.push((dir_rel.clone(), d_inh));
+
+                        if let Some(ref cb) = cur_base_opt {
+                            let mut c_inh = cur_sub_ignores
+                                .iter()
+                                .rev()
+                                .find(|(anc, _)| {
+                                    dir_rel
+                                        .strip_prefix(anc.as_str())
+                                        .is_some_and(|rest| rest.starts_with('/'))
+                                })
+                                .map(|(_, f)| f.clone())
+                                .unwrap_or_else(|| cb.clone());
+                            c_inh.add_boxignore_file(&dir_rel, &content);
+                            cur_sub_ignores.push((dir_rel, c_inh));
                         }
                     }
-                    if preview.sample_paths.len() < sample_limit {
-                        if multi_root {
-                            preview
-                                .sample_paths
-                                .push(format!("{root_name}: {rel_path}"));
-                        } else {
-                            preview.sample_paths.push(rel_path);
-                        }
+                }
+            }
+
+            for (item_type, rel_path, size) in root_rows {
+                let is_dir = item_type == ItemType::Folder;
+                let draft_eff = draft_sub_ignores
+                    .iter()
+                    .rev()
+                    .find(|(anc, _)| {
+                        rel_path
+                            .strip_prefix(anc.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                    .map(|(_, f)| f)
+                    .unwrap_or(draft_base_filter);
+                if !draft_eff.should_ignore_local(&rel_path, is_dir) {
+                    continue;
+                }
+                if let Some(ref cb) = cur_base_opt {
+                    let cur_eff = cur_sub_ignores
+                        .iter()
+                        .rev()
+                        .find(|(anc, _)| {
+                            rel_path
+                                .strip_prefix(anc.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                        .map(|(_, f)| f)
+                        .unwrap_or(cb);
+                    if cur_eff.should_ignore_local(&rel_path, is_dir) {
+                        continue;
+                    }
+                }
+
+                match item_type {
+                    ItemType::File => {
+                        preview.matched_files += 1;
+                        preview.matched_bytes =
+                            preview.matched_bytes.saturating_add(size.max(0) as u64);
+                    }
+                    ItemType::Folder => {
+                        preview.matched_folders += 1;
+                    }
+                }
+                if preview.sample_paths.len() < sample_limit {
+                    if multi_root {
+                        preview
+                            .sample_paths
+                            .push(format!("{root_name}: {rel_path}"));
+                    } else {
+                        preview.sample_paths.push(rel_path);
                     }
                 }
             }
@@ -1714,19 +1844,28 @@ impl StateStore {
             known_noisy: Option<(&'static str, &'static str)>,
         }
 
-        let roots: Vec<SyncRoot> = self
-            .list_sync_roots()?
-            .into_iter()
+        let all_roots = self.list_sync_roots()?;
+        let roots: Vec<SyncRoot> = all_roots
+            .iter()
             .filter(|r| {
                 r.enabled
                     && r.sync_mode != SyncMode::OnlineOnly
                     && target_root_id.is_none_or(|tid| r.id == tid)
             })
+            .cloned()
             .collect();
 
         if roots.is_empty() {
             return Ok(Vec::new());
         }
+
+        let all_eff_paths: Vec<(i64, PathBuf)> = all_roots
+            .iter()
+            .map(|r| {
+                let p = PathBuf::from(r.local_override_path.as_deref().unwrap_or(&r.local_path));
+                (r.id, p)
+            })
+            .collect();
 
         let mut candidates: Vec<(u64, NoisyFolderCandidate)> = Vec::new();
         let conn = self.lock_conn();
@@ -1893,8 +2032,13 @@ impl StateStore {
                         (k, r, None, 0u64)
                     };
 
-                let full_local_path = Path::new(eff_root).join(&rel).display().to_string();
-                let can_make_online_only = tracked_folders.contains(&rel);
+                let cand_path = Path::new(eff_root).join(&rel);
+                let full_local_path = cand_path.display().to_string();
+                let encloses_other_root = all_eff_paths.iter().any(|(other_id, other_p)| {
+                    *other_id != root.id
+                        && (other_p == &cand_path || other_p.starts_with(&cand_path))
+                });
+                let can_make_online_only = tracked_folders.contains(&rel) && !encloses_other_root;
                 let score = priority_boost
                     .saturating_add(agg.files as u64 * 10)
                     .saturating_add(agg.bytes / (1024 * 1024));
@@ -3902,8 +4046,14 @@ impl StateStore {
         while let Some(row) = rows.next()? {
             out.push(row_to_dirty_staging_file(row)?);
         }
+        let has_actionable = out.iter().any(|r| {
+            matches!(
+                r.dirty_state,
+                DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+            )
+        });
         self.may_have_dirty_staging
-            .store(!out.is_empty(), Ordering::Release);
+            .store(has_actionable, Ordering::Release);
         Ok(out)
     }
 

@@ -217,6 +217,7 @@ pub enum UiEvent {
     SelfUpdateCompleted(Result<(String, String, String, bool), String>),
     IgnoreRulesLoaded(Result<IgnoreRulesSnapshotDto, String>),
     IgnoreRulesUpdated(Result<Box<IgnoreRulesUpdateResultDto>, String>),
+    IgnoreDraftPreviewed(Result<Box<IgnorePathTestResultDto>, String>),
     IgnorePathTested(Result<Box<IgnorePathTestResultDto>, String>),
     NoisyFoldersAnalyzed(Result<NoisyFolderAdvisorDto, String>),
     BoxCliProbed(Result<BoxCliVersionInfo, String>),
@@ -1525,6 +1526,24 @@ impl IpcBridge {
         });
     }
 
+    pub fn preview_ignore_draft(&self, scope_root_id: Option<i64>, draft_pattern: String) {
+        self.spawn_ipc(
+            IpcRequest::TestIgnorePath {
+                root_id: scope_root_id,
+                sample_path: String::new(),
+                is_dir: false,
+                draft_pattern: Some(draft_pattern),
+                draft_root_id: scope_root_id,
+            },
+            |res| {
+                UiEvent::IgnoreDraftPreviewed(res.and_then(|p| match p {
+                    IpcPayload::IgnorePathTested(out) => Ok(out),
+                    other => Err(format!("unexpected ignore_path_tested payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
     pub fn test_ignore_path(
         &self,
         root_id: Option<i64>,
@@ -2366,7 +2385,7 @@ sleep 60
                                 message: format!("Skipped '{rel_path_prefix}'"),
                                 status: DaemonStatus {
                                     pid: 1,
-                                    version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                                    version: Some(openboxsync_core::APP_VERSION.to_string()),
                                     uptime_secs: 1,
                                     state_root: state_root_str.clone(),
                                     phase: DaemonPhase::Idle,

@@ -1,12 +1,12 @@
-use crate::watcher::{coalesce_dirty_prefixes, PendingWatchSummary};
+use crate::watcher::{coalesce_dirty_and_shallow_prefixes, PendingWatchSummary};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use openboxsync_core::db::{
     NewPendingOperation, PendingOpStatus, PendingOperation, StateStore, SyncMode,
     OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_INCREMENTAL_SYNC, OP_PRIORITY_INTERACTIVE,
 };
 use openboxsync_core::ipc::{
-    ConflictResolutionDto, DaemonOperationSummary, DeselectDirtyPolicyDto, IpcResponse,
-    RecoveryAction,
+    ConflictResolutionDto, DaemonOperationSummary, DeselectDirtyPolicyDto, IgnoreRuleMutation,
+    IpcResponse, RecoveryAction,
 };
 use openboxsync_core::reconciler::{CancelSignal, SyncProgressCallback, SyncProgressUpdate};
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,9 @@ pub enum DurableOpPayload {
     ApplyRecovery {
         action: RecoveryAction,
     },
+    UpdateIgnoreRules {
+        mutation: IgnoreRuleMutation,
+    },
 }
 
 impl DurableOpPayload {
@@ -138,6 +141,7 @@ impl DurableOpPayload {
             Self::SetPathPinned { .. } => "set_path_pinned",
             Self::ResolveConflict { .. } => "resolve_conflict",
             Self::ApplyRecovery { .. } => "apply_recovery",
+            Self::UpdateIgnoreRules { .. } => "update_ignore_rules",
         }
     }
 
@@ -153,7 +157,8 @@ impl DurableOpPayload {
             | Self::RenameOnlineOnlyRoot { .. }
             | Self::SetPathPinned { .. }
             | Self::ResolveConflict { .. }
-            | Self::ApplyRecovery { .. } => OP_PRIORITY_INTERACTIVE,
+            | Self::ApplyRecovery { .. }
+            | Self::UpdateIgnoreRules { .. } => OP_PRIORITY_INTERACTIVE,
             Self::LocalWatchSync { .. } | Self::RemoteEventsSync | Self::FlushOnlineDirty => {
                 OP_PRIORITY_INCREMENTAL_SYNC
             }
@@ -172,6 +177,12 @@ impl DurableOpPayload {
             | Self::MoveSyncRoot { root_id, .. }
             | Self::DeselectSyncRoot { root_id, .. } => Some(*root_id),
             Self::SyncNow { root_id } | Self::ScanLocalNow { root_id } => *root_id,
+            Self::UpdateIgnoreRules {
+                mutation:
+                    IgnoreRuleMutation::AddRootRule { root_id, .. }
+                    | IgnoreRuleMutation::RemoveRootRule { root_id, .. }
+                    | IgnoreRuleMutation::SaveRootBoxignore { root_id, .. },
+            } => Some(*root_id),
             _ => None,
         }
     }
@@ -234,6 +245,7 @@ impl DurableOpPayload {
                 }
                 _ => "Apply recovery action".to_string(),
             },
+            Self::UpdateIgnoreRules { .. } => "Update ignore rules".to_string(),
         }
     }
 
@@ -244,6 +256,7 @@ impl DurableOpPayload {
                 | Self::RemoteEventsSync
                 | Self::FlushOnlineDirty
                 | Self::LowFreqScan { .. }
+                | Self::SyncNow { .. }
         )
     }
 
@@ -515,6 +528,35 @@ impl OperationCoordinator {
         Ok(row)
     }
 
+    /// Enqueues (or coalesces) a background full cloud+local sync for `root_id` (e.g. after
+    /// relaxing ignore rules when cloud-only previously-ignored items may need downloading).
+    pub fn enqueue_background_sync_now(
+        &self,
+        root_id: i64,
+        root_name: &str,
+    ) -> Result<PendingOperation, String> {
+        let payload = DurableOpPayload::SyncNow {
+            root_id: Some(root_id),
+        };
+        let label = format!("Sync relaxed ignore rules in '{root_name}'");
+        let new_op = NewPendingOperation {
+            priority: OP_PRIORITY_HEAVY_BACKGROUND,
+            op_kind: payload.op_kind().to_string(),
+            dedup_key: format!("bg_sync_now:root={root_id}"),
+            sync_root_id: Some(root_id),
+            label: label.clone(),
+            payload_json: payload.to_json(),
+        };
+        let row = self
+            .store
+            .enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
+                (incoming.to_string(), label.clone())
+            })
+            .map_err(|e| e.to_string())?;
+        self.wake();
+        Ok(row)
+    }
+
     /// Persists an interactive (or explicit user-triggered) operation in SQLite, preempts any
     /// lower-priority background sync currently running, and awaits its `IpcResponse`.
     /// Even if the caller disconnects or the daemon restarts before execution, the persisted row
@@ -758,7 +800,7 @@ impl OperationCoordinator {
             accumulate_watch_summary_from_payload(&mut out, payload);
         }
         if self.store.may_have_pending_operations() {
-            if let Ok(rows) = self.store.list_pending_operations(64) {
+            if let Ok(rows) = self.store.list_pending_operations(512) {
                 for row in rows {
                     if let Ok(payload) = DurableOpPayload::from_json(&row.payload_json) {
                         accumulate_watch_summary_from_payload(&mut out, payload);
@@ -784,13 +826,14 @@ fn accumulate_watch_summary_from_payload(
     if let DurableOpPayload::LocalWatchSync {
         root_id,
         dirty_prefixes,
+        shallow_dirs,
         boxignore_dirs,
         shallow_root_scan,
         full_root_scan,
-        ..
     } = payload
     {
         let mut prefixes: HashSet<String> = dirty_prefixes.into_iter().collect();
+        let shallow_set: HashSet<String> = shallow_dirs.into_iter().collect();
         for bd in boxignore_dirs {
             if bd.is_empty() {
                 prefixes.insert(openboxsync_core::ignore::BOXIGNORE_FILENAME.to_string());
@@ -803,6 +846,7 @@ fn accumulate_watch_summary_from_payload(
         }
         let incoming = PendingWatchSummary {
             prefixes,
+            shallow_dirs: shallow_set,
             shallow_root_scan,
             full_root_scan,
         };
@@ -860,15 +904,9 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
                     }
                 }
 
-                let mut shallow = s1 || s2;
-                let mut merged = coalesce_dirty_prefixes(p1.into_iter().chain(p2));
-                if merged.len() > MAX_MERGED_WATCH_PREFIXES {
-                    let before_len = merged.len();
-                    merged.retain(|p| p.contains('/'));
-                    if merged.len() < before_len {
-                        shallow = true;
-                    }
-                }
+                let shallow = s1 || s2;
+                let (merged, shallow_dirs) =
+                    coalesce_dirty_and_shallow_prefixes(deep_prefixes, sd1.into_iter().chain(sd2));
                 if merged.len() > MAX_MERGED_WATCH_PREFIXES
                     || (merged.is_empty() && !shallow && merged_bi.is_empty())
                 {
@@ -881,20 +919,6 @@ fn merge_local_watch_payloads(existing_raw: &str, incoming_raw: &str) -> Durable
                         full_root_scan: true,
                     }
                 } else {
-                    let shallow_dirs: Vec<String> = merged
-                        .iter()
-                        .filter(|p| {
-                            !deep_prefixes.iter().any(|dp| {
-                                dp == *p
-                                    || dp
-                                        .strip_prefix(p.as_str())
-                                        .is_some_and(|r| r.starts_with('/'))
-                                    || p.strip_prefix(dp.as_str())
-                                        .is_some_and(|r| r.starts_with('/'))
-                            })
-                        })
-                        .cloned()
-                        .collect();
                     DurableOpPayload::LocalWatchSync {
                         root_id,
                         dirty_prefixes: merged,

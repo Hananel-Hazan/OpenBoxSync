@@ -325,7 +325,7 @@ fn test_workspace_version_cmake_and_changelog_stay_in_sync() {
         .and_then(|p| p.parent())
         .expect("workspace root");
 
-    let cargo_version = env!("CARGO_PKG_VERSION");
+    let cargo_version = openboxsync_core::APP_VERSION;
 
     let cmake_txt =
         fs::read_to_string(workspace_root.join("integrations/dolphin-badges/CMakeLists.txt"))

@@ -34,16 +34,28 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 
 FAKE_REAL_HOME="$STAGE_DIR/real-user-home"
 ISOLATED_STATE="$STAGE_DIR/OpenBoxSync.AppImage.home"
-mkdir -p "$FAKE_REAL_HOME" "$ISOLATED_STATE/.config" "$ISOLATED_STATE/.cache"
+mkdir -p \
+  "$FAKE_REAL_HOME" \
+  "$ISOLATED_STATE/.config" \
+  "$ISOLATED_STATE/.cache" \
+  "$ISOLATED_STATE/.local/share" \
+  "$ISOLATED_STATE/.local/state"
+
+DISABLED_DBUS="unix:path=/dev/null/openboxsync-no-dbus"
 
 run_isolated_box() {
   env \
-    -u DBUS_SESSION_BUS_ADDRESS \
+    -u XDG_RUNTIME_DIR \
+    -u DISPLAY \
+    -u WAYLAND_DISPLAY \
     -u GNOME_KEYRING_CONTROL \
     -u KEYRING_SOCKET \
+    DBUS_SESSION_BUS_ADDRESS="$DISABLED_DBUS" \
     HOME="$ISOLATED_STATE" \
     XDG_CONFIG_HOME="$ISOLATED_STATE/.config" \
     XDG_CACHE_HOME="$ISOLATED_STATE/.cache" \
+    XDG_DATA_HOME="$ISOLATED_STATE/.local/share" \
+    XDG_STATE_HOME="$ISOLATED_STATE/.local/state" \
     NO_COLOR=1 \
     FORCE_COLOR=0 \
     BOX_CLI_DISABLE_AUTOUPDATE=1 \
@@ -70,10 +82,16 @@ done
 
 echo "==> [3/5] Checking 'tokens:get', 'tokens:exchange', and 'users:get' help contracts..."
 TOKENS_GET_HELP="$(run_isolated_box tokens:get --help)"
-printf '%s\n' "$TOKENS_GET_HELP" | grep -Fq -- "--no-color"
+if ! printf '%s\n' "$TOKENS_GET_HELP" | grep -Fq -- "--no-color"; then
+  echo "ERROR: 'box tokens:get --help' no longer advertises --no-color" >&2
+  exit 1
+fi
 
 TOKENS_EXCHANGE_HELP="$(run_isolated_box tokens:exchange --help)"
-printf '%s\n' "$TOKENS_EXCHANGE_HELP" | grep -Fq -- "--no-color"
+if ! printf '%s\n' "$TOKENS_EXCHANGE_HELP" | grep -Fq -- "--no-color"; then
+  echo "ERROR: 'box tokens:exchange --help' no longer advertises --no-color" >&2
+  exit 1
+fi
 
 USERS_GET_HELP="$(run_isolated_box users:get --help)"
 for required_flag in "--json" "--fields" "--no-color"; do
@@ -84,28 +102,30 @@ for required_flag in "--json" "--fields" "--no-color"; do
 done
 
 echo "==> [4/5] Verifying strict HOME / keyring isolation (zero writes outside state_root)..."
-env \
-  -u DBUS_SESSION_BUS_ADDRESS \
-  -u GNOME_KEYRING_CONTROL \
-  HOME="$ISOLATED_STATE" \
-  XDG_CONFIG_HOME="$ISOLATED_STATE/.config" \
-  XDG_CACHE_HOME="$ISOLATED_STATE/.cache" \
-  "$BOX_BIN" configure:environments:get >/dev/null 2>&1 || true
-
-if [[ -n "$(ls -A "$FAKE_REAL_HOME")" ]]; then
-  echo "ERROR: Unexpected files written into real user home: $(ls -la "$FAKE_REAL_HOME")" >&2
-  exit 1
-fi
+run_isolated_box configure:environments:get >/dev/null 2>&1 || true
 
 if [[ -n "$OPENBOXSYNC_BIN" && -x "$OPENBOXSYNC_BIN" ]]; then
-  echo "    Verifying OpenBoxSync Rust BoxCliVersionInfo parser against live binary..."
-  PROBE_OUT="$("$OPENBOXSYNC_BIN" --home "$ISOLATED_STATE" auth-test --provider cli --box-bin "$BOX_BIN" 2>&1 || true)"
+  echo "    Verifying OpenBoxSync Rust BoxCliVersionInfo parser & isolation against live binary..."
+  PROBE_OUT="$(
+    env \
+      HOME="$FAKE_REAL_HOME" \
+      XDG_CONFIG_HOME="$FAKE_REAL_HOME/.config" \
+      XDG_CACHE_HOME="$FAKE_REAL_HOME/.cache" \
+      XDG_DATA_HOME="$FAKE_REAL_HOME/.local/share" \
+      XDG_STATE_HOME="$FAKE_REAL_HOME/.local/state" \
+      "$OPENBOXSYNC_BIN" --home "$ISOLATED_STATE" auth-test --provider cli --box-bin "$BOX_BIN" 2>&1 || true
+  )"
   echo "    OpenBoxSync probe output: $(printf '%s' "$PROBE_OUT" | head -n 2 | tr '\n' ' ')"
   if ! printf '%s\n' "$PROBE_OUT" | grep -Eq 'Box CLI:.*@box/cli v[0-9]+\.[0-9]+\.[0-9]+.*— (supported|newer major)'; then
     echo "ERROR: OpenBoxSync failed to parse live '@box/cli' version/capabilities:" >&2
     echo "$PROBE_OUT" >&2
     exit 1
   fi
+fi
+
+if [[ -n "$(ls -A "$FAKE_REAL_HOME")" ]]; then
+  echo "ERROR: Unexpected files written into real user home: $(ls -la "$FAKE_REAL_HOME")" >&2
+  exit 1
 fi
 
 echo "==> [5/5] Inspecting installed @box/cli package.json dependency majors..."

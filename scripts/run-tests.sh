@@ -90,11 +90,18 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "appimage" ]; then
   fi
 fi
 
+STAGE_SMOKE=""
+cleanup_test_temp() {
+  if [ -n "$STAGE_SMOKE" ] && [ -d "$STAGE_SMOKE" ]; then
+    rm -rf "$STAGE_SMOKE"
+  fi
+}
+trap cleanup_test_temp EXIT
+
 if [ "$MODE" = "appimage" ]; then
   echo "==> Building AppImage and verifying minimal-glibc daemon link gate + UI smoke-check..."
   ./scripts/build-appimage.sh
   STAGE_SMOKE="$(mktemp -d)"
-  trap 'rm -rf "$STAGE_SMOKE"' EXIT
   ARCH="$(uname -m)"
   case "$ARCH" in
     amd64) ARCH="x86_64" ;;
@@ -102,6 +109,10 @@ if [ "$MODE" = "appimage" ]; then
   esac
   "./dist/OpenBoxSync-${ARCH}.AppImage" --version
   "./dist/OpenBoxSync-${ARCH}.AppImage" --home "$STAGE_SMOKE/smoke.home" --ui --smoke-check
+fi
+
+if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT_DIR/scripts/prune-build-cache.py" ]; then
+  PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT_DIR/scripts/prune-build-cache.py" "$ROOT_DIR/target"
 fi
 
 echo "==> All OpenBoxSync verification gates passed!"

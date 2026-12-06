@@ -15,6 +15,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
 #include <sys/socket.h>
@@ -42,6 +43,11 @@ OpenBoxSyncOverlayPlugin::OpenBoxSyncOverlayPlugin(QObject *parent)
     : KOverlayIconPlugin(parent)
     , m_realHome(resolveRealUserHome())
 {
+    if (::pipe2(m_wakePipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        m_wakePipe[0] = -1;
+        m_wakePipe[1] = -1;
+    }
+
     m_coalesceTimer.setSingleShot(true);
     m_coalesceTimer.setInterval(kCoalesceDelayMs);
     connect(&m_coalesceTimer, &QTimer::timeout, this, &OpenBoxSyncOverlayPlugin::enqueueBatchFlush);
@@ -58,9 +64,20 @@ OpenBoxSyncOverlayPlugin::~OpenBoxSyncOverlayPlugin()
     m_coalesceTimer.stop();
     m_refreshTimer.stop();
     m_shuttingDown.store(true);
+    if (m_wakePipe[1] >= 0) {
+        const char wakeByte = 1;
+        const ssize_t wrote = ::write(m_wakePipe[1], &wakeByte, 1);
+        (void)wrote;
+    }
     m_workerCv.notify_all();
     if (m_workerThread.joinable()) {
         m_workerThread.join();
+    }
+    if (m_wakePipe[0] >= 0) {
+        ::close(m_wakePipe[0]);
+    }
+    if (m_wakePipe[1] >= 0) {
+        ::close(m_wakePipe[1]);
     }
 }
 
@@ -194,10 +211,18 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
         const qint64 preBatchMs = QDateTime::currentMSecsSinceEpoch();
         const QString socketPath = resolveSocketPathCached(preBatchMs);
         refreshOverlayMapIfNeeded(preBatchMs);
-        QHash<QString, BatchItemResult> statuses = querySocketBatch(socketPath, uniquePaths);
+        bool ipcOk = false;
+        QHash<QString, BatchItemResult> statuses =
+            querySocketBatch(socketPath, uniquePaths, m_wakePipe[0], &ipcOk);
+        if (m_shuttingDown.load()) {
+            return;
+        }
 
-        if (statuses.isEmpty()) {
+        if (!ipcOk) {
             for (const QString &p : uniquePaths) {
+                if (statuses.contains(p)) {
+                    continue;
+                }
                 const QString xattrSt = readStatusXattrFallback(p);
                 if (!xattrSt.isEmpty()) {
                     statuses.insert(p, BatchItemResult{xattrSt, true});
@@ -212,9 +237,21 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
         {
             QMutexLocker locker(&m_cacheMutex);
             if (m_cache.size() + uniquePaths.size() > kMaxCacheEntries) {
-                m_cache.clear();
+                QHash<QString, CacheEntry> preserved;
+                for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
+                    if (it->inSyncRoot && it->isSyncing && !it->urls.isEmpty()
+                        && preserved.size() < kMaxLiveWatchPaths) {
+                        preserved.insert(it.key(), it.value());
+                    }
+                }
+                m_cache.swap(preserved);
             }
             for (const QString &p : uniquePaths) {
+                if (!ipcOk && !statuses.contains(p)) {
+                    // Transient daemon restart / socket timeout / `daemon_busy`: do NOT poison
+                    // `m_cache` with a 15s `"untracked"` negative cache entry.
+                    continue;
+                }
                 const BatchItemResult itemRes = statuses.value(p);
                 const bool itemSyncing = (itemRes.status == QLatin1String("syncing"));
                 const qint64 expiresAt =
@@ -398,8 +435,13 @@ QStringList OpenBoxSyncOverlayPlugin::statusToOverlays(
 QHash<QString, OpenBoxSyncOverlayPlugin::BatchItemResult>
 OpenBoxSyncOverlayPlugin::querySocketBatch(
     const QString &socketPath,
-    const QStringList &paths)
+    const QStringList &paths,
+    int wakeFd,
+    bool *ipcOk)
 {
+    if (ipcOk != nullptr) {
+        *ipcOk = false;
+    }
     QHash<QString, BatchItemResult> out;
     if (socketPath.isEmpty() || paths.isEmpty()) {
         return out;
@@ -407,22 +449,55 @@ OpenBoxSyncOverlayPlugin::querySocketBatch(
 
     for (qsizetype start = 0; start < paths.size(); start += kMaxBatchPaths) {
         const QStringList slice = paths.mid(start, kMaxBatchPaths);
-        const auto partial = querySocketSingleChunk(socketPath, slice);
-        if (partial.isEmpty()) {
-            return {};
+        bool chunkOk = false;
+        const auto partial = querySocketSingleChunk(socketPath, slice, wakeFd, &chunkOk);
+        if (!chunkOk) {
+            return out;
         }
         for (auto it = partial.cbegin(); it != partial.cend(); ++it) {
             out.insert(it.key(), it.value());
         }
     }
+    if (ipcOk != nullptr) {
+        *ipcOk = true;
+    }
     return out;
 }
+
+namespace {
+int pollSocketOrWake(int sockFd, short events, int wakeFd, int timeoutMs)
+{
+    if (wakeFd >= 0) {
+        struct pollfd pfds[2] = {
+            {sockFd, events, 0},
+            {wakeFd, POLLIN, 0},
+        };
+        const int rc = ::poll(pfds, 2, timeoutMs);
+        if (rc <= 0) {
+            return rc;
+        }
+        if ((pfds[1].revents & POLLIN) != 0) {
+            return -2;
+        }
+        return (pfds[0].revents & (events | POLLERR | POLLHUP)) != 0 ? 1 : 0;
+    }
+    struct pollfd pfd {
+        sockFd, events, 0
+    };
+    return ::poll(&pfd, 1, timeoutMs);
+}
+} // namespace
 
 QHash<QString, OpenBoxSyncOverlayPlugin::BatchItemResult>
 OpenBoxSyncOverlayPlugin::querySocketSingleChunk(
     const QString &socketPath,
-    const QStringList &paths)
+    const QStringList &paths,
+    int wakeFd,
+    bool *ipcOk)
 {
+    if (ipcOk != nullptr) {
+        *ipcOk = false;
+    }
     QHash<QString, BatchItemResult> out;
     if (socketPath.isEmpty() || paths.isEmpty()) {
         return out;
@@ -447,10 +522,7 @@ OpenBoxSyncOverlayPlugin::querySocketSingleChunk(
             ::close(fd);
             return out;
         }
-        struct pollfd pfd {
-            fd, POLLOUT, 0
-        };
-        if (::poll(&pfd, 1, kSocketTimeoutMs) <= 0) {
+        if (pollSocketOrWake(fd, POLLOUT, wakeFd, kSocketTimeoutMs) <= 0) {
             ::close(fd);
             return out;
         }
@@ -468,10 +540,7 @@ OpenBoxSyncOverlayPlugin::querySocketSingleChunk(
 
     ssize_t written = 0;
     while (written < payload.size()) {
-        struct pollfd wpfd {
-            fd, POLLOUT, 0
-        };
-        if (::poll(&wpfd, 1, kSocketTimeoutMs) <= 0) {
+        if (pollSocketOrWake(fd, POLLOUT, wakeFd, kSocketTimeoutMs) <= 0) {
             ::close(fd);
             return out;
         }
@@ -489,11 +558,9 @@ OpenBoxSyncOverlayPlugin::querySocketSingleChunk(
 
     QByteArray replyBuf;
     char chunk[8192];
+    bool sawNewline = false;
     while (static_cast<size_t>(replyBuf.size()) < kMaxIpcReplyBytes) {
-        struct pollfd rpfd {
-            fd, POLLIN, 0
-        };
-        if (::poll(&rpfd, 1, kSocketTimeoutMs) <= 0) {
+        if (pollSocketOrWake(fd, POLLIN, wakeFd, kSocketTimeoutMs) <= 0) {
             break;
         }
         const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
@@ -509,13 +576,14 @@ OpenBoxSyncOverlayPlugin::querySocketSingleChunk(
         const char *nl = static_cast<const char *>(std::memchr(chunk, '\n', static_cast<size_t>(n)));
         if (nl != nullptr) {
             replyBuf.append(chunk, static_cast<qsizetype>(nl - chunk));
+            sawNewline = true;
             break;
         }
         replyBuf.append(chunk, static_cast<qsizetype>(n));
     }
     ::close(fd);
 
-    if (replyBuf.isEmpty()) {
+    if (replyBuf.isEmpty() || !sawNewline) {
         return out;
     }
 
@@ -529,6 +597,9 @@ OpenBoxSyncOverlayPlugin::querySocketSingleChunk(
         return out;
     }
 
+    if (ipcOk != nullptr) {
+        *ipcOk = true;
+    }
     const QJsonArray entries = respObj.value(QStringLiteral("data")).toArray();
     for (const QJsonValue &val : entries) {
         if (!val.isObject()) {
