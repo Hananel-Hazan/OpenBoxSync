@@ -1527,7 +1527,6 @@ async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;

@@ -894,6 +894,7 @@ async fn send_http_html(stream: &mut tokio::net::TcpStream, status: &str, title:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;

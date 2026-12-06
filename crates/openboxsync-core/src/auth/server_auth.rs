@@ -1348,6 +1348,7 @@ pub(crate) fn aes_cbc_decrypt_pkcs7(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
