@@ -35,7 +35,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+#[cfg(target_os = "linux")]
+use wiremock::{Request, Respond};
 
 struct DummyAuth;
 
@@ -58,11 +60,13 @@ impl AuthProvider for DummyAuth {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct RangeBytesResponder {
     data: Arc<Vec<u8>>,
     etag: String,
 }
 
+#[cfg(target_os = "linux")]
 impl Respond for RangeBytesResponder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let total = self.data.len();
@@ -120,8 +124,10 @@ fn make_test_env(paths: AppPaths, real_home: RealUserHome, machine_id: &str) -> 
     }
 }
 
+#[cfg(target_os = "linux")]
 struct MountCleanupGuard(PathBuf);
 
+#[cfg(target_os = "linux")]
 impl Drop for MountCleanupGuard {
     fn drop(&mut self) {
         let _ = unmount_fuse_mountpoint(&self.0);
@@ -241,6 +247,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_hydration_cache_ipc_settings_move_empty_and_pin_unpin() {
     if !probe_fuse_available() {

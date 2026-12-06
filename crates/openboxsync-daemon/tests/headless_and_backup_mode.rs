@@ -360,22 +360,25 @@ async fn test_headless_cli_lifecycle_ccg_as_user_service_and_monitoring_exit_cod
     );
     let ccg_json: serde_json::Value = serde_json::from_slice(&out_ccg.stdout).unwrap();
     assert_eq!(ccg_json["user"]["id"], "4444");
-    assert_eq!(
-        fs::metadata(paths.ccg_config_path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert_eq!(
-        fs::metadata(paths.ccg_tokens_path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(paths.ccg_config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(paths.ccg_tokens_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 
     // 4. Run headless `setup` to initialize sync root and mark setup completed.
     let out_setup = headless_cli_cmd(&state_dir, &mock_uri)
@@ -623,6 +626,8 @@ async fn test_manual_code_oauth_and_encrypted_box_jwt_console_import_cli() {
         String::from_utf8_lossy(&out_oauth.stderr)
     );
     let oauth_paths = AppPaths::from_root(oauth_home);
+    assert!(oauth_paths.oauth_tokens_path().is_file());
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(oauth_paths.oauth_tokens_path())
             .unwrap()
@@ -674,6 +679,8 @@ async fn test_manual_code_oauth_and_encrypted_box_jwt_console_import_cli() {
         String::from_utf8_lossy(&out_rsa.stderr)
     );
     let rsa_paths = AppPaths::from_root(jwt_rsa_home);
+    assert!(rsa_paths.jwt_config_path().is_file());
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(rsa_paths.jwt_config_path())
             .unwrap()

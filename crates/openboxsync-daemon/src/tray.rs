@@ -1263,7 +1263,12 @@ mod windows_tray {
         let bgra_slice = unsafe {
             std::slice::from_raw_parts_mut(bits.cast::<u8>(), (size * size * 4) as usize)
         };
-        for (src, dst) in argb.chunks_exact(4).zip(bgra_slice.chunks_exact_mut(4)) {
+        for (src, dst) in argb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgra_slice.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst[0] = src[3]; // B
             dst[1] = src[2]; // G
             dst[2] = src[1]; // R

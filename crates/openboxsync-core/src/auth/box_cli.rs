@@ -1532,9 +1532,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
     fn write_executable(path: &Path, script: &str) {
         fs::write(path, script).unwrap();
-        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
@@ -2241,22 +2241,21 @@ fi
 
         // 3. When an external process holds `box-cli.lock`, read-only `probe_version_and_capabilities`
         //    must succeed without blocking, and cancelling `stream_login` must abort immediately!
-        let mock_bin = tmp.path().join("mock-box-lock");
-        write_executable(
-            &mock_bin,
-            "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo \"@box/cli/4.10.1 linux-x64 node-v20.18.0\"; exit 0; fi\necho \"-d --port --name --reauthorize --no-color --code\"\n",
-        );
-        let provider = Arc::new(BoxCliBridgeProvider::new(BoxCliConfig {
-            bin_path: mock_bin,
-            state_root: state_root.clone(),
-            environment_name: "openboxsync".to_string(),
-            refresh_interval_secs: 3000,
-            exchange_scopes: None,
-        }));
-
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            let mock_bin = tmp.path().join("mock-box-lock");
+            write_executable(
+                &mock_bin,
+                "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo \"@box/cli/4.10.1 linux-x64 node-v20.18.0\"; exit 0; fi\necho \"-d --port --name --reauthorize --no-color --code\"\n",
+            );
+            let provider = Arc::new(BoxCliBridgeProvider::new(BoxCliConfig {
+                bin_path: mock_bin,
+                state_root: state_root.clone(),
+                environment_name: "openboxsync".to_string(),
+                refresh_interval_secs: 3000,
+                exchange_scopes: None,
+            }));
             ensure_dir_0700(&state_root.join("tmp")).unwrap();
             let lock_file = std::fs::OpenOptions::new()
                 .create(true)

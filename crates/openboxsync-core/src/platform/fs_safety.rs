@@ -115,6 +115,17 @@ pub fn strip_windows_extended_prefix(raw: &str) -> String {
     }
 }
 
+/// Strips a leading Windows `\\?\` / `\\?\UNC\` verbatim prefix from a `Path` (no-op on Unix).
+pub fn strip_windows_extended_prefix_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            return PathBuf::from(strip_windows_extended_prefix(raw));
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Reason a remote Box filename cannot be created on Windows filesystems.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowsNameViolation {

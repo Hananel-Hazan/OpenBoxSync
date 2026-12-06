@@ -108,10 +108,11 @@ async fn test_ipc_socket_permissions_pause_resume_duplicate_guard_and_quit() {
 
     let daemon = start_daemon(cfg).await.unwrap();
     let sock = daemon.socket_path.clone();
-    assert!(sock.exists());
+    assert!(openboxsync_core::ipc::is_socket_alive(&sock).await);
 
     #[cfg(unix)]
     {
+        assert!(sock.exists());
         let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
@@ -470,6 +471,7 @@ async fn test_recovery_lock_notifies_blocks_resume_and_exposes_issues() {
     daemon.wait().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_set_autostart_over_ipc_is_isolated_to_real_user_home() {
     let tmp = TempDir::new().unwrap();
@@ -538,13 +540,13 @@ async fn test_cli_binary_ipc_lifecycle_end_to_end() {
     let sock = home.join("run.sock");
     let mut ready = false;
     for _ in 0..50 {
-        if sock.exists() && openboxsync_core::ipc::is_socket_alive(&sock).await {
+        if openboxsync_core::ipc::is_socket_alive(&sock).await {
             ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ready, "boxsync daemon did not open run.sock in time");
+    assert!(ready, "boxsync daemon did not open IPC endpoint in time");
 
     let status_out = Command::new(bin)
         .arg("--home")
@@ -1862,12 +1864,15 @@ async fn test_self_update_ipc_rejects_tampered_checksum_and_atomically_swaps_ver
     }
 
     assert_eq!(fs::read(&installed_appimage).unwrap(), new_bytes);
-    let mode = fs::metadata(&installed_appimage)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o755);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&installed_appimage)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+    }
     assert_eq!(
         daemon.pending_self_update_relaunch(),
         Some((installed_appimage.clone(), true))

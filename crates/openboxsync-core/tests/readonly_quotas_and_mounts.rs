@@ -19,9 +19,6 @@ use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-
 struct DummyAuth;
 
 #[async_trait]
@@ -97,10 +94,9 @@ fn tracked_file_from_disk(
 ) -> TrackedItem {
     let meta = fs::metadata(full_path).unwrap();
     let sha1 = hex::encode(Sha1::digest(bytes));
-    #[cfg(unix)]
-    let (dev, ino) = (Some(meta.dev() as i64), Some(meta.ino() as i64));
-    #[cfg(not(unix))]
-    let (dev, ino) = (None, None);
+    let (dev, ino) = openboxsync_core::platform::file_identity_for_path(full_path, Some(&meta))
+        .map(|id| (Some(id.dev), Some(id.ino)))
+        .unwrap_or((None, None));
     let mtime_ns = meta
         .modified()
         .unwrap()
@@ -140,10 +136,9 @@ fn tracked_folder_from_disk(
     full_path: &Path,
 ) -> TrackedItem {
     let meta = fs::metadata(full_path).unwrap();
-    #[cfg(unix)]
-    let (dev, ino) = (Some(meta.dev() as i64), Some(meta.ino() as i64));
-    #[cfg(not(unix))]
-    let (dev, ino) = (None, None);
+    let (dev, ino) = openboxsync_core::platform::file_identity_for_path(full_path, Some(&meta))
+        .map(|id| (Some(id.dev), Some(id.ino)))
+        .unwrap_or((None, None));
     let mtime_ns = meta
         .modified()
         .unwrap()

@@ -1473,7 +1473,7 @@ impl MountTable {
         let norm = normalize_lexical_path(mount_point);
         self.entries
             .iter()
-            .any(|e| normalize_lexical_path(&e.mount_point) == norm)
+            .any(|e| mount_points_equal(&normalize_lexical_path(&e.mount_point), &norm))
     }
 
     fn deepest_entry_for(&self, path: &Path) -> Option<&MountEntry> {
@@ -1482,7 +1482,7 @@ impl MountTable {
             .iter()
             .filter(|e| {
                 let norm_mp = normalize_lexical_path(&e.mount_point);
-                resolved == norm_mp || resolved.starts_with(&norm_mp)
+                mount_point_matches_path(&resolved, &norm_mp)
             })
             .max_by_key(|e| e.mount_point.as_os_str().len())
     }
@@ -1497,7 +1497,7 @@ impl MountTable {
     pub fn has_openboxsync_fuse_mount_at(&self, mount_point: &Path) -> bool {
         let norm = normalize_lexical_path(mount_point);
         self.entries.iter().any(|e| {
-            normalize_lexical_path(&e.mount_point) == norm
+            mount_points_equal(&normalize_lexical_path(&e.mount_point), &norm)
                 && e.fstype
                     .as_deref()
                     .is_some_and(|fs| fs.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE))
@@ -1520,7 +1520,7 @@ impl MountTable {
                     return false;
                 }
                 let norm_mp = normalize_lexical_path(&e.mount_point);
-                resolved == norm_mp || resolved.starts_with(&norm_mp)
+                mount_point_matches_path(&resolved, &norm_mp)
             })
             .max_by_key(|e| e.mount_point.as_os_str().len())
             .map(|e| e.mount_point.as_path())
@@ -1566,7 +1566,7 @@ impl MountTable {
             .iter()
             .filter(|e| {
                 let mp = normalize_lexical_path(&e.mount_point);
-                norm == mp || norm.starts_with(&mp)
+                mount_point_matches_path(&norm, &mp)
             })
             .max_by_key(|e| normalize_lexical_path(&e.mount_point).as_os_str().len())
     }
@@ -1656,7 +1656,7 @@ pub fn resolve_existing_prefix_with_fuse_mounts(path: &Path, fuse_mounts: &[Path
 
     if !is_inside_fuse(path) {
         if let Ok(canon) = fs::canonicalize(path) {
-            return canon;
+            return crate::platform::strip_windows_extended_prefix_path(&canon);
         }
     }
     let mut missing_tail = Vec::new();
@@ -1668,6 +1668,7 @@ pub fn resolve_existing_prefix_with_fuse_mounts(path: &Path, fuse_mounts: &[Path
         };
         if !is_inside_fuse(parent) {
             if let Ok(mut canon) = fs::canonicalize(parent) {
+                canon = crate::platform::strip_windows_extended_prefix_path(&canon);
                 for part in missing_tail.iter().rev() {
                     canon.push(part);
                 }
@@ -1677,6 +1678,53 @@ pub fn resolve_existing_prefix_with_fuse_mounts(path: &Path, fuse_mounts: &[Path
         cur = parent;
     }
     normalize_lexical_path(path)
+}
+
+fn mount_points_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let a_s = crate::platform::strip_windows_extended_prefix_path(a)
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let b_s = crate::platform::strip_windows_extended_prefix_path(b)
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        a_s == b_s
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn mount_point_matches_path(path: &Path, mount_point: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let norm_path = crate::platform::strip_windows_extended_prefix_path(path);
+        let norm_mp = crate::platform::strip_windows_extended_prefix_path(mount_point);
+        // Synthetic single-volume root `/` used by cross-platform unit/integration fixtures;
+        // real Windows volumes from `MountTable::from_host()` always carry `X:\...` prefixes.
+        if (norm_mp == Path::new("/") || norm_mp == Path::new("\\")) && norm_path.is_absolute() {
+            return true;
+        }
+        let path_comps: Vec<String> = norm_path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let mp_comps: Vec<String> = norm_mp
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        !mp_comps.is_empty()
+            && path_comps.len() >= mp_comps.len()
+            && path_comps[..mp_comps.len()] == mp_comps[..]
+    }
+    #[cfg(not(windows))]
+    {
+        path == mount_point || path.starts_with(mount_point)
+    }
 }
 
 /// Resolves canonical ancestor prefixes of `path` while **never** issuing synchronous VFS syscalls
@@ -2180,7 +2228,9 @@ pub fn sweep_stale_boxparts_with_ignores(
             }
 
             let norm_path = normalize_lexical_path(&path);
-            let canon_path = fs::canonicalize(&path).ok();
+            let canon_path = fs::canonicalize(&path)
+                .ok()
+                .map(|p| crate::platform::strip_windows_extended_prefix_path(&p));
             if normalized_active.contains(&norm_path)
                 || canon_path.as_ref().is_some_and(|cp| {
                     normalized_active.contains(cp) || active_temp_paths.contains(cp)

@@ -2110,6 +2110,9 @@ pub fn validate_sync_path_not_in_state_root(
     }
     let path = Path::new(trimmed);
     if !path.is_absolute() {
+        #[cfg(windows)]
+        return Err("Please provide an absolute path (e.g. C:\\Users\\user\\Box).".to_string());
+        #[cfg(not(windows))]
         return Err("Please provide an absolute Linux path (e.g. /home/user/Box).".to_string());
     }
     if is_path_inside(path, state_root) {
@@ -2135,6 +2138,9 @@ pub fn validate_hydration_cache_ui_path(
     }
     let cand = Path::new(trimmed);
     if !cand.is_absolute() {
+        #[cfg(windows)]
+        return Err("Please provide an absolute path.".to_string());
+        #[cfg(not(windows))]
         return Err("Please provide an absolute Linux path.".to_string());
     }
     let state_root = paths.root();
@@ -2455,18 +2461,22 @@ mod tests {
 
     #[test]
     fn test_validate_sync_path_rejects_state_root_and_relative_paths() {
-        let state_root = Path::new("/opt/BoxSync-x86_64.AppImage.home");
-        assert!(validate_sync_path_not_in_state_root("/home/alice/Box", state_root).is_ok());
-        assert!(validate_sync_path_not_in_state_root(
-            "/opt/BoxSync-x86_64.AppImage.home/Box",
-            state_root
-        )
-        .is_err());
-        assert!(validate_sync_path_not_in_state_root(
+        #[cfg(windows)]
+        let (state_str, ok_path, inside_path) = (
+            r"C:\opt\BoxSync.exe.home",
+            r"C:\Users\alice\Box",
+            r"C:\opt\BoxSync.exe.home\Box",
+        );
+        #[cfg(not(windows))]
+        let (state_str, ok_path, inside_path) = (
             "/opt/BoxSync-x86_64.AppImage.home",
-            state_root
-        )
-        .is_err());
+            "/home/alice/Box",
+            "/opt/BoxSync-x86_64.AppImage.home/Box",
+        );
+        let state_root = Path::new(state_str);
+        assert!(validate_sync_path_not_in_state_root(ok_path, state_root).is_ok());
+        assert!(validate_sync_path_not_in_state_root(inside_path, state_root).is_err());
+        assert!(validate_sync_path_not_in_state_root(state_str, state_root).is_err());
         assert!(validate_sync_path_not_in_state_root("Box", state_root).is_err());
         assert!(validate_sync_path_not_in_state_root("", state_root).is_err());
     }
@@ -2764,14 +2774,55 @@ mod tests {
     fn test_hydration_ui_form_cache_path_validation_and_visible_badge_queries() {
         use openboxsync_core::ipc::PathBadgeStatus;
 
-        let paths = AppPaths::from_root("/opt/OpenBoxSync-x86_64.AppImage.home");
+        #[cfg(windows)]
+        let (
+            state_str,
+            state_auth_sub,
+            box_root,
+            box_cache,
+            alice_home,
+            ext_root,
+            ext_sub,
+            nvme_cache,
+        ) = (
+            r"C:\opt\OpenBoxSync.exe.home",
+            r"C:\opt\OpenBoxSync.exe.home\auth\sub",
+            r"C:\Users\alice\Box",
+            r"C:\Users\alice\Box\cache",
+            r"C:\Users\alice",
+            r"D:\ssd\ExternalArchive",
+            r"D:\ssd\ExternalArchive\sub",
+            r"D:\nvme\box-cache",
+        );
+        #[cfg(not(windows))]
+        let (
+            state_str,
+            state_auth_sub,
+            box_root,
+            box_cache,
+            alice_home,
+            ext_root,
+            ext_sub,
+            nvme_cache,
+        ) = (
+            "/opt/OpenBoxSync-x86_64.AppImage.home",
+            "/opt/OpenBoxSync-x86_64.AppImage.home/auth/sub",
+            "/home/alice/Box",
+            "/home/alice/Box/cache",
+            "/home/alice",
+            "/mnt/ssd/ExternalArchive",
+            "/mnt/ssd/ExternalArchive/sub",
+            "/mnt/nvme/box-cache",
+        );
+
+        let paths = AppPaths::from_root(state_str);
         let roots = vec![
             RootStatusSummary {
                 id: 1,
                 box_folder_id: "0".to_string(),
                 name: "Box".to_string(),
                 sync_mode: SyncMode::OnlineOnly,
-                effective_path: "/home/alice/Box".to_string(),
+                effective_path: box_root.to_string(),
                 enabled: true,
                 watched_by_inotify: false,
                 tracked_items: 2,
@@ -2784,7 +2835,7 @@ mod tests {
                 box_folder_id: "200".to_string(),
                 name: "ExternalArchive".to_string(),
                 sync_mode: SyncMode::LowFreqClone,
-                effective_path: "/mnt/ssd/ExternalArchive".to_string(),
+                effective_path: ext_root.to_string(),
                 enabled: true,
                 watched_by_inotify: false,
                 tracked_items: 10,
@@ -2802,25 +2853,12 @@ mod tests {
             &roots
         )
         .is_ok());
-        assert!(validate_hydration_cache_ui_path("/mnt/nvme/box-cache", &paths, &roots).is_ok());
-        assert!(validate_hydration_cache_ui_path(
-            "/opt/OpenBoxSync-x86_64.AppImage.home",
-            &paths,
-            &roots
-        )
-        .is_err());
-        assert!(validate_hydration_cache_ui_path(
-            "/opt/OpenBoxSync-x86_64.AppImage.home/auth/sub",
-            &paths,
-            &roots
-        )
-        .is_err());
-        assert!(validate_hydration_cache_ui_path("/home/alice/Box/cache", &paths, &roots).is_err());
-        assert!(validate_hydration_cache_ui_path("/home/alice", &paths, &roots).is_err());
-        assert!(
-            validate_hydration_cache_ui_path("/mnt/ssd/ExternalArchive/sub", &paths, &roots)
-                .is_err()
-        );
+        assert!(validate_hydration_cache_ui_path(nvme_cache, &paths, &roots).is_ok());
+        assert!(validate_hydration_cache_ui_path(state_str, &paths, &roots).is_err());
+        assert!(validate_hydration_cache_ui_path(state_auth_sub, &paths, &roots).is_err());
+        assert!(validate_hydration_cache_ui_path(box_cache, &paths, &roots).is_err());
+        assert!(validate_hydration_cache_ui_path(alice_home, &paths, &roots).is_err());
+        assert!(validate_hydration_cache_ui_path(ext_sub, &paths, &roots).is_err());
 
         // HydrationUiForm parsing, presets, and dirty-preserving DTO sync
         let mut form = HydrationUiForm::from_paths(&paths);

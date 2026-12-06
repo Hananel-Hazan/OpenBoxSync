@@ -30,8 +30,11 @@ use tempfile::TempDir;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+fn dev_ino_for_path(path: &Path) -> (Option<i64>, Option<i64>) {
+    openboxsync_core::platform::file_identity_for_path(path, None)
+        .map(|id| (Some(id.dev), Some(id.ino)))
+        .unwrap_or((None, None))
+}
 
 struct DummyAuth;
 
@@ -107,10 +110,7 @@ fn tracked_from_local_file(
 ) -> TrackedItem {
     let meta = fs::metadata(full_path).unwrap();
     let sha1 = hex::encode(Sha1::digest(bytes));
-    #[cfg(unix)]
-    let (dev, ino) = (Some(meta.dev() as i64), Some(meta.ino() as i64));
-    #[cfg(not(unix))]
-    let (dev, ino) = (None, None);
+    let (dev, ino) = dev_ino_for_path(full_path);
     let mtime_ns = meta
         .modified()
         .unwrap()
@@ -564,7 +564,7 @@ async fn test_local_inode_move_and_remote_move_without_reupload() {
     fs::write(&src_file, content).unwrap();
 
     // Seed baseline with folder `sub` and file `alpha.txt`
-    let sub_meta = fs::metadata(&sub_dir).unwrap();
+    let (sub_dev, sub_ino) = dev_ino_for_path(&sub_dir);
     store
         .upsert_tracked_item(&TrackedItem {
             box_id: "fld-sub".to_string(),
@@ -578,8 +578,8 @@ async fn test_local_inode_move_and_remote_move_without_reupload() {
             etag: Some("ef1".to_string()),
             remote_modified_at: None,
             local_mtime_ns: None,
-            local_dev: Some(sub_meta.dev() as i64),
-            local_ino: Some(sub_meta.ino() as i64),
+            local_dev: sub_dev,
+            local_ino: sub_ino,
             sync_state: SyncState::Synced,
             last_synced_at: None,
             updated_at: format_utc(Utc::now()),
@@ -1217,7 +1217,7 @@ async fn test_non_empty_folder_rename_local_and_remote_without_retransfer() {
     let payload = b"nested folder contents";
     fs::write(&child_path, payload).unwrap();
 
-    let dir_meta = fs::metadata(&old_dir).unwrap();
+    let (dir_dev, dir_ino) = dev_ino_for_path(&old_dir);
     store
         .upsert_tracked_item(&TrackedItem {
             box_id: "fld-1".to_string(),
@@ -1231,8 +1231,8 @@ async fn test_non_empty_folder_rename_local_and_remote_without_retransfer() {
             etag: Some("ef1".to_string()),
             remote_modified_at: None,
             local_mtime_ns: None,
-            local_dev: Some(dir_meta.dev() as i64),
-            local_ino: Some(dir_meta.ino() as i64),
+            local_dev: dir_dev,
+            local_ino: dir_ino,
             sync_state: SyncState::Synced,
             last_synced_at: None,
             updated_at: format_utc(Utc::now()),
@@ -1628,7 +1628,7 @@ async fn test_reconcile_local_subtrees_single_subfolder_edit_never_lists_or_touc
         ("fld-a", "sub_a", "sub_a", &dir_a),
         ("fld-b", "sub_b", "sub_b", &dir_b),
     ] {
-        let m = fs::metadata(dir_path).unwrap();
+        let (dev, ino) = dev_ino_for_path(dir_path);
         store
             .upsert_tracked_item(&TrackedItem {
                 box_id: box_id.to_string(),
@@ -1642,8 +1642,8 @@ async fn test_reconcile_local_subtrees_single_subfolder_edit_never_lists_or_touc
                 etag: Some("ef1".to_string()),
                 remote_modified_at: None,
                 local_mtime_ns: None,
-                local_dev: Some(m.dev() as i64),
-                local_ino: Some(m.ino() as i64),
+                local_dev: dev,
+                local_ino: ino,
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),
@@ -1777,7 +1777,7 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
         ("fld-b", "sub_b", &dir_b),
         ("fld-c", "sub_c", &dir_c),
     ] {
-        let m = fs::metadata(dir_path).unwrap();
+        let (dev, ino) = dev_ino_for_path(dir_path);
         store
             .upsert_tracked_item(&TrackedItem {
                 box_id: box_id.to_string(),
@@ -1791,8 +1791,8 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
                 etag: Some("ef1".to_string()),
                 remote_modified_at: None,
                 local_mtime_ns: None,
-                local_dev: Some(m.dev() as i64),
-                local_ino: Some(m.ino() as i64),
+                local_dev: dev,
+                local_ino: ino,
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),
@@ -2087,7 +2087,7 @@ async fn test_apply_remote_events_skips_unselected_folders_and_scopes_affected_f
     fs::create_dir_all(&dir_b).unwrap();
 
     for (box_id, rel, dir_path) in [("fld-a", "sub_a", &dir_a), ("fld-b", "sub_b", &dir_b)] {
-        let m = fs::metadata(dir_path).unwrap();
+        let (dev, ino) = dev_ino_for_path(dir_path);
         store
             .upsert_tracked_item(&TrackedItem {
                 box_id: box_id.to_string(),
@@ -2101,8 +2101,8 @@ async fn test_apply_remote_events_skips_unselected_folders_and_scopes_affected_f
                 etag: Some("ef1".to_string()),
                 remote_modified_at: None,
                 local_mtime_ns: None,
-                local_dev: Some(m.dev() as i64),
-                local_ino: Some(m.ino() as i64),
+                local_dev: dev,
+                local_ino: ino,
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),
@@ -2950,7 +2950,7 @@ async fn test_remote_events_in_excluded_subfolders_skip_full_crawl_and_nested_ne
     fs::create_dir_all(&dir_b).unwrap();
 
     for (box_id, rel, dir_path) in [("fld-a", "sub_a", &dir_a), ("fld-b", "sub_b", &dir_b)] {
-        let m = fs::metadata(dir_path).unwrap();
+        let (dev, ino) = dev_ino_for_path(dir_path);
         store
             .upsert_tracked_item(&TrackedItem {
                 box_id: box_id.to_string(),
@@ -2964,8 +2964,8 @@ async fn test_remote_events_in_excluded_subfolders_skip_full_crawl_and_nested_ne
                 etag: Some("ef1".to_string()),
                 remote_modified_at: None,
                 local_mtime_ns: None,
-                local_dev: Some(m.dev() as i64),
-                local_ino: Some(m.ino() as i64),
+                local_dev: dev,
+                local_ino: ino,
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),

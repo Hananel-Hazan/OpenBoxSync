@@ -506,7 +506,9 @@ impl ActiveFolderWatcher {
             if !raw_dir.is_dir() {
                 continue;
             }
-            let watch_dir = fs::canonicalize(raw_dir).unwrap_or_else(|_| raw_dir.to_path_buf());
+            let watch_dir = fs::canonicalize(raw_dir)
+                .map(|p| openboxsync_core::platform::strip_windows_extended_prefix_path(&p))
+                .unwrap_or_else(|_| raw_dir.to_path_buf());
             if live_mounts
                 .as_ref()
                 .is_some_and(|mt| is_path_on_fuse_mount(&watch_dir, mt))
@@ -2264,7 +2266,9 @@ mod tests {
         watcher.sync_roots_with_exclusions(&roots, &ex_map).unwrap();
 
         let watched = watcher.watched_dir_paths(active_root.id);
-        let canon_root = fs::canonicalize(&active_dir).unwrap();
+        let canon_root = openboxsync_core::platform::strip_windows_extended_prefix_path(
+            &fs::canonicalize(&active_dir).unwrap(),
+        );
         assert!(watched.contains(&canon_root));
         assert!(watched.contains(&canon_root.join("Work")));
         assert!(!watched
@@ -2478,10 +2482,12 @@ mod tests {
             .sync_roots_with_exclusions(&roots, &HashMap::new())
             .unwrap();
 
-        let canon_root = fs::canonicalize(&root_dir).unwrap();
-        let canon_keep_sub = canon_root.join("Keep/sub1");
+        let canon_root = openboxsync_core::platform::strip_windows_extended_prefix_path(
+            &fs::canonicalize(&root_dir).unwrap(),
+        );
+        let canon_keep_sub = canon_root.join("Keep").join("sub1");
         let canon_arch = canon_root.join("Archive");
-        let canon_arch_sub = canon_root.join("Archive/nested");
+        let canon_arch_sub = canon_root.join("Archive").join("nested");
 
         let before = watcher.watched_dir_paths(1);
         assert!(before.contains(&canon_keep_sub));
@@ -2557,11 +2563,13 @@ mod tests {
             .sync_roots_with_exclusions(std::slice::from_ref(&root), &HashMap::new())
             .unwrap();
 
-        let canon_root = fs::canonicalize(&root_dir).unwrap();
+        let canon_root = openboxsync_core::platform::strip_windows_extended_prefix_path(
+            &fs::canonicalize(&root_dir).unwrap(),
+        );
         let watched = watcher.watched_dir_paths(root.id);
         assert!(watched.contains(&canon_root));
         assert!(watched.contains(&canon_root.join("src")));
-        assert!(watched.contains(&canon_root.join("src/nested")));
+        assert!(watched.contains(&canon_root.join("src").join("nested")));
         assert!(
             !watched.contains(&canon_root.join("__pycache__")),
             "__pycache__ excluded via .boxignore must never receive an inotify watch"
@@ -2570,7 +2578,7 @@ mod tests {
             !watched.contains(&canon_root.join("build")),
             "build/ excluded via .boxignore must never receive an inotify watch"
         );
-        assert!(!watched.contains(&canon_root.join("build/out")));
+        assert!(!watched.contains(&canon_root.join("build").join("out")));
 
         // Editing a file inside `.boxignore`d `__pycache__` emits zero triggers.
         fs::write(root_dir.join("__pycache__/mod.cpython-312.pyc"), b"pyc").unwrap();
@@ -2667,14 +2675,16 @@ mod tests {
             .sync_roots_with_exclusions(&roots, &HashMap::new())
             .unwrap();
 
-        let canon_root = fs::canonicalize(&root_dir).unwrap();
+        let canon_root = openboxsync_core::platform::strip_windows_extended_prefix_path(
+            &fs::canonicalize(&root_dir).unwrap(),
+        );
         assert!(watcher
             .watched_dir_paths(root.id)
-            .contains(&canon_root.join("Projects/sub")));
+            .contains(&canon_root.join("Projects").join("sub")));
         assert!(
             !watcher
                 .watched_dir_paths(root.id)
-                .contains(&canon_root.join("Projects/ignored_cache")),
+                .contains(&canon_root.join("Projects").join("ignored_cache")),
             "pre-existing Projects/.boxignore must skip watching Projects/ignored_cache"
         );
 
