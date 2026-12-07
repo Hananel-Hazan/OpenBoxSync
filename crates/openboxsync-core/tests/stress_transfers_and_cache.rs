@@ -1892,16 +1892,19 @@ async fn test_stress_hydration_cache_pressure_pinning_offline_edits_and_flush_ra
 
     // Part C: Race `flush_dirty_file` against atomic-save replacement (`adopt_scratch_into_dirty_staging`)
     // AND against in-place `open_writable_existing(..., truncate=true)`!
-    upload_delay.store(120, Ordering::SeqCst);
+    upload_delay.store(250, Ordering::SeqCst);
     download_delay.store(0, Ordering::SeqCst);
 
     // Case C1: Atomic save during in-flight flush on `offline_edit_0.txt`.
     let race_rel_atomic = "offline_edit_0.txt";
     let v2_atomic = b"atomic-save-v2-must-never-be-lost-during-flush".to_vec();
+    let started_c1 = upload_started.notified();
+    tokio::pin!(started_c1);
+    started_c1.as_mut().enable();
     let flush_mgr = Arc::clone(&manager);
     let flush_fut =
         tokio::spawn(async move { flush_mgr.flush_dirty_file(root.id, race_rel_atomic).await });
-    tokio::time::timeout(Duration::from_secs(5), upload_started.notified())
+    tokio::time::timeout(Duration::from_secs(5), started_c1)
         .await
         .expect("upload should start promptly");
     let scratch = manager.create_scratch_file(root.id).await.unwrap();
@@ -1943,13 +1946,16 @@ async fn test_stress_hydration_cache_pressure_pinning_offline_edits_and_flush_ra
     }
 
     // Case C2: In-place O_TRUNC edit during in-flight flush on `offline_edit_1.txt`.
-    upload_delay.store(120, Ordering::SeqCst);
+    upload_delay.store(250, Ordering::SeqCst);
     let race_rel_trunc = "offline_edit_1.txt";
     let v2_trunc = b"inplace-truncate-v2-preserved".to_vec();
+    let started_c2 = upload_started.notified();
+    tokio::pin!(started_c2);
+    started_c2.as_mut().enable();
     let flush_mgr2 = Arc::clone(&manager);
     let flush_fut2 =
         tokio::spawn(async move { flush_mgr2.flush_dirty_file(root.id, race_rel_trunc).await });
-    tokio::time::timeout(Duration::from_secs(5), upload_started.notified())
+    tokio::time::timeout(Duration::from_secs(5), started_c2)
         .await
         .expect("second upload should start promptly");
     let h = manager
@@ -2078,11 +2084,14 @@ async fn test_stress_hydration_concurrent_rename_conflict_cow_readonly_cache_and
         h.write_at(0, &rename_bytes).unwrap();
         h.sync_and_close().unwrap();
     }
-    upload_delay.store(140, Ordering::SeqCst);
+    upload_delay.store(250, Ordering::SeqCst);
+    let started_rename = upload_started.notified();
+    tokio::pin!(started_rename);
+    started_rename.as_mut().enable();
     let mgr_c = Arc::clone(&manager);
     let flush_task =
         tokio::spawn(async move { mgr_c.flush_dirty_file(root.id, "rename_src.txt").await });
-    tokio::time::timeout(Duration::from_secs(5), upload_started.notified())
+    tokio::time::timeout(Duration::from_secs(5), started_rename)
         .await
         .expect("upload for rename_src.txt should start promptly");
 
@@ -2174,11 +2183,14 @@ async fn test_stress_hydration_concurrent_rename_conflict_cow_readonly_cache_and
         let row = h.sync_and_close().unwrap();
         row.staging_path
     };
-    upload_delay.store(140, Ordering::SeqCst);
+    upload_delay.store(250, Ordering::SeqCst);
+    let started_cow = upload_started.notified();
+    tokio::pin!(started_cow);
+    started_cow.as_mut().enable();
     let mgr_cow = Arc::clone(&manager);
     let cow_flush =
         tokio::spawn(async move { mgr_cow.flush_dirty_file(root.id, "cow_file.txt").await });
-    tokio::time::timeout(Duration::from_secs(5), upload_started.notified())
+    tokio::time::timeout(Duration::from_secs(5), started_cow)
         .await
         .expect("cow upload should start promptly");
 
@@ -2242,14 +2254,17 @@ async fn test_stress_hydration_concurrent_rename_conflict_cow_readonly_cache_and
         f.bytes = Arc::new(b"remote-v2-changed-concurrently".to_vec());
         f.sha1 = sha1_hex(&f.bytes);
     }
-    upload_delay.store(140, Ordering::SeqCst);
+    upload_delay.store(250, Ordering::SeqCst);
+    let started_conf = upload_started.notified();
+    tokio::pin!(started_conf);
+    started_conf.as_mut().enable();
     let mgr_conf = Arc::clone(&manager);
     let conf_flush = tokio::spawn(async move {
         mgr_conf
             .flush_dirty_file(root.id, "conflict_race.txt")
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), upload_started.notified())
+    tokio::time::timeout(Duration::from_secs(5), started_conf)
         .await
         .expect("412 version attempt should start");
 
