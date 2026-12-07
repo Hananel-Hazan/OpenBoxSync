@@ -7072,7 +7072,7 @@ impl DaemonController {
             ));
         }
 
-        let _permit = tokio::time::timeout(
+        let permit = tokio::time::timeout(
             BADGE_QUERY_ACQUIRE_TIMEOUT,
             Arc::clone(&self.badge_query_sem).acquire_owned(),
         )
@@ -7179,12 +7179,40 @@ impl DaemonController {
             }
         }
 
-        let (online_ignore_cache, outside_results, symlink_online_tasks, disk_results) =
+        struct CancelBlockingOnDrop {
+            flag: Arc<std::sync::atomic::AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for CancelBlockingOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        let blocking_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut cancel_guard = CancelBlockingOnDrop {
+            flag: Arc::clone(&blocking_cancelled),
+            armed: true,
+        };
+        let blocking_cancel_check = Arc::clone(&blocking_cancelled);
+
+        let (_permit, online_ignore_cache, outside_results, symlink_online_tasks, disk_results) =
             tokio::task::spawn_blocking(move || {
+                let _held_permit = permit;
                 let mut outside_out: Vec<(usize, PathBadgeEntry)> = Vec::new();
                 let mut symlink_online_out: Vec<(usize, SyncRoot, String)> = Vec::new();
 
                 if !unmatched_tasks.is_empty() {
+                    if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (
+                            _held_permit,
+                            HashMap::new(),
+                            outside_out,
+                            symlink_online_out,
+                            Vec::new(),
+                        );
+                    }
                     let fuse_mounts = openboxsync_core::startup::active_openboxsync_fuse_mounts();
                     let resolved_roots: Vec<(SyncRoot, PathBuf, usize)> = prepared_roots
                         .iter()
@@ -7201,7 +7229,16 @@ impl DaemonController {
                     let mut parent_canon_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
 
                     for (idx, path_buf) in unmatched_tasks {
-                        let res_target = resolve_target_with_parent_cache(
+                        if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
+                            return (
+                                _held_permit,
+                                HashMap::new(),
+                                outside_out,
+                                symlink_online_out,
+                                Vec::new(),
+                            );
+                        }
+                        let (res_target, target_is_dir) = resolve_target_with_parent_cache(
                             &path_buf,
                             &fuse_mounts,
                             &mut parent_canon_cache,
@@ -7239,9 +7276,6 @@ impl DaemonController {
                                 ));
                             }
                         } else {
-                            let is_dir = std::fs::symlink_metadata(&path_buf)
-                                .map(|m| m.is_dir())
-                                .unwrap_or(false);
                             outside_out.push((
                                 idx,
                                 PathBadgeEntry {
@@ -7250,7 +7284,7 @@ impl DaemonController {
                                     pinned: false,
                                     sync_mode: None,
                                     sync_root_id: None,
-                                    is_dir,
+                                    is_dir: target_is_dir,
                                     detail: None,
                                 },
                             ));
@@ -7261,6 +7295,15 @@ impl DaemonController {
                 let mut online_ignores: HashMap<i64, IgnoreFilter> =
                     HashMap::with_capacity(online_ids_for_ignore.len());
                 for r in &roots_for_blocking {
+                    if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (
+                            _held_permit,
+                            online_ignores,
+                            outside_out,
+                            symlink_online_out,
+                            Vec::new(),
+                        );
+                    }
                     if online_ids_for_ignore.contains(&r.id) {
                         online_ignores.insert(
                             r.id,
@@ -7272,7 +7315,13 @@ impl DaemonController {
                 }
 
                 if disk_tasks.is_empty() {
-                    return (online_ignores, outside_out, symlink_online_out, Vec::new());
+                    return (
+                        _held_permit,
+                        online_ignores,
+                        outside_out,
+                        symlink_online_out,
+                        Vec::new(),
+                    );
                 }
 
                 let now = Utc::now();
@@ -7288,6 +7337,15 @@ impl DaemonController {
                 > = HashMap::with_capacity(disk_ids_for_blocking.len());
 
                 for r in &roots_for_blocking {
+                    if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (
+                            _held_permit,
+                            online_ignores,
+                            outside_out,
+                            symlink_online_out,
+                            Vec::new(),
+                        );
+                    }
                     if !disk_ids_for_blocking.contains(&r.id) {
                         continue;
                     }
@@ -7362,6 +7420,15 @@ impl DaemonController {
                 let mut disk_out: Vec<(usize, DiskSlotResult)> =
                     Vec::with_capacity(disk_tasks.len());
                 for (idx, root_owned, norm_rel_owned) in disk_tasks {
+                    if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (
+                            _held_permit,
+                            online_ignores,
+                            outside_out,
+                            symlink_online_out,
+                            Vec::new(),
+                        );
+                    }
                     let raw_owned = paths_owned[idx].clone();
                     let Some(ignore_ref) = disk_ignores.get(&root_owned.id) else {
                         disk_out.push((
@@ -7399,10 +7466,17 @@ impl DaemonController {
                     disk_out.push((idx, res));
                 }
 
-                (online_ignores, outside_out, symlink_online_out, disk_out)
+                (
+                    _held_permit,
+                    online_ignores,
+                    outside_out,
+                    symlink_online_out,
+                    disk_out,
+                )
             })
             .await
             .map_err(|e| ("badge_worker_failed", e.to_string()))?;
+        cancel_guard.armed = false;
 
         for (idx, root, rel_path) in symlink_online_tasks {
             slots[idx] = BatchSlot::PendingOnlineOnly { root, rel_path };
@@ -11703,7 +11777,7 @@ fn resolve_target_with_parent_cache(
     target: &Path,
     fuse_mounts: &[PathBuf],
     parent_cache: &mut HashMap<PathBuf, PathBuf>,
-) -> PathBuf {
+) -> (PathBuf, bool) {
     use openboxsync_core::startup::{
         normalize_lexical_path, resolve_existing_prefix_with_fuse_mounts,
     };
@@ -11712,17 +11786,29 @@ fn resolve_target_with_parent_cache(
         .iter()
         .any(|mp| lex == *mp || lex.starts_with(mp))
     {
-        return lex;
+        return (lex, false);
     }
-    if std::fs::symlink_metadata(&lex).is_ok_and(|m| !m.file_type().is_symlink()) {
+    let meta = std::fs::symlink_metadata(&lex);
+    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+    // Both non-symlink existing paths and non-existent leaf paths (`NotFound`) cannot be symlinks
+    // themselves, so resolving and caching their parent directory avoids repeated `canonicalize`
+    // syscalls across hundreds of sibling untracked/missing paths in a badge batch.
+    let can_use_parent_cache = match &meta {
+        Ok(m) => !m.file_type().is_symlink(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    };
+    if can_use_parent_cache {
         if let (Some(parent), Some(name)) = (lex.parent(), lex.file_name()) {
             let resolved_parent = parent_cache
                 .entry(parent.to_path_buf())
                 .or_insert_with(|| resolve_existing_prefix_with_fuse_mounts(parent, fuse_mounts));
-            return resolved_parent.join(name);
+            return (resolved_parent.join(name), is_dir);
         }
     }
-    resolve_existing_prefix_with_fuse_mounts(&lex, fuse_mounts)
+    (
+        resolve_existing_prefix_with_fuse_mounts(&lex, fuse_mounts),
+        is_dir,
+    )
 }
 
 fn match_path_to_sync_root(target: &Path, roots: &[SyncRoot]) -> Option<(SyncRoot, String)> {

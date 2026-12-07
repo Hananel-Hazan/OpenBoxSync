@@ -616,7 +616,9 @@ impl IpcBridge {
         timeout: Duration,
         open_browser: bool,
     ) {
-        self.cancel_auth_login();
+        // Advance `auth_gen` BEFORE cancelling the prior flow so the prior task observes the
+        // newer generation immediately upon waking from `cancel_rx` and never emits a stale
+        // `AuthFlowCancelled` event that could clobber the superseding login flow.
         let gen = self.auth_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -624,7 +626,9 @@ impl IpcBridge {
                 .auth_cancel_tx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some((gen, cancel_tx));
+            if let Some((_, prev_tx)) = guard.replace((gen, cancel_tx)) {
+                let _ = prev_tx.send(true);
+            }
         }
 
         let paths = self.paths.clone();
@@ -741,7 +745,9 @@ impl IpcBridge {
         timeout: Duration,
         open_browser: bool,
     ) {
-        self.cancel_auth_login();
+        // Advance `auth_gen` BEFORE cancelling the prior flow so the prior task observes the
+        // newer generation immediately upon waking from `cancel_rx` and never emits a stale
+        // `AuthFlowCancelled` event that could clobber the superseding login flow.
         let gen = self.auth_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -749,7 +755,9 @@ impl IpcBridge {
                 .auth_cancel_tx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some((gen, cancel_tx));
+            if let Some((_, prev_tx)) = guard.replace((gen, cancel_tx)) {
+                let _ = prev_tx.send(true);
+            }
         }
 
         let paths = self.paths.clone();
@@ -1215,7 +1223,8 @@ impl IpcBridge {
     }
 
     fn spawn_adoption_job(&self, start_req: IpcRequest, kind: AdoptionJobKind) {
-        self.stop_adoption_poller();
+        // Advance `adoption_gen` BEFORE signalling the prior poller so the superseded task
+        // immediately observes the newer generation and never emits stale error/cancel events.
         let gen = self.adoption_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (stop_tx, mut stop_rx) = watch::channel(false);
         {
@@ -1223,7 +1232,9 @@ impl IpcBridge {
                 .adoption_poll_cancel_tx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some((gen, stop_tx));
+            if let Some((_, prev_tx)) = guard.replace((gen, stop_tx)) {
+                let _ = prev_tx.send(true);
+            }
         }
 
         let sock = self.paths.socket_path();

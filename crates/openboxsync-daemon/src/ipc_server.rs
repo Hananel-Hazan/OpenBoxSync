@@ -155,11 +155,18 @@ where
     let response = match serde_json::from_slice::<IpcRequest>(&req_buf) {
         Ok(req) => {
             if is_cancel_safe_read_only_request(&req) {
+                // Poll disconnect & shutdown FIRST (`biased`) so clients that already dropped
+                // right after writing their request never invoke `handler(req)` or spawn
+                // background SQLite/filesystem work.
                 tokio::select! {
-                    resp = handler(req) => resp,
+                    biased;
+                    _ = shutdown_rx.wait_for(|v| *v) => {
+                        return Ok(());
+                    }
                     _ = wait_for_client_disconnect(&mut buf_reader) => {
                         return Ok(());
                     }
+                    resp = handler(req) => resp,
                 }
             } else {
                 handler(req).await
