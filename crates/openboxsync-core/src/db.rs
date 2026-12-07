@@ -4523,19 +4523,20 @@ impl StateStore {
             .optional()?
             .ok_or_else(|| DbError::NotFound(format!("dirty_staging_file {id}")))?;
 
-        let existing_at_dst: Option<(i64, String)> = tx
+        let existing_at_dst: Option<(i64, String, String)> = tx
             .query_row(
-                "SELECT id, staging_path FROM dirty_staging_files
+                "SELECT id, staging_path, dirty_state FROM dirty_staging_files
                  WHERE sync_root_id = ?1 AND rel_path = ?2 AND id != ?3;",
                 params![sync_root_id, norm_rel, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
 
         let mut superseded_staging_path = None;
-        if let Some((other_id, other_stg)) = existing_at_dst {
+        if let Some((other_id, other_stg, other_state)) = existing_at_dst {
             tx.execute("DELETE FROM dirty_staging_files WHERE id = ?1;", [other_id])?;
-            if other_stg != own_staging_path {
+            if other_stg != own_staging_path && other_state != DirtyStagingState::Uploading.as_str()
+            {
                 superseded_staging_path = Some(other_stg);
             }
         }
@@ -4577,6 +4578,196 @@ impl StateStore {
         tx.commit()?;
         self.may_have_dirty_staging.store(true, Ordering::Release);
         Ok((updated, superseded_staging_path))
+    }
+
+    /// Returns `true` if any live `dirty_staging_files` row still references `staging_path`.
+    pub fn has_dirty_staging_with_path(&self, staging_path: &str) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = ?1);",
+        )?;
+        let exists: i64 = stmt.query_row([staging_path], |r| r.get(0))?;
+        Ok(exists != 0)
+    }
+
+    /// Atomically rewrites `dirty_staging_files` (and `rejected_uploads`) `rel_path` prefixes
+    /// when a folder is renamed or moved inside an `OnlineOnly` root, returning `(old_rel, new_rel)`
+    /// pairs for every rebound dirty staging row.
+    pub fn rebind_dirty_staging_prefix(
+        &self,
+        sync_root_id: i64,
+        old_prefix: &str,
+        new_prefix: &str,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let Some((old_norm, lower, upper)) = rel_path_prefix_bounds(old_prefix) else {
+            return Ok(Vec::new());
+        };
+        let new_norm = new_prefix.trim_matches('/').to_string();
+        if old_norm == new_norm {
+            return Ok(Vec::new());
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = format_utc(Utc::now());
+
+        let dirty_matches: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, rel_path FROM dirty_staging_files
+                 WHERE sync_root_id = ?1
+                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
+                 ORDER BY rel_path ASC, id ASC;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, old_norm, lower, upper])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get(0)?, row.get(1)?));
+            }
+            out
+        };
+
+        let mut rebound_pairs = Vec::with_capacity(dirty_matches.len());
+        for (row_id, old_rel) in dirty_matches {
+            let new_rel = if old_rel == old_norm {
+                new_norm.clone()
+            } else {
+                let tail = old_rel
+                    .strip_prefix(old_norm)
+                    .and_then(|s| s.strip_prefix('/'))
+                    .unwrap_or("");
+                if new_norm.is_empty() {
+                    tail.to_string()
+                } else {
+                    format!("{new_norm}/{tail}")
+                }
+            };
+            if new_rel.is_empty() || new_rel == old_rel {
+                continue;
+            }
+            tx.execute(
+                "DELETE FROM dirty_staging_files
+                 WHERE sync_root_id = ?1 AND rel_path = ?2 AND id != ?3;",
+                params![sync_root_id, new_rel, row_id],
+            )?;
+            tx.execute(
+                "UPDATE dirty_staging_files
+                 SET rel_path = ?1, updated_at = ?2
+                 WHERE id = ?3;",
+                params![new_rel, now, row_id],
+            )?;
+            rebound_pairs.push((old_rel, new_rel));
+        }
+
+        let rejected_matches: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, rel_path FROM rejected_uploads
+                 WHERE sync_root_id = ?1
+                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
+                 ORDER BY rel_path ASC, id ASC;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, old_norm, lower, upper])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get(0)?, row.get(1)?));
+            }
+            out
+        };
+        for (row_id, old_rel) in rejected_matches {
+            let new_rel = if old_rel == old_norm {
+                new_norm.clone()
+            } else {
+                let tail = old_rel
+                    .strip_prefix(old_norm)
+                    .and_then(|s| s.strip_prefix('/'))
+                    .unwrap_or("");
+                if new_norm.is_empty() {
+                    tail.to_string()
+                } else {
+                    format!("{new_norm}/{tail}")
+                }
+            };
+            if new_rel.is_empty() || new_rel == old_rel {
+                continue;
+            }
+            tx.execute(
+                "DELETE FROM rejected_uploads
+                 WHERE sync_root_id = ?1 AND rel_path = ?2 AND id != ?3;",
+                params![sync_root_id, new_rel, row_id],
+            )?;
+            tx.execute(
+                "UPDATE rejected_uploads
+                 SET rel_path = ?1, updated_at = ?2
+                 WHERE id = ?3;",
+                params![new_rel, now, row_id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(rebound_pairs)
+    }
+
+    /// Atomically rewrites `pinned_items.rel_path` prefixes when a folder is renamed or moved
+    /// inside an `OnlineOnly` root.
+    pub fn rebind_pinned_items_prefix(
+        &self,
+        sync_root_id: i64,
+        old_prefix: &str,
+        new_prefix: &str,
+    ) -> Result<usize, DbError> {
+        let Some((old_norm, lower, upper)) = rel_path_prefix_bounds(old_prefix) else {
+            return Ok(0);
+        };
+        let new_norm = new_prefix.trim_matches('/').to_string();
+        if old_norm == new_norm {
+            return Ok(0);
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = format_utc(Utc::now());
+
+        let matches: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, rel_path FROM pinned_items
+                 WHERE sync_root_id = ?1
+                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
+                 ORDER BY rel_path ASC, id ASC;",
+            )?;
+            let mut rows = stmt.query(params![sync_root_id, old_norm, lower, upper])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get(0)?, row.get(1)?));
+            }
+            out
+        };
+
+        let mut updated = 0usize;
+        for (row_id, old_rel) in matches {
+            let new_rel = if old_rel == old_norm {
+                new_norm.clone()
+            } else {
+                let tail = old_rel
+                    .strip_prefix(old_norm)
+                    .and_then(|s| s.strip_prefix('/'))
+                    .unwrap_or("");
+                if new_norm.is_empty() {
+                    tail.to_string()
+                } else {
+                    format!("{new_norm}/{tail}")
+                }
+            };
+            if new_rel.is_empty() || new_rel == old_rel {
+                continue;
+            }
+            tx.execute(
+                "UPDATE pinned_items SET rel_path = ?1, updated_at = ?2 WHERE id = ?3;",
+                params![new_rel, now, row_id],
+            )?;
+            updated += 1;
+        }
+
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Resets any `dirty_staging_files` left in `uploading` state after an unexpected shutdown or

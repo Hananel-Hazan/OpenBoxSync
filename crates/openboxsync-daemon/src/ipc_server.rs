@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 128;
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const IPC_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const IPC_ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -65,14 +66,19 @@ where
                                         code: "daemon_busy".to_string(),
                                         message: "Too many concurrent IPC requests; retry shortly".to_string(),
                                     };
-                                    let _ = write_response(&mut writer, &resp).await;
+                                    let _ = tokio::time::timeout(
+                                        IPC_IO_TIMEOUT,
+                                        write_response(&mut writer, &resp),
+                                    )
+                                    .await;
                                 });
                                 continue;
                             };
                             let h = Arc::clone(&handler);
+                            let conn_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                if let Err(err) = handle_connection(stream, h).await {
+                                if let Err(err) = handle_connection(stream, h, conn_shutdown).await {
                                     tracing::debug!(error = %err, "IPC connection closed with error");
                                 }
                             });
@@ -101,6 +107,7 @@ where
 async fn handle_connection<F, Fut>(
     stream: IpcServerStream,
     handler: std::sync::Arc<F>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), io::Error>
 where
     F: Fn(IpcRequest) -> Fut + Send + Sync + 'static,
@@ -110,20 +117,26 @@ where
     let mut buf_reader = BufReader::new(reader);
     let mut req_buf = Vec::new();
 
-    let read_timeout = std::time::Duration::from_secs(15);
-    let n = match tokio::time::timeout(
-        read_timeout,
-        read_line_capped(&mut buf_reader, &mut req_buf, MAX_REQUEST_BYTES),
-    )
-    .await
-    {
+    if *shutdown_rx.borrow() {
+        return Ok(());
+    }
+
+    let read_res = tokio::select! {
+        biased;
+        _ = shutdown_rx.wait_for(|v| *v) => return Ok(()),
+        res = tokio::time::timeout(
+            IPC_IO_TIMEOUT,
+            read_line_capped(&mut buf_reader, &mut req_buf, MAX_REQUEST_BYTES),
+        ) => res,
+    };
+    let n = match read_res {
         Ok(Ok(n)) => n,
         Ok(Err(err)) => {
             let resp = IpcResponse::Error {
                 code: "bad_request".to_string(),
                 message: err.to_string(),
             };
-            let _ = write_response(&mut writer, &resp).await;
+            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, write_response(&mut writer, &resp)).await;
             return Ok(());
         }
         Err(_) => {
@@ -131,7 +144,7 @@ where
                 code: "request_timeout".to_string(),
                 message: "IPC request timed out waiting for client newline".to_string(),
             };
-            let _ = write_response(&mut writer, &resp).await;
+            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, write_response(&mut writer, &resp)).await;
             return Ok(());
         }
     };
@@ -158,7 +171,13 @@ where
         },
     };
 
-    write_response(&mut writer, &response).await
+    match tokio::time::timeout(IPC_IO_TIMEOUT, write_response(&mut writer, &response)).await {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "IPC response write timed out",
+        )),
+    }
 }
 
 fn is_cancel_safe_read_only_request(req: &IpcRequest) -> bool {

@@ -957,6 +957,13 @@ struct ActiveHydrationProgress {
     cancel_tx: watch::Sender<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirFetchOutcome {
+    Ready,
+    Failed(i32),
+    Cancelled,
+}
+
 /// Core state for a single mounted `OnlineOnly` sync root.
 struct OnlineOnlyFs {
     root: SyncRoot,
@@ -970,7 +977,7 @@ struct OnlineOnlyFs {
     root_marker_bytes: Arc<Vec<u8>>,
     initial_root_boxignore: Option<String>,
     meta: Mutex<MetadataTable>,
-    dir_fetch_inflight: StdMutex<HashMap<String, Arc<watch::Sender<bool>>>>,
+    dir_fetch_inflight: StdMutex<HashMap<String, Arc<watch::Sender<Option<DirFetchOutcome>>>>>,
     next_fh: AtomicU64,
     file_handles: Mutex<HashMap<u64, OpenFileHandle>>,
     dir_handles: Mutex<HashMap<u64, Vec<DirEntrySnapshot>>>,
@@ -1423,11 +1430,12 @@ impl OnlineOnlyFs {
 
             // Cancellation-safe single-flight deduplication per `folder_box_id`.
             // Subscribing to the `watch::Sender` while holding `dir_fetch_inflight` eliminates
-            // lost wakeups, and `DirFetchGuard` releases waiters after `dir_cache` is inserted
-            // (or immediately on error/timeout/cancellation so directories can never deadlock).
+            // lost wakeups, and `DirFetchGuard` broadcasts exact success/error/cancel outcomes
+            // so offline errors fail fast across all waiters while cancelled leaders cleanly hand
+            // off to a follower.
             enum Flight {
-                Leader(Arc<watch::Sender<bool>>),
-                Follower(watch::Receiver<bool>),
+                Leader(Arc<watch::Sender<Option<DirFetchOutcome>>>),
+                Follower(watch::Receiver<Option<DirFetchOutcome>>),
             }
             let flight = {
                 let mut inflight = self
@@ -1437,7 +1445,7 @@ impl OnlineOnlyFs {
                 if let Some(existing) = inflight.get(&folder_box_id) {
                     Flight::Follower(existing.subscribe())
                 } else {
-                    let (tx, _rx) = watch::channel(false);
+                    let (tx, _rx) = watch::channel(None);
                     let tx = Arc::new(tx);
                     inflight.insert(folder_box_id.clone(), Arc::clone(&tx));
                     Flight::Leader(tx)
@@ -1446,15 +1454,23 @@ impl OnlineOnlyFs {
 
             match flight {
                 Flight::Follower(mut rx) => {
-                    let _ = rx.wait_for(|done| *done).await;
-                    let meta = self.meta.lock().await;
-                    if let Some(cached) = meta.dir_cache.get(&folder_ino) {
-                        if cached.fetched_at.elapsed() < self.config.dir_cache_ttl {
-                            return Ok((folder_rel_path, false));
+                    let outcome = rx.wait_for(|res| res.is_some()).await.ok().and_then(|v| *v);
+                    match outcome {
+                        Some(DirFetchOutcome::Ready) => {
+                            let meta = self.meta.lock().await;
+                            if let Some(cached) = meta.dir_cache.get(&folder_ino) {
+                                if cached.fetched_at.elapsed() < self.config.dir_cache_ttl {
+                                    return Ok((folder_rel_path, false));
+                                }
+                            }
+                            continue;
+                        }
+                        Some(DirFetchOutcome::Failed(errno)) => return Err(errno),
+                        Some(DirFetchOutcome::Cancelled) | None => {
+                            // Leader was interrupted/cancelled before finishing; elect a new leader.
+                            continue;
                         }
                     }
-                    // Leader failed or was cancelled; retry cleanly (becoming leader if needed).
-                    continue;
                 }
                 Flight::Leader(tx) => {
                     let mut dir_guard = DirFetchGuard {
@@ -1464,11 +1480,15 @@ impl OnlineOnlyFs {
                         completed: false,
                     };
 
-                    let remote_items = self
-                        .client
-                        .list_all_folder_items(&folder_box_id)
-                        .await
-                        .map_err(box_api_err_to_errno)?;
+                    let remote_items = match self.client.list_all_folder_items(&folder_box_id).await
+                    {
+                        Ok(items) => items,
+                        Err(err) => {
+                            let errno = box_api_err_to_errno(err);
+                            dir_guard.finish(DirFetchOutcome::Failed(errno));
+                            return Err(errno);
+                        }
+                    };
                     let ignore = self.load_ignore_filter();
 
                     {
@@ -1554,7 +1574,7 @@ impl OnlineOnlyFs {
                     }
 
                     // Wake followers ONLY after `meta.dir_cache` is populated and `meta` lock dropped.
-                    dir_guard.finish();
+                    dir_guard.finish(DirFetchOutcome::Ready);
                     return Ok((folder_rel_path, false));
                 }
             }
@@ -2834,7 +2854,44 @@ impl OnlineOnlyFs {
         self.register_background_flush(handle);
     }
 
-    async fn flush_and_sync_inode_metadata(&self, rel_path: &str) {
+    fn rewrite_pending_new_flushes_prefix(&self, old_prefix: &str, new_prefix: &str) {
+        let old_norm = normalize_rel(old_prefix);
+        let new_norm = normalize_rel(new_prefix);
+        if old_norm.is_empty() || old_norm == new_norm {
+            return;
+        }
+        let old_slash = format!("{old_norm}/");
+        let mut map = self
+            .pending_new_flushes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let updates: Vec<(String, String, u64)> = map
+            .iter()
+            .filter_map(|(rel, &seq)| {
+                let updated = if rel == &old_norm {
+                    new_norm.clone()
+                } else {
+                    let tail = rel.strip_prefix(&old_slash)?;
+                    if new_norm.is_empty() {
+                        tail.to_string()
+                    } else {
+                        format!("{new_norm}/{tail}")
+                    }
+                };
+                Some((rel.clone(), updated, seq))
+            })
+            .collect();
+        for (old_k, _, _) in &updates {
+            map.remove(old_k);
+        }
+        for (_, new_k, seq) in updates {
+            if !new_k.is_empty() {
+                map.insert(new_k, seq);
+            }
+        }
+    }
+
+    async fn flush_and_sync_inode_metadata(&self, rel_path: &str) -> bool {
         let norm_rel = normalize_rel(rel_path);
         match self
             .hydration
@@ -2844,6 +2901,7 @@ impl OnlineOnlyFs {
             Ok(DirtyFlushOutcome::Uploaded { entry, .. }) => {
                 self.update_inode_from_uploaded_entry(&norm_rel, &entry)
                     .await;
+                true
             }
             Ok(DirtyFlushOutcome::ReadOnlyPreserved {
                 preserved_rel_path,
@@ -2899,6 +2957,7 @@ impl OnlineOnlyFs {
                         },
                     );
                 }
+                false
             }
             Ok(DirtyFlushOutcome::Conflict {
                 conflicted_copy_entry,
@@ -2933,36 +2992,22 @@ impl OnlineOnlyFs {
                         );
                     }
                 }
+                false
             }
-            Ok(DirtyFlushOutcome::Rejected { .. } | DirtyFlushOutcome::SkippedOpenHandle) => {}
+            Ok(DirtyFlushOutcome::Rejected { .. } | DirtyFlushOutcome::SkippedOpenHandle) => false,
             Err(err) => {
                 tracing::debug!(
                     rel_path = %norm_rel,
                     error = %err,
                     "deferred OnlineOnly dirty upload (staged copy stays locked on disk)"
                 );
+                false
             }
         }
     }
 
     async fn update_inode_from_uploaded_entry(&self, norm_rel: &str, entry: &BoxEntry) {
         let mut meta = self.meta.lock().await;
-        let (parent_rel, base_name) = split_parent_and_name(norm_rel);
-        let parent_ino = meta
-            .by_rel_path
-            .get(parent_rel)
-            .copied()
-            .unwrap_or(FUSE_ROOT_ID);
-        let parent_box_id = entry
-            .parent
-            .as_ref()
-            .map(|p| p.id.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| match meta.get(parent_ino).map(|r| &r.backing) {
-                Some(NodeBacking::RemoteFolder { box_id, .. }) => Some(box_id.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| self.root.box_folder_id.clone());
         let mod_ns = entry
             .effective_modified_at()
             .and_then(parse_rfc3339_to_system_time)
@@ -2970,15 +3015,95 @@ impl OnlineOnlyFs {
             .map(|d| d.as_nanos() as i64)
             .unwrap_or_else(current_unix_ns);
 
+        // If this Box file already has a tracked inode (including when its file or enclosing
+        // folder was renamed while the upload was in flight), update it at its live path rather
+        // than resurrecting a ghost inode at the pre-rename `norm_rel`.
+        if let Some(&existing_ino) = meta.by_box_id.get(&entry.id) {
+            if let Some(existing_rec) = meta.get(existing_ino).cloned() {
+                let parent_box_id = entry
+                    .parent
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(
+                        || match meta.get(existing_rec.parent_ino).map(|r| &r.backing) {
+                            Some(NodeBacking::RemoteFolder { box_id, .. }) => Some(box_id.clone()),
+                            _ => None,
+                        },
+                    )
+                    .unwrap_or_else(|| self.root.box_folder_id.clone());
+                meta.upsert_node(
+                    existing_rec.parent_ino,
+                    existing_rec.name,
+                    existing_rec.rel_path,
+                    NodeBacking::RemoteFile {
+                        box_id: entry.id.clone(),
+                        parent_box_id,
+                        size: entry.size.unwrap_or(0),
+                        sha1: entry.sha1.clone(),
+                        etag: entry.etag.clone(),
+                        content_modified_at: entry.effective_modified_at().map(str::to_string),
+                        modified_ns: mod_ns,
+                    },
+                );
+                return;
+            }
+        }
+
+        let (parent_rel, base_name) = split_parent_and_name(norm_rel);
+        let entry_parent_id = entry
+            .parent
+            .as_ref()
+            .map(|p| p.id.as_str())
+            .filter(|s| !s.is_empty());
+
+        // Resolve the live parent folder by Box ID first (so an enclosing folder rename
+        // `dirA -> dirB` during upload lands under `dirB` instead of ghosting `dirA` under root!).
+        let parent_ino_opt = entry_parent_id
+            .and_then(|pid| meta.by_box_id.get(pid).copied())
+            .or_else(|| {
+                if parent_rel.is_empty() {
+                    Some(FUSE_ROOT_ID)
+                } else {
+                    meta.by_rel_path.get(parent_rel).copied()
+                }
+            });
+
+        let Some(parent_ino) = parent_ino_opt else {
+            meta.invalidate_all_dirs();
+            return;
+        };
+
+        let live_parent_rel = meta
+            .get(parent_ino)
+            .map(|r| r.rel_path.clone())
+            .unwrap_or_default();
+        let parent_box_id = entry_parent_id
+            .map(str::to_string)
+            .or_else(|| match meta.get(parent_ino).map(|r| &r.backing) {
+                Some(NodeBacking::RemoteFolder { box_id, .. }) => Some(box_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.root.box_folder_id.clone());
+
         let child_name = if entry.name.is_empty() {
             base_name.to_string()
         } else {
             entry.name.clone()
         };
+        let effective_rel = join_rel(&live_parent_rel, &child_name);
+
+        // If the local inode was already unlinked or renamed away while uploading, invalidate the
+        // parent's directory cache instead of resurrecting a ghost inode at the old path.
+        if !meta.by_rel_path.contains_key(&effective_rel) {
+            meta.invalidate_folder_by_ino(parent_ino);
+            return;
+        }
+
         meta.upsert_node(
             parent_ino,
             child_name,
-            norm_rel.to_string(),
+            effective_rel,
             NodeBacking::RemoteFile {
                 box_id: entry.id.clone(),
                 parent_box_id,
@@ -3100,38 +3225,20 @@ impl OnlineOnlyFs {
                 let _ = fs::remove_file(scratch_path);
             }
             NodeBacking::LocalDirtyOnlyFile { .. } => {
-                if let Ok(Some(dirty)) = self
-                    .store
-                    .get_dirty_staging_by_rel_path(self.root.id, &target_rec.rel_path)
-                {
-                    let _ = fs::remove_file(&dirty.staging_path);
-                    let _ = self.store.delete_dirty_staging_file(dirty.id);
-                    let _ = self.store.reclaim_space();
-                }
                 let _ = self
-                    .store
-                    .delete_rejected_upload(self.root.id, &target_rec.rel_path);
+                    .hydration
+                    .discard_dirty_staging(self.root.id, &target_rec.rel_path, None)
+                    .await;
             }
             NodeBacking::RemoteFile { box_id, etag, .. } => {
                 match self.client.delete_file(box_id, etag.as_deref()).await {
                     Ok(()) | Err(BoxApiError::NotFound(_)) => {}
                     Err(err) => return Err(box_api_err_to_errno(err)),
                 }
-                if let Some(dirty) = self
-                    .store
-                    .get_dirty_staging_by_rel_path(self.root.id, &target_rec.rel_path)
-                    .ok()
-                    .flatten()
-                    .or_else(|| {
-                        self.store
-                            .get_dirty_staging_by_box_id(self.root.id, box_id)
-                            .ok()
-                            .flatten()
-                    })
-                {
-                    let _ = fs::remove_file(&dirty.staging_path);
-                    let _ = self.store.delete_dirty_staging_file(dirty.id);
-                }
+                let _ = self
+                    .hydration
+                    .discard_dirty_staging(self.root.id, &target_rec.rel_path, Some(box_id))
+                    .await;
                 let _ = self.hydration.unpin_item(self.root.id, box_id).await;
                 self.hydration
                     .invalidate_file_blocks_except_etag(box_id, None);
@@ -3393,18 +3500,21 @@ impl OnlineOnlyFs {
                     .create_scratch_file(self.root.id)
                     .await
                     .map_err(hydration_err_to_errno)?;
-                if let Some(src_d) = self
+                if let Ok(Some(src_d)) = self
                     .store
                     .get_dirty_staging_by_rel_path(self.root.id, &src_rec.rel_path)
-                    .map_err(|_| libc::EIO)?
                 {
                     let _ = fs::copy(&src_d.staging_path, &scr_path);
-                    let _ = fs::remove_file(&src_d.staging_path);
-                    let _ = self.store.delete_dirty_staging_file(src_d.id);
-                    if let Some(ref bid) = src_d.box_file_id {
+                }
+                if let Ok(Some(discarded)) = self
+                    .hydration
+                    .discard_dirty_staging(self.root.id, &src_rec.rel_path, None)
+                    .await
+                {
+                    if let Some(ref bid) = discarded.box_file_id {
                         let _ = self
                             .client
-                            .delete_file(bid, src_d.base_etag.as_deref())
+                            .delete_file(bid, discarded.base_etag.as_deref())
                             .await;
                     }
                 }
@@ -3492,9 +3602,11 @@ impl OnlineOnlyFs {
             self.retarget_open_handle_inos(src_rec.ino, new_ino).await;
 
             if self.hydration.writer_count_for_path(self.root.id, &dst_rel) == 0 {
-                self.flush_and_sync_inode_metadata(&dst_rel).await;
-                if let Some(old_bid) = superseded_remote_id {
-                    let _ = self.client.delete_file(&old_bid, None).await;
+                let uploaded = self.flush_and_sync_inode_metadata(&dst_rel).await;
+                if uploaded {
+                    if let Some(old_bid) = superseded_remote_id {
+                        let _ = self.client.delete_file(&old_bid, None).await;
+                    }
                 }
             }
             return Ok(());
@@ -3521,13 +3633,15 @@ impl OnlineOnlyFs {
                     )
                     .await
                     .map_err(hydration_err_to_errno)?;
-                self.flush_and_sync_inode_metadata(&dst_rel).await;
-                let _ = self
-                    .client
-                    .delete_file(&src_spec.box_file_id, src_spec.etag.as_deref())
-                    .await;
-                let mut meta = self.meta.lock().await;
-                meta.remove_inode_completely(src_rec.ino);
+                let uploaded = self.flush_and_sync_inode_metadata(&dst_rel).await;
+                if uploaded {
+                    let _ = self
+                        .client
+                        .delete_file(&src_spec.box_file_id, src_spec.etag.as_deref())
+                        .await;
+                    let mut meta = self.meta.lock().await;
+                    meta.remove_inode_completely(src_rec.ino);
+                }
                 return Ok(());
             }
 
@@ -3579,6 +3693,18 @@ impl OnlineOnlyFs {
                 )
                 .await
                 .map_err(box_api_err_to_errno)?;
+
+            // Atomically rebind all descendant SQLite `dirty_staging_files`, `rejected_uploads`,
+            // `pinned_items`, pending coalesced flushes, and open writable handles so offline
+            // edits and concurrent uploads inside the renamed folder stay consistent with `dst_rel`.
+            let _ = self
+                .hydration
+                .rebind_dirty_staging_prefix(self.root.id, &src_rec.rel_path, &dst_rel)
+                .await;
+            self.rewrite_pending_new_flushes_prefix(&src_rec.rel_path, &dst_rel);
+            self.retarget_open_writers_under_prefix(&src_rec.rel_path, &dst_rel)
+                .await;
+
             let mut meta = self.meta.lock().await;
             meta.upsert_node(
                 new_parent_ino,
@@ -3596,6 +3722,34 @@ impl OnlineOnlyFs {
         }
 
         Err(libc::EINVAL)
+    }
+
+    async fn retarget_open_writers_under_prefix(&self, old_prefix: &str, new_prefix: &str) {
+        let old_norm = normalize_rel(old_prefix);
+        let new_norm = normalize_rel(new_prefix);
+        if old_norm.is_empty() || old_norm == new_norm {
+            return;
+        }
+        let old_slash = format!("{old_norm}/");
+        let mut handles = self.file_handles.lock().await;
+        for handle in handles.values_mut() {
+            if let OpenFileHandle::WritableStaging { writer, .. } = handle {
+                let mut w_guard = writer.lock().await;
+                if let Some(ref mut w) = *w_guard {
+                    let cur = w.rel_path().to_string();
+                    if cur == old_norm {
+                        w.update_rel_path(&new_norm);
+                    } else if let Some(tail) = cur.strip_prefix(&old_slash) {
+                        let updated = if new_norm.is_empty() {
+                            tail.to_string()
+                        } else {
+                            format!("{new_norm}/{tail}")
+                        };
+                        w.update_rel_path(&updated);
+                    }
+                }
+            }
+        }
     }
 
     async fn retarget_open_handle_inos(&self, old_ino: u64, new_ino: u64) {
@@ -4632,12 +4786,12 @@ impl OnlineOnlyMountHandle {
 struct DirFetchGuard<'a> {
     fs: &'a OnlineOnlyFs,
     folder_box_id: String,
-    tx: Arc<watch::Sender<bool>>,
+    tx: Arc<watch::Sender<Option<DirFetchOutcome>>>,
     completed: bool,
 }
 
 impl DirFetchGuard<'_> {
-    fn finish(&mut self) {
+    fn finish(&mut self, outcome: DirFetchOutcome) {
         if !self.completed {
             self.completed = true;
             {
@@ -4648,14 +4802,14 @@ impl DirFetchGuard<'_> {
                     .unwrap_or_else(|e| e.into_inner());
                 inflight.remove(&self.folder_box_id);
             }
-            let _ = self.tx.send(true);
+            let _ = self.tx.send(Some(outcome));
         }
     }
 }
 
 impl Drop for DirFetchGuard<'_> {
     fn drop(&mut self) {
-        self.finish();
+        self.finish(DirFetchOutcome::Cancelled);
     }
 }
 

@@ -230,6 +230,16 @@ const DEFAULT_SYNC_BUSY_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 type AuthCancelSlot = Arc<StdMutex<Option<(u64, watch::Sender<bool>)>>>;
 
+struct AtomicBoolResetGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for AtomicBoolResetGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 pub struct IpcBridge {
     rt: tokio::runtime::Runtime,
     paths: AppPaths,
@@ -239,16 +249,20 @@ pub struct IpcBridge {
     rx: mpsc::Receiver<UiEvent>,
     egui_ctx: Arc<OnceLock<egui::Context>>,
     auth_cancel_tx: AuthCancelSlot,
-    auth_gen: AtomicU64,
+    auth_gen: Arc<AtomicU64>,
     adoption_poll_cancel_tx: AuthCancelSlot,
-    adoption_gen: AtomicU64,
+    adoption_gen: Arc<AtomicU64>,
     active_scan_job_id: Arc<StdMutex<Option<String>>>,
     mutation_tx: tokio_mpsc::UnboundedSender<QueuedMutationJob>,
     cancelled_mutation_ids: Arc<StdMutex<HashSet<u64>>>,
     status_poll_in_flight: Arc<AtomicBool>,
     hydration_poll_in_flight: Arc<AtomicBool>,
     conflicts_poll_in_flight: Arc<AtomicBool>,
+    activity_poll_in_flight: Arc<AtomicBool>,
     badges_poll_in_flight: Arc<AtomicBool>,
+    dir_picker_in_flight: Arc<AtomicBool>,
+    ignore_draft_gen: Arc<AtomicU64>,
+    ignore_test_gen: Arc<AtomicU64>,
     pending_badge_paths: Arc<StdMutex<Option<Vec<String>>>>,
 }
 
@@ -341,16 +355,20 @@ impl IpcBridge {
             rx,
             egui_ctx,
             auth_cancel_tx: Arc::new(StdMutex::new(None)),
-            auth_gen: AtomicU64::new(0),
+            auth_gen: Arc::new(AtomicU64::new(0)),
             adoption_poll_cancel_tx: Arc::new(StdMutex::new(None)),
-            adoption_gen: AtomicU64::new(0),
+            adoption_gen: Arc::new(AtomicU64::new(0)),
             active_scan_job_id: Arc::new(StdMutex::new(None)),
             mutation_tx,
             cancelled_mutation_ids,
             status_poll_in_flight: Arc::new(AtomicBool::new(false)),
             hydration_poll_in_flight: Arc::new(AtomicBool::new(false)),
             conflicts_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            activity_poll_in_flight: Arc::new(AtomicBool::new(false)),
             badges_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            dir_picker_in_flight: Arc::new(AtomicBool::new(false)),
+            ignore_draft_gen: Arc::new(AtomicU64::new(0)),
+            ignore_test_gen: Arc::new(AtomicU64::new(0)),
             pending_badge_paths: Arc::new(StdMutex::new(None)),
         })
     }
@@ -461,12 +479,13 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
+            let reset_guard = AtomicBoolResetGuard { flag };
             let res = match IpcClient::send(&sock, &req).await {
                 Ok(IpcResponse::Ok(payload)) => Ok(payload),
                 Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
                 Err(err) => Err(err.to_string()),
             };
-            flag.store(false, Ordering::Release);
+            drop(reset_guard);
             let _ = tx.send(map(res));
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
@@ -516,12 +535,16 @@ impl IpcBridge {
     }
 
     pub fn refresh_activity(&self) {
-        self.spawn_ipc(IpcRequest::RecentActivity { limit: 100 }, |res| {
-            UiEvent::ActivityUpdated(res.and_then(|p| match p {
-                IpcPayload::Activity(a) => Ok(a),
-                other => Err(format!("unexpected activity payload: {other:?}")),
-            }))
-        });
+        self.spawn_single_flight_ipc(
+            &self.activity_poll_in_flight,
+            IpcRequest::RecentActivity { limit: 100 },
+            |res| {
+                UiEvent::ActivityUpdated(res.and_then(|p| match p {
+                    IpcPayload::Activity(a) => Ok(a),
+                    other => Err(format!("unexpected activity payload: {other:?}")),
+                }))
+            },
+        );
     }
 
     pub fn reload_auth(&self) {
@@ -609,6 +632,7 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         let cancel_slot = Arc::clone(&self.auth_cancel_tx);
+        let auth_gen_arc = Arc::clone(&self.auth_gen);
 
         self.rt.spawn(async move {
             let ev = match (async {
@@ -633,7 +657,7 @@ impl IpcBridge {
                 let (host, port, expected_path) =
                     parse_loopback_callback_target(&cfg.redirect_uri)?;
 
-                if *cancel_rx.borrow() {
+                if *cancel_rx.borrow() || auth_gen_arc.load(Ordering::SeqCst) != gen {
                     return Err(AuthError::LoginCancelled);
                 }
 
@@ -648,12 +672,14 @@ impl IpcBridge {
                 let state = NativeOAuth2Provider::generate_state();
                 let auth_url = provider.build_authorize_url(&state)?;
 
-                let _ = tx.send(UiEvent::AuthUrlGenerated(auth_url.to_string()));
-                if let Some(ctx) = ctx_cell.get() {
-                    ctx.request_repaint();
+                if auth_gen_arc.load(Ordering::SeqCst) == gen {
+                    let _ = tx.send(UiEvent::AuthUrlGenerated(auth_url.to_string()));
+                    if let Some(ctx) = ctx_cell.get() {
+                        ctx.request_repaint();
+                    }
                 }
 
-                if open_browser {
+                if open_browser && auth_gen_arc.load(Ordering::SeqCst) == gen {
                     let _ = open_url_on_host(auth_url.as_str(), Some(paths.root()));
                 }
 
@@ -681,9 +707,13 @@ impl IpcBridge {
                 }
             }
 
-            let _ = tx.send(ev);
-            if let Some(ctx) = ctx_cell.get() {
-                ctx.request_repaint();
+            // Suppress stale events if a newer login flow has already superseded `gen` so a
+            // superseded flow's delayed cancellation can never wipe out the active login UI.
+            if auth_gen_arc.load(Ordering::SeqCst) == gen {
+                let _ = tx.send(ev);
+                if let Some(ctx) = ctx_cell.get() {
+                    ctx.request_repaint();
+                }
             }
         });
     }
@@ -727,10 +757,12 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         let cancel_slot = Arc::clone(&self.auth_cancel_tx);
+        let auth_gen_arc = Arc::clone(&self.auth_gen);
 
         self.rt.spawn(async move {
             let tx_stream = tx.clone();
             let ctx_stream = Arc::clone(&ctx_cell);
+            let gen_stream = Arc::clone(&auth_gen_arc);
             let ev = match (async {
                 paths.ensure_dirs().map_err(AuthError::Io)?;
                 let cleaned_bin = sanitize_oauth_input(&cli_bin);
@@ -748,6 +780,9 @@ impl IpcBridge {
 
                 provider
                     .stream_login(timeout, open_browser, Some(cancel_rx), move |cli_ev| {
+                        if gen_stream.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
                         match cli_ev {
                             CliLoginEvent::OutputLine(line) => {
                                 let _ = tx_stream.send(UiEvent::CliLoginOutputLine(line));
@@ -782,9 +817,11 @@ impl IpcBridge {
                 }
             }
 
-            let _ = tx.send(ev);
-            if let Some(ctx) = ctx_cell.get() {
-                ctx.request_repaint();
+            if auth_gen_arc.load(Ordering::SeqCst) == gen {
+                let _ = tx.send(ev);
+                if let Some(ctx) = ctx_cell.get() {
+                    ctx.request_repaint();
+                }
             }
         });
     }
@@ -1117,16 +1154,22 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
+            let mut _reset_guard = Some(AtomicBoolResetGuard {
+                flag: Arc::clone(&flag),
+            });
             loop {
                 let next_paths = {
                     let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
                     slot.take()
                 };
                 let Some(batch) = next_paths else {
-                    flag.store(false, Ordering::Release);
-                    // Re-check once after clearing the flag to avoid a lost wakeup race.
+                    // Drop the guard to release `flag`, then re-check once to avoid a lost wakeup.
+                    _reset_guard.take();
                     let has_more = pending.lock().unwrap_or_else(|e| e.into_inner()).is_some();
                     if has_more && !flag.swap(true, Ordering::AcqRel) {
+                        _reset_guard = Some(AtomicBoolResetGuard {
+                            flag: Arc::clone(&flag),
+                        });
                         continue;
                     }
                     break;
@@ -1188,6 +1231,7 @@ impl IpcBridge {
         let ctx_cell = Arc::clone(&self.egui_ctx);
         let cancel_slot = Arc::clone(&self.adoption_poll_cancel_tx);
         let active_scan_slot = Arc::clone(&self.active_scan_job_id);
+        let adoption_gen_arc = Arc::clone(&self.adoption_gen);
 
         let notify = |ctx_cell: &Arc<OnceLock<egui::Context>>| {
             if let Some(ctx) = ctx_cell.get() {
@@ -1196,7 +1240,13 @@ impl IpcBridge {
         };
 
         self.rt.spawn(async move {
-            let emit_err = |msg: String| {
+            let is_current = |stop_rx: &watch::Receiver<bool>| {
+                !*stop_rx.borrow() && adoption_gen_arc.load(Ordering::SeqCst) == gen
+            };
+            let emit_err = |msg: String, stop_rx: &watch::Receiver<bool>| {
+                if !is_current(stop_rx) {
+                    return;
+                }
                 let ev = match kind {
                     AdoptionJobKind::Scan => UiEvent::AdoptionPreviewLoaded(Err(msg)),
                     AdoptionJobKind::Execute => UiEvent::AdoptionCompleted(Err(msg)),
@@ -1208,21 +1258,24 @@ impl IpcBridge {
             let start_resp = match IpcClient::send(&sock, &start_req).await {
                 Ok(IpcResponse::Ok(IpcPayload::AdoptionJob(state))) => *state,
                 Ok(IpcResponse::Error { code, message }) => {
-                    emit_err(format!("[{code}] {message}"));
+                    emit_err(format!("[{code}] {message}"), &stop_rx);
                     return;
                 }
                 Ok(IpcResponse::Ok(other)) => {
-                    emit_err(format!("unexpected adoption_job payload: {other:?}"));
+                    emit_err(
+                        format!("unexpected adoption_job payload: {other:?}"),
+                        &stop_rx,
+                    );
                     return;
                 }
                 Err(err) => {
-                    emit_err(err.to_string());
+                    emit_err(err.to_string(), &stop_rx);
                     return;
                 }
             };
 
             let job_id = start_resp.job_id().to_string();
-            if *stop_rx.borrow() {
+            if !is_current(&stop_rx) {
                 if kind == AdoptionJobKind::Scan {
                     let _ = IpcClient::send(
                         &sock,
@@ -1239,8 +1292,21 @@ impl IpcBridge {
                 *g = Some(job_id.clone());
             }
 
+            let clear_active_scan = || {
+                if kind == AdoptionJobKind::Scan {
+                    let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.as_deref() == Some(job_id.as_str()) {
+                        *g = None;
+                    }
+                }
+            };
+
             let mut current = start_resp;
             loop {
+                if !is_current(&stop_rx) {
+                    clear_active_scan();
+                    break;
+                }
                 match current {
                     AdoptionJobState::Running {
                         job_id: jid,
@@ -1255,12 +1321,7 @@ impl IpcBridge {
                         notify(&ctx_cell);
                     }
                     AdoptionJobState::ScanCompleted { preview, .. } => {
-                        if kind == AdoptionJobKind::Scan {
-                            let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
-                            if g.as_deref() == Some(job_id.as_str()) {
-                                *g = None;
-                            }
-                        }
+                        clear_active_scan();
                         let _ = tx.send(UiEvent::AdoptionPreviewLoaded(Ok(preview)));
                         notify(&ctx_cell);
                         break;
@@ -1271,22 +1332,12 @@ impl IpcBridge {
                         break;
                     }
                     AdoptionJobState::Failed { code, message, .. } => {
-                        if kind == AdoptionJobKind::Scan {
-                            let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
-                            if g.as_deref() == Some(job_id.as_str()) {
-                                *g = None;
-                            }
-                        }
-                        emit_err(format!("[{code}] {message}"));
+                        clear_active_scan();
+                        emit_err(format!("[{code}] {message}"), &stop_rx);
                         break;
                     }
                     AdoptionJobState::Cancelled { kind: jkind, .. } => {
-                        if kind == AdoptionJobKind::Scan {
-                            let mut g = active_scan_slot.lock().unwrap_or_else(|e| e.into_inner());
-                            if g.as_deref() == Some(job_id.as_str()) {
-                                *g = None;
-                            }
-                        }
+                        clear_active_scan();
                         let _ = tx.send(UiEvent::AdoptionJobCancelled { kind: jkind });
                         notify(&ctx_cell);
                         break;
@@ -1296,7 +1347,8 @@ impl IpcBridge {
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                        if !is_current(&stop_rx) {
+                            clear_active_scan();
                             break;
                         }
                     }
@@ -1315,15 +1367,21 @@ impl IpcBridge {
                         current = *state;
                     }
                     Ok(IpcResponse::Error { code, message }) => {
-                        emit_err(format!("[{code}] {message}"));
+                        clear_active_scan();
+                        emit_err(format!("[{code}] {message}"), &stop_rx);
                         break;
                     }
                     Ok(IpcResponse::Ok(other)) => {
-                        emit_err(format!("unexpected adoption poll payload: {other:?}"));
+                        clear_active_scan();
+                        emit_err(
+                            format!("unexpected adoption poll payload: {other:?}"),
+                            &stop_rx,
+                        );
                         break;
                     }
                     Err(err) => {
-                        emit_err(err.to_string());
+                        clear_active_scan();
+                        emit_err(err.to_string(), &stop_rx);
                         break;
                     }
                 }
@@ -1490,10 +1548,15 @@ impl IpcBridge {
     }
 
     pub fn pick_directory(&self, target: DirPickTarget, initial_dir: PathBuf) {
+        if self.dir_picker_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let flag = Arc::clone(&self.dir_picker_in_flight);
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         let state_root = self.paths.root().to_path_buf();
         std::thread::spawn(move || {
+            let _reset_guard = AtomicBoolResetGuard { flag };
             let outcome = run_native_dir_picker(&initial_dir, &state_root);
             let _ = tx.send(UiEvent::DirectoryPicked {
                 target,
@@ -1527,21 +1590,34 @@ impl IpcBridge {
     }
 
     pub fn preview_ignore_draft(&self, scope_root_id: Option<i64>, draft_pattern: String) {
-        self.spawn_ipc(
-            IpcRequest::TestIgnorePath {
-                root_id: scope_root_id,
-                sample_path: String::new(),
-                is_dir: false,
-                draft_pattern: Some(draft_pattern),
-                draft_root_id: scope_root_id,
-            },
-            |res| {
-                UiEvent::IgnoreDraftPreviewed(res.and_then(|p| match p {
-                    IpcPayload::IgnorePathTested(out) => Ok(out),
-                    other => Err(format!("unexpected ignore_path_tested payload: {other:?}")),
-                }))
-            },
-        );
+        let seq = self.ignore_draft_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_arc = Arc::clone(&self.ignore_draft_gen);
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        let req = IpcRequest::TestIgnorePath {
+            root_id: scope_root_id,
+            sample_path: String::new(),
+            is_dir: false,
+            draft_pattern: Some(draft_pattern),
+            draft_root_id: scope_root_id,
+        };
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(&sock, &req).await {
+                Ok(IpcResponse::Ok(IpcPayload::IgnorePathTested(out))) => Ok(out),
+                Ok(IpcResponse::Ok(other)) => {
+                    Err(format!("unexpected ignore_path_tested payload: {other:?}"))
+                }
+                Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                Err(err) => Err(err.to_string()),
+            };
+            if gen_arc.load(Ordering::SeqCst) == seq {
+                let _ = tx.send(UiEvent::IgnoreDraftPreviewed(res));
+                if let Some(ctx) = ctx_cell.get() {
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     pub fn test_ignore_path(
@@ -1552,21 +1628,34 @@ impl IpcBridge {
         draft_pattern: Option<String>,
         draft_root_id: Option<i64>,
     ) {
-        self.spawn_ipc(
-            IpcRequest::TestIgnorePath {
-                root_id,
-                sample_path,
-                is_dir,
-                draft_pattern,
-                draft_root_id,
-            },
-            |res| {
-                UiEvent::IgnorePathTested(res.and_then(|p| match p {
-                    IpcPayload::IgnorePathTested(out) => Ok(out),
-                    other => Err(format!("unexpected ignore_path_tested payload: {other:?}")),
-                }))
-            },
-        );
+        let seq = self.ignore_test_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_arc = Arc::clone(&self.ignore_test_gen);
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        let req = IpcRequest::TestIgnorePath {
+            root_id,
+            sample_path,
+            is_dir,
+            draft_pattern,
+            draft_root_id,
+        };
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(&sock, &req).await {
+                Ok(IpcResponse::Ok(IpcPayload::IgnorePathTested(out))) => Ok(out),
+                Ok(IpcResponse::Ok(other)) => {
+                    Err(format!("unexpected ignore_path_tested payload: {other:?}"))
+                }
+                Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                Err(err) => Err(err.to_string()),
+            };
+            if gen_arc.load(Ordering::SeqCst) == seq {
+                let _ = tx.send(UiEvent::IgnorePathTested(res));
+                if let Some(ctx) = ctx_cell.get() {
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     pub fn analyze_noisy_folders(&self, root_id: Option<i64>, limit: usize) {
@@ -2521,6 +2610,184 @@ sleep 60
                 "Item3".to_string(),
             ],
             "Item2 must be skipped without hitting daemon, and Item3 must retry once after sync_busy"
+        );
+    }
+
+    #[test]
+    fn test_ipc_bridge_superseding_auth_login_suppresses_stale_cancelled_event() {
+        let p1_sock = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port1 = p1_sock.local_addr().unwrap().port();
+        drop(p1_sock);
+        let p2_sock = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port2 = p2_sock.local_addr().unwrap().port();
+        drop(p2_sock);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        let bridge = IpcBridge::new(paths, "http://127.0.0.1:1".to_string()).unwrap();
+
+        // Start login #1 on port1 and wait until its loopback listener is active.
+        bridge.start_native_oauth_login_with_options(
+            "cid-one".to_string(),
+            "csec-one".to_string(),
+            format!("http://127.0.0.1:{port1}/callback"),
+            Duration::from_secs(60),
+            false,
+        );
+        let deadline1 = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_url1 = false;
+        while std::time::Instant::now() < deadline1 {
+            if let Some(UiEvent::AuthUrlGenerated(u)) = bridge.try_recv() {
+                if u.contains("cid-one") {
+                    saw_url1 = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_url1, "expected AuthUrlGenerated for login #1");
+
+        // Immediately supersede login #1 with login #2 on port2.
+        bridge.start_native_oauth_login_with_options(
+            "cid-two".to_string(),
+            "csec-two".to_string(),
+            format!("http://127.0.0.1:{port2}/callback"),
+            Duration::from_secs(60),
+            false,
+        );
+
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_url2 = false;
+        let mut saw_stale_cancel = false;
+        while std::time::Instant::now() < deadline2 {
+            if let Some(ev) = bridge.try_recv() {
+                match ev {
+                    UiEvent::AuthUrlGenerated(u) if u.contains("cid-two") => {
+                        saw_url2 = true;
+                        break;
+                    }
+                    UiEvent::AuthFlowCancelled => {
+                        saw_stale_cancel = true;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Drain briefly to make sure no delayed `AuthFlowCancelled` from login #1 arrives.
+        std::thread::sleep(Duration::from_millis(60));
+        while let Some(ev) = bridge.try_recv() {
+            if matches!(ev, UiEvent::AuthFlowCancelled) {
+                saw_stale_cancel = true;
+            }
+        }
+        assert!(saw_url2, "expected AuthUrlGenerated for login #2");
+        assert!(
+            !saw_stale_cancel,
+            "superseded login #1 must NEVER emit a stale AuthFlowCancelled that clobbers login #2"
+        );
+
+        // Explicit cancel of active login #2 MUST still emit AuthFlowCancelled!
+        assert!(bridge.cancel_auth_login());
+        let deadline3 = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_active_cancel = false;
+        while std::time::Instant::now() < deadline3 {
+            if let Some(UiEvent::AuthFlowCancelled) = bridge.try_recv() {
+                saw_active_cancel = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_active_cancel,
+            "explicit cancel of active login #2 must still emit AuthFlowCancelled"
+        );
+    }
+
+    #[test]
+    fn test_ipc_bridge_ignore_path_tester_drops_stale_out_of_order_responses() {
+        use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_root = tmp.path().join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let paths = AppPaths::from_root(&state_root);
+        let sock_for_srv = paths.socket_path();
+
+        let srv_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let srv_handle = srv_rt.spawn(async move {
+            let listener = IpcServerListener::bind(&sock_for_srv).await.unwrap();
+            let _ = ready_tx.send(());
+            let mut conns = Vec::new();
+            for _ in 0..2 {
+                let Ok(stream) = listener.accept().await else {
+                    break;
+                };
+                conns.push(tokio::spawn(async move {
+                    let (r, mut w) = split_ipc_server_stream(stream);
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    let req: IpcRequest = serde_json::from_str(&line).unwrap();
+                    if let IpcRequest::TestIgnorePath { sample_path, .. } = req {
+                        if sample_path == "slow-stale.log" {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        let resp = IpcResponse::Ok(IpcPayload::IgnorePathTested(Box::new(
+                            IgnorePathTestResultDto {
+                                sample_path: sample_path.clone(),
+                                is_dir: false,
+                                root_id: None,
+                                root_name: None,
+                                current: openboxsync_core::ignore::IgnorePathEvaluation {
+                                    ignored: sample_path.ends_with(".log"),
+                                    matched_layer: None,
+                                    matched_pattern: None,
+                                    matched_ancestor_dir: None,
+                                    kept_by_negation: false,
+                                },
+                                draft_pattern: None,
+                                draft_evaluation: None,
+                                draft_tracked_preview: None,
+                            },
+                        )));
+                        let mut bytes = serde_json::to_vec(&resp).unwrap();
+                        bytes.push(b'\n');
+                        w.write_all(&bytes).await.unwrap();
+                        w.flush().await.unwrap();
+                    }
+                }));
+            }
+            for c in conns {
+                let _ = c.await;
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let bridge = IpcBridge::new(paths, "http://127.0.0.1:1".to_string()).unwrap();
+        bridge.test_ignore_path(None, "slow-stale.log".to_string(), false, None, None);
+        bridge.test_ignore_path(None, "fast-fresh.rs".to_string(), false, None, None);
+
+        srv_rt.block_on(srv_handle).unwrap();
+        // Allow both spawned bridge tasks to complete and enqueue any events.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut received = Vec::new();
+        while let Some(ev) = bridge.try_recv() {
+            if let UiEvent::IgnorePathTested(Ok(res)) = ev {
+                received.push(res.sample_path);
+            }
+        }
+        assert_eq!(
+            received,
+            vec!["fast-fresh.rs".to_string()],
+            "delayed stale IgnorePathTested response must be dropped instead of overwriting newer result"
         );
     }
 }

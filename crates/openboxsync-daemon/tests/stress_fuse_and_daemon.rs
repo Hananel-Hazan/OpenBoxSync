@@ -1158,3 +1158,223 @@ async fn test_stress_multiprocess_online_only_fuse_and_watched_local_sync() {
         rss_after,
     );
 }
+
+/// Regression test verifying live `OnlineOnly` `/dev/fuse` folder rename (`ProjectAlpha -> ProjectBeta`)
+/// while child files inside `ProjectAlpha` have:
+/// 1) an actively delayed in-flight upload (`uploading_child.txt`),
+/// 2) an open writable handle (`live_open.txt`) that continues writing AFTER the folder rename, and
+/// 3) an offline-created dirty file (`draft_child.txt`).
+/// Proves SQLite `dirty_staging_files` rebinds cleanly, in-flight uploads never unlink live staging
+/// files or resurrect ghost inodes under root/`ProjectAlpha`, and all child files converge on Box.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stress_fuse_folder_rename_with_dirty_and_uploading_child_files() {
+    if !probe_fuse_available() {
+        eprintln!("skipping FUSE dirty-folder-rename stress test: /dev/fuse unavailable");
+        return;
+    }
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(MockBoxState::new(server.uri())));
+    {
+        let mut st = state.lock().unwrap();
+        st.add_folder("root_online", "OnlineBox", None);
+        st.add_folder("proj_alpha", "ProjectAlpha", Some("root_online"));
+        st.add_file(
+            "proj_alpha",
+            "existing_notes.txt",
+            b"original-remote-notes".to_vec(),
+        );
+    }
+
+    let upload_delay = Arc::new(AtomicU64::new(0));
+    Mock::given(any())
+        .respond_with(DaemonBoxResponder {
+            state: Arc::clone(&state),
+            upload_delay_ms: Arc::clone(&upload_delay),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    paths.ensure_dirs().unwrap();
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let fuse_dir = tmp.path().join("OnlineBoxRenameMount");
+    let _mount_guard = MountCleanupGuard(fuse_dir.clone());
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("fuse-rename-dirty-machine").unwrap();
+    let mounts =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    let online_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "root_online",
+        "OnlineBox",
+        SyncMode::OnlineOnly,
+        &fuse_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let mut env = make_test_env(paths.clone(), real_home, "fuse-rename-dirty-machine");
+    env.mount_table = mounts.clone();
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.headless_mode = true;
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+    cfg.use_live_mount_table = true;
+    cfg.settle_debounce = Duration::from_millis(40);
+    cfg.hydration_config = HydrationConfig {
+        block_size_bytes: 64 * 1024,
+        ..HydrationConfig::default()
+    };
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // Wait for FUSE mount to expose `ProjectAlpha/existing_notes.txt`.
+    let alpha_dir = fuse_dir.join("ProjectAlpha");
+    let beta_dir = fuse_dir.join("ProjectBeta");
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_deadline {
+        if alpha_dir.join("existing_notes.txt").is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        alpha_dir.join("existing_notes.txt").is_file(),
+        "FUSE mount did not expose ProjectAlpha/existing_notes.txt"
+    );
+
+    // Hold uploads for 300ms so `existing_notes.txt` is actively uploading when we rename the folder!
+    upload_delay.store(300, Ordering::SeqCst);
+
+    // 1. Open `live_open.txt` and keep its writable fd OPEN across the folder rename!
+    let mut live_open_fd = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(alpha_dir.join("live_open.txt"))
+        .unwrap();
+    live_open_fd.write_all(b"part-before-rename|").unwrap();
+
+    // 2. Create `draft_child.txt` (brand-new file; enters coalesced new-file flush window).
+    fs::write(
+        alpha_dir.join("draft_child.txt"),
+        b"draft-created-before-rename",
+    )
+    .unwrap();
+
+    // 3. Edit `existing_notes.txt` in a background thread (its close triggers a 300ms Box upload!).
+    let notes_path = alpha_dir.join("existing_notes.txt");
+    let notes_writer = std::thread::spawn(move || {
+        fs::write(&notes_path, b"edited-notes-mid-upload-during-rename").unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 4. Rename `ProjectAlpha -> ProjectBeta` right while `existing_notes.txt` is uploading,
+    //    `draft_child.txt` is staged, and `live_open.txt` has an open writable handle!
+    fs::rename(&alpha_dir, &beta_dir).unwrap();
+
+    // Write the second half into the STILL-OPEN handle (which was opened under `ProjectAlpha`) and close!
+    live_open_fd.write_all(b"part-after-rename").unwrap();
+    live_open_fd.flush().unwrap();
+    drop(live_open_fd);
+
+    notes_writer.join().unwrap();
+
+    // Immediately verify reading all three children under `ProjectBeta` returns exact local edits!
+    assert_eq!(
+        fs::read(beta_dir.join("existing_notes.txt")).unwrap(),
+        b"edited-notes-mid-upload-during-rename"
+    );
+    assert_eq!(
+        fs::read(beta_dir.join("draft_child.txt")).unwrap(),
+        b"draft-created-before-rename"
+    );
+    assert_eq!(
+        fs::read(beta_dir.join("live_open.txt")).unwrap(),
+        b"part-before-rename|part-after-rename"
+    );
+    // And verify no ghost `ProjectAlpha` or root-level `existing_notes.txt` was resurrected!
+    assert!(!alpha_dir.exists(), "old ProjectAlpha must not reappear");
+    assert!(
+        !fuse_dir.join("existing_notes.txt").exists(),
+        "in-flight upload must NEVER resurrect a ghost inode at root"
+    );
+
+    // Allow remaining uploads to finish quickly and verify 100% convergence on Box + SQLite!
+    upload_delay.store(0, Ordering::SeqCst);
+    let _ = IpcClient::send(
+        &sock,
+        &IpcRequest::SyncNow {
+            root_id: Some(online_root.id),
+        },
+    )
+    .await;
+
+    let conv_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let converged = {
+            let st = state.lock().unwrap();
+            let remote = st.collect_rel_files("root_online");
+            remote
+                .get("ProjectBeta/existing_notes.txt")
+                .is_some_and(|(_, b)| b == b"edited-notes-mid-upload-during-rename")
+                && remote
+                    .get("ProjectBeta/draft_child.txt")
+                    .is_some_and(|(_, b)| b == b"draft-created-before-rename")
+                && remote
+                    .get("ProjectBeta/live_open.txt")
+                    .is_some_and(|(_, b)| b == b"part-before-rename|part-after-rename")
+        };
+        if converged {
+            break;
+        }
+        assert!(
+            Instant::now() < conv_deadline,
+            "renamed folder children did not converge on Box: {:?}",
+            state
+                .lock()
+                .unwrap()
+                .collect_rel_files("root_online")
+                .keys()
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify SQLite has zero stranded dirty rows under `ProjectAlpha/...` or `ProjectBeta/...`.
+    let db_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let store_chk = StateStore::open_in_app_paths(&paths).unwrap();
+        let remaining = store_chk
+            .list_dirty_staging_for_root(online_root.id)
+            .unwrap();
+        if remaining.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < db_deadline,
+            "expected 0 stranded dirty staging rows after folder rename convergence, got: {remaining:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    daemon.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+        .await
+        .expect("daemon shutdown after FUSE dirty-folder-rename timed out");
+}

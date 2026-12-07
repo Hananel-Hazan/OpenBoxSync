@@ -1991,3 +1991,351 @@ async fn test_stress_hydration_cache_pressure_pinning_offline_edits_and_flush_ra
          clean_after_evict=0B, dirty_preserved=100%"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stress_hydration_concurrent_rename_conflict_cow_readonly_cache_and_seq_gc() {
+    let server = MockServer::start().await;
+    let base_url = server.uri();
+    let state = Arc::new(Mutex::new(MockBoxState::new(
+        base_url.clone(),
+        "root-online",
+        "OnlineBox",
+        256 * 1024,
+    )));
+
+    let seeded_read = state.lock().unwrap().seed_file(
+        "root-online",
+        "readonly_probe.bin",
+        deterministic_bytes(64 * 1024, 9901),
+    );
+    let seeded_conflict =
+        state
+            .lock()
+            .unwrap()
+            .seed_file("root-online", "conflict_race.txt", b"remote-v1".to_vec());
+
+    let upload_started = Arc::new(tokio::sync::Notify::new());
+    let mut responder = StatefulBoxResponder::new(Arc::clone(&state));
+    let upload_delay = Arc::clone(&responder.upload_delay_ms);
+    let transient_503 = Arc::clone(&responder.transient_503_budget);
+    responder.upload_started_notify = Some(Arc::clone(&upload_started));
+
+    Mock::given(any())
+        .respond_with(responder)
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    app_paths.ensure_dirs().unwrap();
+    let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+    let mount_dir = tmp.path().join("OnlineMount");
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "root-online",
+        "OnlineBox",
+        SyncMode::OnlineOnly,
+        &mount_dir,
+        None,
+    )
+    .unwrap();
+
+    let client = Arc::new(
+        BoxApiClient::new(
+            Arc::new(StaticAuth),
+            BoxApiConfig {
+                api_base_url: base_url.clone(),
+                upload_base_url: base_url.clone(),
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(5),
+                request_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap(),
+    );
+    let manager = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        Arc::clone(&client),
+        HydrationConfig {
+            block_size_bytes: 32 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Concurrent file rename (`rename_src.txt` -> `rename_dst.txt`) while `flush_dirty_file`
+    //    is actively uploading: `flush_dirty_file` MUST NOT unlink the rebound row's staging file
+    //    (on either success OR transient failure)!
+    let rename_bytes = b"must-survive-concurrent-rename-during-flush".to_vec();
+    {
+        let h = manager
+            .open_writable_new(root.id, "root-online", "rename_src.txt", true)
+            .await
+            .unwrap();
+        h.write_at(0, &rename_bytes).unwrap();
+        h.sync_and_close().unwrap();
+    }
+    upload_delay.store(140, Ordering::SeqCst);
+    let mgr_c = Arc::clone(&manager);
+    let flush_task =
+        tokio::spawn(async move { mgr_c.flush_dirty_file(root.id, "rename_src.txt").await });
+    tokio::time::timeout(Duration::from_secs(5), upload_started.notified())
+        .await
+        .expect("upload for rename_src.txt should start promptly");
+
+    // Duplicate concurrent flush on the exact same path must be deduplicated immediately!
+    let dup_res = manager
+        .flush_dirty_file(root.id, "rename_src.txt")
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_res,
+        DirtyFlushOutcome::SkippedOpenHandle,
+        "concurrent duplicate flush_dirty_file must skip instead of racing a second upload"
+    );
+
+    // Rename the file while upload is still in flight!
+    let (rebound, _) = manager
+        .rebind_dirty_staging_target(
+            root.id,
+            "rename_src.txt",
+            "rename_dst.txt",
+            "root-online",
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = flush_task.await.unwrap().unwrap();
+
+    // CRITICAL: `rename_dst.txt`'s staging file MUST still exist on disk with exact bytes!
+    let dst_row = store
+        .get_dirty_staging_by_rel_path(root.id, "rename_dst.txt")
+        .unwrap()
+        .expect("rebound dirty row must remain in SQLite");
+    assert_eq!(dst_row.id, rebound.id);
+    assert!(
+        std::path::Path::new(&dst_row.staging_path).is_file(),
+        "flush_dirty_file must NEVER unlink a staging file still owned by a rebound row!"
+    );
+    assert_eq!(fs::read(&dst_row.staging_path).unwrap(), rename_bytes);
+
+    // Now test the SAME concurrent rename when the in-flight upload FAILS with HTTP 503!
+    transient_503.store(1, Ordering::SeqCst);
+    upload_delay.store(140, Ordering::SeqCst);
+    let mgr_fail = Arc::clone(&manager);
+    let fail_task =
+        tokio::spawn(async move { mgr_fail.flush_dirty_file(root.id, "rename_dst.txt").await });
+    // Even if 503 returns immediately before delay, test rebind safety after fail or concurrently:
+    let _ = manager
+        .rebind_dirty_staging_target(
+            root.id,
+            "rename_dst.txt",
+            "rename_dst_after_err.txt",
+            "root-online",
+            None,
+        )
+        .await
+        .unwrap();
+    let _ = fail_task.await.unwrap();
+    let err_row = store
+        .get_dirty_staging_by_rel_path(root.id, "rename_dst_after_err.txt")
+        .unwrap()
+        .expect("rebound dirty row must survive failed in-flight flush");
+    assert!(
+        std::path::Path::new(&err_row.staging_path).is_file(),
+        "failed flush_dirty_file must NEVER unlink a rebound staging file"
+    );
+    assert_eq!(fs::read(&err_row.staging_path).unwrap(), rename_bytes);
+    transient_503.store(0, Ordering::SeqCst);
+    upload_delay.store(0, Ordering::SeqCst);
+    let final_rebound_flush = manager
+        .flush_dirty_file(root.id, "rename_dst_after_err.txt")
+        .await
+        .unwrap();
+    assert!(matches!(
+        final_rebound_flush,
+        DirtyFlushOutcome::Uploaded { .. }
+    ));
+
+    // 2. Copy-on-write fork on O_TRUNC while upload is actively reading `stg_path`:
+    //    the in-flight upload MUST send 100% intact v1 bytes (never torn/empty!) while the new
+    //    writer writes v2 into a separate `.stg` file, and the old `.stg` file is cleaned up!
+    let cow_v1 = b"cow-immutable-snapshot-version-one-payload".to_vec();
+    let cow_v2 = b"cow-forked-version-two-payload".to_vec();
+    let old_stg_path = {
+        let h = manager
+            .open_writable_new(root.id, "root-online", "cow_file.txt", true)
+            .await
+            .unwrap();
+        h.write_at(0, &cow_v1).unwrap();
+        let row = h.sync_and_close().unwrap();
+        row.staging_path
+    };
+    upload_delay.store(140, Ordering::SeqCst);
+    let mgr_cow = Arc::clone(&manager);
+    let cow_flush =
+        tokio::spawn(async move { mgr_cow.flush_dirty_file(root.id, "cow_file.txt").await });
+    tokio::time::timeout(Duration::from_secs(5), upload_started.notified())
+        .await
+        .expect("cow upload should start promptly");
+
+    let new_stg_path = {
+        let h = manager
+            .open_writable_new(root.id, "root-online", "cow_file.txt", true)
+            .await
+            .unwrap();
+        h.write_at(0, &cow_v2).unwrap();
+        let row = h.sync_and_close().unwrap();
+        row.staging_path
+    };
+    assert_ne!(
+        old_stg_path, new_stg_path,
+        "opening a file for write while actively uploading must copy-on-write fork to a new .stg file"
+    );
+    let cow_first = cow_flush.await.unwrap().unwrap();
+    assert!(matches!(cow_first, DirtyFlushOutcome::Uploaded { .. }));
+    assert!(
+        !std::path::Path::new(&old_stg_path).exists(),
+        "superseded immutable snapshot .stg must be cleaned up once v1 upload finishes"
+    );
+    assert_eq!(fs::read(&new_stg_path).unwrap(), cow_v2);
+    upload_delay.store(0, Ordering::SeqCst);
+    let cow_second = manager
+        .flush_dirty_file(root.id, "cow_file.txt")
+        .await
+        .unwrap();
+    assert!(matches!(cow_second, DirtyFlushOutcome::Uploaded { .. }));
+    {
+        let st = state.lock().unwrap();
+        let remote = st.collect_rel_files("root-online");
+        assert_eq!(remote["cow_file.txt"].0, sha1_hex(&cow_v2));
+    }
+
+    // 3. Concurrent edit during `412 PreconditionFailed` conflict-copy upload:
+    //    newer edits MUST survive and stay `PendingUpload` (never unlinked when conflict copy finishes)!
+    let conflict_spec = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: seeded_conflict.id.clone(),
+        parent_box_id: "root-online".to_string(),
+        rel_path: "conflict_race.txt".to_string(),
+        size: seeded_conflict.bytes.len() as u64,
+        sha1: Some(seeded_conflict.sha1.clone()),
+        etag: Some(seeded_conflict.etag.to_string()),
+        content_modified_at: Some(seeded_conflict.content_modified_at.clone()),
+    };
+    {
+        let h = manager
+            .open_writable_existing(&conflict_spec, true)
+            .await
+            .unwrap();
+        h.write_at(0, b"local-conflict-v1").unwrap();
+        h.sync_and_close().unwrap();
+    }
+    // Bump remote etag so the next version upload gets 412 PreconditionFailed and uploads a conflict copy!
+    {
+        let mut st = state.lock().unwrap();
+        let f = st.files.get_mut(&seeded_conflict.id).unwrap();
+        f.etag += 1;
+        f.bytes = Arc::new(b"remote-v2-changed-concurrently".to_vec());
+        f.sha1 = sha1_hex(&f.bytes);
+    }
+    upload_delay.store(140, Ordering::SeqCst);
+    let mgr_conf = Arc::clone(&manager);
+    let conf_flush = tokio::spawn(async move {
+        mgr_conf
+            .flush_dirty_file(root.id, "conflict_race.txt")
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), upload_started.notified())
+        .await
+        .expect("412 version attempt should start");
+
+    let newer_v2_during_412 = b"newer-edit-written-during-412-conflict-upload".to_vec();
+    {
+        let h = manager
+            .open_writable_existing(&conflict_spec, true)
+            .await
+            .unwrap();
+        h.write_at(0, &newer_v2_during_412).unwrap();
+        h.sync_and_close().unwrap();
+    }
+    let conf_outcome = conf_flush.await.unwrap().unwrap();
+    assert!(matches!(conf_outcome, DirtyFlushOutcome::Conflict { .. }));
+    let surviving_after_412 = store
+        .get_dirty_staging_by_rel_path(root.id, "conflict_race.txt")
+        .unwrap()
+        .expect("newer edit written during 412 conflict upload MUST NOT be deleted!");
+    assert_eq!(
+        fs::read(&surviving_after_412.staging_path).unwrap(),
+        newer_v2_during_412
+    );
+    // Clean up conflict_race dirty row via discard helper (verifying discard_dirty_staging too).
+    let discarded = manager
+        .discard_dirty_staging(root.id, "conflict_race.txt", None)
+        .await
+        .unwrap();
+    assert!(discarded.is_some());
+    assert!(!std::path::Path::new(&surviving_after_412.staging_path).exists());
+
+    // 4. Unwritable/faulted blocks cache directory (simulating ENOSPC / EROFS / write failure
+    //    mid-hydration): replace empty `blocks/` with a regular file so atomic block writes fail
+    //    genuinely on every OS; streaming reads must still return exact bytes without leaking
+    //    cache reservations or touching dirty staging files!
+    {
+        let blocks_dir = app_paths.default_hydration_cache_dir().join("blocks");
+        let _ = fs::remove_dir_all(&blocks_dir);
+        fs::write(&blocks_dir, b"blocks-write-fault-sentinel").unwrap();
+
+        struct RestoreBlocksDir(std::path::PathBuf);
+        impl Drop for RestoreBlocksDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+                let _ = fs::create_dir_all(&self.0);
+            }
+        }
+        let _restore = RestoreBlocksDir(blocks_dir.clone());
+
+        let probe_spec = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: seeded_read.id.clone(),
+            parent_box_id: "root-online".to_string(),
+            rel_path: "readonly_probe.bin".to_string(),
+            size: seeded_read.bytes.len() as u64,
+            sha1: Some(seeded_read.sha1.clone()),
+            etag: Some(seeded_read.etag.to_string()),
+            content_modified_at: Some(seeded_read.content_modified_at.clone()),
+        };
+        let mut buf = vec![0u8; seeded_read.bytes.len()];
+        let n = manager.read_at(&probe_spec, 0, &mut buf).await.unwrap();
+        assert_eq!(n, seeded_read.bytes.len());
+        assert_eq!(buf, *seeded_read.bytes);
+        let st = manager.stats().await.unwrap();
+        assert_eq!(
+            st.clean_cache_bytes, 0,
+            "failed cache block writes must leave 0 clean bytes and 0 leaked reservations"
+        );
+        assert_eq!(st.active_read_blocks, 0);
+    }
+
+    // 5. `dirty_mutation_seq` memory-leak regression check across 150 distinct files:
+    upload_delay.store(0, Ordering::SeqCst);
+    for i in 0..150usize {
+        let rel = format!("seq_gc_{i:03}.txt");
+        let h = manager
+            .open_writable_new(root.id, "root-online", &rel, true)
+            .await
+            .unwrap();
+        h.write_at(0, format!("payload-{i}").as_bytes()).unwrap();
+        h.sync_and_close().unwrap();
+        let out = manager.flush_dirty_file(root.id, &rel).await.unwrap();
+        assert!(matches!(out, DirtyFlushOutcome::Uploaded { .. }));
+    }
+    assert_eq!(
+        manager.tracked_dirty_seq_entries(),
+        0,
+        "dirty_mutation_seq must be garbage-collected to 0 entries after dirty files flush"
+    );
+}
