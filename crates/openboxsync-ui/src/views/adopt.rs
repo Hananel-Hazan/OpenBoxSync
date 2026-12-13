@@ -268,31 +268,35 @@ fn render_step_configure(
         .show(ui, |ui| {
             ui.label("Local Directory:");
             ui.horizontal(|ui| {
-                ui.add_enabled(
+                let dir_resp = ui.add_enabled(
                     !is_busy,
                     egui::TextEdit::singleline(&mut modal.local_dir).desired_width(420.0),
                 );
+                if dir_resp.changed() {
+                    modal.invalidate_preview_on_config_change();
+                }
                 if ui
                     .add_enabled(!is_busy, egui::Button::new("Browse..."))
                     .clicked()
                 {
-                    bridge.pick_directory(
-                        DirPickTarget::AdoptLocalDir,
-                        PathBuf::from(&modal.local_dir),
-                    );
+                    let expanded = state.expand_ui_path(&modal.local_dir);
+                    bridge.pick_directory(DirPickTarget::AdoptLocalDir, PathBuf::from(expanded));
                 }
             });
             ui.end_row();
 
             ui.label("Box Folder ID:");
             ui.horizontal(|ui| {
-                ui.add_enabled(
+                let box_resp = ui.add_enabled(
                     !is_busy,
                     egui::TextEdit::singleline(&mut modal.box_folder_id).desired_width(140.0),
                 )
                 .on_hover_text(
                     "Use `0` for your entire Box root (\"All Files\"), or enter a specific Box folder ID.",
                 );
+                if box_resp.changed() {
+                    modal.invalidate_preview_on_config_change();
+                }
                 ui.label("Friendly Name:");
                 ui.add_enabled(
                     !is_busy,
@@ -322,22 +326,27 @@ fn render_step_configure(
         });
 
     ui.add_space(6.0);
-    ui.add_enabled(
-        !is_busy,
-        egui::Checkbox::new(
-            &mut modal.exclude_absent_top_folders,
-            "Only sync Box folders already on this computer (skip remote-only folders, recommended)",
-        ),
-    )
-    .on_hover_text(
-        "Any Box folder that isn't already on disk will be skipped automatically instead of downloaded. You can add it later anytime from My Folders.",
-    );
+    let opt_resp = ui
+        .add_enabled(
+            !is_busy,
+            egui::Checkbox::new(
+                &mut modal.exclude_absent_top_folders,
+                "Only sync Box folders already on this computer (skip remote-only folders, recommended)",
+            ),
+        )
+        .on_hover_text(
+            "Any Box folder that isn't already on disk will be skipped automatically instead of downloaded. You can add it later anytime from My Folders.",
+        );
+    if opt_resp.changed() {
+        modal.invalidate_preview_on_config_change();
+    }
 
     ui.add_space(8.0);
     let palette = state.palette();
 
     // Live path validation & non-empty indicator
-    let trimmed_dir = modal.local_dir.trim();
+    let expanded_dir = state.expand_ui_path(modal.local_dir.trim());
+    let trimmed_dir = expanded_dir.trim();
     let dir_path = Path::new(trimmed_dir);
     let path_check = validate_sync_path_not_in_state_root(trimmed_dir, state.paths.root())
         .and_then(|_| {
@@ -415,8 +424,9 @@ fn render_step_configure(
             modal.job_progress = None;
             modal.cancel_requested = false;
             modal.last_error = None;
+            modal.local_dir = trimmed_dir.to_string();
             bridge.scan_adoption(
-                modal.local_dir.trim().to_string(),
+                trimmed_dir.to_string(),
                 modal.box_folder_id.trim().to_string(),
                 modal.scan_options(),
             );
@@ -446,6 +456,11 @@ fn render_step_review(
     is_busy: bool,
     close_now: &mut bool,
 ) {
+    if !modal.preview_matches_current_inputs() {
+        modal.invalidate_preview_on_config_change();
+        modal.step = AdoptionWizardStep::Configure;
+        return;
+    }
     let Some(preview) = modal.preview.clone() else {
         modal.step = AdoptionWizardStep::Configure;
         return;
@@ -453,6 +468,28 @@ fn render_step_review(
     let palette = state.palette();
     let density = state.density();
 
+    egui::ScrollArea::vertical()
+        .id_salt("adopt_step2_outer_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            render_step_review_inner(
+                ui, state, bridge, modal, &preview, palette, density, is_busy, close_now,
+            );
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_step_review_inner(
+    ui: &mut egui::Ui,
+    state: &UiAppState,
+    bridge: &IpcBridge,
+    modal: &mut AdoptionModalState,
+    preview: &openboxsync_core::adopt::AdoptionPreview,
+    palette: ThemePalette,
+    density: crate::theme::UiDensity,
+    is_busy: bool,
+    close_now: &mut bool,
+) {
     // 1. Summary card
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
@@ -794,12 +831,18 @@ fn render_step_review(
             } else {
                 Some(modal.root_name.trim().to_string())
             };
+            let preview_local_str = preview.local_dir.display().to_string();
+            let bound_override = modal
+                .local_override_path
+                .as_ref()
+                .filter(|ov| Path::new(state.expand_ui_path(ov).trim()) == preview.local_dir)
+                .map(|_| preview_local_str.clone());
             bridge.execute_adoption(
-                modal.local_dir.trim().to_string(),
-                modal.box_folder_id.trim().to_string(),
+                preview_local_str,
+                preview.box_folder_id.clone(),
                 name_opt,
                 modal.sync_mode,
-                modal.local_override_path.clone(),
+                bound_override,
                 modal.scan_options(),
                 modal.build_plan(),
                 true,
@@ -1230,7 +1273,7 @@ fn render_rename_online_only_modal(
                 modal.busy = true;
                 modal.last_error = None;
                 let parent_opt = if modal.move_parent {
-                    Some(modal.new_parent_path.trim().to_string())
+                    Some(state.expand_ui_path(modal.new_parent_path.trim()))
                 } else {
                     None
                 };

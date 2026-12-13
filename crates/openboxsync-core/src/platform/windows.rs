@@ -1013,6 +1013,25 @@ fn try_lock_file_exclusive(file: &File) -> io::Result<bool> {
 }
 
 impl AdvisoryFileLock {
+    pub fn try_acquire_exclusive(lock_path: &Path) -> io::Result<Option<Self>> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+
+        if try_lock_file_exclusive(&file)? {
+            Ok(Some(Self { file }))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub async fn acquire_exclusive(
         lock_path: &Path,
         mut cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,

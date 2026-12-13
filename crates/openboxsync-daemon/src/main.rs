@@ -1935,6 +1935,38 @@ fn summarize_pin_batch_notification(
     (partial_verb.to_string(), body, NotificationUrgency::Normal)
 }
 
+async fn notify_cli_ipc_error(
+    notifier: &Arc<dyn Notifier>,
+    notify_enabled: bool,
+    err: &anyhow::Error,
+    not_running_body: &str,
+) {
+    if !notify_enabled {
+        return;
+    }
+    let is_timeout = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<openboxsync_core::ipc::IpcError>())
+        .is_some_and(|ipc_err| ipc_err.is_timeout());
+    if is_timeout {
+        notifier
+            .notify(
+                "OpenBoxSync Is Busy",
+                "OpenBoxSync is still finishing another operation. Please try again shortly.",
+                NotificationUrgency::Normal,
+            )
+            .await;
+    } else {
+        notifier
+            .notify(
+                "OpenBoxSync Is Not Running",
+                not_running_body,
+                NotificationUrgency::Normal,
+            )
+            .await;
+    }
+}
+
 async fn send_ipc_with_delayed_notice(
     sock: &Path,
     req: &IpcRequest,
@@ -2020,21 +2052,21 @@ async fn run_sync_command(
     let req = IpcRequest::SyncNow {
         root_id: args.root_id,
     };
-    let resp = match IpcClient::send(&sock, &req).await {
+    let resp = match IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT).await {
         Ok(r) => r,
         Err(err) => {
-            if notify_enabled {
-                notifier
-                    .notify(
-                        "OpenBoxSync Is Not Running",
-                        "Start OpenBoxSync first, then try syncing again.",
-                        NotificationUrgency::Normal,
-                    )
-                    .await;
-            }
-            return Err(err).with_context(|| {
-                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
-            });
+            let wrapped = anyhow::Error::new(err).context(format!(
+                "failed to contact OpenBoxSync daemon at {}",
+                sock.display()
+            ));
+            notify_cli_ipc_error(
+                &notifier,
+                notify_enabled,
+                &wrapped,
+                "Start OpenBoxSync first, then try syncing again.",
+            )
+            .await;
+            return Err(wrapped);
         }
     };
 
@@ -2093,18 +2125,18 @@ async fn run_pin_command(
     let status_resp = match IpcClient::send(&sock, &IpcRequest::Status).await {
         Ok(r) => r,
         Err(err) => {
-            if notify_enabled {
-                notifier
-                    .notify(
-                        "OpenBoxSync Is Not Running",
-                        "Start OpenBoxSync first, then try again.",
-                        NotificationUrgency::Normal,
-                    )
-                    .await;
-            }
-            return Err(err).with_context(|| {
-                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
-            });
+            let wrapped = anyhow::Error::new(err).context(format!(
+                "failed to contact OpenBoxSync daemon at {}",
+                sock.display()
+            ));
+            notify_cli_ipc_error(
+                &notifier,
+                notify_enabled,
+                &wrapped,
+                "Start OpenBoxSync first, then try again.",
+            )
+            .await;
+            return Err(wrapped);
         }
     };
     let mut roots = match status_resp {
@@ -2467,15 +2499,13 @@ async fn run_unsync_command(
     {
         Ok(r) => r,
         Err(err) => {
-            if notify_enabled {
-                notifier
-                    .notify(
-                        "OpenBoxSync Is Not Running",
-                        "Start OpenBoxSync first, then try again.",
-                        NotificationUrgency::Normal,
-                    )
-                    .await;
-            }
+            notify_cli_ipc_error(
+                &notifier,
+                notify_enabled,
+                &err,
+                "Start OpenBoxSync first, then try again.",
+            )
+            .await;
             return Err(err);
         }
     };
@@ -2762,15 +2792,13 @@ async fn run_refresh_paths_nonempty(
     {
         Ok(r) => r,
         Err(err) => {
-            if notify_enabled {
-                notifier
-                    .notify(
-                        "OpenBoxSync Is Not Running",
-                        "Start OpenBoxSync first, then try again.",
-                        NotificationUrgency::Normal,
-                    )
-                    .await;
-            }
+            notify_cli_ipc_error(
+                &notifier,
+                notify_enabled,
+                &err,
+                "Start OpenBoxSync first, then try again.",
+            )
+            .await;
             return Err(err);
         }
     };
@@ -3165,15 +3193,13 @@ async fn run_make_online_only_command(
     {
         Ok(r) => r,
         Err(err) => {
-            if notify_enabled {
-                notifier
-                    .notify(
-                        "OpenBoxSync Is Not Running",
-                        "Start OpenBoxSync first, then try again.",
-                        NotificationUrgency::Normal,
-                    )
-                    .await;
-            }
+            notify_cli_ipc_error(
+                &notifier,
+                notify_enabled,
+                &err,
+                "Start OpenBoxSync first, then try again.",
+            )
+            .await;
             return Err(err);
         }
     };
@@ -3269,15 +3295,13 @@ async fn run_restore_local_command(
     {
         Ok(r) => r,
         Err(err) => {
-            if notify_enabled {
-                notifier
-                    .notify(
-                        "OpenBoxSync Is Not Running",
-                        "Start OpenBoxSync first, then try again.",
-                        NotificationUrgency::Normal,
-                    )
-                    .await;
-            }
+            notify_cli_ipc_error(
+                &notifier,
+                notify_enabled,
+                &err,
+                "Start OpenBoxSync first, then try again.",
+            )
+            .await;
             return Err(err);
         }
     };

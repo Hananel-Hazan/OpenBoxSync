@@ -164,6 +164,12 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
                         }
                         RecoveryIssue::SyncRootMissing { root_id, path }
                         | RecoveryIssue::SyncRootUnmounted { root_id, path, .. } => {
+                            let raw_entry = state
+                                .relink_inputs
+                                .entry(*root_id)
+                                .or_insert_with(|| path.display().to_string())
+                                .clone();
+                            let expanded_entry = state.expand_ui_path(&raw_entry);
                             let entry = state
                                 .relink_inputs
                                 .entry(*root_id)
@@ -174,12 +180,14 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
                                 if ui.button("Browse...").clicked() {
                                     bridge.pick_directory(
                                         DirPickTarget::RecoveryRelink(*root_id),
-                                        PathBuf::from(entry.as_str()),
+                                        PathBuf::from(&expanded_entry),
                                     );
                                 }
                             });
-                            let check =
-                                validate_sync_path_not_in_state_root(entry, state.paths.root());
+                            let check = validate_sync_path_not_in_state_root(
+                                &expanded_entry,
+                                state.paths.root(),
+                            );
                             if let Err(ref err) = check {
                                 ui.colored_label(palette.danger, err);
                             }
@@ -200,7 +208,7 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
                                 {
                                     bridge.apply_recovery(RecoveryAction::RelinkRoot {
                                         root_id: *root_id,
-                                        new_path: entry.clone(),
+                                        new_path: expanded_entry.clone(),
                                     });
                                 }
                                 if ui

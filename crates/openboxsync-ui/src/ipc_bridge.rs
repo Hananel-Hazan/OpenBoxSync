@@ -28,6 +28,7 @@ use openboxsync_core::paths::{
     open_url_on_host, sanitize_host_command_env, spawn_detached_daemon, AppPaths,
     DetachedDaemonLaunch, RealUserHome,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -163,8 +164,20 @@ struct QueuedMutationJob {
     spec: StatusActionSpec,
 }
 
+pub const UI_INSTANCE_LOCK_FILENAME: &str = "ui-instance.lock";
+pub const UI_ACTIVATE_FILENAME: &str = "ui-activate.json";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiActivationSignal {
+    pub tab: Option<String>,
+    pub open_adopt: bool,
+    pub open_cloud_here: bool,
+    pub target_path: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum UiEvent {
+    ExternalActivationRequested(UiActivationSignal),
     DaemonStatusUpdated(Result<DaemonStatus, String>),
     SystemInfoUpdated(Result<SystemCheckInfo, String>),
     ConflictsUpdated(Result<Vec<ConflictSummary>, String>),
@@ -190,8 +203,15 @@ pub enum UiEvent {
         outcome: Box<ActionJobOutcome>,
     },
     ActionFeedback(Result<(String, Option<DaemonStatus>), String>),
+    SyncNowFinished(Result<(String, Option<DaemonStatus>), String>),
+    ScanFinished(Result<(String, Option<DaemonStatus>), String>),
+    ConflictResolved {
+        box_id: String,
+        result: Result<(String, Option<DaemonStatus>), String>,
+    },
     SetupCompleted(Result<(String, DaemonStatus), String>),
     HydrationStatusUpdated(Result<HydrationStatusDto, String>),
+    HydrationCacheMoved(Result<HydrationStatusDto, String>),
     HydrationCacheEmptied(Result<(usize, u64, HydrationStatusDto), String>),
     PathBadgesUpdated(Result<Vec<PathBadgeEntry>, String>),
     BadgesStatusUpdated(Result<BadgesStatusDto, String>),
@@ -204,6 +224,7 @@ pub enum UiEvent {
     AdoptionJobCancelled {
         kind: AdoptionJobKind,
     },
+    AdoptionCancelFailed(String),
     AdoptionPreviewLoaded(Result<Box<AdoptionPreview>, String>),
     AdoptionCompleted(Result<(Box<AdoptionReport>, Box<DaemonStatus>), String>),
     OnlineOnlyRootRenamed(Result<(RootStatusSummary, DaemonStatus), String>),
@@ -217,7 +238,10 @@ pub enum UiEvent {
     UpdateStatusRefreshed(Result<(UpdateStatusDto, bool), String>),
     SelfUpdateCompleted(Result<(String, String, String, bool), String>),
     IgnoreRulesLoaded(Result<IgnoreRulesSnapshotDto, String>),
-    IgnoreRulesUpdated(Result<Box<IgnoreRulesUpdateResultDto>, String>),
+    IgnoreRulesUpdated {
+        clear_draft: bool,
+        result: Result<Box<IgnoreRulesUpdateResultDto>, String>,
+    },
     IgnoreDraftPreviewed(Result<Box<IgnorePathTestResultDto>, String>),
     IgnorePathTested(Result<Box<IgnorePathTestResultDto>, String>),
     NoisyFoldersAnalyzed(Result<NoisyFolderAdvisorDto, String>),
@@ -274,10 +298,12 @@ pub struct IpcBridge {
     ignore_draft_gen: Arc<AtomicU64>,
     ignore_test_gen: Arc<AtomicU64>,
     pending_badge_paths: Arc<StdMutex<Option<Vec<String>>>>,
+    activate_stop_tx: watch::Sender<bool>,
 }
 
 impl Drop for IpcBridge {
     fn drop(&mut self) {
+        let _ = self.activate_stop_tx.send(true);
         self.cancel_auth_login();
         self.stop_adoption_poller();
         let dangling_scan = self
@@ -343,9 +369,35 @@ impl IpcBridge {
             .enable_all()
             .build()?;
         let (tx, rx) = mpsc::channel();
-        let egui_ctx = Arc::new(OnceLock::new());
+        let egui_ctx = Arc::new(OnceLock::<egui::Context>::new());
         let (mutation_tx, mutation_rx) = tokio_mpsc::unbounded_channel();
         let cancelled_mutation_ids = Arc::new(StdMutex::new(HashSet::new()));
+
+        let (activate_stop_tx, mut activate_stop_rx) = watch::channel(false);
+        let activate_path = paths.root().join(UI_ACTIVATE_FILENAME);
+        let activate_tx = tx.clone();
+        let activate_ctx = Arc::clone(&egui_ctx);
+        rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = activate_stop_rx.changed() => {
+                        if *activate_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                if let Ok(bytes) = tokio::fs::read(&activate_path).await {
+                    let _ = tokio::fs::remove_file(&activate_path).await;
+                    if let Ok(sig) = serde_json::from_slice::<UiActivationSignal>(&bytes) {
+                        let _ = activate_tx.send(UiEvent::ExternalActivationRequested(sig));
+                        if let Some(ctx) = activate_ctx.get() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        });
 
         rt.spawn(run_mutation_queue_worker(
             paths.socket_path(),
@@ -380,6 +432,7 @@ impl IpcBridge {
             ignore_draft_gen: Arc::new(AtomicU64::new(0)),
             ignore_test_gen: Arc::new(AtomicU64::new(0)),
             pending_badge_paths: Arc::new(StdMutex::new(None)),
+            activate_stop_tx,
         })
     }
 
@@ -903,13 +956,15 @@ impl IpcBridge {
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
             let result: Result<(String, DaemonStatus), String> = (async {
-                let setup_resp = IpcClient::send(
+                let expanded_root = crate::state::expand_tilde_ui_path_default(&default_root_path);
+                let setup_resp = IpcClient::send_with_timeout(
                     &sock,
                     &IpcRequest::CompleteSetup {
-                        default_root_path,
+                        default_root_path: expanded_root,
                         enable_autostart,
                         enable_desktop_shortcut,
                     },
+                    LONG_IPC_TIMEOUT,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -926,7 +981,12 @@ impl IpcBridge {
 
                 if status.auth_configured && !status.roots.is_empty() {
                     if let Ok(IpcResponse::Ok(IpcPayload::Ack { status: synced, .. })) =
-                        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None }).await
+                        IpcClient::send_with_timeout(
+                            &sock,
+                            &IpcRequest::SyncNow { root_id: None },
+                            LONG_IPC_TIMEOUT,
+                        )
+                        .await
                     {
                         status = synced;
                     }
@@ -943,11 +1003,21 @@ impl IpcBridge {
     }
 
     pub fn sync_now(&self, root_id: Option<i64>) {
-        self.spawn_ipc(IpcRequest::SyncNow { root_id }, map_ack_feedback);
+        self.spawn_ipc_with_timeout(IpcRequest::SyncNow { root_id }, LONG_IPC_TIMEOUT, |res| {
+            UiEvent::SyncNowFinished(res.map(|p| match p {
+                IpcPayload::Ack { message, status } => (message, Some(status)),
+                other => (format!("done ({other:?})"), None),
+            }))
+        });
     }
 
     pub fn scan_now(&self, root_id: Option<i64>) {
-        self.spawn_ipc(IpcRequest::Scan { root_id }, map_ack_feedback);
+        self.spawn_ipc_with_timeout(IpcRequest::Scan { root_id }, LONG_IPC_TIMEOUT, |res| {
+            UiEvent::ScanFinished(res.map(|p| match p {
+                IpcPayload::Ack { message, status } => (message, Some(status)),
+                other => (format!("done ({other:?})"), None),
+            }))
+        });
     }
 
     pub fn set_paused(&self, pause: bool) {
@@ -1193,13 +1263,28 @@ impl IpcBridge {
     }
 
     pub fn resolve_conflict(&self, box_id: String, choice: ConflictResolutionDto) {
-        self.spawn_ipc(
+        let tracked_id = box_id.clone();
+        self.spawn_ipc_with_timeout(
             IpcRequest::ResolveConflict { box_id, choice },
-            map_ack_feedback,
+            LONG_IPC_TIMEOUT,
+            move |res| UiEvent::ConflictResolved {
+                box_id: tracked_id,
+                result: res.map(|p| match p {
+                    IpcPayload::Ack { message, status } => (message, Some(status)),
+                    other => (format!("done ({other:?})"), None),
+                }),
+            },
         );
     }
 
     pub fn apply_recovery(&self, action: RecoveryAction) {
+        let action = match action {
+            RecoveryAction::RelinkRoot { root_id, new_path } => RecoveryAction::RelinkRoot {
+                root_id,
+                new_path: crate::state::expand_tilde_ui_path_default(&new_path),
+            },
+            other => other,
+        };
         let is_long = matches!(
             action,
             RecoveryAction::ApproveCircuitBreakerDeletes { .. }
@@ -1252,12 +1337,17 @@ impl IpcBridge {
     }
 
     pub fn move_hydration_cache(&self, new_cache_dir: String) {
-        self.spawn_ipc(IpcRequest::MoveHydrationCache { new_cache_dir }, |res| {
-            UiEvent::HydrationStatusUpdated(res.and_then(|p| match p {
-                IpcPayload::HydrationStatus(dto) => Ok(dto),
-                other => Err(format!("unexpected hydration_status payload: {other:?}")),
-            }))
-        });
+        let new_cache_dir = crate::state::expand_tilde_ui_path_default(&new_cache_dir);
+        self.spawn_ipc_with_timeout(
+            IpcRequest::MoveHydrationCache { new_cache_dir },
+            LONG_IPC_TIMEOUT,
+            |res| {
+                UiEvent::HydrationCacheMoved(res.and_then(|p| match p {
+                    IpcPayload::HydrationStatus(dto) => Ok(dto),
+                    other => Err(format!("unexpected hydration_status payload: {other:?}")),
+                }))
+            },
+        );
     }
 
     pub fn empty_hydration_cache(&self) {
@@ -1452,32 +1542,36 @@ impl IpcBridge {
             };
 
             let mut current = start_resp;
+            let mut consecutive_poll_errors: u8 = 0;
             loop {
                 if !is_current(&stop_rx) {
                     clear_active_scan();
                     break;
                 }
-                match current {
+                match &current {
                     AdoptionJobState::Running {
                         job_id: jid,
                         kind: jkind,
                         progress,
                     } => {
                         let _ = tx.send(UiEvent::AdoptionJobProgress {
-                            job_id: jid,
-                            kind: jkind,
-                            progress,
+                            job_id: jid.clone(),
+                            kind: *jkind,
+                            progress: progress.clone(),
                         });
                         notify(&ctx_cell);
                     }
                     AdoptionJobState::ScanCompleted { preview, .. } => {
                         clear_active_scan();
-                        let _ = tx.send(UiEvent::AdoptionPreviewLoaded(Ok(preview)));
+                        let _ = tx.send(UiEvent::AdoptionPreviewLoaded(Ok(preview.clone())));
                         notify(&ctx_cell);
                         break;
                     }
                     AdoptionJobState::ExecuteCompleted { report, status, .. } => {
-                        let _ = tx.send(UiEvent::AdoptionCompleted(Ok((report, Box::new(status)))));
+                        let _ = tx.send(UiEvent::AdoptionCompleted(Ok((
+                            report.clone(),
+                            Box::new(status.clone()),
+                        ))));
                         notify(&ctx_cell);
                         break;
                     }
@@ -1488,7 +1582,7 @@ impl IpcBridge {
                     }
                     AdoptionJobState::Cancelled { kind: jkind, .. } => {
                         clear_active_scan();
-                        let _ = tx.send(UiEvent::AdoptionJobCancelled { kind: jkind });
+                        let _ = tx.send(UiEvent::AdoptionJobCancelled { kind: *jkind });
                         notify(&ctx_cell);
                         break;
                     }
@@ -1514,6 +1608,7 @@ impl IpcBridge {
                 .await
                 {
                     Ok(IpcResponse::Ok(IpcPayload::AdoptionJob(state))) => {
+                        consecutive_poll_errors = 0;
                         current = *state;
                     }
                     Ok(IpcResponse::Error { code, message }) => {
@@ -1530,6 +1625,10 @@ impl IpcBridge {
                         break;
                     }
                     Err(err) => {
+                        consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                        if consecutive_poll_errors <= 1 {
+                            continue;
+                        }
                         clear_active_scan();
                         emit_err(err.to_string(), &stop_rx);
                         break;
@@ -1550,6 +1649,7 @@ impl IpcBridge {
         box_folder_id: String,
         options: AdoptionScanOptions,
     ) {
+        let local_dir = crate::state::expand_tilde_ui_path_default(&local_dir);
         self.spawn_adoption_job(
             IpcRequest::StartAdoptionScan {
                 local_dir,
@@ -1572,6 +1672,10 @@ impl IpcBridge {
         plan: AdoptionPlan,
         reuse_cached_preview: bool,
     ) {
+        let local_dir = crate::state::expand_tilde_ui_path_default(&local_dir);
+        let local_override_path = local_override_path
+            .as_deref()
+            .map(crate::state::expand_tilde_ui_path_default);
         self.spawn_adoption_job(
             IpcRequest::StartAdoptionExecute {
                 local_dir,
@@ -1660,13 +1764,13 @@ impl IpcBridge {
                     let _ = tx.send(UiEvent::AdoptionJobCancelled { kind });
                 }
                 Ok(IpcResponse::Error { code, message }) => {
-                    let _ = tx.send(UiEvent::ActionFeedback(Err(format!("[{code}] {message}"))));
+                    let _ = tx.send(UiEvent::AdoptionCancelFailed(format!("[{code}] {message}")));
                 }
                 Ok(IpcResponse::Ok(_)) => {
                     let _ = tx.send(UiEvent::AdoptionJobCancelled { kind });
                 }
                 Err(err) => {
-                    let _ = tx.send(UiEvent::ActionFeedback(Err(err.to_string())));
+                    let _ = tx.send(UiEvent::AdoptionCancelFailed(err.to_string()));
                 }
             }
             if let Some(ctx) = ctx_cell.get() {
@@ -1681,6 +1785,9 @@ impl IpcBridge {
         new_name: String,
         new_parent_path: Option<String>,
     ) {
+        let new_parent_path = new_parent_path
+            .as_deref()
+            .map(crate::state::expand_tilde_ui_path_default);
         self.spawn_ipc_with_timeout(
             IpcRequest::RenameOnlineOnlyRoot {
                 root_or_path,
@@ -1729,13 +1836,20 @@ impl IpcBridge {
     }
 
     pub fn update_ignore_rules(&self, mutation: IgnoreRuleMutation) {
-        self.spawn_ipc(IpcRequest::UpdateIgnoreRules { mutation }, |res| {
-            UiEvent::IgnoreRulesUpdated(res.and_then(|p| match p {
-                IpcPayload::IgnoreRulesUpdated(out) => Ok(out),
-                other => Err(format!(
-                    "unexpected ignore_rules_updated payload: {other:?}"
-                )),
-            }))
+        let clear_draft = matches!(
+            mutation,
+            IgnoreRuleMutation::AddGlobalRule { .. } | IgnoreRuleMutation::AddRootRule { .. }
+        );
+        self.spawn_ipc(IpcRequest::UpdateIgnoreRules { mutation }, move |res| {
+            UiEvent::IgnoreRulesUpdated {
+                clear_draft,
+                result: res.and_then(|p| match p {
+                    IpcPayload::IgnoreRulesUpdated(out) => Ok(out),
+                    other => Err(format!(
+                        "unexpected ignore_rules_updated payload: {other:?}"
+                    )),
+                }),
+            }
         });
     }
 
@@ -1902,12 +2016,12 @@ async fn run_mutation_queue_worker(
 
 async fn send_status_action_once(sock: &Path, spec: &StatusActionSpec) -> ActionJobOutcome {
     let req = match spec {
-        StatusActionSpec::MakeSubtreeOnlineOnly { path } => {
-            IpcRequest::MakeSubtreeOnlineOnly { path: path.clone() }
-        }
-        StatusActionSpec::RestoreSubtreeLocal { path } => {
-            IpcRequest::RestoreSubtreeLocal { path: path.clone() }
-        }
+        StatusActionSpec::MakeSubtreeOnlineOnly { path } => IpcRequest::MakeSubtreeOnlineOnly {
+            path: crate::state::expand_tilde_ui_path_default(path),
+        },
+        StatusActionSpec::RestoreSubtreeLocal { path } => IpcRequest::RestoreSubtreeLocal {
+            path: crate::state::expand_tilde_ui_path_default(path),
+        },
         StatusActionSpec::DeselectSubtree {
             root_id,
             rel_path_prefix,
@@ -1930,7 +2044,7 @@ async fn send_status_action_once(sock: &Path, spec: &StatusActionSpec) -> Action
             hydrate: *hydrate,
         },
         StatusActionSpec::SetPathPinned { path, pinned } => IpcRequest::SetPathPinned {
-            path: path.clone(),
+            path: crate::state::expand_tilde_ui_path_default(path),
             pinned: *pinned,
         },
         StatusActionSpec::UpsertSyncRoot {
@@ -1943,8 +2057,10 @@ async fn send_status_action_once(sock: &Path, spec: &StatusActionSpec) -> Action
             box_folder_id: box_folder_id.clone(),
             name: name.clone(),
             sync_mode: *sync_mode,
-            local_path: local_path.clone(),
-            local_override_path: local_override_path.clone(),
+            local_path: crate::state::expand_tilde_ui_path_default(local_path),
+            local_override_path: local_override_path
+                .as_deref()
+                .map(crate::state::expand_tilde_ui_path_default),
         },
         StatusActionSpec::DeselectSyncRoot {
             root_id,
@@ -1963,7 +2079,7 @@ async fn send_status_action_once(sock: &Path, spec: &StatusActionSpec) -> Action
             move_existing_files,
         } => IpcRequest::MoveSyncRoot {
             root_id: *root_id,
-            new_path: new_path.clone(),
+            new_path: crate::state::expand_tilde_ui_path_default(new_path),
             as_override: *as_override,
             move_existing_files: *move_existing_files,
         },

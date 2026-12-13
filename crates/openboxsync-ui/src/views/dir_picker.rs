@@ -1,12 +1,16 @@
 use crate::fonts::bidi_display;
 use crate::ipc_bridge::DirPickTarget;
 use crate::state::{
-    validate_hydration_cache_ui_path, validate_sync_path_not_in_state_root, UiAppState,
+    expand_tilde_ui_path_default, validate_hydration_cache_ui_path,
+    validate_sync_path_not_in_state_root, UiAppState,
 };
 use openboxsync_core::ipc::RootStatusSummary;
 use openboxsync_core::paths::AppPaths;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+
+type AsyncDirListSlot = Arc<StdMutex<Option<(u64, PathBuf, Result<Vec<PathBuf>, String>)>>>;
 
 /// Pure-Rust, zero-dependency fallback directory picker state used when neither
 /// `kdialog` nor `zenity` is available on the host desktop.
@@ -19,9 +23,44 @@ pub struct DirPickerModalState {
     pub show_hidden: bool,
     pub new_folder_name: String,
     pub last_error: Option<String>,
+    pub loading: bool,
+    load_gen: u64,
+    async_result: AsyncDirListSlot,
+}
+
+fn read_directory_entries_sync(dir: &Path, show_hidden: bool) -> Result<Vec<PathBuf>, String> {
+    let rd = fs::read_dir(dir).map_err(|err| format!("Cannot list `{}`: {err}", dir.display()))?;
+    let mut dirs = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !show_hidden && name_str.starts_with('.') {
+            continue;
+        }
+        if fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+            dirs.push(path);
+        }
+    }
+    dirs.sort_by(|a, b| {
+        let an = a
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let bn = b
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        an.cmp(&bn).then_with(|| a.cmp(b))
+    });
+    Ok(dirs)
 }
 
 impl DirPickerModalState {
+    #[cfg(test)]
     pub fn open(target: DirPickTarget, initial_dir: &Path, fallback_home: Option<&Path>) -> Self {
         let start = resolve_existing_directory(initial_dir, fallback_home);
         let mut state = Self {
@@ -32,49 +71,123 @@ impl DirPickerModalState {
             show_hidden: false,
             new_folder_name: String::new(),
             last_error: None,
+            loading: false,
+            load_gen: 0,
+            async_result: Arc::new(StdMutex::new(None)),
         };
         state.refresh_entries();
         state
     }
 
+    /// Opens the fallback picker and dispatches `fs::read_dir` on a background thread so the
+    /// 60 FPS GUI frame never blocks on slow or remote filesystems.
+    pub fn open_async(
+        target: DirPickTarget,
+        initial_dir: &Path,
+        fallback_home: Option<&Path>,
+    ) -> Self {
+        let fallback_owned = fallback_home.map(Path::to_path_buf);
+        let start = if initial_dir.as_os_str().is_empty() {
+            fallback_owned.unwrap_or_else(|| PathBuf::from("/"))
+        } else {
+            PathBuf::from(expand_tilde_ui_path_default(
+                &initial_dir.display().to_string(),
+            ))
+        };
+        let mut state = Self {
+            target,
+            path_input: start.display().to_string(),
+            current_dir: start.clone(),
+            entries: Vec::new(),
+            show_hidden: false,
+            new_folder_name: String::new(),
+            last_error: None,
+            loading: false,
+            load_gen: 0,
+            async_result: Arc::new(StdMutex::new(None)),
+        };
+        state.spawn_resolve_and_refresh_async(start, fallback_home.map(Path::to_path_buf), None);
+        state
+    }
+
     pub fn refresh_entries(&mut self) {
-        match fs::read_dir(&self.current_dir) {
-            Ok(rd) => {
-                let mut dirs = Vec::new();
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    if !self.show_hidden && name_str.starts_with('.') {
-                        continue;
-                    }
-                    if fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
-                        dirs.push(path);
-                    }
-                }
-                dirs.sort_by(|a, b| {
-                    let an = a
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    let bn = b
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    an.cmp(&bn).then_with(|| a.cmp(b))
-                });
+        self.loading = false;
+        match read_directory_entries_sync(&self.current_dir, self.show_hidden) {
+            Ok(dirs) => {
                 self.entries = dirs;
                 self.last_error = None;
             }
             Err(err) => {
                 self.entries.clear();
-                self.last_error = Some(format!(
-                    "Cannot list `{}`: {err}",
-                    self.current_dir.display()
-                ));
+                self.last_error = Some(err);
+            }
+        }
+    }
+
+    pub fn refresh_entries_async(&mut self, ctx: Option<egui::Context>) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let req_gen = self.load_gen;
+        let dir = self.current_dir.clone();
+        let show_hidden = self.show_hidden;
+        let slot = Arc::clone(&self.async_result);
+        self.loading = true;
+        std::thread::spawn(move || {
+            let res = read_directory_entries_sync(&dir, show_hidden);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((req_gen, dir, res));
+            }
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_resolve_and_refresh_async(
+        &mut self,
+        initial: PathBuf,
+        fallback_home: Option<PathBuf>,
+        ctx: Option<egui::Context>,
+    ) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let req_gen = self.load_gen;
+        let show_hidden = self.show_hidden;
+        let slot = Arc::clone(&self.async_result);
+        self.loading = true;
+        std::thread::spawn(move || {
+            let resolved = resolve_existing_directory(&initial, fallback_home.as_deref());
+            let res = read_directory_entries_sync(&resolved, show_hidden);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((req_gen, resolved, res));
+            }
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    pub fn poll_async_entries(&mut self) {
+        let ready = self
+            .async_result
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some((gen, resolved_dir, res)) = ready {
+            if gen == self.load_gen {
+                self.loading = false;
+                if self.current_dir != resolved_dir {
+                    self.current_dir = resolved_dir;
+                    self.path_input = self.current_dir.display().to_string();
+                }
+                match res {
+                    Ok(dirs) => {
+                        self.entries = dirs;
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.entries.clear();
+                        self.last_error = Some(err);
+                    }
+                }
             }
         }
     }
@@ -97,12 +210,48 @@ impl DirPickerModalState {
         Ok(())
     }
 
+    pub fn navigate_to_async(&mut self, dir: &Path, ctx: egui::Context) {
+        let expanded = expand_tilde_ui_path_default(&dir.display().to_string());
+        if expanded.trim().is_empty() {
+            self.last_error = Some("Directory path cannot be empty.".to_string());
+            return;
+        }
+        let target = PathBuf::from(expanded);
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let req_gen = self.load_gen;
+        let show_hidden = self.show_hidden;
+        let slot = Arc::clone(&self.async_result);
+        self.loading = true;
+        std::thread::spawn(move || {
+            let res = if !target.is_dir() {
+                Err(format!(
+                    "`{}` is not an existing directory.",
+                    target.display()
+                ))
+            } else {
+                read_directory_entries_sync(&target, show_hidden)
+            };
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((req_gen, target, res));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(test)]
     pub fn navigate_up(&mut self) {
         if let Some(parent) = self.current_dir.parent().map(Path::to_path_buf) {
             let _ = self.navigate_to(&parent);
         }
     }
 
+    pub fn navigate_up_async(&mut self, ctx: egui::Context) {
+        if let Some(parent) = self.current_dir.parent().map(Path::to_path_buf) {
+            self.navigate_to_async(&parent, ctx);
+        }
+    }
+
+    #[cfg(test)]
     pub fn set_show_hidden(&mut self, show_hidden: bool) {
         if self.show_hidden != show_hidden {
             self.show_hidden = show_hidden;
@@ -110,7 +259,23 @@ impl DirPickerModalState {
         }
     }
 
+    pub fn set_show_hidden_async(&mut self, show_hidden: bool, ctx: egui::Context) {
+        if self.show_hidden != show_hidden {
+            self.show_hidden = show_hidden;
+            self.refresh_entries_async(Some(ctx));
+        }
+    }
+
+    #[cfg(test)]
     pub fn create_subfolder(&mut self, state_root: &Path) -> Result<PathBuf, String> {
+        self.create_subfolder_with_roots(state_root, &[])
+    }
+
+    pub fn create_subfolder_with_roots(
+        &mut self,
+        state_root: &Path,
+        roots: &[RootStatusSummary],
+    ) -> Result<PathBuf, String> {
         let name = self.new_folder_name.trim();
         if name.is_empty() {
             let err = "New folder name cannot be empty.".to_string();
@@ -126,7 +291,7 @@ impl DirPickerModalState {
 
         let target = self.current_dir.join(name);
         if let Err(err) =
-            self.validate_candidate_for_target(&target.display().to_string(), state_root, &[])
+            self.validate_candidate_for_target(&target.display().to_string(), state_root, roots)
         {
             self.last_error = Some(err.clone());
             return Err(err);
@@ -157,7 +322,7 @@ impl DirPickerModalState {
         let candidate = if raw.is_empty() {
             self.current_dir.display().to_string()
         } else {
-            raw.to_string()
+            expand_tilde_ui_path_default(raw)
         };
         self.validate_candidate_for_target(&candidate, state_root, roots)?;
         Ok(PathBuf::from(candidate))
@@ -202,13 +367,16 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
     let Some(mut modal) = state.dir_picker_modal.clone() else {
         return;
     };
+    modal.poll_async_entries();
 
     let palette = state.palette();
-    let real_home_opt = state
-        .system_info
-        .as_ref()
-        .map(|s| PathBuf::from(&s.real_user_home));
+    let real_home_opt = state.real_user_home_path();
     let state_root = state.paths.root().to_path_buf();
+    let roots_snapshot: Vec<RootStatusSummary> = state
+        .daemon_status
+        .as_ref()
+        .map(|s| s.roots.clone())
+        .unwrap_or_default();
 
     let mut keep_open = true;
     let mut chosen: Option<(DirPickTarget, PathBuf)> = None;
@@ -221,24 +389,33 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
         .open(&mut keep_open)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let can_up = modal.current_dir.parent().is_some();
+                let can_up = modal.current_dir.parent().is_some() && !modal.loading;
                 if ui.add_enabled(can_up, egui::Button::new("⬆ Up")).clicked() {
-                    modal.navigate_up();
+                    modal.navigate_up_async(ctx.clone());
                 }
                 if let Some(ref home) = real_home_opt {
-                    if ui.button("🏠 Home").clicked() {
-                        let _ = modal.navigate_to(home);
+                    if ui
+                        .add_enabled(!modal.loading, egui::Button::new("🏠 Home"))
+                        .clicked()
+                    {
+                        modal.navigate_to_async(home, ctx.clone());
                     }
                 }
-                if ui.button("/").clicked() {
-                    let _ = modal.navigate_to(Path::new("/"));
+                if ui
+                    .add_enabled(!modal.loading, egui::Button::new("/"))
+                    .clicked()
+                {
+                    modal.navigate_to_async(Path::new("/"), ctx.clone());
                 }
-                if ui.button("↻ Refresh").clicked() {
-                    modal.refresh_entries();
+                if ui
+                    .add_enabled(!modal.loading, egui::Button::new("↻ Refresh"))
+                    .clicked()
+                {
+                    modal.refresh_entries_async(Some(ctx.clone()));
                 }
                 let mut show_hidden = modal.show_hidden;
                 if ui.checkbox(&mut show_hidden, "Show hidden").changed() {
-                    modal.set_show_hidden(show_hidden);
+                    modal.set_show_hidden_async(show_hidden, ctx.clone());
                 }
             });
 
@@ -248,9 +425,13 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                     ui.add(egui::TextEdit::singleline(&mut modal.path_input).desired_width(390.0));
                 let enter_pressed =
                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Go").clicked() || enter_pressed {
+                if ui
+                    .add_enabled(!modal.loading, egui::Button::new("Go"))
+                    .clicked()
+                    || (!modal.loading && enter_pressed)
+                {
                     let target_dir = PathBuf::from(modal.path_input.trim());
-                    let _ = modal.navigate_to(&target_dir);
+                    modal.navigate_to_async(&target_dir, ctx.clone());
                 }
             });
 
@@ -259,7 +440,14 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
             egui::ScrollArea::vertical()
                 .max_height(220.0)
                 .show(ui, |ui| {
-                    if modal.entries.is_empty() {
+                    if modal.loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("Listing folders...").color(palette.text_muted),
+                            );
+                        });
+                    } else if modal.entries.is_empty() {
                         ui.label(egui::RichText::new("(no subfolders)").color(palette.text_muted));
                     } else {
                         let snapshot = modal.entries.clone();
@@ -270,7 +458,7 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                                 .selectable_label(false, format!("📁 {}", bidi_display(label)))
                                 .clicked()
                             {
-                                let _ = modal.navigate_to(&sub);
+                                modal.navigate_to_async(&sub, ctx.clone());
                             }
                         }
                     }
@@ -280,16 +468,14 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
             ui.horizontal(|ui| {
                 ui.label("New subfolder:");
                 ui.add(egui::TextEdit::singleline(&mut modal.new_folder_name).desired_width(240.0));
-                if ui.button("Create Folder").clicked() {
-                    let _ = modal.create_subfolder(&state_root);
+                if ui
+                    .add_enabled(!modal.loading, egui::Button::new("Create Folder"))
+                    .clicked()
+                {
+                    let _ = modal.create_subfolder_with_roots(&state_root, &roots_snapshot);
                 }
             });
 
-            let roots_snapshot: Vec<RootStatusSummary> = state
-                .daemon_status
-                .as_ref()
-                .map(|s| s.roots.clone())
-                .unwrap_or_default();
             let selection_check = modal.selected_path_with_roots(&state_root, &roots_snapshot);
             if let Some(ref err) = modal.last_error {
                 ui.colored_label(palette.danger, err);
@@ -301,7 +487,7 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
-                        selection_check.is_ok(),
+                        !modal.loading && selection_check.is_ok(),
                         crate::theme::primary_button(palette, "Select This Folder"),
                     )
                     .clicked()

@@ -99,6 +99,7 @@ pub struct TraySnapshot {
     pub pending_conflicts: usize,
     pub rejected_uploads_count: usize,
     pub recovery_issues_count: usize,
+    pub circuit_breaker_active: bool,
     pub waiting_mounts: Vec<String>,
     pub last_error: Option<String>,
     pub active_operation_label: Option<String>,
@@ -122,6 +123,7 @@ impl Default for TraySnapshot {
             pending_conflicts: 0,
             rejected_uploads_count: 0,
             recovery_issues_count: 0,
+            circuit_breaker_active: false,
             waiting_mounts: Vec::new(),
             last_error: None,
             active_operation_label: None,
@@ -159,6 +161,7 @@ impl From<&DaemonStatus> for TraySnapshot {
             pending_conflicts: s.pending_conflicts,
             rejected_uploads_count: s.rejected_uploads_count,
             recovery_issues_count: s.recovery_issues.len(),
+            circuit_breaker_active: s.circuit_breaker.is_some(),
             waiting_mounts,
             last_error: s.last_error.clone(),
             active_operation_label,
@@ -314,6 +317,7 @@ pub enum TrayCommand {
     OpenUi(&'static str),
     OpenPath(PathBuf),
     RevalidateMounts,
+    RefreshSnapshot,
     Quit,
 }
 
@@ -410,7 +414,11 @@ impl Tray for OpenBoxSyncTray {
     }
 
     fn menu_about_to_show(&mut self) {
-        self.refresh_transfers_from_store();
+        if self.store.is_some() {
+            self.refresh_transfers_from_store();
+        } else {
+            self.send_cmd(TrayCommand::RefreshSnapshot);
+        }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -545,7 +553,11 @@ impl Tray for OpenBoxSyncTray {
         items.push(MenuItem::Separator);
 
         let can_sync = self.snapshot.recovery_issues_count == 0
-            && self.snapshot.phase != DaemonPhase::NeedsFirstRunSetup;
+            && !self.snapshot.circuit_breaker_active
+            && !matches!(
+                self.snapshot.phase,
+                DaemonPhase::NeedsFirstRunSetup | DaemonPhase::AuthRequired
+            );
         items.push(
             StandardItem {
                 label: "Sync Now".to_string(),
@@ -654,6 +666,34 @@ impl Tray for OpenBoxSyncTray {
             );
         }
 
+        if self.snapshot.circuit_breaker_active {
+            items.push(
+                StandardItem {
+                    label: "Review Mass-Delete Safety Pause...".to_string(),
+                    icon_name: "dialog-warning".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.send_cmd(TrayCommand::OpenUi("--recovery"))
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        if self.snapshot.phase == DaemonPhase::AuthRequired {
+            items.push(
+                StandardItem {
+                    label: "Sign In to Box...".to_string(),
+                    icon_name: "dialog-password".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.send_cmd(TrayCommand::OpenUi("--setup"))
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
         if self.snapshot.phase == DaemonPhase::NeedsFirstRunSetup {
             items.push(
                 StandardItem {
@@ -673,9 +713,7 @@ impl Tray for OpenBoxSyncTray {
                 StandardItem {
                     label: format!("Update Available (v{next_ver})..."),
                     icon_name: "system-software-update".to_string(),
-                    activate: Box::new(|this: &mut Self| {
-                        this.send_cmd(TrayCommand::OpenUi("--ui"))
-                    }),
+                    activate: Box::new(|this: &mut Self| this.send_cmd(TrayCommand::OpenUi(""))),
                     ..Default::default()
                 }
                 .into(),
@@ -690,7 +728,6 @@ impl Tray for OpenBoxSyncTray {
                 checked: self.snapshot.autostart_enabled,
                 activate: Box::new(|this: &mut Self| {
                     let next = !this.snapshot.autostart_enabled;
-                    this.snapshot.autostart_enabled = next;
                     this.send_cmd(TrayCommand::SetAutostart(next));
                 }),
                 ..Default::default()
@@ -704,7 +741,6 @@ impl Tray for OpenBoxSyncTray {
                 checked: self.snapshot.desktop_shortcut_enabled,
                 activate: Box::new(|this: &mut Self| {
                     let next = !this.snapshot.desktop_shortcut_enabled;
-                    this.snapshot.desktop_shortcut_enabled = next;
                     this.send_cmd(TrayCommand::SetDesktopShortcut(next));
                 }),
                 ..Default::default()
@@ -1359,8 +1395,14 @@ mod windows_tray {
         if snap.phase == DaemonPhase::NeedsFirstRunSetup {
             let setup_lbl = to_wide_null("Run Setup Wizard...");
             AppendMenuW(hmenu, MF_STRING, CMD_SETUP, setup_lbl.as_ptr());
+        } else if snap.phase == DaemonPhase::AuthRequired {
+            let auth_lbl = to_wide_null("Sign In to Box...");
+            AppendMenuW(hmenu, MF_STRING, CMD_SETUP, auth_lbl.as_ptr());
         }
-        if snap.recovery_issues_count > 0 {
+        if snap.circuit_breaker_active {
+            let cb_lbl = to_wide_null("Review Mass-Delete Safety Pause...");
+            AppendMenuW(hmenu, MF_STRING, CMD_RECOVERY, cb_lbl.as_ptr());
+        } else if snap.recovery_issues_count > 0 {
             let rec_lbl = to_wide_null("Open Recovery...");
             AppendMenuW(hmenu, MF_STRING, CMD_RECOVERY, rec_lbl.as_ptr());
         }
@@ -1398,7 +1440,7 @@ mod windows_tray {
         DestroyMenu(hmenu);
 
         let cmd = match chosen {
-            CMD_OPEN_UI => Some(TrayCommand::OpenUi("--ui")),
+            CMD_OPEN_UI => Some(TrayCommand::OpenUi("")),
             CMD_FOLDERS => Some(TrayCommand::OpenUi("--folders")),
             CMD_SYNC_NOW => Some(TrayCommand::SyncNow),
             CMD_TOGGLE_PAUSE => Some(TrayCommand::TogglePause),

@@ -333,6 +333,51 @@ async fn snapshot_open_file(file: &tokio::fs::File, path: &Path) -> io::Result<S
     })
 }
 
+async fn check_local_path_unchanged_before_commit(
+    local_os_path: &Path,
+    rel_path: &str,
+    expected: SourceFileSnapshot,
+) -> Result<(), TransferError> {
+    let meta = match tokio::fs::symlink_metadata(local_os_path).await {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(TransferError::LocalFileChangedDuringTransfer {
+                rel_path: rel_path.to_string(),
+                detail: "file removed or replaced before commit".to_string(),
+            });
+        }
+        Err(err) => return Err(TransferError::Io(err)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(TransferError::LocalFileChangedDuringTransfer {
+            rel_path: rel_path.to_string(),
+            detail: "path replaced by non-regular file before commit".to_string(),
+        });
+    }
+    let post_size = meta.len();
+    let post_mtime_ns = metadata_mtime_ns(&meta);
+    if post_size != expected.size || post_mtime_ns != expected.mtime_ns {
+        return Err(TransferError::LocalFileChangedDuringTransfer {
+            rel_path: rel_path.to_string(),
+            detail: format!(
+                "size/mtime changed before commit (before={}B/{:?}, after={}B/{:?})",
+                expected.size, expected.mtime_ns, post_size, post_mtime_ns
+            ),
+        });
+    }
+    if expected.dev.is_some() && expected.ino.is_some() {
+        if let Some(id) = file_identity_for_path(local_os_path, Some(&meta)) {
+            if Some(id.dev) != expected.dev || Some(id.ino) != expected.ino {
+                return Err(TransferError::LocalFileChangedDuringTransfer {
+                    rel_path: rel_path.to_string(),
+                    detail: "file inode replaced before commit".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn check_open_file_unchanged(
     file: &tokio::fs::File,
     rel_path: &str,
@@ -953,9 +998,20 @@ async fn upload_file_chunked_delta(
         }
     }
 
-    // Assemble ordered parts and validate byte coverage [0..total_size).
+    // Assemble ordered parts, validate byte coverage [0..total_size), and perform one final
+    // pre-commit check against the local path so mutations or truncations occurring while the
+    // final part HTTP PUTs were in flight abort the session instead of committing stale bytes.
     let ordered_parts: Vec<UploadedPart> = part_map.values().cloned().collect();
     validate_part_coverage(req.rel_path, total_size, &ordered_parts)?;
+    let local_os_path = to_os_fs_path(req.local_path);
+    if let Err(err) =
+        check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await
+    {
+        if err.is_skippable_local_source_error() {
+            abort_and_cleanup_session(client, store, &endpoints.abort, &session_id).await;
+        }
+        return Err(err);
+    }
 
     let entry = match client
         .commit_upload_session(

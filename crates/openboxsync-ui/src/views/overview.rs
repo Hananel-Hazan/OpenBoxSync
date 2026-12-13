@@ -65,9 +65,13 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                             DaemonPhase::NeedsFirstRunSetup => {
                                 if status.auth_configured
                                     && ui
-                                        .add(primary_button(palette, "Activate Syncing Now"))
+                                        .add_enabled(
+                                            !state.setup.finishing,
+                                            primary_button(palette, "Activate Syncing Now"),
+                                        )
                                         .clicked()
                                 {
+                                    state.setup.finishing = true;
                                     let default_root = state.effective_default_sync_root();
                                     bridge.complete_setup_and_sync(
                                         default_root,

@@ -6,10 +6,14 @@ mod views;
 
 use crate::fonts::{bidi_display, configure_unicode_fonts};
 
-use crate::ipc_bridge::{ActionJobOutcome, IpcBridge, NativeDirPickOutcome, UiEvent};
+use crate::ipc_bridge::{
+    ActionJobOutcome, IpcBridge, NativeDirPickOutcome, UiActivationSignal, UiEvent,
+    UI_ACTIVATE_FILENAME, UI_INSTANCE_LOCK_FILENAME,
+};
 use crate::state::{
-    friendly_action_error, is_daemon_unreachable_error, ActiveTab, AdoptionModalState,
-    DirtyDeselectModal, StatusActionState, SubtreeDirtyModal, UiAppState,
+    friendly_action_error, is_daemon_socket_down_error, is_daemon_timeout_error,
+    is_daemon_unreachable_error, ActiveTab, AdoptionModalState, DirtyDeselectModal,
+    StatusActionState, SubtreeDirtyModal, UiAppState,
 };
 use crate::theme::{
     apply_preferences, callout_frame, friendly_short_status, friendly_sync_mode_label, muted_text,
@@ -109,6 +113,39 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let lock_path = paths.root().join(UI_INSTANCE_LOCK_FILENAME);
+    let _ui_instance_lock =
+        match openboxsync_core::platform::AdvisoryFileLock::try_acquire_exclusive(&lock_path) {
+            Ok(Some(lock)) => Some(lock),
+            Ok(None) => {
+                let tab_name = match initial_tab {
+                    ActiveTab::Overview => "overview",
+                    ActiveTab::Folders => "folders",
+                    ActiveTab::Settings => "settings",
+                    ActiveTab::Recovery => "recovery",
+                    ActiveTab::Conflicts => "conflicts",
+                    ActiveTab::Setup => "setup",
+                };
+                let sig = UiActivationSignal {
+                    tab: Some(tab_name.to_string()),
+                    open_adopt: open_adopt_on_start,
+                    open_cloud_here: open_cloud_here_on_start,
+                    target_path: decoded_cli_target,
+                };
+                if let Ok(json_bytes) = serde_json::to_vec(&sig) {
+                    let tmp_path = paths
+                        .root()
+                        .join(format!("{UI_ACTIVATE_FILENAME}.tmp.{}", std::process::id()));
+                    let dst_path = paths.root().join(UI_ACTIVATE_FILENAME);
+                    if std::fs::write(&tmp_path, &json_bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp_path, &dst_path);
+                    }
+                }
+                return Ok(());
+            }
+            Err(_) => None,
+        };
+
     let bridge = IpcBridge::new_with_urls(
         paths.clone(),
         args.api_base_url.clone(),
@@ -171,6 +208,7 @@ fn main() -> Result<()> {
                 last_poll: Instant::now(),
                 auto_close_at,
                 close_requested: false,
+                pending_window_focus: false,
                 auto_redirect_to_setup: !explicit_special_tab,
             }))
         }),
@@ -186,16 +224,70 @@ struct OpenBoxSyncUiApp {
     last_poll: Instant,
     auto_close_at: Option<Instant>,
     close_requested: bool,
+    pending_window_focus: bool,
     auto_redirect_to_setup: bool,
 }
 
 impl OpenBoxSyncUiApp {
+    fn reload_expanded_folder_listings(&mut self) {
+        let auth_ok = self
+            .state
+            .daemon_status
+            .as_ref()
+            .is_some_and(|s| s.auth_configured);
+        self.state.folder_cache.clear();
+        if !auth_ok || !matches!(self.state.active_tab, ActiveTab::Folders | ActiveTab::Setup) {
+            return;
+        }
+        let ids: Vec<String> = self.state.expanded_folders.iter().cloned().collect();
+        for fid in ids {
+            self.state.folder_cache.set_loading(&fid);
+            self.bridge.load_box_folder(fid, None, false);
+        }
+    }
+
     fn drain_events(&mut self) {
         while let Some(ev) = self.bridge.try_recv() {
             match ev {
+                UiEvent::ExternalActivationRequested(sig) => {
+                    self.pending_window_focus = true;
+                    if let Some(ref tab) = sig.tab {
+                        self.state.active_tab = match tab.as_str() {
+                            "folders" => ActiveTab::Folders,
+                            "settings" => ActiveTab::Settings,
+                            "recovery" => ActiveTab::Recovery,
+                            "conflicts" => ActiveTab::Conflicts,
+                            "setup" => ActiveTab::Setup,
+                            _ => ActiveTab::Overview,
+                        };
+                    }
+                    if sig.open_adopt {
+                        let default_dir = sig
+                            .target_path
+                            .unwrap_or_else(|| self.state.effective_default_sync_root());
+                        self.state.active_tab = ActiveTab::Folders;
+                        self.state.adoption_modal = Some(AdoptionModalState::open(
+                            default_dir,
+                            "0".to_string(),
+                            "Box".to_string(),
+                            SyncMode::ActiveTwoWay,
+                        ));
+                    } else {
+                        if let Some(ref target) = sig.target_path {
+                            self.state.pending_focus_target_path = Some(target.clone());
+                        }
+                        if sig.open_cloud_here {
+                            self.state.active_tab = ActiveTab::Folders;
+                            self.state.pending_cloud_here_path =
+                                Some(sig.target_path.unwrap_or_default());
+                        }
+                        self.state.apply_pending_cli_targets(&self.bridge);
+                    }
+                }
                 UiEvent::DaemonStatusUpdated(Ok(status)) => {
                     let was_disconnected =
                         self.state.daemon_status.is_none() || self.state.last_ipc_error.is_some();
+                    self.state.consecutive_unreachable_polls = 0;
                     self.state.folder_cache.sync_root_assignments(&status.roots);
                     self.state.sync_mount_point_tree_state(&status.roots);
                     self.state.setup.enable_autostart = status.autostart_enabled;
@@ -230,6 +322,7 @@ impl OpenBoxSyncUiApp {
                         self.bridge.refresh_system_info();
                         self.bridge.refresh_hydration_status();
                         self.bridge.refresh_badges_status();
+                        self.state.ignore_ui.load_error = None;
                         self.bridge.refresh_ignore_rules();
                         self.bridge.refresh_conflicts();
                         self.bridge.refresh_activity();
@@ -242,8 +335,14 @@ impl OpenBoxSyncUiApp {
                     }
                 }
                 UiEvent::DaemonStatusUpdated(Err(err)) => {
-                    if is_daemon_unreachable_error(&err) {
-                        self.state.daemon_status = None;
+                    if is_daemon_socket_down_error(&err) {
+                        self.state.consecutive_unreachable_polls =
+                            self.state.consecutive_unreachable_polls.saturating_add(1);
+                        if self.state.daemon_status.is_none()
+                            || self.state.consecutive_unreachable_polls >= 2
+                        {
+                            self.state.daemon_status = None;
+                        }
                     }
                     self.state.last_ipc_error = Some(err);
                 }
@@ -358,6 +457,7 @@ impl OpenBoxSyncUiApp {
                         }
                         self.state.daemon_status = Some(status);
                     }
+                    self.reload_expanded_folder_listings();
                     self.state.banner = Some((false, "Box authentication verified.".to_string()));
                 }
                 UiEvent::AuthFlowCompleted(Err(err)) => {
@@ -384,7 +484,10 @@ impl OpenBoxSyncUiApp {
                             self.bridge.query_path_badges(visible);
                         }
                     }
-                    Err(err) => self.state.folder_cache.set_error(&folder_id, err),
+                    Err(err) => self
+                        .state
+                        .folder_cache
+                        .set_error_for_load(&folder_id, err, append),
                 },
                 UiEvent::ActionJobStarted { id } => {
                     self.state.action_queue.mark_started(id);
@@ -405,6 +508,7 @@ impl OpenBoxSyncUiApp {
                         self.state.cb_confirm_delete_armed = false;
                     }
                     self.state.daemon_status = Some(status);
+                    self.reload_expanded_folder_listings();
                     self.state.banner = Some((false, msg));
                     if self.state.active_tab == ActiveTab::Setup {
                         self.state.active_tab = ActiveTab::Overview;
@@ -436,6 +540,62 @@ impl OpenBoxSyncUiApp {
                     self.state.move_copy_in_flight_ids.clear();
                     self.state.banner = Some((true, err));
                 }
+                UiEvent::SyncNowFinished(res) => {
+                    self.state.sync_now_in_flight = false;
+                    match res {
+                        Ok((msg, status_opt)) => {
+                            if let Some(status) = status_opt {
+                                self.state.folder_cache.sync_root_assignments(&status.roots);
+                                self.state.sync_mount_point_tree_state(&status.roots);
+                                self.state.daemon_status = Some(status);
+                            }
+                            self.reload_expanded_folder_listings();
+                            self.state.banner = Some((false, msg));
+                            self.bridge.refresh_conflicts();
+                            self.bridge.refresh_activity();
+                        }
+                        Err(err) => {
+                            self.state.banner = Some((true, err));
+                        }
+                    }
+                }
+                UiEvent::ScanFinished(res) => {
+                    self.state.scan_in_flight = false;
+                    match res {
+                        Ok((msg, status_opt)) => {
+                            if let Some(status) = status_opt {
+                                self.state.folder_cache.sync_root_assignments(&status.roots);
+                                self.state.sync_mount_point_tree_state(&status.roots);
+                                self.state.daemon_status = Some(status);
+                            }
+                            self.state.banner = Some((false, msg));
+                            self.bridge.refresh_conflicts();
+                            self.bridge.refresh_activity();
+                        }
+                        Err(err) => {
+                            self.state.banner = Some((true, err));
+                        }
+                    }
+                }
+                UiEvent::ConflictResolved { box_id, result } => {
+                    self.state.resolving_conflict_ids.remove(&box_id);
+                    match result {
+                        Ok((msg, status_opt)) => {
+                            if let Some(status) = status_opt {
+                                self.state.folder_cache.sync_root_assignments(&status.roots);
+                                self.state.sync_mount_point_tree_state(&status.roots);
+                                self.state.daemon_status = Some(status);
+                            }
+                            self.state.banner = Some((false, msg));
+                            self.bridge.refresh_conflicts();
+                            self.bridge.refresh_activity();
+                        }
+                        Err(err) => {
+                            self.state.banner = Some((true, err));
+                            self.bridge.refresh_conflicts();
+                        }
+                    }
+                }
                 UiEvent::HydrationStatusUpdated(Ok(dto)) => {
                     self.state.hydration_form.sync_from_dto(&dto, false);
                     self.state.hydration_status = Some(dto);
@@ -445,6 +605,22 @@ impl OpenBoxSyncUiApp {
                         self.state.banner =
                             Some((true, format!("Hydration cache update failed: {err}")));
                     }
+                }
+                UiEvent::HydrationCacheMoved(Ok(dto)) => {
+                    self.state.move_cache_in_flight = false;
+                    self.state.hydration_form.cache_dir_dirty = false;
+                    self.state.hydration_form.sync_from_dto(&dto, true);
+                    self.state.hydration_status = Some(dto.clone());
+                    self.state.banner = Some((
+                        false,
+                        format!("Moved temporary cache to `{}`.", dto.cache_dir),
+                    ));
+                }
+                UiEvent::HydrationCacheMoved(Err(err)) => {
+                    self.state.move_cache_in_flight = false;
+                    self.state.hydration_form.cache_dir_dirty = true;
+                    let friendly = friendly_action_error(None, &err, self.state.show_technical());
+                    self.state.banner = Some((true, format!("Move cache failed: {friendly}")));
                 }
                 UiEvent::HydrationCacheEmptied(Ok((_blocks, bytes, dto))) => {
                     self.state.hydration_form.sync_from_dto(&dto, false);
@@ -512,6 +688,14 @@ impl OpenBoxSyncUiApp {
                     };
                     self.state.banner = Some((false, msg.to_string()));
                 }
+                UiEvent::AdoptionCancelFailed(err) => {
+                    if let Some(ref mut modal) = self.state.adoption_modal {
+                        modal.cancel_requested = false;
+                        modal.last_error = Some(err.clone());
+                    }
+                    self.state.banner =
+                        Some((true, format!("Could not cancel adoption job: {err}")));
+                }
                 UiEvent::AdoptionPreviewLoaded(Ok(preview)) => {
                     if let Some(ref mut modal) = self.state.adoption_modal {
                         modal.apply_preview(*preview);
@@ -540,6 +724,7 @@ impl OpenBoxSyncUiApp {
                     if let Some(ref mut modal) = self.state.adoption_modal {
                         modal.apply_report(*report);
                     }
+                    self.reload_expanded_folder_listings();
                     self.state.banner = Some((false, msg));
                     self.bridge.refresh_hydration_status();
                     let visible = self.state.collect_visible_badge_query_paths();
@@ -562,6 +747,7 @@ impl OpenBoxSyncUiApp {
                         self.state.cb_confirm_delete_armed = false;
                     }
                     self.state.daemon_status = Some(status);
+                    self.reload_expanded_folder_listings();
                     self.state.banner = Some((
                         false,
                         format!(
@@ -666,15 +852,21 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::IgnoreRulesLoaded(Ok(snap)) => {
                     self.state.ignore_ui.busy = false;
+                    self.state.ignore_ui.load_error = None;
                     self.state.ignore_ui.apply_snapshot(snap);
                 }
-                UiEvent::IgnoreRulesLoaded(Err(_)) => {
+                UiEvent::IgnoreRulesLoaded(Err(err)) => {
                     self.state.ignore_ui.busy = false;
+                    self.state.ignore_ui.load_error = Some(err);
                 }
-                UiEvent::IgnoreRulesUpdated(Ok(res)) => {
+                UiEvent::IgnoreRulesUpdated {
+                    clear_draft,
+                    result: Ok(res),
+                } => {
                     self.state.ignore_ui.busy = false;
-                    self.state.ignore_ui.boxignore_editor_dirty = false;
-                    self.state.ignore_ui.clear_draft();
+                    if clear_draft {
+                        self.state.ignore_ui.clear_draft();
+                    }
                     self.state.ignore_ui.apply_snapshot(res.snapshot);
                     if let Some(status) = res.status {
                         self.state.folder_cache.sync_root_assignments(&status.roots);
@@ -688,13 +880,23 @@ impl OpenBoxSyncUiApp {
                             .analyze_noisy_folders(self.state.ignore_ui.advisor_root_id, 20);
                     }
                     if !self.state.ignore_ui.test_sample_path.trim().is_empty() {
+                        let valid_draft =
+                            self.state
+                                .ignore_ui
+                                .formatted_draft_pattern()
+                                .filter(|pat| {
+                                    openboxsync_core::ignore::validate_user_ignore_pattern(pat)
+                                        .is_ok()
+                                });
+                        self.state.ignore_ui.last_tested_draft =
+                            Some((self.state.ignore_ui.scope_root_id, valid_draft.clone()));
                         self.state.ignore_ui.test_in_flight = true;
                         self.bridge.test_ignore_path(
                             self.state.ignore_ui.test_root_id,
                             self.state.ignore_ui.test_sample_path.clone(),
                             self.state.ignore_ui.test_is_dir,
-                            None,
-                            None,
+                            valid_draft,
+                            self.state.ignore_ui.scope_root_id,
                         );
                     }
                     if res.untracked_files > 0 {
@@ -706,7 +908,9 @@ impl OpenBoxSyncUiApp {
                         self.bridge.query_path_badges(visible);
                     }
                 }
-                UiEvent::IgnoreRulesUpdated(Err(err)) => {
+                UiEvent::IgnoreRulesUpdated {
+                    result: Err(err), ..
+                } => {
                     self.state.ignore_ui.busy = false;
                     self.state.banner =
                         Some((true, format!("Could not update ignore rules: {err}")));
@@ -856,6 +1060,15 @@ impl OpenBoxSyncUiApp {
                 refresh_hydration = true;
             }
             ActionJobOutcome::Cancelled => {
+                if let Some(rec) = self.state.action_queue.items.iter().find(|r| r.id == id) {
+                    if let crate::ipc_bridge::StatusActionSpec::MakeSubtreeOnlineOnly { ref path } =
+                        rec.spec
+                    {
+                        if let Some(ref mut modal) = self.state.adoption_modal {
+                            modal.pending_subfolder_paths.remove(path);
+                        }
+                    }
+                }
                 self.state.action_queue.mark_cancelled(id);
             }
             ActionJobOutcome::Failed { code, raw_error } => {
@@ -1225,6 +1438,11 @@ impl eframe::App for OpenBoxSyncUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
 
+        if self.pending_window_focus {
+            self.pending_window_focus = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         if !self.state.prefs_applied {
             apply_preferences(ctx, &self.state.prefs);
             self.state.prefs_applied = true;
@@ -1298,8 +1516,13 @@ impl eframe::App for OpenBoxSyncUiApp {
                 }
             }
         }
-        if request_live_repaint {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        if let Some(repaint_delay) = compute_next_repaint_delay(
+            should_poll_now,
+            poll_interval,
+            request_live_repaint,
+            self.last_poll.elapsed(),
+        ) {
+            ctx.request_repaint_after(repaint_delay);
         }
 
         let palette = self.state.palette();
@@ -1643,16 +1866,24 @@ impl eframe::App for OpenBoxSyncUiApp {
                                 if ui.button(pause_lbl).on_hover_text(pause_tip).clicked() {
                                     self.bridge.set_paused(!st.paused);
                                 }
+                                let sync_lbl = if self.state.sync_now_in_flight {
+                                    "Syncing..."
+                                } else {
+                                    "Sync Now"
+                                };
                                 if ui
                                     .add_enabled(
-                                        !st.paused && st.recovery_issues.is_empty(),
-                                        primary_button(palette, "Sync Now"),
+                                        !st.paused
+                                            && st.recovery_issues.is_empty()
+                                            && !self.state.sync_now_in_flight,
+                                        primary_button(palette, sync_lbl),
                                     )
                                     .on_hover_text(
                                         "Check Box for updates and sync pending changes now.",
                                     )
                                     .clicked()
                                 {
+                                    self.state.sync_now_in_flight = true;
                                     self.bridge.sync_now(None);
                                 }
                             }
@@ -1704,7 +1935,10 @@ impl eframe::App for OpenBoxSyncUiApp {
                         });
                     });
                     ui.add_space(density.row_gap());
-                } else if self.state.last_ipc_error.is_some() || self.state.daemon_stopped_by_user {
+                } else if self.state.daemon_status.is_none()
+                    && (self.state.last_ipc_error.is_some() || self.state.daemon_stopped_by_user)
+                    && self.state.active_tab != ActiveTab::Overview
+                {
                     let mut start_clicked = false;
                     callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -1738,6 +1972,23 @@ impl eframe::App for OpenBoxSyncUiApp {
                             .mark_daemon_starting(Duration::from_secs(DAEMON_START_GRACE_SECS));
                         self.bridge.start_background_daemon();
                     }
+                    ui.add_space(density.row_gap());
+                } else if self.state.daemon_status.is_some()
+                    && self
+                        .state
+                        .last_ipc_error
+                        .as_deref()
+                        .is_some_and(is_daemon_timeout_error)
+                {
+                    callout_frame(palette, density, Tone::Info).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(
+                                "Background sync is busy finishing an operation — status will refresh automatically.",
+                            )
+                            .color(palette.accent),
+                        );
+                    });
                     ui.add_space(density.row_gap());
                 }
 
@@ -1972,6 +2223,25 @@ fn compute_periodic_poll_decision(
         Duration::from_secs(3)
     };
     (should_poll_now, poll_interval, is_busy_live)
+}
+
+fn compute_next_repaint_delay(
+    should_poll_now: bool,
+    poll_interval: Duration,
+    request_live_repaint: bool,
+    elapsed_since_last_poll: Duration,
+) -> Option<Duration> {
+    if request_live_repaint {
+        Some(Duration::from_millis(500))
+    } else if should_poll_now {
+        Some(
+            poll_interval
+                .saturating_sub(elapsed_since_last_poll)
+                .max(Duration::from_millis(50)),
+        )
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

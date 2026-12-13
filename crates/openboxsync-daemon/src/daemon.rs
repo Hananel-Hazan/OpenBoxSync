@@ -455,12 +455,16 @@ impl DaemonHandle {
     }
 
     pub async fn wait(mut self) {
-        for task in self.tasks {
-            let _ = task.await;
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        while !*shutdown_rx.borrow() {
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
         }
         if let Some(mut monitor) = self.mount_monitor.take() {
             monitor.shutdown();
         }
+        let mut wait_for_adoption_cancel = false;
         {
             let guard = self.controller.adoption_job.lock().await;
             if let Some(ref job) = *guard {
@@ -469,7 +473,26 @@ impl DaemonHandle {
                 {
                     job.cancel.cancel();
                 }
+                wait_for_adoption_cancel = matches!(job.outcome, AdoptionJobOutcome::Running);
             }
+        }
+        if wait_for_adoption_cancel {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let still_running = {
+                    let guard = self.controller.adoption_job.lock().await;
+                    guard
+                        .as_ref()
+                        .is_some_and(|job| matches!(job.outcome, AdoptionJobOutcome::Running))
+                };
+                if !still_running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        for task in self.tasks {
+            let _ = task.await;
         }
         self.controller.mount_manager.unmount_all().await;
         let tray = {
@@ -751,9 +774,12 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     if let Some(ref mut eng_arc) = engine {
         let watcher_for_hook = Arc::clone(&watcher_arc);
         let write_hook: openboxsync_core::reconciler::LocalWriteHook =
-            Arc::new(move |root_id: i64| {
+            Arc::new(move |root_id: i64, rel_path: Option<&str>, ttl: Duration| {
                 let guard = watcher_for_hook.lock().unwrap_or_else(|e| e.into_inner());
-                guard.suppress_root(root_id, Duration::from_millis(600));
+                match rel_path {
+                    Some(rel) => guard.suppress_rel_path(root_id, rel, ttl),
+                    None => guard.suppress_root(root_id, ttl),
+                }
             });
         if let Some(eng_mut) = Arc::get_mut(eng_arc) {
             eng_mut.set_local_write_hook(Some(write_hook));
@@ -928,17 +954,11 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         controller.spawn_ui_helper("--setup");
     }
 
-    // 2. StatusNotifierItem system tray
+    // 2. StatusNotifierItem system tray (never pass SQLite `store` into live D-Bus `AboutToShow`)
     let (tray_cmd_tx, mut tray_cmd_rx) = mpsc::unbounded_channel::<TrayCommand>();
     if config.enable_tray {
         let initial_snap = controller.build_tray_snapshot().await;
-        if let Some(handle) = spawn_tray(
-            initial_snap,
-            tray_cmd_tx,
-            Some(Arc::clone(&controller.store)),
-        )
-        .await
-        {
+        if let Some(handle) = spawn_tray(initial_snap, tray_cmd_tx, None).await {
             let mut guard = controller.tray_handle.lock().await;
             *guard = Some(handle);
         }
@@ -947,7 +967,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     let ctrl_for_tray = Arc::clone(&controller);
     let mut tray_shutdown = shutdown_rx.clone();
     tasks.push(tokio::spawn(async move {
-        let mut progress_tick = tokio::time::interval(Duration::from_secs(15));
+        let mut progress_tick = tokio::time::interval(Duration::from_secs(3));
         progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         progress_tick.tick().await; // consume immediate first tick
         loop {
@@ -1154,7 +1174,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                 }
                 _ = tokio::time::sleep(initial_delay) => {}
             }
-            ctrl_for_updates.run_periodic_update_check_if_due().await;
+            tokio::select! {
+                _ = updates_shutdown.wait_for(|v| *v) => return,
+                _ = ctrl_for_updates.run_periodic_update_check_if_due() => {}
+            }
 
             let mut interval = tokio::time::interval(wake_tick);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1167,7 +1190,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                         }
                     }
                     _ = interval.tick() => {
-                        ctrl_for_updates.run_periodic_update_check_if_due().await;
+                        tokio::select! {
+                            _ = updates_shutdown.wait_for(|v| *v) => break,
+                            _ = ctrl_for_updates.run_periodic_update_check_if_due() => {}
+                        }
                     }
                 }
             }
@@ -1394,10 +1420,21 @@ impl DaemonController {
     }
 
     async fn sync_watcher_from_store_async(&self) {
+        let excluded_recovery_roots = {
+            let st = self.state.lock().await;
+            openboxsync_core::startup::recovery_issue_root_ids(&st.recovery_issues)
+        };
         let store = Arc::clone(&self.store);
         let watcher = Arc::clone(&self.watcher);
         let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(roots) = store.list_sync_roots() {
+            if let Ok(mut roots) = store.list_sync_roots() {
+                if !excluded_recovery_roots.is_empty() {
+                    for root in &mut roots {
+                        if excluded_recovery_roots.contains(&root.id) {
+                            root.enabled = false;
+                        }
+                    }
+                }
                 let global_ignore = store.load_global_ignore_config().unwrap_or_default();
                 let exclusions_by_root = load_exclusions_by_root(&store, &roots);
                 let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
@@ -1518,14 +1555,22 @@ impl DaemonController {
             observed_mt.clone()
         };
 
-        let initial_phase = self.state.lock().await.phase;
+        let (initial_phase, initial_recoverable_on_mount) = {
+            let st = self.state.lock().await;
+            (
+                st.phase,
+                openboxsync_core::startup::is_recoverable_on_mount_change(&st.recovery_issues),
+            )
+        };
 
         // Fast non-preempting filter: `/proc/self/mountinfo` fires POLLPRI whenever ANY mount on
         // the system changes — including our own `fuse.openboxsync` mounts/unmounts, AppImages,
         // Flatpaks, or unrelated USB drives. Only preempt active sync and acquire `sync_lock`
-        // when we are actually `WaitingForDrive` OR a real sync root's underlying drive vanished!
+        // when we are actually `WaitingForDrive` (or transiently in `PausedNeedsRecovery` after a
+        // slow encrypted volume mount) OR a real sync root's underlying drive vanished!
         match initial_phase {
             DaemonPhase::WaitingForDrive => {}
+            DaemonPhase::PausedNeedsRecovery if initial_recoverable_on_mount => {}
             DaemonPhase::Idle
             | DaemonPhase::Syncing
             | DaemonPhase::Paused
@@ -1548,16 +1593,23 @@ impl DaemonController {
             OP_PRIORITY_INTERACTIVE,
             PreemptReason::HigherPriority,
         );
-        let _sync_guard = self.sync_lock.lock().await;
+        let _sync_guard = tokio::select! {
+            _ = shutdown_rx.wait_for(|v| *v) => return,
+            guard = self.sync_lock.lock() => guard,
+        };
         let current_mt = if self.use_live_mount_table {
             self.current_mount_table()
         } else {
             observed_mt
         };
 
-        let (phase, user_paused) = {
+        let (phase, user_paused, recoverable_on_mount) = {
             let st = self.state.lock().await;
-            (st.phase, st.user_paused)
+            (
+                st.phase,
+                st.user_paused,
+                openboxsync_core::startup::is_recoverable_on_mount_change(&st.recovery_issues),
+            )
         };
 
         match phase {
@@ -1752,6 +1804,57 @@ impl DaemonController {
                     )
                     .await;
             }
+            DaemonPhase::PausedNeedsRecovery if recoverable_on_mount => {
+                let mut fresh_env = self.env.clone();
+                fresh_env.mount_table = current_mt;
+                fresh_env.now = Utc::now();
+                fresh_env.now_system = std::time::SystemTime::now();
+                let Ok(val) = StartupValidator::validate_roots_and_machine(&self.store, &fresh_env)
+                else {
+                    return;
+                };
+                if val.issues.is_empty() {
+                    let active_cb = match self.evaluate_circuit_breaker_async().await {
+                        CircuitBreakerValidity::StillActive {
+                            report: cb,
+                            effective_limit,
+                            ..
+                        } => Some((cb, effective_limit)),
+                        CircuitBreakerValidity::Stale { .. } => {
+                            let _ = clear_circuit_breaker_report(&self.store);
+                            None
+                        }
+                        CircuitBreakerValidity::None => None,
+                    };
+                    {
+                        let mut st = self.state.lock().await;
+                        st.recovery_issues.clear();
+                        if let Some((ref cb, eff_limit)) = active_cb {
+                            st.paused = true;
+                            st.phase = DaemonPhase::Error;
+                            st.last_error = Some(format!(
+                                "Mass deletion circuit breaker tripped ({} deletes > limit {})",
+                                cb.detected_file_deletes, eff_limit
+                            ));
+                        } else {
+                            st.last_error = None;
+                            st.paused = user_paused;
+                            st.phase = if user_paused {
+                                DaemonPhase::Paused
+                            } else {
+                                compute_active_phase(&st.auth_health, true, false)
+                            };
+                        }
+                    }
+                    if active_cb.is_none() && !user_paused {
+                        self.executor.resume();
+                        self.ops.wake();
+                    }
+                    self.sync_watcher_from_store_async().await;
+                    let _ = self.sync_online_only_mounts().await;
+                    self.refresh_tray().await;
+                }
+            }
             DaemonPhase::Starting
             | DaemonPhase::NeedsFirstRunSetup
             | DaemonPhase::PausedNeedsRecovery
@@ -1770,64 +1873,7 @@ impl DaemonController {
         watched_ids: &[i64],
         all_roots: &[SyncRoot],
     ) -> RootStatusSummary {
-        let other_root_box_ids: std::collections::HashSet<&str> = all_roots
-            .iter()
-            .filter(|other| other.id != r.id)
-            .map(|other| other.box_folder_id.as_str())
-            .collect();
-        let parent_eff = effective_sync_root_path(r);
-        let nested_online_rels: std::collections::HashSet<String> =
-            nested_online_only_children(all_roots, r)
-                .into_iter()
-                .filter_map(|child| {
-                    effective_sync_root_path(&child)
-                        .strip_prefix(parent_eff)
-                        .ok()
-                        .and_then(|rel| rel.to_str())
-                        .map(normalize_rel_path)
-                        .filter(|s| !s.is_empty())
-                })
-                .collect();
-
-        let mut excluded_rel_paths = Vec::new();
-        let mut excluded_box_ids = Vec::new();
-        if let Ok(rules) = self.store.list_exclusion_rules(r.id) {
-            for rule in rules {
-                match rule.rule_type {
-                    ExclusionRuleType::RelPath => {
-                        let norm = normalize_rel_path(&rule.pattern);
-                        if !norm.is_empty() && !nested_online_rels.contains(&norm) {
-                            excluded_rel_paths.push(norm);
-                        }
-                    }
-                    ExclusionRuleType::BoxItemId => {
-                        let id = rule.pattern.trim();
-                        if !id.is_empty() && !other_root_box_ids.contains(id) {
-                            excluded_box_ids.push(id.to_string());
-                        }
-                    }
-                    ExclusionRuleType::Glob => {}
-                }
-            }
-        }
-        excluded_rel_paths.sort();
-        excluded_rel_paths.dedup();
-        excluded_box_ids.sort();
-        excluded_box_ids.dedup();
-
-        RootStatusSummary {
-            id: r.id,
-            box_folder_id: r.box_folder_id.clone(),
-            name: r.name.clone(),
-            sync_mode: r.sync_mode,
-            effective_path: parent_eff.display().to_string(),
-            enabled: r.enabled,
-            watched_by_inotify: watched_ids.contains(&r.id),
-            tracked_items: self.store.count_tracked_items_for_root(r.id).unwrap_or(0),
-            last_full_scan_at: r.last_full_scan_at.clone(),
-            excluded_rel_paths,
-            excluded_box_ids,
-        }
+        build_root_summary_from_store(&self.store, r, watched_ids, all_roots)
     }
 
     pub fn watched_root_ids(&self) -> Vec<i64> {
@@ -1861,152 +1907,212 @@ impl DaemonController {
                 st.last_error.clone(),
             )
         };
-        let roots = self.store.list_sync_roots().unwrap_or_default();
-        let autostart_enabled = self.store.autostart_enabled().unwrap_or(false);
-        let desktop_shortcut_enabled = self.store.desktop_shortcut_enabled().unwrap_or(false);
-        let badges_enabled = self.store.file_manager_badges_enabled().unwrap_or(false);
-        let pending_conflicts = self
-            .store
-            .count_tracked_items_by_state(SyncState::ConflictPendingUser)
-            .unwrap_or(0)
-            .max(0) as usize;
-
-        let watched_ids = {
-            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            guard.watched_root_ids()
-        };
-
-        let root_summaries: Vec<RootStatusSummary> = roots
-            .iter()
-            .map(|r| self.root_summary_for_with_roots(r, &watched_ids, &roots))
-            .collect();
-
-        let rejected_uploads_count =
-            self.store.count_rejected_uploads().unwrap_or(0).max(0) as usize;
-        let rejected = self
-            .store
-            .list_recent_rejected_uploads(10)
-            .unwrap_or_default();
-        let mut warnings: Vec<String> = Vec::new();
-        if roots
-            .iter()
-            .any(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
-            && !probe_fuse_available()
-        {
-            warnings.push(
-                "[FUSE Unavailable] Online-Only mount point(s) are skipped because /dev/fuse + fusermount3 are unavailable on this host. Disk-synced folders continue syncing normally."
-                    .to_string(),
-            );
-        }
-        for r in rejected.iter().take(10) {
-            warnings.push(format!(
-                "[{}] {}: {}",
-                r.reason.short_label(),
-                r.rel_path,
-                r.message
-            ));
-        }
-        if warnings.len() < 10 {
-            if let Ok(recent) = self
-                .store
-                .recent_activity_by_categories(&["read_only_preserved", "read_only_restored"], 25)
-            {
-                for entry in recent {
-                    if warnings.len() >= 10 {
-                        break;
-                    }
-                    if is_move_rejection_activity_entry(&entry) {
-                        continue;
-                    }
-                    if entry.level == ActivityLevel::Warn
-                        && !warnings.iter().any(|w| w.contains(&entry.message))
-                    {
-                        warnings.push(format!("[read-only] {}", entry.message));
-                    }
-                }
-            }
-        }
-
-        let (active_transfers, recent_transfers) =
-            collect_active_and_recent_transfers(&self.store, &roots, Utc::now(), 15);
-        let (active_operation, queued_operations, queued_operations_total) =
-            self.ops.status_snapshot();
-        let move_rejections = collect_undismissed_move_rejections(&self.store, &roots, 10);
-        let update_status = Some(load_cached_update_status(
-            &self.store,
-            &self.current_version,
-            self.appimage_path_override.as_deref(),
-        ));
         let api_telemetry = {
             let eng_guard = self.engine.lock().await;
             eng_guard.as_ref().map(|e| e.client.telemetry_snapshot())
         };
+        let (active_operation, queued_operations, queued_operations_total) =
+            self.ops.status_snapshot();
+        let queue_dto = QueueMetricsDto::from(self.executor.metrics());
+        let transfer_settings = Some(self.current_transfer_settings_dto());
 
-        let status = DaemonStatus {
+        let store = Arc::clone(&self.store);
+        let watcher = Arc::clone(&self.watcher);
+        let paths = self.paths.clone();
+        let current_version = self.current_version.clone();
+        let appimage_override = self.appimage_path_override.clone();
+        let fallback_notif_mode = self.notifier.mode();
+        let system_mode = self.system_mode;
+        let headless_mode = self.headless_mode;
+        let uptime_secs = self.started_at.elapsed().as_secs();
+
+        if let Ok(status) = tokio::task::spawn_blocking(move || {
+            let roots = store.list_sync_roots().unwrap_or_default();
+            let autostart_enabled = store.autostart_enabled().unwrap_or(false);
+            let desktop_shortcut_enabled = store.desktop_shortcut_enabled().unwrap_or(false);
+            let badges_enabled = store.file_manager_badges_enabled().unwrap_or(false);
+            let notification_mode = store
+                .notification_mode()
+                .unwrap_or(fallback_notif_mode);
+            let pending_conflicts = store
+                .count_tracked_items_by_state(SyncState::ConflictPendingUser)
+                .unwrap_or(0)
+                .max(0) as usize;
+
+            let (watched_ids, watch_limit_exhausted) = {
+                let guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.watched_root_ids(), guard.watch_limit_exhausted())
+            };
+
+            let root_summaries: Vec<RootStatusSummary> = roots
+                .iter()
+                .map(|r| build_root_summary_from_store(&store, r, &watched_ids, &roots))
+                .collect();
+
+            let rejected_uploads_count =
+                store.count_rejected_uploads().unwrap_or(0).max(0) as usize;
+            let rejected = store.list_recent_rejected_uploads(10).unwrap_or_default();
+            let mut warnings: Vec<String> = Vec::new();
+            if watch_limit_exhausted {
+                warnings.push(
+                    "[inotify Limit] Kernel inotify watch limit (fs.inotify.max_user_watches) reached; falling back to periodic folder scans so no local changes are missed."
+                        .to_string(),
+                );
+            }
+            if roots
+                .iter()
+                .any(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
+                && !probe_fuse_available()
+            {
+                warnings.push(
+                    "[FUSE Unavailable] Online-Only mount point(s) are skipped because /dev/fuse + fusermount3 are unavailable on this host. Disk-synced folders continue syncing normally."
+                        .to_string(),
+                );
+            }
+            for r in rejected.iter().take(10) {
+                warnings.push(format!(
+                    "[{}] {}: {}",
+                    r.reason.short_label(),
+                    r.rel_path,
+                    r.message
+                ));
+            }
+            if warnings.len() < 10 {
+                if let Ok(recent) = store.recent_activity_by_categories(
+                    &["read_only_preserved", "read_only_restored"],
+                    25,
+                ) {
+                    for entry in recent {
+                        if warnings.len() >= 10 {
+                            break;
+                        }
+                        if is_move_rejection_activity_entry(&entry) {
+                            continue;
+                        }
+                        if entry.level == ActivityLevel::Warn
+                            && !warnings.iter().any(|w| w.contains(&entry.message))
+                        {
+                            warnings.push(format!("[read-only] {}", entry.message));
+                        }
+                    }
+                }
+            }
+
+            let (active_transfers, recent_transfers) =
+                collect_active_and_recent_transfers(&store, &roots, Utc::now(), 15);
+            let move_rejections = collect_undismissed_move_rejections(&store, &roots, 10);
+            let update_status = Some(load_cached_update_status(
+                &store,
+                &current_version,
+                appimage_override.as_deref(),
+            ));
+            let circuit_breaker = load_circuit_breaker_report(&store);
+
+            let status = DaemonStatus {
+                pid: std::process::id(),
+                version: Some(current_version),
+                uptime_secs,
+                state_root: paths.root().display().to_string(),
+                phase,
+                paused,
+                headless_mode,
+                system_mode,
+                autostart_enabled,
+                desktop_shortcut_enabled,
+                badges_enabled,
+                notification_mode,
+                auth_configured,
+                auth_health,
+                watched_roots_count: watched_ids.len(),
+                roots: root_summaries,
+                queue: queue_dto,
+                active_transfers,
+                recent_transfers,
+                active_operation,
+                queued_operations,
+                queued_operations_total,
+                pending_conflicts,
+                rejected_uploads_count,
+                warnings,
+                recovery_issues,
+                circuit_breaker,
+                move_rejections,
+                update_status,
+                transfer_settings,
+                api_telemetry,
+                last_sync_at,
+                last_error,
+            };
+            if system_mode {
+                let mut pub_status = SystemBackupPublicStatus::from_daemon_status(&status);
+                let unit_progress = pub_status.active_root.as_deref().and_then(|active_name| {
+                    roots.iter().find(|r| r.name == active_name).and_then(|r| {
+                        openboxsync_core::reconciler::read_backup_checkpoint_unit_progress(
+                            &store, r.id,
+                        )
+                    })
+                });
+                let rejected_by_reason = if status.rejected_uploads_count > 0 {
+                    store.count_rejected_uploads_by_reason().unwrap_or_default()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+                pub_status = pub_status.with_backup_telemetry(unit_progress, rejected_by_reason);
+                let _ = pub_status.write_to_app_paths(&paths);
+            }
+            status
+        })
+        .await
+        {
+            return status;
+        }
+
+        DaemonStatus {
             pid: std::process::id(),
             version: Some(self.current_version.clone()),
             uptime_secs: self.started_at.elapsed().as_secs(),
             state_root: self.paths.root().display().to_string(),
-            phase,
-            paused,
+            phase: DaemonPhase::Error,
+            paused: true,
             headless_mode: self.headless_mode,
             system_mode: self.system_mode,
-            autostart_enabled,
-            desktop_shortcut_enabled,
-            badges_enabled,
-            notification_mode: self
-                .store
-                .notification_mode()
-                .unwrap_or_else(|_| self.notifier.mode()),
-            auth_configured,
-            auth_health,
-            watched_roots_count: watched_ids.len(),
-            roots: root_summaries,
-            queue: QueueMetricsDto::from(self.executor.metrics()),
-            active_transfers,
-            recent_transfers,
-            active_operation,
-            queued_operations,
-            queued_operations_total,
-            pending_conflicts,
-            rejected_uploads_count,
-            warnings,
-            recovery_issues,
-            circuit_breaker: load_circuit_breaker_report(&self.store),
-            move_rejections,
-            update_status,
-            transfer_settings: Some(self.current_transfer_settings_dto()),
-            api_telemetry,
-            last_sync_at,
-            last_error,
-        };
-        if self.system_mode {
-            let mut pub_status = SystemBackupPublicStatus::from_daemon_status(&status);
-            let unit_progress = pub_status.active_root.as_deref().and_then(|active_name| {
-                roots.iter().find(|r| r.name == active_name).and_then(|r| {
-                    openboxsync_core::reconciler::read_backup_checkpoint_unit_progress(
-                        &self.store,
-                        r.id,
-                    )
-                })
-            });
-            let rejected_by_reason = if status.rejected_uploads_count > 0 {
-                self.store
-                    .count_rejected_uploads_by_reason()
-                    .unwrap_or_default()
-            } else {
-                std::collections::BTreeMap::new()
-            };
-            pub_status = pub_status.with_backup_telemetry(unit_progress, rejected_by_reason);
-            let _ = pub_status.write_to_app_paths(&self.paths);
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            notification_mode: self.notifier.mode(),
+            auth_configured: false,
+            auth_health: AuthHealth::NotChecked,
+            watched_roots_count: 0,
+            roots: Vec::new(),
+            queue: QueueMetricsDto::default(),
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            circuit_breaker: None,
+            move_rejections: Vec::new(),
+            update_status: None,
+            transfer_settings: None,
+            api_telemetry: None,
+            last_sync_at: None,
+            last_error: Some("status worker interrupted".to_string()),
         }
-        status
     }
 
     async fn build_tray_snapshot(&self) -> TraySnapshot {
         let status = self.build_status().await;
         let mut snap = TraySnapshot::from(&status);
-        snap.pin_tray_icon = self.store.pin_tray_icon().unwrap_or(false);
+        let store = Arc::clone(&self.store);
+        snap.pin_tray_icon = tokio::task::spawn_blocking(move || store.pin_tray_icon())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
         snap
     }
 
@@ -2783,41 +2889,54 @@ impl DaemonController {
         }
     }
 
-    async fn handle_tray_command(&self, cmd: TrayCommand) {
+    async fn handle_tray_command(self: &Arc<Self>, cmd: TrayCommand) {
         match cmd {
             TrayCommand::SyncNow => {
-                if self.ensure_sync_allowed().await.is_ok() {
-                    if let IpcResponse::Error { message, .. } = self
-                        .ops
-                        .submit_and_wait(DurableOpPayload::SyncNow { root_id: None }, None)
-                        .await
-                    {
-                        tracing::warn!(error = %message, "tray Sync Now skipped/failed");
+                let ctrl = Arc::clone(self);
+                tokio::spawn(async move {
+                    if ctrl.ensure_sync_allowed().await.is_ok() {
+                        if let IpcResponse::Error { message, .. } = ctrl
+                            .ops
+                            .submit_and_wait(DurableOpPayload::SyncNow { root_id: None }, None)
+                            .await
+                        {
+                            tracing::warn!(error = %message, "tray Sync Now skipped/failed");
+                        }
                     }
-                }
+                });
             }
             TrayCommand::TogglePause => {
-                let is_paused = { self.state.lock().await.paused };
-                if is_paused {
-                    if let Err((_code, msg)) = self.resume_sync().await {
-                        tracing::warn!(error = %msg, "tray Resume blocked");
+                let ctrl = Arc::clone(self);
+                tokio::spawn(async move {
+                    let is_paused = { ctrl.state.lock().await.paused };
+                    if is_paused {
+                        if let Err((_code, msg)) = ctrl.resume_sync().await {
+                            tracing::warn!(error = %msg, "tray Resume blocked");
+                            ctrl.refresh_tray().await;
+                        }
+                    } else {
+                        ctrl.pause_sync().await;
                     }
-                } else {
-                    self.pause_sync().await;
-                }
+                });
             }
             TrayCommand::SetAutostart(enabled) => {
                 if let Err((_code, msg)) = self.set_autostart(enabled).await {
                     tracing::warn!(error = %msg, "tray SetAutostart failed");
+                    self.refresh_tray().await;
                 }
             }
             TrayCommand::SetDesktopShortcut(enabled) => {
                 if let Err((_code, msg)) = self.set_desktop_shortcut(enabled).await {
                     tracing::warn!(error = %msg, "tray SetDesktopShortcut failed");
+                    self.refresh_tray().await;
                 }
             }
             TrayCommand::SetPinTrayIcon(enabled) => {
-                if let Err(err) = self.store.set_pin_tray_icon_meta(enabled) {
+                let store = Arc::clone(&self.store);
+                let res =
+                    tokio::task::spawn_blocking(move || store.set_pin_tray_icon_meta(enabled))
+                        .await;
+                if let Ok(Err(err)) = res {
                     tracing::warn!(error = %err, "tray SetPinTrayIcon failed");
                 }
                 self.refresh_tray().await;
@@ -2832,18 +2951,24 @@ impl DaemonController {
                 }
             }
             TrayCommand::RevalidateMounts => {
-                if let IpcResponse::Error { message, .. } = self
-                    .ops
-                    .submit_and_wait(
-                        DurableOpPayload::ApplyRecovery {
-                            action: RecoveryAction::Revalidate,
-                        },
-                        None,
-                    )
-                    .await
-                {
-                    tracing::warn!(error = %message, "tray Check Drives Now failed");
-                }
+                let ctrl = Arc::clone(self);
+                tokio::spawn(async move {
+                    if let IpcResponse::Error { message, .. } = ctrl
+                        .ops
+                        .submit_and_wait(
+                            DurableOpPayload::ApplyRecovery {
+                                action: RecoveryAction::Revalidate,
+                            },
+                            None,
+                        )
+                        .await
+                    {
+                        tracing::warn!(error = %message, "tray Check Drives Now failed");
+                    }
+                });
+            }
+            TrayCommand::RefreshSnapshot => {
+                self.refresh_tray().await;
             }
             TrayCommand::Quit => {
                 let _ = self.shutdown_tx.send(true);
@@ -2859,7 +2984,14 @@ impl DaemonController {
             let mut st = self.state.lock().await;
             st.paused = true;
             st.user_paused = true;
-            if st.recovery_issues.is_empty() && st.phase != DaemonPhase::NeedsFirstRunSetup {
+            if st.recovery_issues.is_empty()
+                && !matches!(
+                    st.phase,
+                    DaemonPhase::NeedsFirstRunSetup
+                        | DaemonPhase::AuthRequired
+                        | DaemonPhase::Error
+                )
+            {
                 st.phase = DaemonPhase::Paused;
             }
         }
@@ -3153,10 +3285,15 @@ impl DaemonController {
         }
         {
             let watcher_for_hook = Arc::clone(&self.watcher);
-            eng = eng.with_local_write_hook(Arc::new(move |root_id: i64| {
-                let guard = watcher_for_hook.lock().unwrap_or_else(|e| e.into_inner());
-                guard.suppress_root(root_id, Duration::from_millis(600));
-            }));
+            eng = eng.with_local_write_hook(Arc::new(
+                move |root_id: i64, rel_path: Option<&str>, ttl: Duration| {
+                    let guard = watcher_for_hook.lock().unwrap_or_else(|e| e.into_inner());
+                    match rel_path {
+                        Some(rel) => guard.suppress_rel_path(root_id, rel, ttl),
+                        None => guard.suppress_root(root_id, ttl),
+                    }
+                },
+            ));
         }
         let new_engine = Arc::new(eng);
 
@@ -5737,17 +5874,32 @@ impl DaemonController {
                 .load(Ordering::Acquire)
                 .max(1),
         );
+        let (watched_ids, watch_limit_exhausted) = {
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.watched_root_ids(), guard.watch_limit_exhausted())
+        };
+        let mut fallback_two_way_policy = dyn_policy.clone();
+        fallback_two_way_policy.low_freq_scan_interval = dyn_policy
+            .low_freq_scan_interval
+            .min(Duration::from_secs(300));
         let now = Utc::now();
         let due_roots: Vec<SyncRoot> = roots
             .into_iter()
             .filter(|r| {
-                r.enabled
-                    && matches!(
-                        r.sync_mode,
-                        SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
-                    )
-                    && !self.ops.is_low_freq_scan_active(r.id)
-                    && is_low_freq_scan_due(r, now, &dyn_policy)
+                if !r.enabled || self.ops.is_low_freq_scan_active(r.id) {
+                    return false;
+                }
+                match r.sync_mode {
+                    SyncMode::LowFreqClone | SyncMode::BackupUploadOnly => {
+                        is_low_freq_scan_due(r, now, &dyn_policy)
+                    }
+                    SyncMode::ActiveTwoWay
+                        if watch_limit_exhausted || !watched_ids.contains(&r.id) =>
+                    {
+                        is_low_freq_scan_due(r, now, &fallback_two_way_policy)
+                    }
+                    _ => false,
+                }
             })
             .collect();
         if due_roots.is_empty() {
@@ -5778,11 +5930,15 @@ impl DaemonController {
         let Ok(Some(root)) = self.store.get_sync_root(root_id) else {
             return CoordinatedOutcome::BackgroundCompleted;
         };
+        let allow_fallback_active = root.sync_mode == SyncMode::ActiveTwoWay && {
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            guard.watch_limit_exhausted() || !guard.watched_root_ids().contains(&root.id)
+        };
         if !root.enabled
-            || !matches!(
+            || (!matches!(
                 root.sync_mode,
                 SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
-            )
+            ) && !allow_fallback_active)
         {
             return CoordinatedOutcome::BackgroundCompleted;
         }
@@ -7272,16 +7428,23 @@ impl DaemonController {
     fn spawn_ui_helper(&self, flag: &'static str) {
         let ui_bin = resolve_ui_binary_path();
         let mut cmd = tokio::process::Command::new(&ui_bin);
-        cmd.arg("--home")
-            .arg(self.paths.root())
-            .arg(flag)
-            .arg("--api-base-url")
+        cmd.arg("--home").arg(self.paths.root());
+        let trimmed_flag = flag.trim();
+        if !trimmed_flag.is_empty() && trimmed_flag != "--ui" {
+            cmd.arg(trimmed_flag);
+        }
+        cmd.arg("--api-base-url")
             .arg(&self.api_base_url)
             .arg("--upload-base-url")
             .arg(&self.upload_base_url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for token_var in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+            if let Some(val) = std::env::var_os(token_var).filter(|v| !v.is_empty()) {
+                cmd.env(token_var, val);
+            }
+        }
         match cmd.spawn() {
             Ok(mut child) => {
                 tokio::spawn(async move {
@@ -8610,6 +8773,7 @@ impl DaemonController {
                         is_watched,
                         watcher_summary,
                         snap,
+                        &blocking_cancel_check,
                     );
                     disk_out.push((idx, res));
                 }
@@ -8732,7 +8896,7 @@ impl DaemonController {
             }
         }
 
-        Ok(final_entries
+        let out = final_entries
             .into_iter()
             .enumerate()
             .map(|(idx, opt)| {
@@ -8746,7 +8910,9 @@ impl DaemonController {
                     detail: None,
                 })
             })
-            .collect())
+            .collect();
+        drop(_permit);
+        Ok(out)
     }
 
     async fn query_single_path_badge(
@@ -12372,6 +12538,72 @@ fn rel_matches_or_under_badge_prefix(candidate: &str, prefix: &str) -> bool {
     c == p || c.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn build_root_summary_from_store(
+    store: &StateStore,
+    r: &SyncRoot,
+    watched_ids: &[i64],
+    all_roots: &[SyncRoot],
+) -> RootStatusSummary {
+    let other_root_box_ids: std::collections::HashSet<&str> = all_roots
+        .iter()
+        .filter(|other| other.id != r.id)
+        .map(|other| other.box_folder_id.as_str())
+        .collect();
+    let parent_eff = effective_sync_root_path(r);
+    let nested_online_rels: std::collections::HashSet<String> =
+        nested_online_only_children(all_roots, r)
+            .into_iter()
+            .filter_map(|child| {
+                effective_sync_root_path(&child)
+                    .strip_prefix(parent_eff)
+                    .ok()
+                    .and_then(|rel| rel.to_str())
+                    .map(normalize_rel_path)
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+
+    let mut excluded_rel_paths = Vec::new();
+    let mut excluded_box_ids = Vec::new();
+    if let Ok(rules) = store.list_exclusion_rules(r.id) {
+        for rule in rules {
+            match rule.rule_type {
+                ExclusionRuleType::RelPath => {
+                    let norm = normalize_rel_path(&rule.pattern);
+                    if !norm.is_empty() && !nested_online_rels.contains(&norm) {
+                        excluded_rel_paths.push(norm);
+                    }
+                }
+                ExclusionRuleType::BoxItemId => {
+                    let id = rule.pattern.trim();
+                    if !id.is_empty() && !other_root_box_ids.contains(id) {
+                        excluded_box_ids.push(id.to_string());
+                    }
+                }
+                ExclusionRuleType::Glob => {}
+            }
+        }
+    }
+    excluded_rel_paths.sort();
+    excluded_rel_paths.dedup();
+    excluded_box_ids.sort();
+    excluded_box_ids.dedup();
+
+    RootStatusSummary {
+        id: r.id,
+        box_folder_id: r.box_folder_id.clone(),
+        name: r.name.clone(),
+        sync_mode: r.sync_mode,
+        effective_path: parent_eff.display().to_string(),
+        enabled: r.enabled,
+        watched_by_inotify: watched_ids.contains(&r.id),
+        tracked_items: store.count_tracked_items_for_root(r.id).unwrap_or(0),
+        last_full_scan_at: r.last_full_scan_at.clone(),
+        excluded_rel_paths,
+        excluded_box_ids,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_disk_badge_slot_sync(
     raw_owned: String,
@@ -12382,6 +12614,7 @@ fn evaluate_disk_badge_slot_sync(
     is_watched_by_inotify: bool,
     watcher_summary: Option<&crate::watcher::PendingWatchSummary>,
     snap: &openboxsync_core::db::DiskRootBadgeBatchSnapshot,
+    cancel_flag: &std::sync::atomic::AtomicBool,
 ) -> DiskSlotResult {
     let watcher_dirty = watcher_summary.is_some_and(|w| w.overlaps_rel_path(norm_rel));
     let root_dir = effective_sync_root_path(root_owned);
@@ -12565,11 +12798,16 @@ fn evaluate_disk_badge_slot_sync(
             .and_then(|opt| opt.as_ref())
     };
 
+    const MAX_LOW_FREQ_SUBTREE_STAT_PROBES: usize = 64;
     if let Some(tracked_under) = small_subtree {
         for t in tracked_under
             .iter()
             .filter(|t| t.item_type == ItemType::File && t.sync_state == SyncState::Synced)
+            .take(MAX_LOW_FREQ_SUBTREE_STAT_PROBES)
         {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             let tp = root_dir.join(&t.rel_path);
             match std::fs::symlink_metadata(&tp) {
                 Ok(m) => {

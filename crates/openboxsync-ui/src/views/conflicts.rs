@@ -59,29 +59,41 @@ pub fn render_conflicts_body(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
                 }
             });
             ui.add_space(density.row_gap());
+            let is_resolving = state.resolving_conflict_ids.contains(&c.box_id);
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(primary_button(palette, "Keep Both Copies"))
-                    .on_hover_text(
-                        "Safest option: saves your local copy under a separate conflicted-copy name and keeps Box's version too.",
-                    )
-                    .clicked()
-                {
-                    bridge.resolve_conflict(c.box_id.clone(), ConflictResolutionDto::KeepBoth);
-                }
-                if ui
-                    .button("Use My Computer's Version")
-                    .on_hover_text("Uploads your local file to replace the version currently on Box.")
-                    .clicked()
-                {
-                    bridge.resolve_conflict(c.box_id.clone(), ConflictResolutionDto::KeepLocal);
-                }
-                if ui
-                    .button("Use Box's Version")
-                    .on_hover_text("Downloads Box's latest version to replace your local file.")
-                    .clicked()
-                {
-                    bridge.resolve_conflict(c.box_id.clone(), ConflictResolutionDto::KeepBox);
+                ui.add_enabled_ui(!is_resolving, |ui| {
+                    if ui
+                        .add(primary_button(palette, "Keep Both Copies"))
+                        .on_hover_text(
+                            "Safest option: saves your local copy under a separate conflicted-copy name and keeps Box's version too.",
+                        )
+                        .clicked()
+                    {
+                        state.resolving_conflict_ids.insert(c.box_id.clone());
+                        bridge.resolve_conflict(c.box_id.clone(), ConflictResolutionDto::KeepBoth);
+                    }
+                    if ui
+                        .button("Use My Computer's Version")
+                        .on_hover_text(
+                            "Uploads your local file to replace the version currently on Box.",
+                        )
+                        .clicked()
+                    {
+                        state.resolving_conflict_ids.insert(c.box_id.clone());
+                        bridge.resolve_conflict(c.box_id.clone(), ConflictResolutionDto::KeepLocal);
+                    }
+                    if ui
+                        .button("Use Box's Version")
+                        .on_hover_text("Downloads Box's latest version to replace your local file.")
+                        .clicked()
+                    {
+                        state.resolving_conflict_ids.insert(c.box_id.clone());
+                        bridge.resolve_conflict(c.box_id.clone(), ConflictResolutionDto::KeepBox);
+                    }
+                });
+                if is_resolving {
+                    ui.spinner();
+                    muted_text(ui, palette, "Transferring large file with Box...");
                 }
             });
         });

@@ -2449,6 +2449,39 @@ pub fn is_waiting_for_drive_only(issues: &[RecoveryIssue]) -> bool {
             .all(|issue| matches!(issue, RecoveryIssue::SyncRootUnmounted { .. }))
 }
 
+/// Returns `true` when `issues` is non-empty and consists strictly of missing-mount or
+/// missing-path/marker issues (`SyncRootUnmounted`, `SyncRootMissing`, `RootMarkerMissing`)
+/// without any `MachineIdChanged`, `DbIntegrityFailed`, `RootMarkerMismatch`, or
+/// `RootMarkerCorrupted` — allowing mount-table change events to re-verify slow-unlocking
+/// encrypted/removable volumes (e.g., VeraCrypt/LUKS taking `> 1s` after mount registration).
+pub fn is_recoverable_on_mount_change(issues: &[RecoveryIssue]) -> bool {
+    !issues.is_empty()
+        && issues.iter().all(|issue| {
+            matches!(
+                issue,
+                RecoveryIssue::SyncRootUnmounted { .. }
+                    | RecoveryIssue::SyncRootMissing { .. }
+                    | RecoveryIssue::RootMarkerMissing { .. }
+            )
+        })
+}
+
+/// Returns the set of sync root IDs currently flagged in `issues` so `ActiveFolderWatcher`
+/// never attaches `inotify` watches to unmounted empty mountpoint directories.
+pub fn recovery_issue_root_ids(issues: &[RecoveryIssue]) -> HashSet<i64> {
+    issues
+        .iter()
+        .filter_map(|issue| match issue {
+            RecoveryIssue::SyncRootMissing { root_id, .. }
+            | RecoveryIssue::SyncRootUnmounted { root_id, .. }
+            | RecoveryIssue::RootMarkerMissing { root_id, .. }
+            | RecoveryIssue::RootMarkerCorrupted { root_id, .. }
+            | RecoveryIssue::RootMarkerMismatch { root_id, .. } => Some(*root_id),
+            RecoveryIssue::DbIntegrityFailed(_) | RecoveryIssue::MachineIdChanged { .. } => None,
+        })
+        .collect()
+}
+
 /// Returns a deduplicated, sorted list of human-readable mount points (falling back to root paths)
 /// for all `RecoveryIssue::SyncRootUnmounted` entries in `issues`.
 pub fn format_waiting_mount_points(issues: &[RecoveryIssue]) -> Vec<String> {
@@ -2585,17 +2618,23 @@ impl StartupValidator {
         let mut issues = Vec::new();
 
         // 1. Machine ID check
-        match store.machine_id()? {
-            Some(stored) if stored == env.machine_id => {}
-            Some(stored) => issues.push(RecoveryIssue::MachineIdChanged {
-                stored,
-                current: env.machine_id.clone(),
-            }),
-            None => issues.push(RecoveryIssue::MachineIdChanged {
-                stored: "<missing>".to_string(),
-                current: env.machine_id.clone(),
-            }),
-        }
+        let machine_id_matched = match store.machine_id()? {
+            Some(stored) if stored == env.machine_id => true,
+            Some(stored) => {
+                issues.push(RecoveryIssue::MachineIdChanged {
+                    stored,
+                    current: env.machine_id.clone(),
+                });
+                false
+            }
+            None => {
+                issues.push(RecoveryIssue::MachineIdChanged {
+                    stored: "<missing>".to_string(),
+                    current: env.machine_id.clone(),
+                });
+                false
+            }
+        };
 
         // 2. Sync root existence, mount check, device check, and .openboxsync-root UUID verification.
         // Recover orphaned FUSE `ENOTCONN` endpoints deepest-first BEFORE validating enclosing parents.
@@ -2650,6 +2689,7 @@ impl StartupValidator {
                 continue;
             }
 
+            let mut dev_mismatch = false;
             if !env
                 .mount_table
                 .has_openboxsync_fuse_mount_at(&effective_path)
@@ -2661,18 +2701,55 @@ impl StartupValidator {
                     let meta = fs::metadata(&effective_path)?;
                     if let Some(actual_dev) = metadata_device_id(&effective_path, &meta) {
                         if actual_dev != expected_dev {
-                            issues.push(RecoveryIssue::SyncRootUnmounted {
-                                root_id: root.id,
-                                path: effective_path,
-                                expected_mount_point: root.expected_mount_point.map(PathBuf::from),
-                            });
-                            continue;
+                            dev_mismatch = true;
                         }
                     }
                 }
             }
 
-            match read_root_marker_for_root(&root, &effective_path, Some(env.app_paths.root())) {
+            let marker_res =
+                read_root_marker_for_root(&root, &effective_path, Some(env.app_paths.root()));
+            if dev_mismatch {
+                match marker_res {
+                    Ok(ref marker)
+                        if marker.uuid == root.root_marker_uuid && machine_id_matched =>
+                    {
+                        // Encrypted/removable volumes (VeraCrypt, LUKS, dynamic USB block devices)
+                        // frequently receive a new kernel `st_dev` across remounts even though the
+                        // volume is mounted on the same host with an intact cryptographic root
+                        // marker UUID. Refresh stored device & tracked `(local_dev, local_ino)`
+                        // expectations seamlessly instead of wedging in `WaitingForDrive`.
+                        let (refreshed_mp, refreshed_dev) =
+                            capture_mount_and_device(&env.mount_table, &effective_path)?;
+                        store.update_sync_root_marker(
+                            root.id,
+                            &root.root_marker_uuid,
+                            refreshed_mp.as_deref(),
+                            refreshed_dev,
+                        )?;
+                        refresh_root_tracked_inodes(store, &env.mount_table, root.id, false)?;
+                    }
+                    Ok(marker) if marker.uuid != root.root_marker_uuid => {
+                        issues.push(RecoveryIssue::RootMarkerMismatch {
+                            root_id: root.id,
+                            path: effective_path,
+                            expected_uuid: root.root_marker_uuid,
+                            found_uuid: marker.uuid,
+                        });
+                        continue;
+                    }
+                    _ => {
+                        issues.push(RecoveryIssue::SyncRootUnmounted {
+                            root_id: root.id,
+                            path: effective_path,
+                            expected_mount_point: root.expected_mount_point.map(PathBuf::from),
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            match marker_res {
                 Ok(marker) if marker.uuid == root.root_marker_uuid => {
                     healthy_roots.push(root.id);
                     if !matches!(

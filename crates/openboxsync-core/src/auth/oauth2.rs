@@ -1219,8 +1219,19 @@ mod tests {
         let provider =
             Arc::new(NativeOAuth2Provider::new(test_config(&server), tokens_path).unwrap());
 
+        async fn bind_non_ephemeral_test_loopback() -> TcpListener {
+            // Bind below Linux's default ephemeral outbound client range (32768..60999) so
+            // parallel `reqwest`/`wiremock` unit tests never steal the port right after release.
+            for port in 21400u16..22400u16 {
+                if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+                    return l;
+                }
+            }
+            TcpListener::bind(("127.0.0.1", 0)).await.unwrap()
+        }
+
         // 1. Cancel via watch signal releases the TCP port immediately.
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listener = bind_non_ephemeral_test_loopback().await;
         let addr = listener.local_addr().unwrap();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let p_clone = provider.clone();
@@ -1252,7 +1263,7 @@ mod tests {
         drop(rebound);
 
         // 2. Timeout aborts cleanly and releases the TCP port.
-        let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listener2 = bind_non_ephemeral_test_loopback().await;
         let addr2 = listener2.local_addr().unwrap();
         let res2 = provider
             .login_with_listener(

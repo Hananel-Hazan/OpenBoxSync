@@ -3602,10 +3602,11 @@ pub struct RemoteEventsCycleOutcome {
     pub has_more_pages: bool,
 }
 
-/// Hook invoked synchronously immediately before the sync engine mutates local disk paths inside
-/// `sync_root_id` (e.g., `403` local move rollbacks, downloads, local moves/deletes, conflict
-/// renames) so `ActiveFolderWatcher` suppresses self-echo `inotify` events before the VFS call.
-pub type LocalWriteHook = Arc<dyn Fn(i64) + Send + Sync>;
+/// Hook invoked synchronously around local disk mutations made by the sync engine inside
+/// `sync_root_id` (passing `Some(rel_path)` for targeted file/folder writes and `Duration` for
+/// the suppression TTL) so `ActiveFolderWatcher` suppresses self-echo `inotify` events strictly
+/// on that path without blinding sibling files in the same `ActiveTwoWay` root.
+pub type LocalWriteHook = Arc<dyn Fn(i64, Option<&str>, Duration) + Send + Sync>;
 
 /// Orchestrates 3-way reconciliation, two-lane transfer execution, event-stream updates,
 /// conflict resolution, and strict Dropbox-style deselect cleanup.
@@ -3673,9 +3674,9 @@ impl SyncEngine {
         self.local_write_hook = hook;
     }
 
-    fn notify_local_write(&self, root_id: i64) {
+    fn notify_local_write_path(&self, root_id: i64, rel_path: &str, duration: Duration) {
         if let Some(ref hook) = self.local_write_hook {
-            hook(root_id);
+            hook(root_id, Some(rel_path), duration);
         }
     }
 
@@ -10362,9 +10363,6 @@ impl SyncEngine {
         }
 
         create_local_folders.sort_by_key(|r| path_depth(&r.rel_path));
-        if !create_local_folders.is_empty() {
-            self.notify_local_write(root.id);
-        }
         let mut pending_local_folder_batch: Vec<TrackedItem> =
             Vec::with_capacity(FOLDER_CREATE_DB_BATCH_SIZE);
         for remote in create_local_folders {
@@ -10384,6 +10382,7 @@ impl SyncEngine {
             ) {
                 continue;
             }
+            self.notify_local_write_path(root.id, &remote.rel_path, Duration::from_millis(800));
             let local_path = rel_path_to_local_path(root_dir, &remote.rel_path);
             if let Err(err) = fs::create_dir_all(&local_path) {
                 if !pending_local_folder_batch.is_empty() {
@@ -10416,9 +10415,6 @@ impl SyncEngine {
             SyncAction::LocalMoveRename { from_rel_path, .. } => path_depth(from_rel_path),
             _ => 0,
         });
-        if !local_moves.is_empty() {
-            self.notify_local_write(root.id);
-        }
         for mv in local_moves {
             check_cancelled(cancel)?;
             if let SyncAction::LocalMoveRename {
@@ -10439,6 +10435,8 @@ impl SyncEngine {
                 ) {
                     continue;
                 }
+                self.notify_local_write_path(root.id, &from_rel_path, Duration::from_millis(800));
+                self.notify_local_write_path(root.id, &to_rel_path, Duration::from_secs(30));
                 let src = rel_path_to_local_path(root_dir, &from_rel_path);
                 let dst = rel_path_to_local_path(root_dir, &to_rel_path);
                 let mut effective_also_download = also_download;
@@ -10481,8 +10479,10 @@ impl SyncEngine {
                         &dl,
                         trust_inodes,
                     ))?;
+                    self.notify_local_write_path(root.id, &to_rel_path, Duration::from_millis(800));
                     downloads += 1;
                 } else {
+                    self.notify_local_write_path(root.id, &to_rel_path, Duration::from_millis(800));
                     self.store
                         .upsert_tracked_item(&tracked_from_remote_and_path(
                             &remote,
@@ -11248,7 +11248,16 @@ impl SyncEngine {
                             uploads_rejected += 1;
                             continue;
                         }
-                        self.notify_local_write(root.id);
+                        self.notify_local_write_path(
+                            root.id,
+                            &from_rel_path,
+                            Duration::from_millis(800),
+                        );
+                        self.notify_local_write_path(
+                            root.id,
+                            &to_rel_path,
+                            Duration::from_millis(800),
+                        );
                         let src = rel_path_to_local_path(root_dir, &from_rel_path);
                         match item_type {
                             ItemType::Folder => {
@@ -11341,7 +11350,16 @@ impl SyncEngine {
                                     size_ok && sha_ok
                                 };
 
-                                self.notify_local_write(root.id);
+                                self.notify_local_write_path(
+                                    root.id,
+                                    &from_rel_path,
+                                    Duration::from_secs(30),
+                                );
+                                self.notify_local_write_path(
+                                    root.id,
+                                    &to_rel_path,
+                                    Duration::from_millis(800),
+                                );
                                 if dst_unmodified && !src.exists() {
                                     if let Some(parent) = src.parent() {
                                         fs::create_dir_all(parent)?;
@@ -12010,9 +12028,6 @@ impl SyncEngine {
             _ => std::cmp::Ordering::Equal,
         });
         let total_local_deletes = delete_locals.len();
-        if total_local_deletes > 0 {
-            self.notify_local_write(root.id);
-        }
         for (idx, action) in delete_locals.into_iter().enumerate() {
             check_cancelled(cancel)?;
             if let SyncAction::DeleteLocal {
@@ -12030,6 +12045,7 @@ impl SyncEngine {
                         Some(total_local_deletes),
                     );
                 }
+                self.notify_local_write_path(root.id, &rel_path, Duration::from_millis(800));
                 let target = rel_path_to_local_path(root_dir, &rel_path);
                 unlink_local_path(&target)?;
                 self.store.delete_tracked_item(&box_id)?;
@@ -12227,7 +12243,11 @@ impl SyncEngine {
                                 uploads_rejected += 1;
                                 continue;
                             }
-                            self.notify_local_write(root.id);
+                            self.notify_local_write_path(
+                                root.id,
+                                &rel_path,
+                                Duration::from_secs(60),
+                            );
                             match item_type {
                                 ItemType::File => {
                                     let remote_entry = self.client.get_file_info(&box_id).await?;
@@ -12461,7 +12481,7 @@ impl SyncEngine {
                 )
             }
             ConflictResolutionChoice::KeepBox => {
-                self.notify_local_write(root.id);
+                self.notify_local_write_path(root.id, &item.rel_path, Duration::from_secs(120));
                 let dl = download_file_resumable(
                     &self.client,
                     &self.store,
@@ -12477,6 +12497,7 @@ impl SyncEngine {
                     },
                 )
                 .await?;
+                self.notify_local_write_path(root.id, &item.rel_path, Duration::from_millis(800));
                 let _ = self.store.delete_rejected_upload(root.id, &item.rel_path);
                 let remote_snap = remote_snapshot_from_entry(
                     &remote_entry,
@@ -12487,7 +12508,6 @@ impl SyncEngine {
                 tracked_from_download(root.id, &remote_snap, &dl, trust_inodes)
             }
             ConflictResolutionChoice::KeepBoth => {
-                self.notify_local_write(root.id);
                 let conflict_rel = unique_conflict_rel_path(
                     &root_dir,
                     &self.store,
@@ -12496,6 +12516,8 @@ impl SyncEngine {
                     self.policy.effective_date(),
                     &self.policy.hostname,
                 );
+                self.notify_local_write_path(root.id, &item.rel_path, Duration::from_secs(120));
+                self.notify_local_write_path(root.id, &conflict_rel, Duration::from_millis(800));
                 let conflict_path = root_dir.join(&conflict_rel);
                 if local_path.exists() {
                     rename_with_lock_retry(&local_path, &conflict_path)?;
@@ -13622,9 +13644,14 @@ fn log_skipped_transient_upload_error(
     });
 }
 
-fn notify_local_write_hook(hook: Option<&LocalWriteHook>, root_id: i64) {
+fn notify_local_write_hook(
+    hook: Option<&LocalWriteHook>,
+    root_id: i64,
+    rel_path: &str,
+    duration: Duration,
+) {
     if let Some(cb) = hook {
-        cb(root_id);
+        cb(root_id, Some(rel_path), duration);
     }
 }
 
@@ -14261,12 +14288,23 @@ async fn execute_single_transfer_action(
                     //    to upload it back into the read-only folder.
                     // 3. Re-download Box's authoritative version to `local_path` and mark tracked item Synced.
                     let remote_entry = client.get_file_info(&box_id).await?;
-                    notify_local_write_hook(local_write_hook, root_id);
                     let readonly_rel = unique_readonly_copy_rel_path(
                         root_dir,
                         &rel_path,
                         policy.effective_date(),
                         &policy.hostname,
+                    );
+                    notify_local_write_hook(
+                        local_write_hook,
+                        root_id,
+                        &rel_path,
+                        Duration::from_secs(120),
+                    );
+                    notify_local_write_hook(
+                        local_write_hook,
+                        root_id,
+                        &readonly_rel,
+                        Duration::from_millis(800),
                     );
                     let readonly_path = rel_path_to_local_path(root_dir, &readonly_rel);
                     if local_path.exists() {
@@ -14308,6 +14346,12 @@ async fn execute_single_transfer_action(
                         },
                     )
                     .await?;
+                    notify_local_write_hook(
+                        local_write_hook,
+                        root_id,
+                        &rel_path,
+                        Duration::from_millis(800),
+                    );
                     let remote_snap = remote_snapshot_from_entry(
                         &remote_entry,
                         &rel_path,
@@ -14538,9 +14582,14 @@ async fn execute_single_transfer_action(
             }
         }
         SyncAction::DownloadFile { remote } => {
-            notify_local_write_hook(local_write_hook, root_id);
+            notify_local_write_hook(
+                local_write_hook,
+                root_id,
+                &remote.rel_path,
+                Duration::from_secs(120),
+            );
             let target_path = root_dir.join(&remote.rel_path);
-            let dl = download_file_resumable(
+            let dl_res = download_file_resumable(
                 client,
                 store,
                 &DownloadRequest {
@@ -14554,7 +14603,14 @@ async fn execute_single_transfer_action(
                     content_modified_at: remote.effective_modified_at(),
                 },
             )
-            .await?;
+            .await;
+            notify_local_write_hook(
+                local_write_hook,
+                root_id,
+                &remote.rel_path,
+                Duration::from_millis(600),
+            );
+            let dl = dl_res?;
             store.upsert_tracked_item(&tracked_from_download(
                 root_id,
                 &remote,
@@ -14607,7 +14663,6 @@ async fn resolve_small_conflict_transfer(
     proposed_conflict_rel_path: &str,
     remote: &RemoteSnapshotEntry,
 ) -> Result<bool, ReconcileError> {
-    notify_local_write_hook(local_write_hook, root_id);
     let conflict_rel_owned = if fs::symlink_metadata(root_dir.join(proposed_conflict_rel_path))
         .is_err()
         && store
@@ -14628,6 +14683,18 @@ async fn resolve_small_conflict_transfer(
         )
     };
     let conflict_rel_path = conflict_rel_owned.as_str();
+    notify_local_write_hook(
+        local_write_hook,
+        root_id,
+        rel_path,
+        Duration::from_secs(120),
+    );
+    notify_local_write_hook(
+        local_write_hook,
+        root_id,
+        conflict_rel_path,
+        Duration::from_millis(800),
+    );
     let local_path = root_dir.join(rel_path);
     let conflict_path = root_dir.join(conflict_rel_path);
     if let Some(parent) = conflict_path.parent() {
@@ -14635,7 +14702,7 @@ async fn resolve_small_conflict_transfer(
     }
     rename_with_lock_retry(&local_path, &conflict_path)?;
 
-    let dl = download_file_resumable(
+    let dl_res = download_file_resumable(
         client,
         store,
         &DownloadRequest {
@@ -14649,7 +14716,14 @@ async fn resolve_small_conflict_transfer(
             content_modified_at: remote.effective_modified_at(),
         },
     )
-    .await?;
+    .await;
+    notify_local_write_hook(
+        local_write_hook,
+        root_id,
+        rel_path,
+        Duration::from_millis(600),
+    );
+    let dl = dl_res?;
     store.upsert_tracked_item(&tracked_from_download(root_id, remote, &dl, trust_inodes))?;
     let _ = store.delete_rejected_upload(root_id, rel_path);
 

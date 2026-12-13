@@ -97,10 +97,15 @@ where
             }
         }
 
-        // Drop `listener` immediately so new `connect()` probes stop succeeding, while leaving
-        // `socket_path` on disk until `DaemonHandle::wait` finishes unmounting FUSE mounts and
-        // committing `mark_daemon_clean_shutdown` to SQLite.
+        // Drop `listener` immediately so new `connect()` probes stop succeeding, then drain all
+        // in-flight IPC connection handlers (especially mutating requests) before returning so
+        // `DaemonHandle::wait` can safely unmount FUSE mounts and mark SQLite clean shutdown.
         drop(listener);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            conn_sem.acquire_many(MAX_CONCURRENT_IPC_CONNECTIONS as u32),
+        )
+        .await;
     })
 }
 
@@ -197,6 +202,8 @@ fn is_cancel_safe_read_only_request(req: &IpcRequest) -> bool {
             | IpcRequest::GetHydrationStatus
             | IpcRequest::ListConflicts
             | IpcRequest::ListBoxFolder { .. }
+            | IpcRequest::ListUnsyncedRemoteFolders { .. }
+            | IpcRequest::GetAdoptionJob { .. }
             | IpcRequest::GetBadgesStatus
             | IpcRequest::RecentActivity { .. }
             | IpcRequest::GetIgnoreRules

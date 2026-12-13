@@ -556,11 +556,12 @@ fn render_temporary_cache_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge
         ui.add_space(4.0);
 
         // Cache Folder Location
-        let roots_slice = state
+        let real_home_opt = state.real_user_home_path();
+        let roots_snapshot: Vec<_> = state
             .daemon_status
             .as_ref()
-            .map(|s| s.roots.as_slice())
-            .unwrap_or(&[]);
+            .map(|s| s.roots.clone())
+            .unwrap_or_default();
         let default_cache_str = state
             .paths
             .default_hydration_cache_dir()
@@ -585,39 +586,62 @@ fn render_temporary_cache_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge
             {
                 state.hydration_form.cache_dir_dirty = true;
             }
+            let expanded_cache_input = crate::state::expand_tilde_ui_path(
+                state.hydration_form.cache_dir_input.trim(),
+                real_home_opt.as_deref(),
+            );
             if ui.button("Browse...").clicked() {
                 bridge.pick_directory(
                     DirPickTarget::HydrationCacheDir,
-                    PathBuf::from(state.hydration_form.cache_dir_input.trim()),
+                    PathBuf::from(&expanded_cache_input),
                 );
             }
             let path_check = validate_hydration_cache_ui_path(
-                &state.hydration_form.cache_dir_input,
+                &expanded_cache_input,
                 &state.paths,
-                roots_slice,
+                &roots_snapshot,
             );
+            let move_lbl = if state.move_cache_in_flight {
+                "Moving..."
+            } else {
+                "Move Cache"
+            };
             if ui
-                .add_enabled(path_check.is_ok(), egui::Button::new("Move Cache"))
+                .add_enabled(
+                    path_check.is_ok() && !state.move_cache_in_flight,
+                    egui::Button::new(move_lbl),
+                )
                 .on_hover_text(
                     "Moves cached files safely to the chosen directory (must be outside synced folders).",
                 )
                 .clicked()
             {
-                let target = state.hydration_form.cache_dir_input.trim().to_string();
-                state.hydration_form.cache_dir_dirty = false;
-                bridge.move_hydration_cache(target);
+                state.hydration_form.cache_dir_input = expanded_cache_input.clone();
+                state.hydration_form.cache_dir_dirty = true;
+                state.move_cache_in_flight = true;
+                bridge.move_hydration_cache(expanded_cache_input);
             }
-            if !is_default_loc && ui.small_button("Reset to Default").clicked() {
+            if !is_default_loc
+                && ui
+                    .add_enabled(
+                        !state.move_cache_in_flight,
+                        egui::Button::new("Reset to Default").small(),
+                    )
+                    .clicked()
+            {
                 state.hydration_form.cache_dir_input = default_cache_str.clone();
-                state.hydration_form.cache_dir_dirty = false;
+                state.hydration_form.cache_dir_dirty = true;
+                state.move_cache_in_flight = true;
                 bridge.move_hydration_cache(default_cache_str);
             }
         });
-        if let Err(cache_err) = validate_hydration_cache_ui_path(
-            &state.hydration_form.cache_dir_input,
-            &state.paths,
-            roots_slice,
-        ) {
+        let expanded_for_err = crate::state::expand_tilde_ui_path(
+            state.hydration_form.cache_dir_input.trim(),
+            real_home_opt.as_deref(),
+        );
+        if let Err(cache_err) =
+            validate_hydration_cache_ui_path(&expanded_for_err, &state.paths, &roots_snapshot)
+        {
             ui.colored_label(palette.danger, cache_err);
         }
     });
@@ -632,7 +656,11 @@ fn render_ignore_rules_and_advisor_card(
     let density = state.density();
     let daemon_connected = state.daemon_status.is_some();
 
-    if daemon_connected && state.ignore_ui.snapshot.is_none() && !state.ignore_ui.busy {
+    if daemon_connected
+        && state.ignore_ui.snapshot.is_none()
+        && !state.ignore_ui.busy
+        && state.ignore_ui.load_error.is_none()
+    {
         state.ignore_ui.busy = true;
         bridge.refresh_ignore_rules();
     }
@@ -649,6 +677,7 @@ fn render_ignore_rules_and_advisor_card(
                     )
                     .clicked()
                 {
+                    state.ignore_ui.load_error = None;
                     state.ignore_ui.busy = true;
                     bridge.refresh_ignore_rules();
                     if state.ignore_ui.advisor.is_some() {
@@ -672,6 +701,20 @@ fn render_ignore_rules_and_advisor_card(
                     palette,
                     "Start the background sync service to view and edit ignore rules.",
                 );
+            } else if let Some(err) = state.ignore_ui.load_error.clone() {
+                callout_frame(palette, density, Tone::Danger).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            palette.danger,
+                            format!("Could not load ignore rules: {err}"),
+                        );
+                        if ui.small_button("Retry").clicked() {
+                            state.ignore_ui.load_error = None;
+                            state.ignore_ui.busy = true;
+                            bridge.refresh_ignore_rules();
+                        }
+                    });
+                });
             } else {
                 muted_text(ui, palette, "Loading ignore rules...");
             }
@@ -987,20 +1030,26 @@ fn render_ignore_rules_and_advisor_card(
                     egui::Button::new("Check Path"),
                 )
                 .clicked();
-            let auto_trigger = (sample_resp.changed() || dir_changed || root_changed)
-                && !state.ignore_ui.test_sample_path.trim().is_empty();
+            let current_valid_draft = state
+                .ignore_ui
+                .formatted_draft_pattern()
+                .filter(|pat| openboxsync_core::ignore::validate_user_ignore_pattern(pat).is_ok());
+            let draft_key = (state.ignore_ui.scope_root_id, current_valid_draft.clone());
+            let draft_changed_for_tester =
+                state.ignore_ui.last_tested_draft.as_ref() != Some(&draft_key);
+
+            let auto_trigger =
+                (sample_resp.changed() || dir_changed || root_changed || draft_changed_for_tester)
+                    && !state.ignore_ui.test_sample_path.trim().is_empty();
 
             if daemon_connected && (run_clicked || auto_trigger) {
+                state.ignore_ui.last_tested_draft = Some(draft_key);
                 state.ignore_ui.test_in_flight = true;
-                let draft = state
-                    .ignore_ui
-                    .formatted_draft_pattern()
-                    .filter(|pat| openboxsync_core::ignore::validate_user_ignore_pattern(pat).is_ok());
                 bridge.test_ignore_path(
                     state.ignore_ui.test_root_id,
                     state.ignore_ui.test_sample_path.clone(),
                     state.ignore_ui.test_is_dir,
-                    draft,
+                    current_valid_draft,
                     state.ignore_ui.scope_root_id,
                 );
             }
@@ -1013,30 +1062,33 @@ fn render_ignore_rules_and_advisor_card(
             } else if let Some(ref res) = state.ignore_ui.last_test_result {
                 if !res.sample_path.is_empty() {
                     ui.add_space(4.0);
-                    let tone = if res.current.ignored {
+                    let eval = res.draft_evaluation.as_ref().unwrap_or(&res.current);
+                    let using_draft = res.draft_evaluation.is_some();
+                    let tone = if eval.ignored {
                         Tone::Warning
                     } else {
                         Tone::Success
                     };
                     callout_frame(palette, density, tone).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if res.current.ignored {
+                            if eval.ignored {
                                 status_pill(ui, palette, Tone::Warning, "Skipped (Ignored)");
-                            } else if res.current.kept_by_negation {
+                            } else if eval.kept_by_negation {
                                 status_pill(ui, palette, Tone::Success, "✔ Synced (! Override)");
                             } else {
                                 status_pill(ui, palette, Tone::Success, "✔ Synced");
                             }
+                            if using_draft {
+                                status_pill(ui, palette, Tone::Info, "With Draft Rule");
+                            }
                             ui.monospace(bidi_display(&res.sample_path).as_ref());
-                            if let Some(ref layer) = res.current.matched_layer {
-                                let pat_txt = res
-                                    .current
+                            if let Some(ref layer) = eval.matched_layer {
+                                let pat_txt = eval
                                     .matched_pattern
                                     .as_deref()
                                     .map(|p| format!(" (`{p}`)"))
                                     .unwrap_or_default();
-                                let anc_txt = res
-                                    .current
+                                let anc_txt = eval
                                     .matched_ancestor_dir
                                     .as_deref()
                                     .map(|a| format!(" via folder `{a}`"))
@@ -1061,7 +1113,11 @@ fn render_ignore_rules_and_advisor_card(
 
         // 5. Heavy & Noisy Folder Advisor
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Heavy & Noisy Folder Advisor");
+            let hdr_resp = ui.strong("Heavy & Noisy Folder Advisor");
+            if state.ignore_ui.scroll_to_advisor {
+                hdr_resp.scroll_to_me(Some(egui::Align::TOP));
+                state.ignore_ui.scroll_to_advisor = false;
+            }
             let btn_lbl = if state.ignore_ui.advisor_in_flight {
                 "Scanning..."
             } else if state.ignore_ui.advisor.is_some() {
@@ -1373,11 +1429,31 @@ fn render_system_backup_status_card_if_present(ui: &mut egui::Ui, state: &mut Ui
                 (Some(done), _) if done > 0 => format!(" ({done})"),
                 _ => String::new(),
             };
+            let unit_suffix = match (sys_status.active_unit_completed, sys_status.active_unit_total)
+            {
+                (Some(done), Some(total)) if total > 0 => format!(" • Unit: {done}/{total}"),
+                (Some(done), _) if done > 0 => format!(" • Unit: {done}"),
+                _ => String::new(),
+            };
             muted_text(
                 ui,
                 palette,
-                format!("Active: {root_prefix}{stage_label}{count_suffix}"),
+                format!("Active: {root_prefix}{stage_label}{count_suffix}{unit_suffix}"),
             );
+        }
+        if let Some(ref reasons) = sys_status.rejected_uploads_by_reason {
+            let mut parts: Vec<String> = reasons
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(reason, count)| format!("{reason}: {count}"))
+                .collect();
+            parts.sort();
+            if !parts.is_empty() {
+                ui.colored_label(
+                    palette.warning,
+                    format!("Rejected backup items: {}", parts.join(" • ")),
+                );
+            }
         }
     });
 }

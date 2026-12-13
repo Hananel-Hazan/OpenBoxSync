@@ -4,9 +4,9 @@ use crate::state::{
     box_action_key, child_online_only_roots, dir_has_non_ignored_entries,
     find_enclosing_disk_root_summary, format_bytes, path_action_key, relative_display_in_parent,
     top_level_sync_roots, validate_sync_path_no_root_overlap_for_mode,
-    validate_sync_path_not_in_state_root, ActiveTab, AdoptionModalState, CustomSelectModal,
-    FolderChildrenState, MountTreeFilter, MoveRootModal, RenameOnlineOnlyModal, StatusActionState,
-    UiAppState,
+    validate_sync_path_not_in_state_root, ActiveTab, AdoptionModalState, ConfirmStopSyncModal,
+    CustomSelectModal, FolderChildrenState, MountTreeFilter, MoveRootModal, RenameOnlineOnlyModal,
+    StatusActionState, UiAppState,
 };
 use crate::theme::{
     callout_frame, card_frame, friendly_sync_mode_label, friendly_sync_mode_tooltip, muted_text,
@@ -158,11 +158,17 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
                         SyncMode::ActiveTwoWay,
                     ));
                 }
+                let scan_lbl = if state.scan_in_flight {
+                    "Scanning..."
+                } else {
+                    "Scan All Local"
+                };
                 if ui
-                    .button("Scan All Local")
+                    .add_enabled(!state.scan_in_flight, egui::Button::new(scan_lbl))
                     .on_hover_text("Check all locally synced folders for changes right now.")
                     .clicked()
                 {
+                    state.scan_in_flight = true;
                     bridge.scan_now(None);
                 }
                 if ui
@@ -174,6 +180,8 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
                 {
                     state.active_tab = ActiveTab::Settings;
                     state.ignore_ui.advisor_expanded = true;
+                    state.ignore_ui.scroll_to_advisor = true;
+                    state.ignore_ui.load_error = None;
                     if state.daemon_status.is_some() {
                         state.ignore_ui.busy = true;
                         bridge.refresh_ignore_rules();
@@ -228,9 +236,13 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
                         if auth_ok {
                             ui.label("Your Box account is connected. Click below to begin syncing.");
                             if ui
-                                .add(primary_button(palette, "Activate Syncing Now"))
+                                .add_enabled(
+                                    !state.setup.finishing,
+                                    primary_button(palette, "Activate Syncing Now"),
+                                )
                                 .clicked()
                             {
+                                state.setup.finishing = true;
                                 let default_root = state.effective_default_sync_root();
                                 bridge.complete_setup_and_sync(
                                     default_root,
@@ -328,6 +340,7 @@ pub fn render_modals(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
     render_move_modal(ctx, state, bridge);
     render_custom_select_modal(ctx, state, bridge);
     render_dirty_modal(ctx, state, bridge);
+    render_confirm_stop_sync_modal(ctx, state, bridge);
     render_unsynced_here_modal(ctx, state, bridge);
 }
 
@@ -467,7 +480,11 @@ fn render_mount_point_card(
                                 state.rename_online_only_modal = Some(RenameOnlineOnlyModal::open(root));
                                 ui.close_menu();
                             }
-                        } else if ui.button("↻ Scan Folder Now").clicked() {
+                        } else if ui
+                            .add_enabled(!state.scan_in_flight, egui::Button::new("↻ Scan Folder Now"))
+                            .clicked()
+                        {
+                            state.scan_in_flight = true;
                             bridge.scan_now(Some(root.id));
                             ui.close_menu();
                         }
@@ -479,7 +496,9 @@ fn render_mount_point_card(
                             ui.close_menu();
                         }
 
-                        if ui.button("📂 Change Location...").clicked() {
+                        if root.sync_mode != SyncMode::BackupUploadOnly
+                            && ui.button("📂 Change Location...").clicked()
+                        {
                             state.move_modal = Some(MoveRootModal {
                                 root_id: root.id,
                                 box_folder_id: root.box_folder_id.clone(),
@@ -503,23 +522,17 @@ fn render_mount_point_card(
                                     .color(palette.danger),
                             )
                             .on_hover_text(
-                                "Stops syncing this mount point and removes clean local copies to free disk space. Your files in Box are never deleted.",
+                                "Stops syncing this mount point (asks whether to keep local files on disk or remove clean local copies). Your files in Box are never deleted.",
                             )
                             .clicked()
                         {
-                            state.enqueue_status_action(
-                                bridge,
-                                root_key.clone(),
-                                root.name.clone(),
-                                "Stop Syncing",
-                                "Stopping sync",
-                                StatusActionSpec::DeselectSyncRoot {
-                                    root_id: root.id,
-                                    root_name: root.name.clone(),
-                                    dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
-                                    delete_local_files: true,
-                                },
-                            );
+                            state.confirm_stop_sync_modal = Some(ConfirmStopSyncModal {
+                                root_id: root.id,
+                                root_name: root.name.clone(),
+                                effective_path: root.effective_path.clone(),
+                                sync_mode: root.sync_mode,
+                                target_key: root_key.clone(),
+                            });
                             ui.close_menu();
                         }
                     });
@@ -758,8 +771,15 @@ fn render_mount_point_card(
                     {
                         state.folder_cache.clear();
                         if auth_ok {
-                            state.folder_cache.set_loading(&root.box_folder_id);
-                            bridge.load_box_folder(root.box_folder_id.clone(), None, false);
+                            let mut to_reload: Vec<String> =
+                                state.expanded_folders.iter().cloned().collect();
+                            if !to_reload.contains(&root.box_folder_id) {
+                                to_reload.push(root.box_folder_id.clone());
+                            }
+                            for fid in to_reload {
+                                state.folder_cache.set_loading(&fid);
+                                bridge.load_box_folder(fid, None, false);
+                            }
                         }
                     }
 
@@ -928,22 +948,16 @@ fn render_mount_online_only_list(
                                 }
                                 ui.separator();
                                 if ui
-                                    .button(egui::RichText::new("Stop Syncing").color(palette.danger))
+                                    .button(egui::RichText::new("Stop Syncing...").color(palette.danger))
                                     .clicked()
                                 {
-                                    state.enqueue_status_action(
-                                        bridge,
-                                        child_key.clone(),
-                                        child.name.clone(),
-                                        "Stop Syncing",
-                                        "Stopping sync",
-                                        StatusActionSpec::DeselectSyncRoot {
-                                            root_id: child.id,
-                                            root_name: child.name.clone(),
-                                            dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
-                                            delete_local_files: true,
-                                        },
-                                    );
+                                    state.confirm_stop_sync_modal = Some(ConfirmStopSyncModal {
+                                        root_id: child.id,
+                                        root_name: child.name.clone(),
+                                        effective_path: child.effective_path.clone(),
+                                        sync_mode: child.sync_mode,
+                                        target_key: child_key.clone(),
+                                    });
                                     ui.close_menu();
                                 }
                             });
@@ -1211,10 +1225,28 @@ fn render_mount_inline_tree(
                     }
 
                     if let Some(marker) = next_marker {
+                        if let Some(err) = state
+                            .folder_cache
+                            .append_error_for(&root.box_folder_id)
+                            .map(str::to_string)
+                        {
+                            ui.colored_label(palette.danger, format!("Load more failed: {err}"));
+                        }
+                        let loading_more =
+                            state.folder_cache.is_append_loading(&root.box_folder_id);
                         let total_hint = total_count
                             .map(|t| format!(" ({} of {t})", entries.len()))
                             .unwrap_or_default();
-                        if ui.button(format!("Load More...{total_hint}")).clicked() {
+                        let btn_txt = if loading_more {
+                            "Loading more...".to_string()
+                        } else {
+                            format!("Load More...{total_hint}")
+                        };
+                        if ui
+                            .add_enabled(!loading_more, egui::Button::new(btn_txt))
+                            .clicked()
+                        {
+                            state.folder_cache.set_append_loading(&root.box_folder_id);
                             bridge.load_box_folder(root.box_folder_id.clone(), Some(marker), true);
                         }
                     }
@@ -1251,7 +1283,13 @@ fn entry_matches_local_only_filter(
             .join(&rel)
             .display()
             .to_string();
-        if state.badge_for_path(&local_path).is_some_and(|b| b.pinned) {
+        if state.badge_for_path(&local_path).is_some_and(|b| {
+            b.pinned
+                || matches!(
+                    b.status,
+                    PathBadgeStatus::Offline | PathBadgeStatus::PartialOffline
+                )
+        }) {
             return true;
         }
         if entry.item_type == "folder" {
@@ -1307,8 +1345,15 @@ fn render_add_mount_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("↻ Refresh").clicked() {
                         state.folder_cache.clear();
-                        state.folder_cache.set_loading("0");
-                        bridge.load_box_folder("0".to_string(), None, false);
+                        let mut to_reload: Vec<String> =
+                            state.expanded_folders.iter().cloned().collect();
+                        if !to_reload.iter().any(|id| id == "0") {
+                            to_reload.push("0".to_string());
+                        }
+                        for fid in to_reload {
+                            state.folder_cache.set_loading(&fid);
+                            bridge.load_box_folder(fid, None, false);
+                        }
                     }
                 });
             });
@@ -1637,12 +1682,32 @@ fn render_folder_node(
             }
 
             if let Some(marker) = next_marker {
+                if let Some(err) = state
+                    .folder_cache
+                    .append_error_for(folder_id)
+                    .map(str::to_string)
+                {
+                    ui.horizontal(|ui| {
+                        ui.add_space(((depth + 1) * 18) as f32);
+                        ui.colored_label(palette.danger, format!("Load more failed: {err}"));
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.add_space(((depth + 1) * 18) as f32);
+                    let loading_more = state.folder_cache.is_append_loading(folder_id);
                     let total_hint = total_count
                         .map(|t| format!(" ({} of {t})", entries.len()))
                         .unwrap_or_default();
-                    if ui.button(format!("Load More...{total_hint}")).clicked() {
+                    let btn_txt = if loading_more {
+                        "Loading more...".to_string()
+                    } else {
+                        format!("Load More...{total_hint}")
+                    };
+                    if ui
+                        .add_enabled(!loading_more, egui::Button::new(btn_txt))
+                        .clicked()
+                    {
+                        state.folder_cache.set_append_loading(folder_id);
                         bridge.load_box_folder(folder_id.to_string(), Some(marker), true);
                     }
                 });
@@ -1773,35 +1838,37 @@ fn render_file_row(
                             },
                         );
                     }
-                } else if let Some(ref rel) = file_rel {
-                    if ui
-                        .small_button("Skip on This PC")
-                        .on_hover_text(
-                            "Removes the clean local copy from this computer to free disk space while keeping the file safely in Box. You can click 'Include' later anytime.",
-                        )
-                        .clicked()
-                    {
-                        state.enqueue_status_action(
-                            bridge,
-                            file_key.clone(),
-                            entry.name.clone(),
-                            "Skip on This PC",
-                            "Skipping",
-                            StatusActionSpec::DeselectSubtree {
-                                root_id: enc.root_id,
-                                root_name: enc.root_name.to_string(),
-                                rel_path_prefix: rel.clone(),
-                                dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
-                            },
-                        );
+                } else if enc.sync_mode != SyncMode::BackupUploadOnly {
+                    if let Some(ref rel) = file_rel {
+                        if ui
+                            .small_button("Skip on This PC")
+                            .on_hover_text(
+                                "Removes the clean local copy from this computer to free disk space while keeping the file safely in Box. You can click 'Include' later anytime.",
+                            )
+                            .clicked()
+                        {
+                            state.enqueue_status_action(
+                                bridge,
+                                file_key.clone(),
+                                entry.name.clone(),
+                                "Skip on This PC",
+                                "Skipping",
+                                StatusActionSpec::DeselectSubtree {
+                                    root_id: enc.root_id,
+                                    root_name: enc.root_name.to_string(),
+                                    rel_path_prefix: rel.clone(),
+                                    dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                                },
+                            );
+                        }
+                        ui.label(egui::RichText::new("ℹ").color(palette.text_muted).small())
+                            .on_hover_text(
+                                "Why can't a single file here be set to Online-Only (0 B)?\n\n\
+                                 This parent folder uses normal local disk sync, and Linux Online-Only mounts work at the folder level.\n\
+                                 • Click 'Skip on This PC' to remove it locally (stays safe in Box).\n\
+                                 • Or switch this folder to Online-Only in My Folders (or move files into an Online-Only subfolder) to stream individual files on demand.",
+                            );
                     }
-                    ui.label(egui::RichText::new("ℹ").color(palette.text_muted).small())
-                        .on_hover_text(
-                            "Why can't a single file here be set to Online-Only (0 B)?\n\n\
-                             This parent folder uses normal local disk sync, and Linux Online-Only mounts work at the folder level.\n\
-                             • Click 'Skip on This PC' to remove it locally (stays safe in Box).\n\
-                             • Or switch this folder to Online-Only in My Folders (or move files into an Online-Only subfolder) to stream individual files on demand.",
-                        );
                 }
             }
         }
@@ -2057,22 +2124,21 @@ fn render_child_folder_row(
                         }
                         ui.separator();
                         if ui
-                            .button(egui::RichText::new("Stop Syncing").color(palette.danger))
+                            .button(egui::RichText::new("Stop Syncing...").color(palette.danger))
                             .clicked()
                         {
-                            state.enqueue_status_action(
-                                bridge,
-                                folder_key.clone(),
-                                entry.name.clone(),
-                                "Stop Syncing",
-                                "Stopping sync",
-                                StatusActionSpec::DeselectSyncRoot {
-                                    root_id: rid,
-                                    root_name: entry.name.clone(),
-                                    dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
-                                    delete_local_files: true,
-                                },
-                            );
+                            let eff_path = matched_selected_root
+                                .as_ref()
+                                .map(|r| r.effective_path.clone())
+                                .or_else(|| folder_local_path.clone())
+                                .unwrap_or_else(|| target_default.clone());
+                            state.confirm_stop_sync_modal = Some(ConfirmStopSyncModal {
+                                root_id: rid,
+                                root_name: entry.name.clone(),
+                                effective_path: eff_path,
+                                sync_mode: mode,
+                                target_key: folder_key.clone(),
+                            });
                             ui.close_menu();
                         }
                     });
@@ -2114,7 +2180,10 @@ fn render_child_folder_row(
                                     );
                                 }
                             }
-                            if enc.sync_mode != SyncMode::OnlineOnly {
+                            if !matches!(
+                                enc.sync_mode,
+                                SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+                            ) {
                                 if let Some(ref dir_path) = folder_local_path {
                                     if ui
                                         .add_enabled(
@@ -2187,33 +2256,15 @@ fn render_child_folder_row(
                                         );
                                     }
                                 }
-                            } else if let Some(ref dir_path) = folder_local_path {
-                                if ui
-                                    .add_enabled(
-                                        fuse_available,
-                                        egui::Button::new("Make Online-Only").small(),
-                                    )
-                                    .on_hover_text(
-                                        "Frees local disk space by switching just this subfolder to Online-Only (0 B).",
-                                    )
-                                    .clicked()
-                                {
-                                    state.enqueue_status_action(
-                                        bridge,
-                                        folder_key.clone(),
-                                        entry.name.clone(),
-                                        "Make Online-Only",
-                                        "Online-Only",
-                                        StatusActionSpec::MakeSubtreeOnlineOnly {
-                                            path: dir_path.clone(),
-                                        },
-                                    );
-                                }
-                                if let Some(ref rel_pfx) = child_rel_prefix {
+                            } else if enc.sync_mode != SyncMode::BackupUploadOnly {
+                                if let Some(ref dir_path) = folder_local_path {
                                     if ui
-                                        .small_button("Skip")
+                                        .add_enabled(
+                                            fuse_available,
+                                            egui::Button::new("Make Online-Only").small(),
+                                        )
                                         .on_hover_text(
-                                            "Stops syncing this subfolder locally (never deletes from Box).",
+                                            "Frees local disk space by switching just this subfolder to Online-Only (0 B).",
                                         )
                                         .clicked()
                                     {
@@ -2221,35 +2272,16 @@ fn render_child_folder_row(
                                             bridge,
                                             folder_key.clone(),
                                             entry.name.clone(),
-                                            "Skip Subfolder",
-                                            "Skipping",
-                                            StatusActionSpec::DeselectSubtree {
-                                                root_id: enc.root_id,
-                                                root_name: enc.root_name.to_string(),
-                                                rel_path_prefix: rel_pfx.clone(),
-                                                dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                                            "Make Online-Only",
+                                            "Online-Only",
+                                            StatusActionSpec::MakeSubtreeOnlineOnly {
+                                                path: dir_path.clone(),
                                             },
                                         );
                                     }
-                                }
-                            }
-
-                            ui.menu_button("More...", |ui| {
-                                if ui.button("Sync to Another Drive...").clicked() {
-                                    state.custom_select_modal = Some(CustomSelectModal {
-                                        box_folder_id: entry.id.clone(),
-                                        name: entry.name.clone(),
-                                        sync_mode: SyncMode::LowFreqClone,
-                                        local_path: target_default.clone(),
-                                        override_path: String::new(),
-                                        use_override: true,
-                                    });
-                                    ui.close_menu();
-                                }
-                                if enc.sync_mode == SyncMode::OnlineOnly {
                                     if let Some(ref rel_pfx) = child_rel_prefix {
                                         if ui
-                                            .button("Skip This Subfolder")
+                                            .small_button("Skip")
                                             .on_hover_text(
                                                 "Stops syncing this subfolder locally (never deletes from Box).",
                                             )
@@ -2265,15 +2297,56 @@ fn render_child_folder_row(
                                                     root_id: enc.root_id,
                                                     root_name: enc.root_name.to_string(),
                                                     rel_path_prefix: rel_pfx.clone(),
-                                                    dirty_policy:
-                                                        DeselectDirtyPolicyDto::AbortIfDirty,
+                                                    dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
                                                 },
                                             );
-                                            ui.close_menu();
                                         }
                                     }
                                 }
-                            });
+                            }
+
+                            if enc.sync_mode != SyncMode::BackupUploadOnly {
+                                ui.menu_button("More...", |ui| {
+                                    if ui.button("Sync to Another Drive...").clicked() {
+                                        state.custom_select_modal = Some(CustomSelectModal {
+                                            box_folder_id: entry.id.clone(),
+                                            name: entry.name.clone(),
+                                            sync_mode: SyncMode::LowFreqClone,
+                                            local_path: target_default.clone(),
+                                            override_path: String::new(),
+                                            use_override: true,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if enc.sync_mode == SyncMode::OnlineOnly {
+                                        if let Some(ref rel_pfx) = child_rel_prefix {
+                                            if ui
+                                                .button("Skip This Subfolder")
+                                                .on_hover_text(
+                                                    "Stops syncing this subfolder locally (never deletes from Box).",
+                                                )
+                                                .clicked()
+                                            {
+                                                state.enqueue_status_action(
+                                                    bridge,
+                                                    folder_key.clone(),
+                                                    entry.name.clone(),
+                                                    "Skip Subfolder",
+                                                    "Skipping",
+                                                    StatusActionSpec::DeselectSubtree {
+                                                        root_id: enc.root_id,
+                                                        root_name: enc.root_name.to_string(),
+                                                        rel_path_prefix: rel_pfx.clone(),
+                                                        dirty_policy:
+                                                            DeselectDirtyPolicyDto::AbortIfDirty,
+                                                    },
+                                                );
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                         }
                     } else {
                         // Unselected Box folder: tidy 3-action row (Sync, Online-Only, More ▾)
@@ -2392,6 +2465,10 @@ fn render_child_folder_row(
                 ui.horizontal(|ui| {
                     ui.add_space(((depth + 1) * 18) as f32);
                     ui.colored_label(palette.danger, &err);
+                    if ui.small_button("Retry").clicked() {
+                        state.folder_cache.set_loading(&entry.id);
+                        bridge.load_box_folder(entry.id.clone(), None, false);
+                    }
                 });
             }
             FolderChildrenState::Loaded {
@@ -2470,9 +2547,29 @@ fn render_child_folder_row(
                     });
                 }
                 if let Some(m) = next_marker {
+                    if let Some(err) = state
+                        .folder_cache
+                        .append_error_for(&entry.id)
+                        .map(str::to_string)
+                    {
+                        ui.horizontal(|ui| {
+                            ui.add_space(((depth + 1) * 18) as f32);
+                            ui.colored_label(palette.danger, format!("Load more failed: {err}"));
+                        });
+                    }
                     ui.horizontal(|ui| {
                         ui.add_space(((depth + 1) * 18) as f32);
-                        if ui.button("Load More...").clicked() {
+                        let loading_more = state.folder_cache.is_append_loading(&entry.id);
+                        let btn_txt = if loading_more {
+                            "Loading more..."
+                        } else {
+                            "Load More..."
+                        };
+                        if ui
+                            .add_enabled(!loading_more, egui::Button::new(btn_txt))
+                            .clicked()
+                        {
+                            state.folder_cache.set_append_loading(&entry.id);
                             bridge.load_box_folder(entry.id.clone(), Some(m), true);
                         }
                     });
@@ -2508,10 +2605,8 @@ fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
             ui.label("New location:");
             ui.add(egui::TextEdit::singleline(&mut modal.new_path).desired_width(340.0));
             if ui.button("Browse...").clicked() {
-                bridge.pick_directory(
-                    DirPickTarget::MoveRootNewPath,
-                    PathBuf::from(&modal.new_path),
-                );
+                let expanded = state.expand_ui_path(&modal.new_path);
+                bridge.pick_directory(DirPickTarget::MoveRootNewPath, PathBuf::from(expanded));
             }
         });
         ui.checkbox(
@@ -2523,15 +2618,16 @@ fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
             "Move my existing local files to the new location",
         );
 
+        let expanded_new_path = state.expand_ui_path(&modal.new_path);
         let roots_slice = state
             .daemon_status
             .as_ref()
             .map(|s| s.roots.as_slice())
             .unwrap_or(&[]);
-        let check = validate_sync_path_not_in_state_root(&modal.new_path, state.paths.root())
+        let check = validate_sync_path_not_in_state_root(&expanded_new_path, state.paths.root())
             .and_then(|_| {
                 validate_sync_path_no_root_overlap_for_mode(
-                    &modal.new_path,
+                    &expanded_new_path,
                     modal.sync_mode,
                     roots_slice,
                     Some(modal.root_id),
@@ -2541,8 +2637,8 @@ fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
         if let Err(ref err) = check {
             ui.colored_label(palette.danger, err);
         } else if modal.sync_mode != SyncMode::OnlineOnly
-            && Path::new(modal.new_path.trim()) != Path::new(modal.current_path.trim())
-            && dir_has_non_ignored_entries(Path::new(modal.new_path.trim()))
+            && Path::new(expanded_new_path.trim()) != Path::new(modal.current_path.trim())
+            && dir_has_non_ignored_entries(Path::new(expanded_new_path.trim()))
         {
             ui.add_space(4.0);
             callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
@@ -2553,14 +2649,15 @@ fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
                     .color(palette.warning),
                 );
                 if ui.button("Link Existing Folder Instead...").clicked() {
+                    let target_dir = expanded_new_path.trim().to_string();
                     let mut adopt = AdoptionModalState::open(
-                        modal.new_path.trim().to_string(),
+                        target_dir.clone(),
                         modal.box_folder_id.clone(),
                         modal.root_name.clone(),
                         modal.sync_mode,
                     );
                     if modal.as_override {
-                        adopt.local_override_path = Some(modal.new_path.trim().to_string());
+                        adopt.local_override_path = Some(target_dir);
                     }
                     state.adoption_modal = Some(adopt);
                     state.move_modal = None;
@@ -2582,7 +2679,7 @@ fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
                     "Moving folder",
                     StatusActionSpec::MoveSyncRoot {
                         root_id: modal.root_id,
-                        new_path: modal.new_path.clone(),
+                        new_path: expanded_new_path.trim().to_string(),
                         as_override: modal.as_override,
                         move_existing_files: modal.move_existing_files,
                     },
@@ -2643,22 +2740,25 @@ fn render_custom_select_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
             ui.label("Local folder:");
             ui.add(egui::TextEdit::singleline(&mut modal.override_path).desired_width(340.0));
             if ui.button("Browse...").clicked() {
+                let expanded = state.expand_ui_path(&modal.override_path);
                 bridge.pick_directory(
                     DirPickTarget::CustomSelectOverride,
-                    PathBuf::from(&modal.override_path),
+                    PathBuf::from(expanded),
                 );
             }
         });
 
+        let expanded_override = state.expand_ui_path(&modal.override_path);
+        let expanded_local = state.expand_ui_path(&modal.local_path);
         let roots_slice = state
             .daemon_status
             .as_ref()
             .map(|s| s.roots.as_slice())
             .unwrap_or(&[]);
-        let check = validate_sync_path_not_in_state_root(&modal.override_path, state.paths.root())
+        let check = validate_sync_path_not_in_state_root(&expanded_override, state.paths.root())
             .and_then(|_| {
                 validate_sync_path_no_root_overlap_for_mode(
-                    &modal.override_path,
+                    &expanded_override,
                     modal.sync_mode,
                     roots_slice,
                     None,
@@ -2668,7 +2768,7 @@ fn render_custom_select_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
         if let Err(ref err) = check {
             ui.colored_label(palette.danger, err);
         } else if modal.sync_mode != SyncMode::OnlineOnly
-            && dir_has_non_ignored_entries(Path::new(modal.override_path.trim()))
+            && dir_has_non_ignored_entries(Path::new(expanded_override.trim()))
         {
             ui.add_space(4.0);
             callout_frame(palette, density, Tone::Info).show(ui, |ui| {
@@ -2679,7 +2779,7 @@ fn render_custom_select_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
                     .color(palette.accent_text),
                 );
                 if ui.button("Link Existing Folder...").clicked() {
-                    let target_path = modal.override_path.trim().to_string();
+                    let target_path = expanded_override.trim().to_string();
                     let mut adopt = AdoptionModalState::open(
                         target_path.clone(),
                         modal.box_folder_id.clone(),
@@ -2701,11 +2801,7 @@ fn render_custom_select_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
                 .add_enabled(check.is_ok(), primary_button(palette, "Start Syncing Folder"))
                 .clicked()
             {
-                let target_key = if modal.use_override && !modal.override_path.trim().is_empty() {
-                    path_action_key(&modal.override_path)
-                } else {
-                    box_action_key(&modal.box_folder_id)
-                };
+                let target_key = box_action_key(&modal.box_folder_id);
                 state.enqueue_status_action(
                     bridge,
                     target_key,
@@ -2716,9 +2812,9 @@ fn render_custom_select_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
                         box_folder_id: modal.box_folder_id.clone(),
                         name: modal.name.clone(),
                         sync_mode: modal.sync_mode,
-                        local_path: modal.local_path.clone(),
+                        local_path: expanded_local,
                         local_override_path: if modal.use_override {
-                            Some(modal.override_path.clone())
+                            Some(expanded_override.trim().to_string())
                         } else {
                             None
                         },
@@ -2870,6 +2966,132 @@ fn render_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcB
 
     if !keep_open || close_now {
         state.close_dirty_modal();
+    }
+}
+
+fn render_confirm_stop_sync_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBridge) {
+    let Some(modal) = state.confirm_stop_sync_modal.clone() else {
+        return;
+    };
+    let palette = state.palette();
+    let is_online_only = modal.sync_mode == SyncMode::OnlineOnly;
+    let mut keep_open = true;
+    let mut close_now = false;
+
+    egui::Window::new(format!(
+        "Stop Syncing — {}",
+        bidi_display(&modal.root_name)
+    ))
+    .id(egui::Id::new("openboxsync_confirm_stop_sync_modal"))
+    .collapsible(false)
+    .resizable(false)
+    .default_width(520.0)
+    .open(&mut keep_open)
+    .show(ctx, |ui| {
+        ui.label(
+            "Your files in Box will never be deleted. Choose what should happen on this computer:",
+        );
+        ui.add_space(4.0);
+        muted_text(
+            ui,
+            palette,
+            format!("Local folder: {}", bidi_display(&modal.effective_path)),
+        );
+        ui.add_space(10.0);
+
+        if is_online_only {
+            ui.label(
+                "This folder is an Online-Only (0 B) virtual mount. Stopping sync will cleanly unmount the virtual folder and keep everything safe on Box.",
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(primary_button(
+                        palette,
+                        "Unmount Online-Only Folder (Keep on Box)",
+                    ))
+                    .clicked()
+                {
+                    state.enqueue_status_action(
+                        bridge,
+                        modal.target_key.clone(),
+                        modal.root_name.clone(),
+                        "Stop Syncing",
+                        "Stopping sync",
+                        StatusActionSpec::DeselectSyncRoot {
+                            root_id: modal.root_id,
+                            root_name: modal.root_name.clone(),
+                            dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                            delete_local_files: true,
+                        },
+                    );
+                    close_now = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close_now = true;
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(primary_button(
+                        palette,
+                        "Keep Local Files (Stop Syncing Only)",
+                    ))
+                    .on_hover_text(
+                        "Safest option: disconnects this folder from background sync while leaving every file on your local disk untouched.",
+                    )
+                    .clicked()
+                {
+                    state.enqueue_status_action(
+                        bridge,
+                        modal.target_key.clone(),
+                        modal.root_name.clone(),
+                        "Stop Syncing (Keep Local)",
+                        "Stopping sync",
+                        StatusActionSpec::DeselectSyncRoot {
+                            root_id: modal.root_id,
+                            root_name: modal.root_name.clone(),
+                            dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                            delete_local_files: false,
+                        },
+                    );
+                    close_now = true;
+                }
+                if ui
+                    .button(
+                        egui::RichText::new("Remove Clean Local Copies (Keep on Box)")
+                            .color(palette.danger),
+                    )
+                    .on_hover_text(
+                        "Frees disk space by removing synced local copies from this computer (pauses first if any local edits haven't uploaded yet). Box is untouched.",
+                    )
+                    .clicked()
+                {
+                    state.enqueue_status_action(
+                        bridge,
+                        modal.target_key.clone(),
+                        modal.root_name.clone(),
+                        "Stop Syncing & Free Space",
+                        "Removing local copies",
+                        StatusActionSpec::DeselectSyncRoot {
+                            root_id: modal.root_id,
+                            root_name: modal.root_name.clone(),
+                            dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+                            delete_local_files: true,
+                        },
+                    );
+                    close_now = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close_now = true;
+                }
+            });
+        }
+    });
+
+    if !keep_open || close_now {
+        state.confirm_stop_sync_modal = None;
     }
 }
 

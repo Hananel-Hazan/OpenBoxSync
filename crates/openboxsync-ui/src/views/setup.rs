@@ -784,20 +784,17 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
                 egui::TextEdit::singleline(&mut state.setup.default_root_path).desired_width(420.0),
             );
             if ui.button("Browse...").clicked() {
-                bridge.pick_directory(
-                    DirPickTarget::SetupDefaultRoot,
-                    PathBuf::from(&state.setup.default_root_path),
-                );
+                let expanded = state.expand_ui_path(&state.setup.default_root_path);
+                bridge.pick_directory(DirPickTarget::SetupDefaultRoot, PathBuf::from(expanded));
             }
         });
 
-        let path_validation = validate_sync_path_not_in_state_root(
-            &state.setup.default_root_path,
-            state.paths.root(),
-        );
+        let expanded_default_root = state.expand_ui_path(&state.setup.default_root_path);
+        let path_validation =
+            validate_sync_path_not_in_state_root(&expanded_default_root, state.paths.root());
         if let Err(ref err) = path_validation {
             ui.colored_label(palette.danger, err);
-        } else if dir_has_non_ignored_entries(Path::new(state.setup.default_root_path.trim())) {
+        } else if dir_has_non_ignored_entries(Path::new(expanded_default_root.trim())) {
             ui.add_space(6.0);
             callout_frame(palette, density, Tone::Info).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -956,8 +953,10 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
             .clicked()
         {
             state.setup.finishing = true;
+            let expanded = state.expand_ui_path(&state.setup.default_root_path);
+            state.setup.default_root_path = expanded.clone();
             bridge.complete_setup_and_sync(
-                state.setup.default_root_path.clone(),
+                expanded,
                 state.setup.enable_autostart,
                 state.setup.enable_desktop_shortcut,
             );

@@ -280,6 +280,34 @@ impl Drop for AdvisoryFileLock {
 }
 
 impl AdvisoryFileLock {
+    pub fn try_acquire_exclusive(lock_path: &Path) -> io::Result<Option<Self>> {
+        if let Some(parent) = lock_path.parent() {
+            ensure_dir_0700(parent)?;
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path)?;
+
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { file }));
+        }
+        let err = io::Error::last_os_error();
+        let would_block = err.kind() == io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN);
+        if would_block {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+
     pub async fn acquire_exclusive(
         lock_path: &Path,
         mut cancel: Option<&mut tokio::sync::watch::Receiver<bool>>,

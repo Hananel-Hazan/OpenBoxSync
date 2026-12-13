@@ -108,6 +108,8 @@ pub enum FolderChildrenState {
 #[derive(Debug, Default, Clone)]
 pub struct FolderNodeCache {
     nodes: HashMap<String, FolderChildrenState>,
+    append_errors: HashMap<String, String>,
+    append_loading: HashSet<String>,
 }
 
 impl FolderNodeCache {
@@ -118,6 +120,8 @@ impl FolderNodeCache {
     }
 
     pub fn set_loading(&mut self, folder_id: &str) {
+        self.append_errors.remove(folder_id);
+        self.append_loading.remove(folder_id);
         if !matches!(
             self.nodes.get(folder_id),
             Some(FolderChildrenState::Loaded { .. })
@@ -127,8 +131,23 @@ impl FolderNodeCache {
         }
     }
 
+    pub fn set_append_loading(&mut self, folder_id: &str) {
+        self.append_errors.remove(folder_id);
+        self.append_loading.insert(folder_id.to_string());
+    }
+
+    pub fn is_append_loading(&self, folder_id: &str) -> bool {
+        self.append_loading.contains(folder_id)
+    }
+
+    pub fn append_error_for(&self, folder_id: &str) -> Option<&str> {
+        self.append_errors.get(folder_id).map(String::as_str)
+    }
+
     pub fn apply_listing(&mut self, listing: BoxFolderListing, append: bool) {
         let folder_id = listing.folder_id.clone();
+        self.append_loading.remove(&folder_id);
+        self.append_errors.remove(&folder_id);
         if append {
             if let Some(FolderChildrenState::Loaded {
                 entries,
@@ -160,12 +179,32 @@ impl FolderNodeCache {
     }
 
     pub fn set_error(&mut self, folder_id: &str, err: String) {
+        self.append_loading.remove(folder_id);
+        self.append_errors.remove(folder_id);
         self.nodes
             .insert(folder_id.to_string(), FolderChildrenState::Error(err));
     }
 
+    /// Records a folder-load failure: when `append == true` and an initial page is already loaded,
+    /// keeps the loaded rows intact and attaches the error to the pagination footer for retry.
+    pub fn set_error_for_load(&mut self, folder_id: &str, err: String, append: bool) {
+        self.append_loading.remove(folder_id);
+        if append
+            && matches!(
+                self.nodes.get(folder_id),
+                Some(FolderChildrenState::Loaded { .. })
+            )
+        {
+            self.append_errors.insert(folder_id.to_string(), err);
+        } else {
+            self.set_error(folder_id, err);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.nodes.clear();
+        self.append_errors.clear();
+        self.append_loading.clear();
     }
 
     pub fn sync_root_assignments(&mut self, roots: &[RootStatusSummary]) {
@@ -191,6 +230,15 @@ pub struct DirtyDeselectModal {
     pub root_name: String,
     pub rel_path_prefix: Option<String>,
     pub dirty_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmStopSyncModal {
+    pub root_id: i64,
+    pub root_name: String,
+    pub effective_path: String,
+    pub sync_mode: SyncMode,
+    pub target_key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +400,30 @@ impl AdoptionModalState {
         self.active_job_kind = None;
         self.job_progress = None;
         self.cancel_requested = false;
+    }
+
+    /// Invalidates any previously scanned preview and stale custom override path whenever Step 1
+    /// (`local_dir`, `box_folder_id`, or scan options) changes, preventing execution against a
+    /// different path than the one actually previewed.
+    pub fn invalidate_preview_on_config_change(&mut self) {
+        self.preview = None;
+        self.completed_scan_job_id = None;
+        self.local_override_path = None;
+        self.overrides.clear();
+        self.exclude_all_cloud_only = false;
+        self.confirm_mass_remote_delete = false;
+        self.last_error = None;
+    }
+
+    /// Returns `true` only when `self.preview` exists and matches the current `local_dir` and
+    /// `box_folder_id` inputs.
+    pub fn preview_matches_current_inputs(&self) -> bool {
+        let Some(ref preview) = self.preview else {
+            return false;
+        };
+        let expanded_local = expand_tilde_ui_path_default(self.local_dir.trim());
+        preview.local_dir == Path::new(expanded_local.trim())
+            && preview.box_folder_id == self.box_folder_id.trim()
     }
 
     pub fn scan_options(&self) -> AdoptionScanOptions {
@@ -1204,6 +1276,7 @@ pub fn format_ignore_builder_pattern(
 pub struct IgnoreRulesUiState {
     pub snapshot: Option<IgnoreRulesSnapshotDto>,
     pub busy: bool,
+    pub load_error: Option<String>,
     pub builder_kind: IgnorePatternBuilderKind,
     pub scope_root_id: Option<i64>,
     pub pattern_input: String,
@@ -1214,6 +1287,7 @@ pub struct IgnoreRulesUiState {
     pub test_sample_path: String,
     pub test_is_dir: bool,
     pub test_root_id: Option<i64>,
+    pub last_tested_draft: Option<(Option<i64>, Option<String>)>,
     pub last_test_result: Option<IgnorePathTestResultDto>,
     pub test_in_flight: bool,
     pub test_error: Option<String>,
@@ -1221,6 +1295,7 @@ pub struct IgnoreRulesUiState {
     pub advisor_in_flight: bool,
     pub advisor_root_id: Option<i64>,
     pub advisor_expanded: bool,
+    pub scroll_to_advisor: bool,
     pub boxignore_editor_root_id: Option<i64>,
     pub boxignore_editor_text: String,
     pub boxignore_editor_dirty: bool,
@@ -1228,6 +1303,7 @@ pub struct IgnoreRulesUiState {
 
 impl IgnoreRulesUiState {
     pub fn apply_snapshot(&mut self, snap: IgnoreRulesSnapshotDto) {
+        self.load_error = None;
         let has_root = |rid: i64| snap.per_root_rules.iter().any(|r| r.root_id == rid);
         if self.scope_root_id.is_some_and(|rid| !has_root(rid)) {
             self.scope_root_id = None;
@@ -1247,10 +1323,12 @@ impl IgnoreRulesUiState {
             self.boxignore_editor_dirty = false;
         }
         if let Some(ed_rid) = self.boxignore_editor_root_id {
-            if !self.boxignore_editor_dirty {
-                if let Some(root_dto) = snap.per_root_rules.iter().find(|r| r.root_id == ed_rid) {
-                    self.boxignore_editor_text =
-                        root_dto.root_boxignore_content.clone().unwrap_or_default();
+            if let Some(root_dto) = snap.per_root_rules.iter().find(|r| r.root_id == ed_rid) {
+                let remote_text = root_dto.root_boxignore_content.clone().unwrap_or_default();
+                if !self.boxignore_editor_dirty {
+                    self.boxignore_editor_text = remote_text;
+                } else if self.boxignore_editor_text == remote_text {
+                    self.boxignore_editor_dirty = false;
                 }
             }
         }
@@ -1302,8 +1380,9 @@ pub fn friendly_action_error(code: Option<&str>, raw_error: &str, show_technical
             "This subfolder is Online-Only — use Restore to Local Sync instead."
         }
         Some("already_separate_root") => "Already synced as its own folder in My Folders.",
-        Some("busy") | Some("dirty_local_edits") => {
-            "A file inside this folder is open for writing — close it and retry."
+        Some("busy") => "A file inside this folder is open for writing — close it and retry.",
+        Some("dirty_local_edits") => {
+            "This folder has unsynced local changes — wait for syncing to finish or resolve them first."
         }
         Some("waiting_for_drive") => {
             "The sync drive is currently unmounted — mount it first, then retry."
@@ -1655,6 +1734,7 @@ pub struct UiAppState {
     pub relink_inputs: HashMap<i64, String>,
     pub dirty_modal: Option<DirtyDeselectModal>,
     pub dirty_modal_queue: VecDeque<DirtyDeselectModal>,
+    pub confirm_stop_sync_modal: Option<ConfirmStopSyncModal>,
     pub move_modal: Option<MoveRootModal>,
     pub custom_select_modal: Option<CustomSelectModal>,
     pub adoption_modal: Option<AdoptionModalState>,
@@ -1671,9 +1751,14 @@ pub struct UiAppState {
     pub cb_action_in_flight: bool,
     pub update_check_in_flight: bool,
     pub self_update_in_flight: bool,
+    pub sync_now_in_flight: bool,
+    pub scan_in_flight: bool,
+    pub move_cache_in_flight: bool,
+    pub resolving_conflict_ids: HashSet<String>,
     pub move_copy_in_flight_ids: HashSet<i64>,
     pub banner: Option<(bool, String)>,
     pub last_ipc_error: Option<String>,
+    pub consecutive_unreachable_polls: u8,
     pub daemon_starting_until: Option<std::time::Instant>,
     pub daemon_stopped_by_user: bool,
     pub system_backup_status_cache: Option<(
@@ -1683,15 +1768,30 @@ pub struct UiAppState {
     pub setup: SetupWizardState,
 }
 
+/// Returns `true` when `err` indicates an IPC timeout (meaning the daemon socket IS alive,
+/// just busy running a heavy operation).
+pub fn is_daemon_timeout_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("ipc request timed out") || lower.contains("timed out")
+}
+
 /// Returns `true` when `err` indicates that the local OpenBoxSync daemon IPC socket is
-/// unreachable or still starting up (rather than an application-level daemon error).
-pub fn is_daemon_unreachable_error(err: &str) -> bool {
+/// genuinely stopped or unreachable (excluding timeouts where the daemon is alive and busy).
+pub fn is_daemon_socket_down_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("daemon socket not available")
         || lower.contains("no such file or directory")
+        || lower.contains("system cannot find the file")
         || lower.contains("connection refused")
-        || lower.contains("ipc request timed out")
         || lower.contains("daemon closed ipc connection")
+        || lower.contains("broken pipe")
+}
+
+/// Returns `true` when `err` indicates that the local OpenBoxSync daemon IPC socket is
+/// unreachable, busy/timing out on a background poll, or still starting up (rather than an
+/// application-level daemon validation error).
+pub fn is_daemon_unreachable_error(err: &str) -> bool {
+    is_daemon_socket_down_error(err) || is_daemon_timeout_error(err)
 }
 
 impl UiAppState {
@@ -1728,6 +1828,7 @@ impl UiAppState {
             relink_inputs: HashMap::new(),
             dirty_modal: None,
             dirty_modal_queue: VecDeque::new(),
+            confirm_stop_sync_modal: None,
             move_modal: None,
             custom_select_modal: None,
             adoption_modal: None,
@@ -1744,9 +1845,14 @@ impl UiAppState {
             cb_action_in_flight: false,
             update_check_in_flight: false,
             self_update_in_flight: false,
+            sync_now_in_flight: false,
+            scan_in_flight: false,
+            move_cache_in_flight: false,
+            resolving_conflict_ids: HashSet::new(),
             move_copy_in_flight_ids: HashSet::new(),
             banner: None,
             last_ipc_error: None,
+            consecutive_unreachable_polls: 0,
             daemon_starting_until: None,
             daemon_stopped_by_user: false,
             system_backup_status_cache: None,
@@ -2052,8 +2158,12 @@ impl UiAppState {
             }
             DirPickTarget::AdoptLocalDir => {
                 if let Some(ref mut modal) = self.adoption_modal {
-                    modal.local_dir = s;
-                    modal.last_error = None;
+                    if modal.local_dir != s {
+                        modal.local_dir = s;
+                        modal.invalidate_preview_on_config_change();
+                    } else {
+                        modal.last_error = None;
+                    }
                 }
             }
             DirPickTarget::RenameOnlineOnlyParent => {
@@ -2159,26 +2269,71 @@ impl UiAppState {
     }
 
     pub fn open_fallback_dir_picker(&mut self, target: DirPickTarget, initial_dir: &Path) {
-        let fallback_home = self
-            .system_info
-            .as_ref()
-            .map(|s| PathBuf::from(&s.real_user_home));
-        self.dir_picker_modal = Some(DirPickerModalState::open(
+        let fallback_home = self.real_user_home_path();
+        self.dir_picker_modal = Some(DirPickerModalState::open_async(
             target,
             initial_dir,
             fallback_home.as_deref(),
         ));
     }
 
+    pub fn real_user_home_path(&self) -> Option<PathBuf> {
+        self.system_info
+            .as_ref()
+            .map(|s| PathBuf::from(&s.real_user_home))
+            .or_else(|| {
+                openboxsync_core::paths::RealUserHome::resolve()
+                    .ok()
+                    .map(|h| h.path().to_path_buf())
+            })
+    }
+
+    pub fn expand_ui_path(&self, raw: &str) -> String {
+        expand_tilde_ui_path(raw, self.real_user_home_path().as_deref())
+    }
+
     pub fn effective_default_sync_root(&self) -> String {
         if !self.setup.default_root_path.trim().is_empty() {
-            return self.setup.default_root_path.trim().to_string();
+            return self.expand_ui_path(self.setup.default_root_path.trim());
         }
         if let Some(ref sys) = self.system_info {
             return sys.default_sync_root.clone();
         }
         "~/Box".to_string()
     }
+}
+
+/// Expands leading `"~"` or `"~/..."` (and `"~\\..."`) against the real OS user home directory
+/// (never `.AppImage.home`) so user-typed paths resolve cleanly before validation and IPC calls.
+pub fn expand_tilde_ui_path(raw: &str, real_home: Option<&Path>) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(home) = real_home {
+            return home.display().to_string();
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = real_home {
+            let clean = rest.trim_start_matches(['/', '\\']);
+            return if clean.is_empty() {
+                home.display().to_string()
+            } else {
+                home.join(clean).display().to_string()
+            };
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn expand_tilde_ui_path_default(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = openboxsync_core::paths::RealUserHome::resolve().ok();
+        return expand_tilde_ui_path(trimmed, home.as_ref().map(|h| h.path()));
+    }
+    trimmed.to_string()
 }
 
 pub fn format_bytes(bytes: i64) -> String {
@@ -2203,7 +2358,8 @@ pub fn validate_sync_path_not_in_state_root(
     candidate: &str,
     state_root: &Path,
 ) -> Result<(), String> {
-    let trimmed = candidate.trim();
+    let expanded = expand_tilde_ui_path_default(candidate);
+    let trimmed = expanded.trim();
     if trimmed.is_empty() {
         return Err("Folder path cannot be empty.".to_string());
     }
@@ -2231,7 +2387,8 @@ pub fn validate_hydration_cache_ui_path(
     paths: &AppPaths,
     roots: &[RootStatusSummary],
 ) -> Result<(), String> {
-    let trimmed = candidate.trim();
+    let expanded = expand_tilde_ui_path_default(candidate);
+    let trimmed = expanded.trim();
     if trimmed.is_empty() {
         return Err("Cache folder path cannot be empty.".to_string());
     }
@@ -2436,7 +2593,8 @@ pub fn validate_sync_path_no_root_overlap_for_mode(
     self_root_id: Option<i64>,
     self_box_folder_id: Option<&str>,
 ) -> Result<(), String> {
-    let trimmed = candidate.trim();
+    let expanded = expand_tilde_ui_path_default(candidate);
+    let trimmed = expanded.trim();
     let cand_path = Path::new(trimmed);
 
     let self_root = self_root_id

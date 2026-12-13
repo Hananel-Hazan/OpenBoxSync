@@ -62,6 +62,17 @@ pub enum IpcError {
     Timeout,
 }
 
+impl IpcError {
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout)
+            || matches!(self, Self::Io(e) if e.kind() == io::ErrorKind::TimedOut)
+    }
+
+    pub fn is_daemon_unreachable(&self) -> bool {
+        matches!(self, Self::Connect { .. })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonPhase {
