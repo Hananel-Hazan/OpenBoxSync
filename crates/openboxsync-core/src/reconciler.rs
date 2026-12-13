@@ -43,6 +43,8 @@ pub const DEFAULT_LARGE_CONFLICT_BYTES: u64 = 500 * 1024 * 1024;
 pub const DEFAULT_MAX_LOCAL_DELETES_PER_BATCH: usize = 50;
 pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_REMOTE_CRAWL_CONCURRENCY: usize = 8;
+pub const DEFAULT_REMOTE_FOLDER_CREATE_CONCURRENCY: usize = 8;
+const FOLDER_CREATE_DB_BATCH_SIZE: usize = 64;
 
 /// Advises GNU libc on Linux to return freed heap arenas back to the OS after large local tree
 /// scans or multi-thousand-item reconciliation plans so steady-state daemon RSS stays low.
@@ -5994,135 +5996,219 @@ impl SyncEngine {
             }
         }
 
-        create_remote_folders.sort_by_key(|a| match a {
-            SyncAction::CreateRemoteFolder { rel_path, .. } => path_depth(rel_path),
-            _ => 0,
-        });
         let total_create_remote = create_remote_folders.len();
         let mut rejected_folder_prefixes: Vec<(String, UploadRejectionReason, String)> = Vec::new();
-        for (idx, action) in create_remote_folders.into_iter().enumerate() {
-            check_cancelled(cancel)?;
-            if let SyncAction::CreateRemoteFolder {
-                rel_path,
-                name,
-                local,
-            } = action
-            {
-                if total_create_remote > 1 {
-                    emit_progress(
-                        progress,
-                        format!(
-                            "Creating folders on Box ({}/{total_create_remote}): {rel_path}",
-                            idx + 1
-                        ),
-                        Some(idx + 1),
-                        Some(total_create_remote),
-                    );
-                }
-                if let Some((anc_pfx, anc_reason, _)) = rejected_folder_prefixes
-                    .iter()
-                    .find(|(pfx, _, _)| is_strict_descendant_of(&rel_path, pfx))
+        if total_create_remote > 0 {
+            let mut existing_rejected_folder_rels: HashSet<String> = self
+                .store
+                .list_rejected_uploads_for_root(root.id)?
+                .into_iter()
+                .filter(|r| r.item_type == ItemType::Folder)
+                .map(|r| r.rel_path)
+                .collect();
+
+            let mut folders_by_depth: BTreeMap<usize, Vec<(String, String, LocalSnapshotEntry)>> =
+                BTreeMap::new();
+            for action in create_remote_folders {
+                if let SyncAction::CreateRemoteFolder {
+                    rel_path,
+                    name,
+                    local,
+                } = action
                 {
-                    let msg = format!(
-                        "Skipped creating folder '{rel_path}' because parent folder '{anc_pfx}' was rejected ({})",
-                        anc_reason.short_label()
-                    );
-                    self.store.upsert_rejected_upload(&NewRejectedUpload {
-                        sync_root_id: root.id,
-                        rel_path,
-                        item_type: ItemType::Folder,
-                        size: 0,
-                        mtime_ns: local.mtime_ns,
-                        reason: *anc_reason,
-                        message: msg,
-                    })?;
-                    continue;
+                    let depth = path_depth(&rel_path);
+                    folders_by_depth
+                        .entry(depth)
+                        .or_default()
+                        .push((rel_path, name, local));
+                }
+            }
+
+            let mut completed_create_remote = 0usize;
+            for (_depth, level_items) in folders_by_depth {
+                check_cancelled(cancel)?;
+                let mut ready_items = Vec::with_capacity(level_items.len());
+                for (rel_path, name, local) in level_items {
+                    if let Some((anc_pfx, anc_reason, _)) = rejected_folder_prefixes
+                        .iter()
+                        .find(|(pfx, _, _)| is_strict_descendant_of(&rel_path, pfx))
+                    {
+                        let msg = format!(
+                            "Skipped creating folder '{rel_path}' because parent folder '{anc_pfx}' was rejected ({})",
+                            anc_reason.short_label()
+                        );
+                        self.store.upsert_rejected_upload(&NewRejectedUpload {
+                            sync_root_id: root.id,
+                            rel_path,
+                            item_type: ItemType::Folder,
+                            size: 0,
+                            mtime_ns: local.mtime_ns,
+                            reason: *anc_reason,
+                            message: msg,
+                        })?;
+                        completed_create_remote += 1;
+                        continue;
+                    }
+                    let parent_id =
+                        resolve_parent_box_id(&rel_path, &root.box_folder_id, &folder_id_map)?;
+                    ready_items.push((rel_path, name, local, parent_id));
                 }
 
-                let parent_id =
-                    resolve_parent_box_id(&rel_path, &root.box_folder_id, &folder_id_map)?;
-                match self.client.create_folder(&parent_id, &name).await {
-                    Ok(entry) => {
-                        let _ = self.store.delete_rejected_upload(root.id, &rel_path);
-                        folder_id_map.insert(rel_path.clone(), entry.id.clone());
-                        self.store.upsert_tracked_item(&tracked_from_box_entry(
-                            root.id,
-                            &entry,
-                            &rel_path,
-                            Some(&local),
-                            None,
-                            Some(&parent_id),
-                        ))?;
-                        actions_executed += 1;
+                let mut pending_iter = ready_items.into_iter();
+                let mut in_flight = FuturesUnordered::new();
+                let mut pending_tracked_batch: Vec<TrackedItem> =
+                    Vec::with_capacity(FOLDER_CREATE_DB_BATCH_SIZE);
+
+                loop {
+                    let target_conc = self
+                        .client
+                        .effective_crawl_concurrency(DEFAULT_REMOTE_FOLDER_CREATE_CONCURRENCY);
+                    while in_flight.len() < target_conc {
+                        if cancel.is_some_and(CancelSignal::is_cancelled) {
+                            break;
+                        }
+                        let Some((rel_path, name, local, parent_id)) = pending_iter.next() else {
+                            break;
+                        };
+                        let client = self.client.clone();
+                        in_flight.push(async move {
+                            let res = match client.create_folder(&parent_id, &name).await {
+                                Ok(entry) => Ok(entry),
+                                Err(BoxApiError::Conflict {
+                                    code,
+                                    message,
+                                    conflicts,
+                                    request_id,
+                                }) => {
+                                    if let Some(exact_folder) = conflicts.iter().find(|c| {
+                                        c.item_type == "folder"
+                                            && !c.id.is_empty()
+                                            && c.name.as_deref() == Some(name.as_str())
+                                    }) {
+                                        client.get_folder_info(&exact_folder.id).await
+                                    } else {
+                                        Err(BoxApiError::Conflict {
+                                            code,
+                                            message,
+                                            conflicts,
+                                            request_id,
+                                        })
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            };
+                            (rel_path, local, parent_id, res)
+                        });
                     }
-                    Err(BoxApiError::Forbidden { message, .. }) => {
-                        let warn_msg = format!(
-                            "Cannot create folder '{rel_path}': Box parent folder is read-only (HTTP 403: {message}). Local folder kept untouched."
+
+                    if in_flight.is_empty() {
+                        break;
+                    }
+
+                    let next_item = if let Some(sig) = cancel {
+                        tokio::select! {
+                            biased;
+                            _ = sig.cancelled() => {
+                                if !pending_tracked_batch.is_empty() {
+                                    self.store.bulk_upsert_tracked_items(&pending_tracked_batch)?;
+                                }
+                                return Err(ReconcileError::Cancelled);
+                            }
+                            item = in_flight.next() => item,
+                        }
+                    } else {
+                        in_flight.next().await
+                    };
+
+                    let Some((rel_path, local, parent_id, res)) = next_item else {
+                        break;
+                    };
+
+                    completed_create_remote += 1;
+                    if total_create_remote > 1
+                        && (total_create_remote <= 50
+                            || completed_create_remote == 1
+                            || completed_create_remote.is_multiple_of(10)
+                            || completed_create_remote == total_create_remote)
+                    {
+                        emit_progress(
+                            progress,
+                            format!(
+                                "Creating folders on Box ({completed_create_remote}/{total_create_remote}): {rel_path}"
+                            ),
+                            Some(completed_create_remote),
+                            Some(total_create_remote),
                         );
-                        record_upload_rejection(
-                            &self.store,
-                            root.id,
-                            &rel_path,
-                            ItemType::Folder,
-                            0,
-                            local.mtime_ns,
-                            UploadRejectionReason::Forbidden,
-                            "upload_rejected",
-                            &warn_msg,
-                        )?;
-                        rejected_folder_prefixes.push((
-                            rel_path,
-                            UploadRejectionReason::Forbidden,
-                            warn_msg,
-                        ));
-                        uploads_rejected += 1;
                     }
-                    Err(BoxApiError::StorageQuotaExceeded {
-                        status, message, ..
-                    }) => {
-                        let warn_msg = format!(
-                            "Cannot create folder '{rel_path}': Box storage quota is full (HTTP {status}: {message}). Local folder kept untouched."
-                        );
-                        record_upload_rejection(
-                            &self.store,
-                            root.id,
-                            &rel_path,
-                            ItemType::Folder,
-                            0,
-                            local.mtime_ns,
-                            UploadRejectionReason::StorageQuotaExceeded,
-                            "upload_rejected",
-                            &warn_msg,
-                        )?;
-                        rejected_folder_prefixes.push((
-                            rel_path,
-                            UploadRejectionReason::StorageQuotaExceeded,
-                            warn_msg,
-                        ));
-                        uploads_rejected += 1;
-                    }
-                    Err(BoxApiError::Conflict {
-                        conflicts, message, ..
-                    }) => {
-                        if let Some(exact_folder) = conflicts.iter().find(|c| {
-                            c.item_type == "folder"
-                                && !c.id.is_empty()
-                                && c.name.as_deref() == Some(name.as_str())
-                        }) {
-                            let existing_entry =
-                                self.client.get_folder_info(&exact_folder.id).await?;
-                            let _ = self.store.delete_rejected_upload(root.id, &rel_path);
-                            folder_id_map.insert(rel_path.clone(), existing_entry.id.clone());
-                            self.store.upsert_tracked_item(&tracked_from_box_entry(
+
+                    match res {
+                        Ok(entry) => {
+                            if existing_rejected_folder_rels.remove(&rel_path) {
+                                let _ = self.store.delete_rejected_upload(root.id, &rel_path);
+                            }
+                            folder_id_map.insert(rel_path.clone(), entry.id.clone());
+                            pending_tracked_batch.push(tracked_from_box_entry(
                                 root.id,
-                                &existing_entry,
+                                &entry,
                                 &rel_path,
                                 Some(&local),
                                 None,
                                 Some(&parent_id),
-                            ))?;
+                            ));
                             actions_executed += 1;
-                        } else {
+                            if pending_tracked_batch.len() >= FOLDER_CREATE_DB_BATCH_SIZE {
+                                self.store
+                                    .bulk_upsert_tracked_items(&pending_tracked_batch)?;
+                                pending_tracked_batch.clear();
+                            }
+                        }
+                        Err(BoxApiError::Forbidden { message, .. }) => {
+                            let warn_msg = format!(
+                                "Cannot create folder '{rel_path}': Box parent folder is read-only (HTTP 403: {message}). Local folder kept untouched."
+                            );
+                            record_upload_rejection(
+                                &self.store,
+                                root.id,
+                                &rel_path,
+                                ItemType::Folder,
+                                0,
+                                local.mtime_ns,
+                                UploadRejectionReason::Forbidden,
+                                "upload_rejected",
+                                &warn_msg,
+                            )?;
+                            rejected_folder_prefixes.push((
+                                rel_path,
+                                UploadRejectionReason::Forbidden,
+                                warn_msg,
+                            ));
+                            uploads_rejected += 1;
+                        }
+                        Err(BoxApiError::StorageQuotaExceeded {
+                            status, message, ..
+                        }) => {
+                            let warn_msg = format!(
+                                "Cannot create folder '{rel_path}': Box storage quota is full (HTTP {status}: {message}). Local folder kept untouched."
+                            );
+                            record_upload_rejection(
+                                &self.store,
+                                root.id,
+                                &rel_path,
+                                ItemType::Folder,
+                                0,
+                                local.mtime_ns,
+                                UploadRejectionReason::StorageQuotaExceeded,
+                                "upload_rejected",
+                                &warn_msg,
+                            )?;
+                            rejected_folder_prefixes.push((
+                                rel_path,
+                                UploadRejectionReason::StorageQuotaExceeded,
+                                warn_msg,
+                            ));
+                            uploads_rejected += 1;
+                        }
+                        Err(BoxApiError::Conflict { message, .. }) => {
                             let warn_msg = format!(
                                 "Cannot create folder '{rel_path}': name conflicts with an existing item on Box (HTTP 409: {message}). Rename the local folder to sync."
                             );
@@ -6144,35 +6230,51 @@ impl SyncEngine {
                             ));
                             uploads_rejected += 1;
                         }
+                        Err(BoxApiError::Api {
+                            status: 400,
+                            code: Some(ref code),
+                            ref message,
+                            ..
+                        }) if matches!(
+                            code.as_str(),
+                            "item_name_too_long" | "item_name_invalid"
+                        ) =>
+                        {
+                            let warn_msg = format!(
+                                "Cannot create folder '{rel_path}': Box rejected the folder name (HTTP 400 {code}: {message}). Rename the local folder to sync."
+                            );
+                            record_upload_rejection(
+                                &self.store,
+                                root.id,
+                                &rel_path,
+                                ItemType::Folder,
+                                0,
+                                local.mtime_ns,
+                                UploadRejectionReason::NameConflict,
+                                "name_conflict",
+                                &warn_msg,
+                            )?;
+                            rejected_folder_prefixes.push((
+                                rel_path,
+                                UploadRejectionReason::NameConflict,
+                                warn_msg,
+                            ));
+                            uploads_rejected += 1;
+                        }
+                        Err(err) => {
+                            if !pending_tracked_batch.is_empty() {
+                                self.store
+                                    .bulk_upsert_tracked_items(&pending_tracked_batch)?;
+                            }
+                            return Err(ReconcileError::Api(err));
+                        }
                     }
-                    Err(BoxApiError::Api {
-                        status: 400,
-                        code: Some(ref code),
-                        ref message,
-                        ..
-                    }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-                        let warn_msg = format!(
-                            "Cannot create folder '{rel_path}': Box rejected the folder name (HTTP 400 {code}: {message}). Rename the local folder to sync."
-                        );
-                        record_upload_rejection(
-                            &self.store,
-                            root.id,
-                            &rel_path,
-                            ItemType::Folder,
-                            0,
-                            local.mtime_ns,
-                            UploadRejectionReason::NameConflict,
-                            "name_conflict",
-                            &warn_msg,
-                        )?;
-                        rejected_folder_prefixes.push((
-                            rel_path,
-                            UploadRejectionReason::NameConflict,
-                            warn_msg,
-                        ));
-                        uploads_rejected += 1;
-                    }
-                    Err(err) => return Err(ReconcileError::Api(err)),
+                }
+
+                if !pending_tracked_batch.is_empty() {
+                    self.store
+                        .bulk_upsert_tracked_items(&pending_tracked_batch)?;
+                    pending_tracked_batch.clear();
                 }
             }
         }

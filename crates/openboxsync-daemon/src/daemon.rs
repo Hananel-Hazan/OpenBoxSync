@@ -996,6 +996,30 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         }
     }));
 
+    // 7. Periodic sanitized `public-status.json` refresh for headless `--system` backup services
+    //    so multi-hour initial scans/uploads keep live counters current without requiring sudo.
+    if config.system_mode {
+        let ctrl_for_pub = Arc::clone(&controller);
+        let mut pub_shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = pub_shutdown.changed() => {
+                        if *pub_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let _ = ctrl_for_pub.build_status().await;
+                    }
+                }
+            }
+        }));
+    }
+
     // 7. Zero-CPU kernel mount-table monitor (`/proc/self/mountinfo` POLLPRI) for automatic
     //    drive-mount resume (`WaitingForDrive -> Idle`) and graceful runtime unmount protection.
     let (mount_event_tx, mount_event_rx) = mpsc::unbounded_channel::<MountTable>();

@@ -4724,3 +4724,112 @@ async fn test_scoped_sync_with_shallow_dirs_skips_untouched_nested_subfolders() 
     }
     assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 18);
 }
+
+#[tokio::test]
+async fn test_parallel_level_by_level_remote_folder_creation_and_403_descendant_skip() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("BoxRoot")).unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::BackupUploadOnly);
+
+    // Build 6 top-level folders (depth 0), each with 2 child folders (depth 1) = 18 valid folders,
+    // plus 1 read-only top-level folder (`ro_parent`) with 2 children that MUST NOT be POSTed.
+    for i in 0..6usize {
+        for j in 0..2usize {
+            fs::create_dir_all(sync_dir.join(format!("grp_{i}/sub_{j}"))).unwrap();
+        }
+    }
+    fs::create_dir_all(sync_dir.join("ro_parent/child_a")).unwrap();
+    fs::create_dir_all(sync_dir.join("ro_parent/child_b")).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "entries": [] })),
+        )
+        .mount(&server)
+        .await;
+
+    let seen_calls = Arc::new(AtomicUsize::new(0));
+    let seen_calls_srv = Arc::clone(&seen_calls);
+    let created_pairs = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let created_pairs_srv = Arc::clone(&created_pairs);
+
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let name = body["name"].as_str().unwrap().to_string();
+            let parent_id = body["parent"]["id"].as_str().unwrap().to_string();
+            seen_calls_srv.fetch_add(1, Ordering::SeqCst);
+            if name == "ro_parent" {
+                return ResponseTemplate::new(403)
+                    .set_delay(Duration::from_millis(120))
+                    .set_body_json(serde_json::json!({
+                        "type": "error",
+                        "status": 403,
+                        "code": "access_denied_insufficient_permissions",
+                        "message": "Read-only parent"
+                    }));
+            }
+            assert_ne!(
+                name, "child_a",
+                "descendant of 403 folder must be skipped without API call"
+            );
+            assert_ne!(
+                name, "child_b",
+                "descendant of 403 folder must be skipped without API call"
+            );
+            let box_id = if parent_id == "0" {
+                format!("box-{name}")
+            } else {
+                assert!(
+                    parent_id.starts_with("box-grp_"),
+                    "depth-1 folder '{name}' must reference its created parent ID, got '{parent_id}'"
+                );
+                format!("{parent_id}-{name}")
+            };
+            created_pairs_srv
+                .lock()
+                .unwrap()
+                .push((parent_id.clone(), name.clone()));
+            ResponseTemplate::new(201)
+                .set_delay(Duration::from_millis(120))
+                .set_body_json(serde_json::json!({
+                    "type": "folder",
+                    "id": box_id,
+                    "name": name,
+                    "etag": "1",
+                    "parent": { "id": parent_id, "type": "folder" }
+                }))
+        })
+        .expect(19) // 6 grp + 1 ro_parent + 12 sub = 19 calls (0 calls for child_a / child_b)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let started = std::time::Instant::now();
+    let rep = engine.reconcile_local_full_disk_diff(&root).await.unwrap();
+    let elapsed = started.elapsed();
+
+    // Sequential 19 * 120ms = 2,280ms; parallel depth waves (7 + 12 at conc=8 => 3 waves) ~360ms.
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "expected parallel level-by-level folder creation (< 1500ms), took {elapsed:?}"
+    );
+    assert_eq!(seen_calls.load(Ordering::SeqCst), 19);
+    match rep {
+        SyncRunReport::Completed {
+            actions_executed,
+            uploads_rejected,
+            ..
+        } => {
+            assert_eq!(actions_executed, 18);
+            assert_eq!(uploads_rejected, 1);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 18);
+    let rejected = store.list_rejected_uploads_for_root(root.id).unwrap();
+    assert_eq!(rejected.len(), 3); // ro_parent + child_a + child_b
+}

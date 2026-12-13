@@ -7,6 +7,13 @@
 
 ---
 
+## [0.5.3] — 2026-12-11
+
+### Highlights
+- **5×–8× Faster Initial Folder Tree Creation, 8-Worker Small-File Uploads & Live `--system` Status Refresh:** Replaced sequential 1-at-a-time remote Box folder creation with level-by-level parallel creation (`DEFAULT_REMOTE_FOLDER_CREATE_CONCURRENCY = 8`, automatically adapting down on HTTP `429` via `BoxApiClient::effective_crawl_concurrency`, skipping descendants of rejected parents with zero wasted API calls, avoiding redundant rejected-upload deletes, and batching SQLite `bulk_upsert_tracked_items` commits in 64-folder waves with flush-on-cancel safety). Raised default small-file fast-lane transfer concurrency (`DEFAULT_FAST_LANE_WORKERS`) from `4` to `8`, and added a 30-second periodic refresh of sanitized `public-status.json` in `--system` backup mode so long initial uploads always report live progress without requiring `sudo`.
+
+---
+
 ## [0.5.2] — 2026-12-11
 
 ### Highlights
