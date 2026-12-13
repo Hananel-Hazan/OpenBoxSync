@@ -4,11 +4,52 @@ use super::policy::NotificationSpec;
 use openboxsync_core::desktop_args::xml_escape;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, Once};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
+};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
 const WINDOWS_TOAST_APP_ID: &str = "OpenBoxSync.Desktop";
+static REGISTER_AUMID_ONCE: Once = Once::new();
+
+fn ensure_windows_toast_aumid_registered() {
+    REGISTER_AUMID_ONCE.call_once(|| {
+        let subkey: Vec<u16> = "Software\\Classes\\AppUserModelId\\OpenBoxSync.Desktop\0"
+            .encode_utf16()
+            .collect();
+        let val_name: Vec<u16> = "DisplayName\0".encode_utf16().collect();
+        let display: Vec<u16> = "OpenBoxSync\0".encode_utf16().collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: Valid NUL-terminated UTF-16 buffers under `HKCU` (per-user, no elevation needed).
+        unsafe {
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if rc == 0 && !hkey.is_null() {
+                let byte_len = (display.len() * std::mem::size_of::<u16>()) as u32;
+                let _ = RegSetValueExW(
+                    hkey,
+                    val_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    display.as_ptr().cast::<u8>(),
+                    byte_len,
+                );
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    });
+}
 
 #[derive(Debug)]
 pub struct PlatformDesktopBackend {
@@ -76,6 +117,7 @@ fn sanitize_toast_tag(raw: &str) -> String {
 }
 
 fn send_windows_toast(spec: &NotificationSpec) {
+    ensure_windows_toast_aumid_registered();
     let safe_title = xml_escape(&spec.title).replace('\'', "''");
     let safe_body = xml_escape(&spec.body).replace('\'', "''");
     let tag_assign = match spec.slot_key.as_deref() {

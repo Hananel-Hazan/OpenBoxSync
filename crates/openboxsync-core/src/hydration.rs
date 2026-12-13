@@ -381,6 +381,60 @@ impl HydrationCacheManager {
         self.lock_pool().clean_bytes
     }
 
+    /// Fast local check returning `true` when `[offset .. offset + len)` of `spec` is already
+    /// resident on disk (in the clean LRU block pool, pinned offline copy, or dirty staging copy)
+    /// so `FUSE_READ` suppresses hydration popups completely on local cache hits.
+    pub fn is_range_cached_locally(&self, spec: &RemoteFileSpec, offset: u64, len: usize) -> bool {
+        if spec.size == 0 || offset >= spec.size || len == 0 {
+            return true;
+        }
+        let end_excl = offset.saturating_add(len as u64).min(spec.size);
+        let block_size = self.config.block_size_bytes.max(1);
+        let first_block = offset / block_size;
+        let last_block = (end_excl - 1) / block_size;
+        let etag_tag = sanitize_etag_tag(spec.etag.as_deref());
+        {
+            let pool = self.lock_pool();
+            let mut all_in_pool = true;
+            for b_idx in first_block..=last_block {
+                let key = BlockKey {
+                    box_file_id: spec.box_file_id.clone(),
+                    etag_tag: etag_tag.clone(),
+                    block_idx: b_idx,
+                };
+                if !pool.blocks.contains_key(&key) {
+                    all_in_pool = false;
+                    break;
+                }
+            }
+            if all_in_pool {
+                return true;
+            }
+        }
+        if let Ok(Some(dirty)) = self
+            .store
+            .get_dirty_staging_by_rel_path(spec.sync_root_id, &spec.rel_path)
+        {
+            if Path::new(&dirty.staging_path).is_file() {
+                return true;
+            }
+        }
+        if let Ok(Some(pin)) = self
+            .store
+            .get_pinned_item_by_box_id(spec.sync_root_id, &spec.box_file_id)
+        {
+            if pin.hydrated
+                && pin
+                    .pinned_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn register_open_cloud_reader(&self, box_file_id: &str) {
         if box_file_id.is_empty() {
             return;

@@ -9,7 +9,7 @@ use crate::theme::{
     section_title, status_pill, Tone, UiDensity, UiTheme,
 };
 use openboxsync_core::db::SyncMode;
-use openboxsync_core::ipc::IgnoreRuleMutation;
+use openboxsync_core::ipc::{IgnoreRuleMutation, NotificationMode};
 use openboxsync_core::paths::open_url_on_host;
 use openboxsync_core::startup::AuthHealth;
 use std::path::PathBuf;
@@ -172,6 +172,42 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                         }
                     }
                 });
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let current_notif_mode = state
+                    .daemon_status
+                    .as_ref()
+                    .map(|s| s.notification_mode)
+                    .unwrap_or(NotificationMode::ImportantOnly);
+                let mut selected_notif_mode = current_notif_mode;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Notifications:").strong());
+                    ui.add_enabled_ui(state.daemon_status.is_some(), |ui| {
+                        egui::ComboBox::from_id_salt("settings_notification_mode")
+                            .selected_text(selected_notif_mode.label())
+                            .width(340.0)
+                            .show_ui(ui, |ui| {
+                                for mode in NotificationMode::ALL {
+                                    ui.selectable_value(
+                                        &mut selected_notif_mode,
+                                        mode,
+                                        mode.label(),
+                                    )
+                                    .on_hover_text(mode.description());
+                                }
+                            });
+                    });
+                });
+                if selected_notif_mode != current_notif_mode {
+                    if let Some(ref mut st) = state.daemon_status {
+                        st.notification_mode = selected_notif_mode;
+                    }
+                    bridge.set_notification_mode(selected_notif_mode);
+                }
+                muted_text(ui, palette, selected_notif_mode.description());
             });
 
             ui.add_space(density.section_gap());

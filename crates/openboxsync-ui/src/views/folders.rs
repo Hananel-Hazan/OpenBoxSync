@@ -185,6 +185,24 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
 
             ui.add_space(density.row_gap());
 
+            if let Some(focused) = state.focused_target_path.clone() {
+                callout_frame(palette, density, Tone::Info).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Focused on:").strong());
+                        ui.monospace(&focused);
+                        if ui.small_button("Show Unsynced Box Folders Here...").clicked() {
+                            state.open_unsynced_here_modal(bridge, focused.clone());
+                        }
+                        if ui.small_button("Clear Focus").clicked() {
+                            state.focused_target_path = None;
+                            state.mount_tree_searches.clear();
+                        }
+                    });
+                });
+                ui.add_space(density.row_gap());
+            }
+
             // Setup-not-finalized banner if needed
             if let Some((_needs_init, auth_ok, autostart_cur, shortcut_cur)) = state
                 .daemon_status
@@ -310,6 +328,7 @@ pub fn render_modals(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
     render_move_modal(ctx, state, bridge);
     render_custom_select_modal(ctx, state, bridge);
     render_dirty_modal(ctx, state, bridge);
+    render_unsynced_here_modal(ctx, state, bridge);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -450,6 +469,13 @@ fn render_mount_point_card(
                             }
                         } else if ui.button("↻ Scan Folder Now").clicked() {
                             bridge.scan_now(Some(root.id));
+                            ui.close_menu();
+                        }
+
+                        if root.sync_mode != SyncMode::BackupUploadOnly
+                            && ui.button("☁ Show Unsynced Box Folders Here...").clicked()
+                        {
+                            state.open_unsynced_here_modal(bridge, root.effective_path.clone());
                             ui.close_menu();
                         }
 
@@ -2844,6 +2870,201 @@ fn render_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcB
 
     if !keep_open || close_now {
         state.close_dirty_modal();
+    }
+}
+
+fn render_unsynced_here_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBridge) {
+    let Some(modal_snapshot) = state.unsynced_here_modal.clone() else {
+        return;
+    };
+    let palette = state.palette();
+    let density = state.density();
+    let fuse_available = state
+        .system_info
+        .as_ref()
+        .map(|s| s.fuse_available)
+        .unwrap_or(true);
+
+    let mut keep_open = true;
+    let mut close_now = false;
+    let mut refresh_now = false;
+    let mut pending_include: Option<(
+        String,
+        i64,
+        SyncMode,
+        openboxsync_core::ipc::UnsyncedRemoteFolderEntryDto,
+        bool,
+    )> = None;
+
+    egui::Window::new("Unsynced Box Folders Here")
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(640.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            muted_text(
+                ui,
+                palette,
+                "Read-only peek directly from Box (zero extra local folders or database rows until you choose an action).",
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Local folder:").strong());
+                ui.monospace(&modal_snapshot.target_dir);
+                if ui
+                    .add_enabled(!modal_snapshot.loading, egui::Button::new("↻ Refresh"))
+                    .clicked()
+                {
+                    refresh_now = true;
+                }
+            });
+            ui.add_space(density.row_gap());
+            ui.separator();
+            ui.add_space(density.row_gap());
+
+            if modal_snapshot.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking Box for cloud folders not yet on this PC...");
+                });
+            } else if let Some(ref err) = modal_snapshot.error {
+                callout_frame(palette, density, Tone::Danger).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(err).color(palette.danger));
+                        if ui.small_button("Retry").clicked() {
+                            refresh_now = true;
+                        }
+                    });
+                });
+            }
+
+            if let Some(ref dto) = modal_snapshot.result {
+                if dto.unsynced_folders.is_empty() {
+                    callout_frame(palette, density, Tone::Success).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            "✔ All Box cloud folders at this location are already visible on this computer.",
+                        );
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("unsynced_here_entries_scroll")
+                        .max_height(340.0)
+                        .show(ui, |ui| {
+                            for entry in &dto.unsynced_folders {
+                                let row_busy = modal_snapshot
+                                    .action_in_flight_ids
+                                    .contains(&entry.box_id);
+                                card_frame(palette, density).show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "☁ {}",
+                                                bidi_display(&entry.name)
+                                            ))
+                                            .strong(),
+                                        );
+                                        status_pill(ui, palette, Tone::Neutral, "Not on this PC");
+                                        if let Some(ref m) = entry.modified_at {
+                                            muted_text(ui, palette, format!("• Modified {m}"));
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_enabled_ui(!row_busy, |ui| {
+                                            if ui
+                                                .add(primary_button(
+                                                    palette,
+                                                    if row_busy {
+                                                        "Adding..."
+                                                    } else {
+                                                        "Keep on This PC (Offline)"
+                                                    },
+                                                ))
+                                                .on_hover_text(
+                                                    "Sync and download this folder onto your drive for full offline access.",
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_include = Some((
+                                                    dto.target_dir.clone(),
+                                                    dto.sync_root_id,
+                                                    dto.sync_mode,
+                                                    entry.clone(),
+                                                    true,
+                                                ));
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    fuse_available,
+                                                    egui::Button::new("Keep Online-Only (0 B)"),
+                                                )
+                                                .on_hover_text(
+                                                    "Show this folder on demand at 0 B local disk space.",
+                                                )
+                                                .clicked()
+                                            {
+                                                pending_include = Some((
+                                                    dto.target_dir.clone(),
+                                                    dto.sync_root_id,
+                                                    dto.sync_mode,
+                                                    entry.clone(),
+                                                    false,
+                                                ));
+                                            }
+                                            if ui
+                                                .button("Open on Box Web")
+                                                .on_hover_text(&entry.web_url)
+                                                .clicked()
+                                            {
+                                                let _ = open_url_on_host(
+                                                    &entry.web_url,
+                                                    Some(state.paths.root()),
+                                                );
+                                            }
+                                        });
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+            }
+
+            ui.add_space(density.row_gap());
+            ui.horizontal(|ui| {
+                if ui.button("Close").clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if let Some((queried_path, root_id, parent_mode, entry, keep_offline)) = pending_include {
+        if let Some(ref mut live) = state.unsynced_here_modal {
+            live.error = None;
+            live.action_in_flight_ids.insert(entry.box_id.clone());
+        }
+        bridge.include_unsynced_remote_folder(
+            queried_path,
+            root_id,
+            parent_mode,
+            entry,
+            keep_offline,
+        );
+    } else if refresh_now {
+        if let Some(ref mut live) = state.unsynced_here_modal {
+            live.loading = true;
+            live.error = None;
+            let path = live.target_dir.clone();
+            bridge.list_unsynced_remote_folders(path);
+        }
+    }
+
+    if !keep_open || close_now {
+        state.unsynced_here_modal = None;
     }
 }
 

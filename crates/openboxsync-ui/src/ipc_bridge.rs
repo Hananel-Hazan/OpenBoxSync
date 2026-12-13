@@ -20,8 +20,9 @@ use openboxsync_core::ipc::{
     AdoptionJobState, BadgesStatusDto, BoxFolderListing, ConflictResolutionDto, ConflictSummary,
     DaemonStatus, DeselectDirtyPolicyDto, HydrationStatusDto, IgnorePathTestResultDto,
     IgnoreRuleMutation, IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload,
-    IpcRequest, IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, RecoveryAction,
-    RootStatusSummary, SystemCheckInfo, UpdateStatusDto,
+    IpcRequest, IpcResponse, NoisyFolderAdvisorDto, NotificationMode, PathBadgeEntry,
+    RecoveryAction, RootStatusSummary, SystemCheckInfo, UnsyncedRemoteFolderEntryDto,
+    UnsyncedRemoteFoldersDto, UpdateStatusDto,
 };
 use openboxsync_core::paths::{
     open_url_on_host, sanitize_host_command_env, spawn_detached_daemon, AppPaths,
@@ -221,6 +222,15 @@ pub enum UiEvent {
     IgnorePathTested(Result<Box<IgnorePathTestResultDto>, String>),
     NoisyFoldersAnalyzed(Result<NoisyFolderAdvisorDto, String>),
     BoxCliProbed(Result<BoxCliVersionInfo, String>),
+    UnsyncedRemoteFoldersLoaded {
+        queried_path: String,
+        result: Result<UnsyncedRemoteFoldersDto, String>,
+    },
+    UnsyncedFolderIncluded {
+        queried_path: String,
+        box_folder_id: String,
+        result: Result<(String, Option<DaemonStatus>), String>,
+    },
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -957,6 +967,131 @@ impl IpcBridge {
         self.spawn_ipc(IpcRequest::SetDesktopShortcut { enabled }, map_ack_feedback);
     }
 
+    pub fn set_notification_mode(&self, mode: NotificationMode) {
+        self.spawn_ipc(IpcRequest::SetNotificationMode { mode }, map_ack_feedback);
+    }
+
+    pub fn list_unsynced_remote_folders(&self, path: String) {
+        let queried_path = path.clone();
+        self.spawn_ipc_with_timeout(
+            IpcRequest::ListUnsyncedRemoteFolders { path },
+            Duration::from_secs(60),
+            move |res| UiEvent::UnsyncedRemoteFoldersLoaded {
+                queried_path,
+                result: res.and_then(|p| match p {
+                    IpcPayload::UnsyncedRemoteFolders(dto) => Ok(dto),
+                    other => Err(format!(
+                        "unexpected unsynced_remote_folders payload: {other:?}"
+                    )),
+                }),
+            },
+        );
+    }
+
+    pub fn include_unsynced_remote_folder(
+        &self,
+        queried_path: String,
+        sync_root_id: i64,
+        parent_sync_mode: SyncMode,
+        entry: UnsyncedRemoteFolderEntryDto,
+        keep_offline: bool,
+    ) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        let box_folder_id = entry.box_id.clone();
+        self.rt.spawn(async move {
+            let result: Result<(String, Option<DaemonStatus>), String> = (async {
+                let child_local_path = Path::new(&queried_path)
+                    .join(&entry.name)
+                    .display()
+                    .to_string();
+                let hydrate_in_parent = keep_offline && parent_sync_mode != SyncMode::OnlineOnly;
+                let inc_resp = IpcClient::send_with_timeout(
+                    &sock,
+                    &IpcRequest::IncludeSubtree {
+                        root_id: sync_root_id,
+                        rel_path_prefix: entry.rel_path_in_root.clone(),
+                        box_item_id: Some(entry.box_id.clone()),
+                        hydrate: hydrate_in_parent,
+                    },
+                    LONG_IPC_TIMEOUT,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+                let mut latest_status = match inc_resp {
+                    IpcResponse::Ok(IpcPayload::Ack { status, .. }) => Some(status),
+                    IpcResponse::Ok(_) => None,
+                    IpcResponse::Error { code, message } => {
+                        return Err(format!("[{code}] {message}"));
+                    }
+                };
+
+                if parent_sync_mode == SyncMode::OnlineOnly && keep_offline {
+                    let pin_resp = IpcClient::send_with_timeout(
+                        &sock,
+                        &IpcRequest::SetPathPinned {
+                            path: child_local_path.clone(),
+                            pinned: true,
+                        },
+                        LONG_IPC_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    if let IpcResponse::Error { code, message } = pin_resp {
+                        return Err(format!("[{code}] {message}"));
+                    }
+                    if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+                        IpcClient::send(&sock, &IpcRequest::Status).await
+                    {
+                        latest_status = Some(st);
+                    }
+                } else if parent_sync_mode != SyncMode::OnlineOnly && !keep_offline {
+                    let up_resp = IpcClient::send_with_timeout(
+                        &sock,
+                        &IpcRequest::UpsertSyncRoot {
+                            box_folder_id: entry.box_id.clone(),
+                            name: entry.name.clone(),
+                            sync_mode: SyncMode::OnlineOnly,
+                            local_path: child_local_path.clone(),
+                            local_override_path: None,
+                        },
+                        LONG_IPC_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    match up_resp {
+                        IpcResponse::Ok(IpcPayload::RootUpdated { status, .. }) => {
+                            latest_status = Some(status);
+                        }
+                        IpcResponse::Ok(_) => {}
+                        IpcResponse::Error { code, message } => {
+                            return Err(format!("[{code}] {message}"));
+                        }
+                    }
+                }
+
+                let summary = if keep_offline {
+                    format!("Added `{}` on this PC (Offline).", entry.name)
+                } else {
+                    format!("Added `{}` as Online-Only (0 B).", entry.name)
+                };
+                Ok((summary, latest_status))
+            })
+            .await;
+
+            let _ = tx.send(UiEvent::UnsyncedFolderIncluded {
+                queried_path,
+                box_folder_id,
+                result,
+            });
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub fn dismiss_move_rejection(&self, activity_id: Option<i64>) {
         self.spawn_ipc(
             IpcRequest::DismissMoveRejection { activity_id },
@@ -1214,12 +1349,16 @@ impl IpcBridge {
     }
 
     pub fn set_file_manager_badges(&self, enabled: bool) {
-        self.spawn_ipc(IpcRequest::SetFileManagerBadges { enabled }, move |res| {
-            UiEvent::BadgesToggled(res.and_then(|p| match p {
-                IpcPayload::BadgesStatus(dto) => Ok((enabled, dto)),
-                other => Err(format!("unexpected badges_status payload: {other:?}")),
-            }))
-        });
+        self.spawn_ipc_with_timeout(
+            IpcRequest::SetFileManagerBadges { enabled },
+            Duration::from_secs(120),
+            move |res| {
+                UiEvent::BadgesToggled(res.and_then(|p| match p {
+                    IpcPayload::BadgesStatus(dto) => Ok((enabled, dto)),
+                    other => Err(format!("unexpected badges_status payload: {other:?}")),
+                }))
+            },
+        );
     }
 
     fn spawn_adoption_job(&self, start_req: IpcRequest, kind: AdoptionJobKind) {
@@ -2508,6 +2647,7 @@ sleep 60
                                     autostart_enabled: false,
                                     desktop_shortcut_enabled: false,
                                     badges_enabled: false,
+                                    notification_mode: NotificationMode::default(),
                                     auth_configured: true,
                                     auth_health: AuthHealth::Healthy,
                                     watched_roots_count: 1,

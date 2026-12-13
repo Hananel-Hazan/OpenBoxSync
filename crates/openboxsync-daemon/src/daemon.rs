@@ -1,4 +1,7 @@
-use crate::fuse_mount::{FuseMountError, OnlineOnlyMountConfig, OnlineOnlyMountManager};
+use crate::fuse_mount::{
+    FuseMountError, OnlineOnlyMountConfig, OnlineOnlyMountManager,
+    DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY,
+};
 use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server, IpcServerError};
 use crate::mount_watch::MountTableMonitor;
 use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier};
@@ -23,6 +26,7 @@ use openboxsync_core::auth::server_auth::{
 };
 use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthProvider};
 use openboxsync_core::badges::{
+    bump_file_manager_badge_epoch, heal_file_manager_badges_with_cache_refresh,
     install_file_manager_badges, query_file_manager_badges_status, uninstall_file_manager_badges,
     BadgesInstallOptions,
 };
@@ -54,7 +58,8 @@ use openboxsync_core::ipc::{
     DaemonPhase, DaemonStatus, HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation,
     IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcPayload, IpcRequest, IpcResponse,
     NoisyFolderAdvisorDto, PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction,
-    RootStatusSummary, SystemCheckInfo, TransferSettingsDto, MAX_BADGE_QUERY_PATHS,
+    RootStatusSummary, SystemCheckInfo, TransferSettingsDto, UnsyncPathResultDto,
+    UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto, MAX_BADGE_QUERY_PATHS,
     MAX_IPC_MESSAGE_BYTES,
 };
 use openboxsync_core::paths::{
@@ -650,11 +655,28 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         tracing::warn!(error = %err, "failed to record daemon running state in SQLite");
     }
 
+    let persisted_notification_mode = store.notification_mode().unwrap_or_default();
+    let using_custom_notifier = config.notifier_override.is_some();
     let notifier: Arc<dyn Notifier> = match config.notifier_override.clone() {
         Some(n) => n,
-        None if config.enable_notifications => Arc::new(DesktopNotifier::new()),
+        None if config.enable_notifications => {
+            Arc::new(DesktopNotifier::with_mode(persisted_notification_mode))
+        }
         None => Arc::new(NoopNotifier),
     };
+    if !using_custom_notifier && config.mount_config.hydration_notify_min_elapsed.is_zero() {
+        config.mount_config.hydration_notify_min_elapsed = DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY;
+    }
+    if config.enable_tray || config.enable_notifications {
+        let _ = heal_file_manager_badges_with_cache_refresh(
+            Some(&store),
+            &config.paths,
+            &config.startup_env.real_user_home,
+            store.file_manager_badges_enabled().unwrap_or(false),
+            config.startup_env.current_exec.as_deref(),
+            true,
+        );
+    }
 
     let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<WatchTrigger>();
     let watcher = ActiveFolderWatcher::start(config.settle_debounce, trigger_tx)?;
@@ -1932,6 +1954,10 @@ impl DaemonController {
             autostart_enabled,
             desktop_shortcut_enabled,
             badges_enabled,
+            notification_mode: self
+                .store
+                .notification_mode()
+                .unwrap_or_else(|_| self.notifier.mode()),
             auth_configured,
             auth_health,
             watched_roots_count: watched_ids.len(),
@@ -2318,6 +2344,58 @@ impl DaemonController {
                     },
                 }
             }
+            IpcRequest::SetNotificationMode { mode } => {
+                match self.store.set_notification_mode_meta(mode) {
+                    Ok(()) => {
+                        self.notifier.set_mode(mode);
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack {
+                            message: format!("Notification mode set to '{}'", mode.label()),
+                            status,
+                        })
+                    }
+                    Err(err) => IpcResponse::Error {
+                        code: "db_error".to_string(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::UnsyncPaths {
+                paths,
+                confirm_entire_root,
+            } => match self.unsync_paths(&paths, confirm_entire_root).await {
+                Ok((results, message)) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::PathsUnsynced {
+                        results,
+                        message,
+                        status,
+                    })
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::ListUnsyncedRemoteFolders { path } => {
+                match self.list_unsynced_remote_folders(&path).await {
+                    Ok(dto) => IpcResponse::Ok(IpcPayload::UnsyncedRemoteFolders(dto)),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::RefreshPaths { paths } => match self.refresh_paths(&paths).await {
+                Ok(message) => {
+                    let status = self.build_status().await;
+                    IpcResponse::Ok(IpcPayload::Ack { message, status })
+                }
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
             IpcRequest::ScanAdoption {
                 local_dir,
                 box_folder_id,
@@ -4045,6 +4123,18 @@ impl DaemonController {
             }
             self.cleanup_pinned_disk_files_for_root(root.id, Some(trimmed));
             self.cleanup_staging_disk_files_for_root(root.id, Some(trimmed));
+            if let Some(engine) = self.current_engine().await {
+                if let Ok((entry, _)) =
+                    resolve_remote_entry_by_rel_path(&engine.client, &root.box_folder_id, trimmed)
+                        .await
+                {
+                    let _ = self.store.add_exclusion_rule(
+                        root.id,
+                        ExclusionRuleType::BoxItemId,
+                        &entry.id,
+                    );
+                }
+            }
             self.store
                 .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, trimmed)
                 .map_err(|e| ("db_error", e.to_string()))?;
@@ -4052,6 +4142,7 @@ impl DaemonController {
                 .store
                 .deselect_subtree(root.id, trimmed)
                 .map_err(|e| ("db_error", e.to_string()))?;
+            let _ = self.store.reclaim_space();
             let _ = self.store.log_activity(&NewActivityEntry {
                 level: ActivityLevel::Info,
                 category: "subtree_deselected".to_string(),
@@ -4064,7 +4155,10 @@ impl DaemonController {
                 ),
                 details_json: None,
             });
-            self.mount_manager.invalidate_root(root.id).await;
+            self.mount_manager
+                .invalidate_for_ignore_change(Some(root.id))
+                .await;
+            self.notify_badge_epoch_for_paths(&[effective_sync_root_path(&root).join(trimmed)]);
             let _ = self.reconcile_circuit_breaker_state().await;
             self.refresh_tray().await;
             return Ok(DeselectIpcOutcome::Done(format!(
@@ -4337,8 +4431,11 @@ impl DaemonController {
         self.sync_watcher_root_watch_subtree_async(root.id, &trimmed)
             .await;
         if root.sync_mode == SyncMode::OnlineOnly {
-            self.mount_manager.invalidate_root(root.id).await;
+            self.mount_manager
+                .invalidate_for_ignore_change(Some(root.id))
+                .await;
         }
+        self.notify_badge_epoch_for_paths(&[effective_sync_root_path(&root).join(&trimmed)]);
         let label = if trimmed.is_empty() {
             resolved_box_id
                 .clone()
@@ -7399,41 +7496,513 @@ impl DaemonController {
         query_file_manager_badges_status(Some(&self.store), &self.paths, &self.env.real_user_home)
     }
 
+    fn notify_badge_epoch_for_paths(&self, changed_paths: &[PathBuf]) {
+        bump_file_manager_badge_epoch(
+            &self.env.real_user_home,
+            Some(self.paths.root()),
+            changed_paths,
+        );
+    }
+
     async fn set_file_manager_badges(
         &self,
         enabled: bool,
     ) -> Result<BadgesStatusDto, (&'static str, String)> {
-        let dto = if enabled {
-            let Some(exec_path) = self.env.current_exec.as_deref() else {
-                return Err((
-                    "no_exec_path",
-                    "Cannot install file manager badges without executable path".to_string(),
-                ));
-            };
-            install_file_manager_badges(
-                Some(&self.store),
-                &self.paths,
-                &self.env.real_user_home,
-                exec_path,
-                &BadgesInstallOptions {
-                    refresh_desktop_caches: true,
-                    dolphin_plugin_so_override: None,
-                },
-            )
-            .map_err(|e| ("badges_install_failed", e.to_string()))?
-            .status
-        } else {
-            uninstall_file_manager_badges(
-                Some(&self.store),
-                &self.paths,
-                &self.env.real_user_home,
-                true,
-            )
-            .map_err(|e| ("badges_uninstall_failed", e.to_string()))?
-            .status
-        };
+        let store = Arc::clone(&self.store);
+        let paths = self.paths.clone();
+        let real_home = self.env.real_user_home.clone();
+        let exec_opt = self.env.current_exec.clone();
+
+        // Offload file-manager badge installation / optional 5-30s host KF6 CMake `.so` compile
+        // off Tokio async worker threads so IPC and sync loops remain completely responsive.
+        let dto = tokio::task::spawn_blocking(
+            move || -> Result<BadgesStatusDto, (&'static str, String)> {
+                if enabled {
+                    let Some(exec_path) = exec_opt.as_deref() else {
+                        return Err((
+                            "no_exec_path",
+                            "Cannot install file manager badges without executable path"
+                                .to_string(),
+                        ));
+                    };
+                    install_file_manager_badges(
+                        Some(&store),
+                        &paths,
+                        &real_home,
+                        exec_path,
+                        &BadgesInstallOptions {
+                            refresh_desktop_caches: true,
+                            dolphin_plugin_so_override: None,
+                        },
+                    )
+                    .map_err(|e| ("badges_install_failed", e.to_string()))
+                    .map(|r| r.status)
+                } else {
+                    uninstall_file_manager_badges(Some(&store), &paths, &real_home, true)
+                        .map_err(|e| ("badges_uninstall_failed", e.to_string()))
+                        .map(|r| r.status)
+                }
+            },
+        )
+        .await
+        .map_err(|e| ("badges_install_failed", e.to_string()))??;
         self.refresh_tray().await;
         Ok(dto)
+    }
+
+    async fn unsync_paths(
+        &self,
+        raw_paths: &[String],
+        confirm_entire_root: bool,
+    ) -> Result<(Vec<UnsyncPathResultDto>, String), (&'static str, String)> {
+        if raw_paths.is_empty() {
+            return Err(("invalid_path", "At least one path is required".to_string()));
+        }
+
+        let mut results = Vec::with_capacity(raw_paths.len());
+        let mut touched_paths = Vec::with_capacity(raw_paths.len());
+
+        for raw in raw_paths {
+            if raw.is_empty() {
+                return Err(("invalid_path", "Target path cannot be empty".to_string()));
+            }
+            let target_path = Path::new(raw);
+            let all_roots = self
+                .store
+                .list_sync_roots()
+                .map_err(|e| ("db_error", e.to_string()))?;
+            let Some((root, rel_path)) = match_path_to_sync_root(target_path, &all_roots) else {
+                return Err((
+                    "not_in_sync_root",
+                    format!(
+                        "Path '{}' is not inside any configured OpenBoxSync folder",
+                        target_path.display()
+                    ),
+                ));
+            };
+
+            if root.sync_mode == SyncMode::BackupUploadOnly {
+                return Err((
+                    "unsupported_mode",
+                    format!(
+                        "Folder '{}' uses read-only Server Backup (Upload-Only) mode and cannot be unsynced from the right-click menu.",
+                        root.name
+                    ),
+                ));
+            }
+
+            let norm_rel = rel_path.trim_matches('/').to_string();
+            if norm_rel.is_empty() {
+                let root_eff = effective_sync_root_path(&root).to_path_buf();
+                if root.sync_mode == SyncMode::OnlineOnly {
+                    if let Some(parent_root) = find_enclosing_disk_root(&all_roots, &root_eff) {
+                        // Carved-out Online-Only child folder inside a local sync root: check zero
+                        // dirty edits, unmount & remove the child mountpoint, and ensure the
+                        // parent root keeps its exclusion rules so it stays unsynced on this PC!
+                        if let Some(hyd) = self.current_hydration().await {
+                            if hyd.has_open_writers_for_root(root.id) {
+                                return Err((
+                                    "dirty_local_edits",
+                                    format!(
+                                        "Cannot unsync '{}' while files are open for writing",
+                                        root.name
+                                    ),
+                                ));
+                            }
+                        }
+                        let dirty_rows = self
+                            .store
+                            .list_dirty_staging_for_root(root.id)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        if !dirty_rows.is_empty() {
+                            return Err((
+                                "dirty_local_edits",
+                                format!(
+                                    "Cannot unsync '{}' while {} unsynced file(s) exist (including '{}')",
+                                    root.name,
+                                    dirty_rows.len(),
+                                    dirty_rows[0].rel_path
+                                ),
+                            ));
+                        }
+                        let rel_in_parent =
+                            relative_subpath_str(effective_sync_root_path(&parent_root), &root_eff)
+                                .unwrap_or_else(|| root.name.clone());
+                        {
+                            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.suppress_root(parent_root.id, Duration::from_secs(3));
+                        }
+                        self.ensure_unmounted_root(root.id, &root_eff).await?;
+                        self.cleanup_pinned_disk_files_for_root(root.id, None);
+                        self.cleanup_staging_disk_files_for_root(root.id, None);
+                        let _ = self.store.add_exclusion_rule(
+                            parent_root.id,
+                            ExclusionRuleType::BoxItemId,
+                            &root.box_folder_id,
+                        );
+                        let _ = self.store.add_exclusion_rule(
+                            parent_root.id,
+                            ExclusionRuleType::RelPath,
+                            &normalize_rel_path(&rel_in_parent),
+                        );
+                        let _ = std::fs::remove_file(root_eff.join(ROOT_MARKER_FILENAME));
+                        let _ = std::fs::remove_file(root_eff.join(LEGACY_ROOT_MARKER_FILENAME));
+                        let _ = std::fs::remove_dir(&root_eff);
+                        self.store
+                            .deselect_sync_root(root.id)
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        let _ = self.store.reclaim_space();
+                        self.sync_watcher_root_unwatch_async(parent_root.id).await;
+                        self.refresh_tray().await;
+                        let msg =
+                            format!("Unsynced '{}' from this PC (kept safe on Box)", root.name);
+                        touched_paths.push(root_eff);
+                        results.push(UnsyncPathResultDto {
+                            path: raw.clone(),
+                            sync_root_id: parent_root.id,
+                            rel_path: normalize_rel_path(&rel_in_parent),
+                            removed_entire_root: true,
+                            message: msg,
+                        });
+                        continue;
+                    }
+                }
+
+                if !confirm_entire_root {
+                    return Err((
+                        "confirmation_required",
+                        format!(
+                            "'{}' is an entire top-level sync folder ({}). Pass --yes (or use OpenBoxSync -> My Folders -> Stop Syncing) to confirm unsyncing the entire folder.",
+                            root.name,
+                            root_eff.display()
+                        ),
+                    ));
+                }
+
+                match self
+                    .deselect_sync_root(root.id, DeselectDirtyPolicy::AbortIfDirty, true)
+                    .await?
+                {
+                    DeselectIpcOutcome::Done(msg) => {
+                        touched_paths.push(root_eff);
+                        results.push(UnsyncPathResultDto {
+                            path: raw.clone(),
+                            sync_root_id: root.id,
+                            rel_path: String::new(),
+                            removed_entire_root: true,
+                            message: msg,
+                        });
+                    }
+                    DeselectIpcOutcome::DirtyBlocked { dirty_paths, .. } => {
+                        return Err((
+                            "dirty_local_edits",
+                            format!(
+                                "Cannot unsync '{}' while {} unsynced file(s) exist (including '{}')",
+                                root.name,
+                                dirty_paths.len(),
+                                dirty_paths.first().map(String::as_str).unwrap_or("")
+                            ),
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            match self
+                .deselect_subtree(root.id, &norm_rel, DeselectDirtyPolicy::AbortIfDirty)
+                .await?
+            {
+                DeselectIpcOutcome::Done(msg) => {
+                    touched_paths.push(target_path.to_path_buf());
+                    results.push(UnsyncPathResultDto {
+                        path: raw.clone(),
+                        sync_root_id: root.id,
+                        rel_path: norm_rel,
+                        removed_entire_root: false,
+                        message: msg,
+                    });
+                }
+                DeselectIpcOutcome::DirtyBlocked { dirty_paths, .. } => {
+                    return Err((
+                        "dirty_local_edits",
+                        format!(
+                            "Cannot unsync '{}' while {} unsynced file(s) exist (including '{}')",
+                            norm_rel,
+                            dirty_paths.len(),
+                            dirty_paths.first().map(String::as_str).unwrap_or("")
+                        ),
+                    ));
+                }
+            }
+        }
+
+        self.notify_badge_epoch_for_paths(&touched_paths);
+        let summary = if results.len() == 1 {
+            results[0].message.clone()
+        } else {
+            format!(
+                "Unsynced {} items from this PC (kept safe on Box)",
+                results.len()
+            )
+        };
+        Ok((results, summary))
+    }
+
+    async fn list_unsynced_remote_folders(
+        &self,
+        raw_path: &str,
+    ) -> Result<UnsyncedRemoteFoldersDto, (&'static str, String)> {
+        if raw_path.is_empty() {
+            return Err((
+                "invalid_path",
+                "Target directory path cannot be empty".to_string(),
+            ));
+        }
+        let engine = self.current_engine().await.ok_or((
+            "auth_missing",
+            "Sign into Box first to browse unsynced cloud folders".to_string(),
+        ))?;
+
+        let input_path = Path::new(raw_path);
+        let target_dir = match std::fs::symlink_metadata(input_path) {
+            Ok(m) if !m.is_dir() => input_path.parent().unwrap_or(input_path).to_path_buf(),
+            _ => input_path.to_path_buf(),
+        };
+
+        let all_roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let Some((root, rel_path)) = match_path_to_sync_root(&target_dir, &all_roots) else {
+            return Err((
+                "not_in_sync_root",
+                format!(
+                    "Directory '{}' is not inside any configured OpenBoxSync folder",
+                    target_dir.display()
+                ),
+            ));
+        };
+
+        let norm_rel = rel_path.trim_matches('/').to_string();
+        let box_folder_id = if norm_rel.is_empty() {
+            root.box_folder_id.clone()
+        } else if let Ok(Some(tracked)) =
+            self.store.get_tracked_item_by_rel_path(root.id, &norm_rel)
+        {
+            if tracked.item_type != ItemType::Folder {
+                return Err((
+                    "not_a_directory",
+                    format!("'{}' is a file, not a folder", target_dir.display()),
+                ));
+            }
+            tracked.box_id
+        } else {
+            let (entry, _) =
+                resolve_remote_entry_by_rel_path(&engine.client, &root.box_folder_id, &norm_rel)
+                    .await
+                    .map_err(|e| ("not_found", e))?;
+            if entry.item_type != "folder" {
+                return Err((
+                    "not_a_directory",
+                    format!("'{}' is not a folder on Box", target_dir.display()),
+                ));
+            }
+            entry.id
+        };
+
+        let remote_entries = engine
+            .client
+            .list_all_folder_items(&box_folder_id)
+            .await
+            .map_err(|e| ("box_api_error", e.to_string()))?;
+
+        let active_separate_box_ids: std::collections::HashSet<&str> = all_roots
+            .iter()
+            .filter(|r| r.enabled && r.id != root.id)
+            .map(|r| r.box_folder_id.as_str())
+            .collect();
+        let ignore = self.load_root_ignore_filter(&root);
+        let root_eff = effective_sync_root_path(&root);
+
+        let mut unsynced_folders = Vec::new();
+        for item in remote_entries {
+            if item.item_type != "folder" {
+                continue;
+            }
+            if active_separate_box_ids.contains(item.id.as_str()) {
+                continue;
+            }
+            let child_rel = if norm_rel.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{norm_rel}/{}", item.name)
+            };
+            let norm_child_rel = normalize_rel_path(&child_rel);
+            let excluded_by_ignore =
+                ignore.should_ignore_remote(&item.id, "folder", &norm_child_rel, &item.name);
+            let missing_on_disk =
+                root.sync_mode != SyncMode::OnlineOnly && !root_eff.join(&norm_child_rel).exists();
+
+            if excluded_by_ignore || missing_on_disk {
+                let modified_at = item.effective_modified_at().map(str::to_string);
+                unsynced_folders.push(UnsyncedRemoteFolderEntryDto {
+                    web_url: format!("https://app.box.com/folder/{}", item.id),
+                    box_id: item.id,
+                    name: item.name,
+                    rel_path_in_root: norm_child_rel,
+                    modified_at,
+                });
+            }
+        }
+        unsynced_folders.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        Ok(UnsyncedRemoteFoldersDto {
+            target_dir: target_dir.display().to_string(),
+            sync_root_id: root.id,
+            root_name: root.name,
+            sync_mode: root.sync_mode,
+            box_folder_id,
+            rel_path: norm_rel,
+            unsynced_folders,
+        })
+    }
+
+    async fn refresh_paths(&self, raw_paths: &[String]) -> Result<String, (&'static str, String)> {
+        if raw_paths.is_empty() {
+            return Err(("invalid_path", "At least one path is required".to_string()));
+        }
+        let engine = self.ensure_sync_allowed().await?;
+        let all_roots = self
+            .store
+            .list_sync_roots()
+            .map_err(|e| ("db_error", e.to_string()))?;
+
+        let mut targets: Vec<(SyncRoot, String, PathBuf)> = Vec::new();
+        for raw in raw_paths {
+            if raw.is_empty() {
+                continue;
+            }
+            let p = Path::new(raw);
+            let Some((root, rel)) = match_path_to_sync_root(p, &all_roots) else {
+                return Err((
+                    "not_in_sync_root",
+                    format!(
+                        "Path '{}' is not inside any configured OpenBoxSync folder",
+                        p.display()
+                    ),
+                ));
+            };
+            let norm_rel = rel.trim_matches('/').to_string();
+            if !targets
+                .iter()
+                .any(|(r, existing_rel, _)| r.id == root.id && existing_rel == &norm_rel)
+            {
+                targets.push((root, norm_rel, p.to_path_buf()));
+            }
+        }
+        if targets.is_empty() {
+            return Err(("invalid_path", "No valid target paths provided".to_string()));
+        }
+
+        self.set_syncing_phase(true).await;
+        let mut total_actions = 0usize;
+
+        // Pull incremental remote `/2.0/events` once if a stream cursor is active.
+        if self.store.event_stream_position().ok().flatten().is_some() {
+            let remote_roots: Vec<SyncRoot> = all_roots
+                .iter()
+                .filter(|r| r.enabled && root_needs_remote_events(r))
+                .cloned()
+                .collect();
+            if let Ok((_outcome, ev_actions)) = self
+                .consume_remote_events_with_fuse_safety(&engine, &remote_roots, None, None)
+                .await
+            {
+                total_actions += ev_actions;
+            }
+        }
+
+        let hyd_opt = self.current_hydration().await;
+        let mut touched_paths = Vec::with_capacity(targets.len());
+
+        for (root, norm_rel, orig_path) in targets {
+            touched_paths.push(orig_path);
+            if !root.enabled {
+                continue;
+            }
+            match root.sync_mode {
+                SyncMode::OnlineOnly => {
+                    if let Some(ref hyd) = hyd_opt {
+                        let _ = hyd.wait_for_active_uploads(None).await;
+                        if let Ok(dirty_rows) = self.store.list_dirty_staging_for_root(root.id) {
+                            let prefix_slash = format!("{norm_rel}/");
+                            for d in dirty_rows.into_iter().filter(|d| {
+                                d.dirty_state == DirtyStagingState::PendingUpload
+                                    && (norm_rel.is_empty()
+                                        || d.rel_path == norm_rel
+                                        || d.rel_path.starts_with(&prefix_slash))
+                            }) {
+                                if hyd.flush_dirty_file(root.id, &d.rel_path).await.is_ok() {
+                                    total_actions += 1;
+                                }
+                            }
+                        }
+                    }
+                    self.mount_manager.invalidate_root(root.id).await;
+                }
+                SyncMode::ActiveTwoWay | SyncMode::LowFreqClone => {
+                    {
+                        let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.suppress_root(root.id, Duration::from_secs(2));
+                    }
+                    let rep = if norm_rel.is_empty() {
+                        engine
+                            .reconcile_and_sync_root(&root, root.sync_mode.uses_inotify())
+                            .await
+                            .map_err(|e| ("sync_failed", e.to_string()))?
+                    } else {
+                        engine
+                            .reconcile_subtree_from_box(&root, &norm_rel, true)
+                            .await
+                            .map_err(|e| ("sync_failed", e.to_string()))?
+                    };
+                    total_actions += self.process_sync_report(root.id, rep).await;
+                    if norm_rel.is_empty() {
+                        self.sync_watcher_from_store_async().await;
+                    } else {
+                        self.sync_watcher_root_watch_subtree_async(root.id, &norm_rel)
+                            .await;
+                    }
+                }
+                SyncMode::BackupUploadOnly => {
+                    let rep = if norm_rel.is_empty() {
+                        engine
+                            .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                            .await
+                            .map_err(|e| ("sync_failed", e.to_string()))?
+                    } else {
+                        let prefixes = vec![norm_rel.clone()];
+                        engine
+                            .reconcile_local_subtrees_with_hooks(&root, &prefixes, None, None)
+                            .await
+                            .map_err(|e| ("sync_failed", e.to_string()))?
+                    };
+                    total_actions += self.process_sync_report(root.id, rep).await;
+                }
+            }
+        }
+
+        self.finish_sync_cycle().await;
+        self.notify_badge_epoch_for_paths(&touched_paths);
+        Ok(format!(
+            "Refreshed {} path(s) from Box ({total_actions} transfer action(s))",
+            touched_paths.len()
+        ))
     }
 
     async fn set_path_pinned(
@@ -7441,11 +8010,11 @@ impl DaemonController {
         raw_path: &str,
         pinned: bool,
     ) -> Result<(PathBadgeEntry, String), (&'static str, String)> {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
+        if raw_path.trim().is_empty() {
             return Err(("invalid_path", "Target path cannot be empty".to_string()));
         }
-        let target_path = Path::new(trimmed);
+        // Preserve valid trailing spaces in Linux filenames (`raw_path`, NOT `raw_path.trim()`).
+        let target_path = Path::new(raw_path);
         let roots = self
             .store
             .list_sync_roots()
@@ -7484,7 +8053,7 @@ impl DaemonController {
                         "Set to Online-Only"
                     };
                     let entry = PathBadgeEntry {
-                        path: trimmed.to_string(),
+                        path: raw_path.to_string(),
                         status,
                         pinned: now_pinned,
                         sync_mode: Some(root.sync_mode),
@@ -7492,6 +8061,7 @@ impl DaemonController {
                         is_dir,
                         detail: None,
                     };
+                    self.notify_badge_epoch_for_paths(&[target_path.to_path_buf()]);
                     Ok((entry, format!("{action_lbl}: {}", target_path.display())))
                 }
                 Err(errno) => Err((
@@ -7518,9 +8088,10 @@ impl DaemonController {
             .set_online_only_pinned_headless(&root, &rel_path, pinned, &engine.client, &hyd)
             .await?;
         let entry = self
-            .query_single_path_badge(trimmed, &roots, engine.as_ref(), hyd.as_ref())
+            .query_single_path_badge(raw_path, &roots, engine.as_ref(), hyd.as_ref())
             .await;
         let final_entry = PathBadgeEntry { is_dir, ..entry };
+        self.notify_badge_epoch_for_paths(&[target_path.to_path_buf()]);
         let action_lbl = if pinned {
             "Pinned offline"
         } else {
@@ -7696,8 +8267,8 @@ impl DaemonController {
         let mut disk_root_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
         for raw in paths {
-            let trimmed = raw.trim();
-            let target_path = Path::new(trimmed);
+            // Preserve valid trailing spaces in Linux filenames (`raw`, NOT `raw.trim()`).
+            let target_path = Path::new(raw);
             // Zero-syscall lexical match on the async worker; symlink-outside-root fallback runs
             // strictly inside `spawn_blocking` below with cached root prefixes.
             let Some((root, rel_path)) =
@@ -9712,8 +10283,7 @@ impl DaemonController {
         &self,
         raw_path: &str,
     ) -> Result<SubtreeRootOutcome, (&'static str, String)> {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
+        if raw_path.trim().is_empty() {
             return Err((
                 "invalid_path",
                 "Target subfolder path cannot be empty".to_string(),
@@ -9733,7 +10303,7 @@ impl DaemonController {
             ));
         }
 
-        let target_path = Path::new(trimmed);
+        let target_path = Path::new(raw_path);
         let all_roots = self
             .store
             .list_sync_roots()
@@ -10055,6 +10625,10 @@ impl DaemonController {
             details_json: None,
         });
 
+        self.notify_badge_epoch_for_paths(&[
+            target_dir.clone(),
+            effective_sync_root_path(&parent_root).to_path_buf(),
+        ]);
         self.refresh_tray().await;
         let watched_ids = self.watched_root_ids();
         Ok(SubtreeRootOutcome::Updated(
@@ -10066,8 +10640,7 @@ impl DaemonController {
         &self,
         raw_path: &str,
     ) -> Result<SubtreeRootOutcome, (&'static str, String)> {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
+        if raw_path.trim().is_empty() {
             return Err((
                 "invalid_path",
                 "Target subfolder path cannot be empty".to_string(),
@@ -10075,7 +10648,7 @@ impl DaemonController {
         }
         let engine = self.ensure_sync_allowed().await?;
 
-        let target_path = Path::new(trimmed);
+        let target_path = Path::new(raw_path);
         let all_roots = self
             .store
             .list_sync_roots()
@@ -10223,6 +10796,7 @@ impl DaemonController {
             ),
             details_json: None,
         });
+        self.notify_badge_epoch_for_paths(&[child_eff.clone(), parent_eff.clone()]);
         self.refresh_tray().await;
 
         let current_parent = self

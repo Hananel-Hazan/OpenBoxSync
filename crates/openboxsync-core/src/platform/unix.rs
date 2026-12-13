@@ -221,6 +221,10 @@ pub fn open_url_on_host_platform(
 ) -> io::Result<()> {
     let mut cmd = Command::new("xdg-open");
     sanitize_host_command_env(&mut cmd, real_home, state_root);
+    if real_home.path().is_dir() {
+        cmd.current_dir(real_home.path());
+    }
+    configure_detached_command(&mut cmd);
     cmd.arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

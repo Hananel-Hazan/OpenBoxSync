@@ -51,12 +51,13 @@ private:
     void workerLoop();
     void applyBatchResultsOnUiThread(
         const QVector<QPair<QUrl, QStringList>> &updates,
-        bool hasSyncRootEntries);
-    QString resolveSocketPathCached(qint64 nowMs);
+        bool hasSyncRootEntries,
+        int nextRefreshIntervalMs);
+    QString resolveSocketPathAndEpochCached(qint64 nowMs, bool *epochChanged);
     void refreshOverlayMapIfNeeded(qint64 nowMs);
 
     static QString resolveRealUserHome();
-    static QString resolveSocketPath(const QString &realHome);
+    static QString resolveSocketPathAndEpoch(const QString &realHome, quint64 *outEpoch);
     static QStringList statusToOverlays(const QString &status, const QString &realHome);
     static QHash<QString, BatchItemResult> querySocketBatch(
         const QString &socketPath,
@@ -74,6 +75,11 @@ private:
     QString m_cachedSocketPath;
     qint64 m_socketConfigCheckedAtMs = 0;
     qint64 m_socketConfigMtimeMs = -2;
+    quint64 m_lastBadgeEpoch = 0;
+    bool m_badgeEpochInitialized = false;
+    int m_consecutiveOfflineCount = 0;
+    qint64 m_uiEpochCheckedAtMs = 0;
+    qint64 m_uiSeenConfigMtimeMs = -2;
     QHash<QString, QStringList> m_overlayMapByStatus;
     qint64 m_overlayMapRefreshedAtMs = 0;
     mutable QMutex m_cacheMutex;

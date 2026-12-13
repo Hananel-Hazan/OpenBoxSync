@@ -413,13 +413,25 @@ impl AppPaths {
     }
 }
 
+fn is_same_home_directory(a: &Path, b: &Path) -> bool {
+    if normalize_trailing_slash(a) == normalize_trailing_slash(b) {
+        return true;
+    }
+    // Handle symlinked `/home <-> /var/home` layouts (e.g. Fedora Silverblue / Kinoite / ostree)
+    // so `$HOME=/home/alice` with `/etc/passwd` `/var/home/alice` never falsely triggers portable mode.
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 fn is_portable_appimage_home(
     appimage_path: &Path,
     env_home: &Path,
     real_user_home: Option<&Path>,
 ) -> bool {
     if let Some(real_home) = real_user_home {
-        if normalize_trailing_slash(env_home) != normalize_trailing_slash(real_home) {
+        if !is_same_home_directory(env_home, real_home) {
             return true;
         }
     }
@@ -669,10 +681,7 @@ pub fn sanitize_host_command_env_from_vars<I, K, V>(
         .iter()
         .find(|(k, _)| k == OsStr::new("HOME"))
         .map(|(_, v)| PathBuf::from(v))
-        .filter(|h| {
-            !h.as_os_str().is_empty()
-                && normalize_trailing_slash(h) != normalize_trailing_slash(real_home.path())
-        });
+        .filter(|h| !h.as_os_str().is_empty() && !is_same_home_directory(h, real_home.path()));
 
     let appdir: Option<PathBuf> = snapshot
         .iter()
@@ -1059,6 +1068,24 @@ fn should_wrap_in_xdg_systemd_app_scope() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn is_systemd_user_manager_alive(real_home: Option<&RealUserHome>, state_root: &Path) -> bool {
+    let mut probe = Command::new("systemctl");
+    if let Some(rh) = real_home {
+        sanitize_host_command_env_from_vars(&mut probe, env::vars_os(), rh, Some(state_root));
+    } else {
+        for key in APPIMAGE_STRIP_ENV_KEYS {
+            probe.env_remove(key);
+        }
+    }
+    probe
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    probe.status().is_ok_and(|st| st.success())
+}
+
+#[cfg(target_os = "linux")]
 fn spawn_via_systemd_app_scope(
     target: &DaemonLaunchExecutable,
     launch: &DetachedDaemonLaunch,
@@ -1066,6 +1093,16 @@ fn spawn_via_systemd_app_scope(
     real_home: Option<&RealUserHome>,
 ) -> io::Result<u32> {
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Verify `systemd --user` is actually reachable before calling `systemd-run --user --scope`
+    // (`cmd.spawn()` alone succeeds whenever `/usr/bin/systemd-run` exists on disk, even inside
+    // containers/WSL/`dbus-run-session` where `systemd-run` would immediately exit 1).
+    if !is_systemd_user_manager_alive(real_home, &launch.state_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "systemd --user manager is not running",
+        ));
+    }
 
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)

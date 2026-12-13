@@ -104,6 +104,8 @@ pub struct BadgesRuntimeConfig {
     pub state_root: String,
     #[serde(default)]
     pub thunar_uca_created: bool,
+    #[serde(default)]
+    pub badge_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,29 +274,40 @@ pub fn render_kde_service_menu(
          Type=Service\n\
          MimeType=application/octet-stream;inode/directory;all/all;\n\
          X-KDE-ServiceTypes=KonqPopupMenu/Plugin\n\
+         X-KDE-Protocols=file;\n\
          X-KDE-Submenu=OpenBoxSync\n\
          Icon={icon_val}\n\
-         Actions=KeepOffline;MakeOnlineOnly;SyncNow;OpenFoldersUi;\n\
+         Actions=KeepOffline;MakeOnlineOnly;UnsyncFromPc;ShowUnsyncedHere;RefreshFromBox;OpenFoldersUi;\n\
          \n\
          [Desktop Action KeepOffline]\n\
-         Name=Always Keep Offline\n\
+         Name=Keep on This PC (Offline)\n\
          Icon=emblem-openboxsync-offline\n\
-         Exec={cli} pin --notify %F\n\
+         Exec={cli} pin --notify -- %F\n\
          \n\
          [Desktop Action MakeOnlineOnly]\n\
-         Name=Make Online-Only\n\
+         Name=Keep Online-Only (0 B Here)\n\
          Icon=emblem-openboxsync-online-only\n\
-         Exec={cli} unpin --notify %F\n\
+         Exec={cli} unpin --notify -- %F\n\
          \n\
-         [Desktop Action SyncNow]\n\
-         Name=Sync Now\n\
+         [Desktop Action UnsyncFromPc]\n\
+         Name=Unsync from This PC (Keep on Box)\n\
+         Icon=list-remove\n\
+         Exec={cli} unsync --notify -- %F\n\
+         \n\
+         [Desktop Action ShowUnsyncedHere]\n\
+         Name=Show Unsynced Box Folders Here...\n\
+         Icon=folder-cloud\n\
+         Exec={cli} --ui --cloud-here -- %f\n\
+         \n\
+         [Desktop Action RefreshFromBox]\n\
+         Name=Refresh from Box\n\
          Icon=emblem-openboxsync-syncing\n\
-         Exec={cli} sync --notify\n\
+         Exec={cli} refresh --notify -- %F\n\
          \n\
          [Desktop Action OpenFoldersUi]\n\
          Name=Open OpenBoxSync Folders & Cache...\n\
          Icon={icon_val}\n\
-         Exec={cli} --ui --folders\n"
+         Exec={cli} --ui --folders -- %f\n"
     )
 }
 
@@ -302,13 +315,23 @@ fn render_plasma_env_script() -> &'static str {
     "# Managed by OpenBoxSync (`openboxsync badges install`). Removed cleanly by `openboxsync badges uninstall`.\n\
      case \":${QT_PLUGIN_PATH:-}:\" in\n\
        *\":$HOME/.local/lib/qt6/plugins:\"*) ;;\n\
-       *) export QT_PLUGIN_PATH=\"$HOME/.local/lib/qt6/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}\" ;;\n\
+       *) export QT_PLUGIN_PATH=\"${QT_PLUGIN_PATH:+$QT_PLUGIN_PATH:}$HOME/.local/lib/qt6/plugins\" ;;\n\
      esac\n"
 }
 
 fn render_systemd_env_conf() -> &'static str {
     "# Managed by OpenBoxSync (`openboxsync badges install`).\n\
-     QT_PLUGIN_PATH=${HOME}/.local/lib/qt6/plugins${QT_PLUGIN_PATH:+:${QT_PLUGIN_PATH}}\n"
+     QT_PLUGIN_PATH=${QT_PLUGIN_PATH:+${QT_PLUGIN_PATH}:}${HOME}/.local/lib/qt6/plugins\n"
+}
+
+fn escape_thunar_percent_literals(s: &str) -> String {
+    s.replace('%', "%%")
+}
+
+fn build_thunar_sh_command(inner_script: &str, field_code: &str) -> String {
+    let escaped_script = escape_thunar_percent_literals(inner_script);
+    let sh_arg = shell_quote_arg(&escaped_script);
+    xml_escape(&format!("/bin/sh -c {sh_arg} sh {field_code}"))
 }
 
 fn render_thunar_action_blocks(
@@ -320,65 +343,104 @@ fn render_thunar_action_blocks(
     let helper_q = shell_quote_arg(&shared_helper_py_path(real_home).to_string_lossy());
     let sock_q = shell_quote_arg(&app_paths.socket_path().to_string_lossy());
 
-    let keep_cmd = xml_escape(&format!(
-        "{cli} pin --notify %F && python3 {helper_q} --socket {sock_q} --apply-gio-emblems %F"
-    ));
-    let unpin_cmd = xml_escape(&format!(
-        "{cli} unpin --notify %F && python3 {helper_q} --socket {sock_q} --apply-gio-emblems %F"
-    ));
-    let refresh_cmd = xml_escape(&format!(
-        "python3 {helper_q} --socket {sock_q} --apply-gio-emblems %F"
-    ));
+    let keep_cmd = build_thunar_sh_command(
+        &format!(
+            "{cli} pin --notify -- \"$@\"; rc=$?; python3 {helper_q} --socket {sock_q} --apply-gio-emblems \"$@\" >/dev/null 2>&1 || true; exit $rc"
+        ),
+        "%F",
+    );
+    let unpin_cmd = build_thunar_sh_command(
+        &format!(
+            "{cli} unpin --notify -- \"$@\"; rc=$?; python3 {helper_q} --socket {sock_q} --apply-gio-emblems \"$@\" >/dev/null 2>&1 || true; exit $rc"
+        ),
+        "%F",
+    );
+    let unsync_cmd = build_thunar_sh_command(
+        &format!(
+            "{cli} unsync --notify -- \"$@\"; rc=$?; python3 {helper_q} --socket {sock_q} --apply-gio-emblems \"$@\" >/dev/null 2>&1 || true; exit $rc"
+        ),
+        "%F",
+    );
+    let cloud_here_cmd =
+        build_thunar_sh_command(&format!("exec {cli} --ui --cloud-here -- \"$@\""), "%f");
+    let refresh_cmd = build_thunar_sh_command(
+        &format!(
+            "{cli} refresh --notify -- \"$@\"; rc=$?; python3 {helper_q} --socket {sock_q} --apply-gio-emblems \"$@\" >/dev/null 2>&1 || true; exit $rc"
+        ),
+        "%F",
+    );
+    let folders_ui_cmd =
+        build_thunar_sh_command(&format!("exec {cli} --ui --folders -- \"$@\""), "%f");
+
+    let all_types = "\t<directories/>\n\
+         \t<audio-files/>\n\
+         \t<image-files/>\n\
+         \t<other-files/>\n\
+         \t<text-files/>\n\
+         \t<video-files/>\n";
 
     format!(
         "<action>\n\
          \t<icon>emblem-openboxsync-offline</icon>\n\
-         \t<name>OpenBoxSync: Always Keep Offline</name>\n\
+         \t<name>OpenBoxSync: Keep on This PC (Offline)</name>\n\
          \t<submenu>OpenBoxSync</submenu>\n\
          \t<unique-id>openboxsync-keep-offline</unique-id>\n\
          \t<command>{keep_cmd}</command>\n\
-         \t<description>Keep selected Box item(s) offline (pins Online-Only items or restores carved-out subfolders to local sync)</description>\n\
+         \t<description>Download and keep full local copy on this PC</description>\n\
          \t<range>*</range>\n\
          \t<patterns>*</patterns>\n\
-         \t<directories/>\n\
-         \t<audio-files/>\n\
-         \t<image-files/>\n\
-         \t<other-files/>\n\
-         \t<text-files/>\n\
-         \t<video-files/>\n\
-         </action>\n\
+         {all_types}</action>\n\
          <action>\n\
          \t<icon>emblem-openboxsync-online-only</icon>\n\
-         \t<name>OpenBoxSync: Make Online-Only</name>\n\
+         \t<name>OpenBoxSync: Keep Online-Only (0 B Here)</name>\n\
          \t<submenu>OpenBoxSync</submenu>\n\
          \t<unique-id>openboxsync-make-online-only</unique-id>\n\
          \t<command>{unpin_cmd}</command>\n\
-         \t<description>Free local disk space (unpins Online-Only items or converts synced subfolders to 0 B Online-Only)</description>\n\
+         \t<description>Free local disk space while keeping item visible on demand at 0 B</description>\n\
          \t<range>*</range>\n\
          \t<patterns>*</patterns>\n\
+         {all_types}</action>\n\
+         <action>\n\
+         \t<icon>list-remove</icon>\n\
+         \t<name>OpenBoxSync: Unsync from This PC (Keep on Box)</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-unsync-from-pc</unique-id>\n\
+         \t<command>{unsync_cmd}</command>\n\
+         \t<description>Remove clean local copy from this PC and exclude locally while keeping safe on Box</description>\n\
+         \t<range>*</range>\n\
+         \t<patterns>*</patterns>\n\
+         {all_types}</action>\n\
+         <action>\n\
+         \t<icon>folder-cloud</icon>\n\
+         \t<name>OpenBoxSync: Show Unsynced Box Folders Here...</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-show-unsynced-here</unique-id>\n\
+         \t<command>{cloud_here_cmd}</command>\n\
+         \t<description>Browse Box cloud folders at this location that are not currently synced to this PC</description>\n\
+         \t<range>1</range>\n\
+         \t<patterns>*</patterns>\n\
          \t<directories/>\n\
-         \t<audio-files/>\n\
-         \t<image-files/>\n\
-         \t<other-files/>\n\
-         \t<text-files/>\n\
-         \t<video-files/>\n\
          </action>\n\
          <action>\n\
          \t<icon>emblem-openboxsync-syncing</icon>\n\
-         \t<name>OpenBoxSync: Refresh Status Badges</name>\n\
+         \t<name>OpenBoxSync: Refresh from Box</name>\n\
          \t<submenu>OpenBoxSync</submenu>\n\
-         \t<unique-id>openboxsync-refresh-badges</unique-id>\n\
+         \t<unique-id>openboxsync-refresh-from-box</unique-id>\n\
          \t<command>{refresh_cmd}</command>\n\
-         \t<description>Refresh GIO status emblems for selected OpenBoxSync item(s)</description>\n\
+         \t<description>Refresh only the selected folder or item against Box and update status emblems</description>\n\
          \t<range>*</range>\n\
          \t<patterns>*</patterns>\n\
-         \t<directories/>\n\
-         \t<audio-files/>\n\
-         \t<image-files/>\n\
-         \t<other-files/>\n\
-         \t<text-files/>\n\
-         \t<video-files/>\n\
-         </action>\n"
+         {all_types}</action>\n\
+         <action>\n\
+         \t<icon>folder-cloud</icon>\n\
+         \t<name>OpenBoxSync: Open OpenBoxSync Folders &amp; Cache...</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-open-folders-ui</unique-id>\n\
+         \t<command>{folders_ui_cmd}</command>\n\
+         \t<description>Open My Folders focused on the selected folder</description>\n\
+         \t<range>1</range>\n\
+         \t<patterns>*</patterns>\n\
+         {all_types}</action>\n"
     )
 }
 
@@ -638,13 +700,18 @@ pub fn install_file_manager_badges(
     written_files.push(uca_path);
 
     // 6. Runtime discovery config (`~/.config/openboxsync/badges.json`)
+    let next_epoch = prev_cfg
+        .as_ref()
+        .map(|c| c.badge_epoch.saturating_add(1))
+        .unwrap_or(1);
     let runtime_cfg = BadgesRuntimeConfig {
-        version: 1,
+        version: 2,
         app_version: crate::APP_VERSION.to_string(),
         socket_path: app_paths.socket_path().to_string_lossy().into_owned(),
         exec_path: exec_path.to_string_lossy().into_owned(),
         state_root: app_paths.root().to_string_lossy().into_owned(),
         thunar_uca_created,
+        badge_epoch: next_epoch,
     };
     let cfg_json = serde_json::to_vec_pretty(&runtime_cfg)?;
     write_file_atomic_preserve_dir(&cfg_path, &cfg_json, 0o644)?;
@@ -701,6 +768,9 @@ pub fn uninstall_file_manager_badges(
         nemo_ext_path(real_home),
         caja_ext_path(real_home),
         shared_helper_py_path(real_home),
+        real_home
+            .path()
+            .join(".local/share/icons/hicolor/icon-theme.cache"),
         cfg_path,
     ]);
 
@@ -789,6 +859,86 @@ pub fn uninstall_file_manager_badges(
     })
 }
 
+/// Bumps `badge_epoch` in `~/.config/openboxsync/badges.json` (ONLY if opt-in badges are already
+/// installed) and emits a best-effort `org.kde.KDirNotify.FilesChanged` D-Bus signal so Dolphin
+/// and GTK file-manager badge caches refresh immediately after right-click menu actions.
+pub fn bump_file_manager_badge_epoch(
+    real_home: &RealUserHome,
+    state_root: Option<&Path>,
+    changed_paths: &[PathBuf],
+) {
+    let cfg_path = badges_config_path(real_home);
+    if !cfg_path.is_file() {
+        return;
+    }
+    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+        if let Ok(mut cfg) = serde_json::from_str::<BadgesRuntimeConfig>(&raw) {
+            cfg.badge_epoch = cfg.badge_epoch.saturating_add(1);
+            if let Ok(json_bytes) = serde_json::to_vec_pretty(&cfg) {
+                let _ = write_file_atomic_preserve_dir(&cfg_path, &json_bytes, 0o644);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if !changed_paths.is_empty()
+        && env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
+    {
+        let mut urls: Vec<String> = Vec::new();
+        for p in changed_paths.iter().take(32) {
+            urls.push(path_to_file_url(p));
+            if let Some(parent) = p.parent() {
+                let purl = path_to_file_url(parent);
+                if !urls.contains(&purl) {
+                    urls.push(purl);
+                }
+            }
+        }
+        if !urls.is_empty() {
+            let arg_list = format!("array:string:{}", urls.join(","));
+            let rh = real_home.clone();
+            let sr = state_root.map(Path::to_path_buf);
+            let _ = std::thread::Builder::new()
+                .name("obs-kdirnotify".to_string())
+                .spawn(move || {
+                    let mut cmd = std::process::Command::new("dbus-send");
+                    sanitize_host_command_env(&mut cmd, &rh, sr.as_deref());
+                    cmd.args([
+                        "--session",
+                        "--type=signal",
+                        "/Files",
+                        "org.kde.KDirNotify.FilesChanged",
+                        &arg_list,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                    let _ = cmd.status();
+                });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state_root, changed_paths);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn path_to_file_url(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 16);
+    out.push_str("file://");
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Self-heals installed file manager badge configs (`badges.json`, KDE Service Menu `Exec=`,
 /// Thunar `uca.xml` commands) on daemon startup ONLY when `enabled == true`.
 /// Performs zero host writes when `enabled == false`.
@@ -798,6 +948,26 @@ pub fn heal_file_manager_badges(
     real_home: &RealUserHome,
     enabled: bool,
     current_exec: Option<&Path>,
+) -> Result<bool, BadgesError> {
+    heal_file_manager_badges_with_cache_refresh(
+        store,
+        app_paths,
+        real_home,
+        enabled,
+        current_exec,
+        false,
+    )
+}
+
+/// Variant of [`heal_file_manager_badges`] allowing live desktop daemon startups to also refresh
+/// KDE `kbuildsycoca6` / GTK `icon-theme.cache` when an upgrade or moved executable heals menus.
+pub fn heal_file_manager_badges_with_cache_refresh(
+    store: Option<&StateStore>,
+    app_paths: &AppPaths,
+    real_home: &RealUserHome,
+    enabled: bool,
+    current_exec: Option<&Path>,
+    refresh_desktop_caches: bool,
 ) -> Result<bool, BadgesError> {
     if !enabled {
         return Ok(false);
@@ -809,7 +979,8 @@ pub fn heal_file_manager_badges(
     let cfg_path = badges_config_path(real_home);
     if let Ok(raw) = fs::read_to_string(&cfg_path) {
         if let Ok(existing) = serde_json::from_str::<BadgesRuntimeConfig>(&raw) {
-            if existing.exec_path == exec_path.to_string_lossy()
+            if existing.version >= 2
+                && existing.exec_path == exec_path.to_string_lossy()
                 && existing.socket_path == app_paths.socket_path().to_string_lossy()
                 && existing.app_version == crate::APP_VERSION
                 && kde_service_menu_path(real_home).is_file()
@@ -825,7 +996,7 @@ pub fn heal_file_manager_badges(
         real_home,
         exec_path,
         &BadgesInstallOptions {
-            refresh_desktop_caches: false,
+            refresh_desktop_caches,
             dolphin_plugin_so_override: None,
         },
     )?;
@@ -894,10 +1065,32 @@ fn read_systemd_user_qt_plugin_path(real_home: &RealUserHome, state_root: &Path)
     None
 }
 
+fn clean_host_qt_plugin_path_env(real_home: &RealUserHome, state_root: &Path) -> Option<String> {
+    let raw = read_systemd_user_qt_plugin_path(real_home, state_root)?;
+    let appdir = env::var_os("APPDIR").map(PathBuf::from);
+    let clean: Vec<&str> = raw
+        .split(':')
+        .map(str::trim)
+        .filter(|seg| {
+            !seg.is_empty()
+                && !seg.contains("/.mount_")
+                && !seg.contains(".AppImage.home")
+                && !Path::new(seg).starts_with(state_root)
+                && !appdir
+                    .as_deref()
+                    .is_some_and(|ad| !ad.as_os_str().is_empty() && Path::new(seg).starts_with(ad))
+        })
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.join(":"))
+    }
+}
+
 fn sync_session_qt_plugin_path(real_home: &RealUserHome, state_root: &Path, enabled: bool) {
     let plugin_dir = real_home.path().join(".local/lib/qt6/plugins");
-    let current = read_systemd_user_qt_plugin_path(real_home, state_root)
-        .or_else(|| env::var("QT_PLUGIN_PATH").ok());
+    let current = clean_host_qt_plugin_path_env(real_home, state_root);
 
     if enabled {
         let next = prepend_qt_plugin_dir(current.as_deref(), &plugin_dir);
@@ -1033,13 +1226,25 @@ fn try_compile_dolphin_plugin_on_host(
 }
 
 fn refresh_host_desktop_caches(real_home: &RealUserHome, state_root: &Path) {
-    let mut cmd = std::process::Command::new("kbuildsycoca6");
-    cmd.arg("--noincremental")
+    let mut kcmd = std::process::Command::new("kbuildsycoca6");
+    kcmd.arg("--noincremental")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    sanitize_host_command_env(&mut cmd, real_home, Some(state_root));
-    let _ = cmd.status();
+    sanitize_host_command_env(&mut kcmd, real_home, Some(state_root));
+    let _ = kcmd.status();
+
+    let hicolor_dir = real_home.path().join(".local/share/icons/hicolor");
+    if hicolor_dir.is_dir() {
+        let mut gcmd = std::process::Command::new("gtk-update-icon-cache");
+        gcmd.args(["-f", "-t"])
+            .arg(&hicolor_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        sanitize_host_command_env(&mut gcmd, real_home, Some(state_root));
+        let _ = gcmd.status();
+    }
 }
 
 #[cfg(test)]
@@ -1071,9 +1276,16 @@ mod tests {
         let merged = upsert_openboxsync_thunar_actions(Some(user_xml), &blocks);
         assert!(merged.contains("<unique-id>openboxsync-keep-offline</unique-id>"));
         assert!(merged.contains("<unique-id>openboxsync-make-online-only</unique-id>"));
-        assert!(merged.contains("<unique-id>openboxsync-refresh-badges</unique-id>"));
-        assert!(merged.contains("pin --notify %F"));
-        assert!(merged.contains("unpin --notify %F"));
+        assert!(merged.contains("<unique-id>openboxsync-unsync-from-pc</unique-id>"));
+        assert!(merged.contains("<unique-id>openboxsync-show-unsynced-here</unique-id>"));
+        assert!(merged.contains("<unique-id>openboxsync-refresh-from-box</unique-id>"));
+        assert!(merged.contains("<unique-id>openboxsync-open-folders-ui</unique-id>"));
+        assert!(merged.contains("/bin/sh -c "));
+        assert!(merged.contains("pin --notify -- "));
+        assert!(merged.contains("unpin --notify -- "));
+        assert!(merged.contains("unsync --notify -- "));
+        assert!(merged.contains("refresh --notify -- "));
+        assert!(!merged.contains(" && "));
         assert!(!merged.contains("openboxsync-make-subfolder-online-only"));
         assert!(!merged.contains("openboxsync-restore-subfolder-local"));
         assert!(merged.contains("Open Terminal Here"));
@@ -1095,7 +1307,7 @@ mod tests {
         assert!(remerged.contains("/opt/Moved/OpenBoxSync.AppImage"));
 
         let (stripped, count) = strip_openboxsync_thunar_actions(&remerged);
-        assert_eq!(count, 3);
+        assert_eq!(count, 6);
         assert!(!stripped.contains("openboxsync-"));
         assert_eq!(stripped, user_xml);
     }
@@ -1110,12 +1322,22 @@ mod tests {
             &real_home,
             None,
         );
-        assert!(rendered.contains("Actions=KeepOffline;MakeOnlineOnly;SyncNow;OpenFoldersUi;"));
-        assert!(rendered.contains("Name=Always Keep Offline\n"));
-        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage pin --notify %F\n"));
-        assert!(rendered.contains("Name=Make Online-Only\n"));
-        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage unpin --notify %F\n"));
-        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage sync --notify\n"));
+        assert!(rendered.contains("X-KDE-Protocols=file;\n"));
+        assert!(rendered.contains(
+            "Actions=KeepOffline;MakeOnlineOnly;UnsyncFromPc;ShowUnsyncedHere;RefreshFromBox;OpenFoldersUi;"
+        ));
+        assert!(rendered.contains("Name=Keep on This PC (Offline)\n"));
+        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage pin --notify -- %F\n"));
+        assert!(rendered.contains("Name=Keep Online-Only (0 B Here)\n"));
+        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage unpin --notify -- %F\n"));
+        assert!(rendered.contains("Name=Unsync from This PC (Keep on Box)\n"));
+        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage unsync --notify -- %F\n"));
+        assert!(rendered.contains("Name=Show Unsynced Box Folders Here...\n"));
+        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage --ui --cloud-here -- %f\n"));
+        assert!(rendered.contains("Name=Refresh from Box\n"));
+        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage refresh --notify -- %F\n"));
+        assert!(rendered.contains("Name=Open OpenBoxSync Folders & Cache...\n"));
+        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage --ui --folders -- %f\n"));
         assert!(!rendered.contains("MakeSubfolderOnlineOnly"));
         assert!(!rendered.contains("RestoreSubfolderLocal"));
     }

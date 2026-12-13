@@ -44,9 +44,15 @@ struct UiArgs {
     #[arg(long)]
     adopt: bool,
     #[arg(long)]
+    cloud_here: bool,
+    #[arg(long)]
     conflicts: bool,
     #[arg(long)]
     recovery: bool,
+    #[arg(long, hide = true, allow_hyphen_values = true)]
+    target_path: Option<String>,
+    #[arg(hide = true)]
+    ui_targets: Vec<String>,
     #[arg(long, default_value = DEFAULT_BOX_API_BASE_URL)]
     api_base_url: String,
     #[arg(long, hide = true, default_value = DEFAULT_BOX_UPLOAD_BASE_URL)]
@@ -68,7 +74,7 @@ fn main() -> Result<()> {
         ActiveTab::Recovery
     } else if args.conflicts {
         ActiveTab::Conflicts
-    } else if args.folders || args.adopt {
+    } else if args.folders || args.adopt || args.cloud_here {
         ActiveTab::Folders
     } else if args.setup {
         ActiveTab::Setup
@@ -76,6 +82,23 @@ fn main() -> Result<()> {
         ActiveTab::Overview
     };
     let open_adopt_on_start = args.adopt;
+    let open_cloud_here_on_start = args.cloud_here;
+    let decoded_cli_target = args
+        .target_path
+        .as_deref()
+        .or_else(|| args.ui_targets.first().map(|s| s.as_str()))
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            let p = openboxsync_core::desktop_args::decode_cli_path_or_file_uri(raw, None)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if p.is_absolute() {
+                Ok::<PathBuf, anyhow::Error>(p)
+            } else {
+                Ok(std::env::current_dir()?.join(p))
+            }
+        })
+        .transpose()?
+        .map(|p| p.display().to_string());
     let daemon_starting = args.daemon_starting;
 
     if args.smoke_check {
@@ -125,13 +148,22 @@ fn main() -> Result<()> {
             apply_preferences(&cc.egui_ctx, &state.prefs);
             state.prefs_applied = true;
             if open_adopt_on_start {
-                let default_dir = state.effective_default_sync_root();
+                let default_dir = decoded_cli_target
+                    .clone()
+                    .unwrap_or_else(|| state.effective_default_sync_root());
                 state.adoption_modal = Some(AdoptionModalState::open(
                     default_dir,
                     "0".to_string(),
                     "Box".to_string(),
                     SyncMode::ActiveTwoWay,
                 ));
+            } else {
+                if let Some(ref target) = decoded_cli_target {
+                    state.pending_focus_target_path = Some(target.clone());
+                }
+                if open_cloud_here_on_start {
+                    state.pending_cloud_here_path = Some(decoded_cli_target.unwrap_or_default());
+                }
             }
             Ok(Box::new(OpenBoxSyncUiApp {
                 state,
@@ -188,6 +220,7 @@ impl OpenBoxSyncUiApp {
                     self.state.daemon_starting_until = None;
                     self.state.daemon_stopped_by_user = false;
                     self.state.last_ipc_error = None;
+                    self.state.apply_pending_cli_targets(&self.bridge);
                     if was_disconnected {
                         if self.state.banner.as_ref().is_some_and(|(is_err, msg)| {
                             *is_err && is_daemon_unreachable_error(msg)
@@ -248,6 +281,68 @@ impl OpenBoxSyncUiApp {
                 UiEvent::BoxCliProbed(res) => {
                     self.state.setup.cli_probe_busy = false;
                     self.state.setup.cli_version_probe = Some(res);
+                }
+                UiEvent::UnsyncedRemoteFoldersLoaded {
+                    queried_path,
+                    result,
+                } => {
+                    if let Some(ref mut modal) = self.state.unsynced_here_modal {
+                        if modal.target_dir == queried_path {
+                            modal.loading = false;
+                            match result {
+                                Ok(dto) => {
+                                    modal.error = None;
+                                    modal.result = Some(dto);
+                                }
+                                Err(err) => {
+                                    let show_tech = self.state.show_technical();
+                                    if let Some(ref mut m) = self.state.unsynced_here_modal {
+                                        m.error =
+                                            Some(friendly_action_error(None, &err, show_tech));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                UiEvent::UnsyncedFolderIncluded {
+                    queried_path,
+                    box_folder_id,
+                    result,
+                } => {
+                    if let Some(ref mut modal) = self.state.unsynced_here_modal {
+                        modal.action_in_flight_ids.remove(&box_folder_id);
+                    }
+                    match result {
+                        Ok((summary, status_opt)) => {
+                            if let Some(status) = status_opt {
+                                self.state.folder_cache.sync_root_assignments(&status.roots);
+                                self.state.sync_mount_point_tree_state(&status.roots);
+                                self.state.daemon_status = Some(status);
+                            }
+                            self.state.folder_cache.clear();
+                            self.state.banner = Some((false, summary));
+                            if let Some(ref mut modal) = self.state.unsynced_here_modal {
+                                if modal.target_dir == queried_path {
+                                    if let Some(ref mut dto) = modal.result {
+                                        dto.unsynced_folders.retain(|e| e.box_id != box_folder_id);
+                                    }
+                                }
+                            }
+                            self.bridge.refresh_status();
+                            self.bridge.refresh_hydration_status();
+                        }
+                        Err(err) => {
+                            let friendly =
+                                friendly_action_error(None, &err, self.state.show_technical());
+                            if let Some(ref mut modal) = self.state.unsynced_here_modal {
+                                if modal.target_dir == queried_path {
+                                    modal.error = Some(friendly.clone());
+                                }
+                            }
+                            self.state.banner = Some((true, friendly));
+                        }
+                    }
                 }
                 UiEvent::AuthFlowCompleted(Ok(info)) => {
                     self.state.setup.auth_busy = false;

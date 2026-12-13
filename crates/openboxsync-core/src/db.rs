@@ -1228,6 +1228,21 @@ impl StateStore {
         )
     }
 
+    pub fn notification_mode(&self) -> Result<crate::ipc::NotificationMode, DbError> {
+        Ok(self
+            .get_meta("notification_mode")?
+            .as_deref()
+            .map(crate::ipc::NotificationMode::parse_lossy)
+            .unwrap_or_default())
+    }
+
+    pub fn set_notification_mode_meta(
+        &self,
+        mode: crate::ipc::NotificationMode,
+    ) -> Result<(), DbError> {
+        self.set_meta("notification_mode", mode.as_str())
+    }
+
     pub fn pin_tray_icon(&self) -> Result<bool, DbError> {
         Ok(self.get_meta("pin_tray_icon")?.as_deref() == Some("true"))
     }

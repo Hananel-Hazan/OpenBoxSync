@@ -39,6 +39,9 @@ pub const DEFAULT_NEW_FILE_FLUSH_COALESCE: Duration = Duration::from_millis(120)
 /// Default file size (`20 MiB`) at or above which on-demand hydrations emit progress/cancel notifications.
 pub const DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 
+/// Default minimum elapsed download duration (`1.8s`) before emitting a slow-download popup in desktop runs.
+pub const DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY: Duration = Duration::from_millis(1800);
+
 pub const VIRTUAL_NOINDEX_FILENAME: &str = ".noindex";
 pub const XDG_ROBOTS_INDEX_XATTR: &str = "user.xdg.robots.index";
 
@@ -65,6 +68,7 @@ pub struct OnlineOnlyMountConfig {
     pub dir_cache_ttl: Duration,
     pub new_file_flush_coalesce: Duration,
     pub hydration_notify_threshold_bytes: u64,
+    pub hydration_notify_min_elapsed: Duration,
     pub caller_comm_resolver: Option<CallerCommResolver>,
 }
 
@@ -75,6 +79,7 @@ impl Default for OnlineOnlyMountConfig {
             dir_cache_ttl: DEFAULT_DIR_CACHE_TTL,
             new_file_flush_coalesce: DEFAULT_NEW_FILE_FLUSH_COALESCE,
             hydration_notify_threshold_bytes: DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES,
+            hydration_notify_min_elapsed: Duration::ZERO,
             caller_comm_resolver: None,
         }
     }

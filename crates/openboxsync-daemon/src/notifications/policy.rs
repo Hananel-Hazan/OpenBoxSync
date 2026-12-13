@@ -1,5 +1,6 @@
 //! Notification filtering, replaceable-slot coalescing, and cooldown deduplication policy.
 
+pub use openboxsync_core::ipc::NotificationMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -11,45 +12,6 @@ pub enum NotificationUrgency {
     Low,
     Normal,
     Critical,
-}
-
-/// User-configurable desktop notification verbosity policy.
-///
-/// Critical safety alerts (such as mass-deletion circuit breaker stops, missing drive recovery,
-/// or permanent sign-in expiry) always pass regardless of mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NotificationMode {
-    /// Show errors, safety alerts, updates, and explicit user-requested `--notify` confirmations,
-    /// while keeping routine background file opens quiet.
-    #[default]
-    ImportantOnly,
-    /// Also show a single replaceable, auto-dismissing transient popup when a slow uncached
-    /// Online-Only download is in progress.
-    SlowDownloadsProgress,
-    /// Suppress routine and normal popups in favor of the system tray / UI status (critical safety
-    /// stops remain visible).
-    QuietTrayOnly,
-}
-
-impl NotificationMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ImportantOnly => "important_only",
-            Self::SlowDownloadsProgress => "slow_downloads",
-            Self::QuietTrayOnly => "quiet_tray_only",
-        }
-    }
-
-    pub fn parse_lossy(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "slow_downloads" | "slow_downloads_progress" | "minimal_progress" => {
-                Self::SlowDownloadsProgress
-            }
-            "quiet" | "quiet_tray_only" | "tray_only" => Self::QuietTrayOnly,
-            _ => Self::ImportantOnly,
-        }
-    }
 }
 
 /// Structured notification payload supporting in-place popup replacement (`slot_key`),

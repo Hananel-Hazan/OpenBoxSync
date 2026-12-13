@@ -17,6 +17,7 @@ pub const DEFAULT_MAX_METADATA_ENTRIES: usize = 50_000;
 pub const DEFAULT_DIR_CACHE_TTL: Duration = Duration::from_secs(600);
 pub const DEFAULT_NEW_FILE_FLUSH_COALESCE: Duration = Duration::from_millis(500);
 pub const DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
+pub const DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY: Duration = Duration::from_millis(1800);
 
 pub type CallerCommResolver = Arc<dyn Fn(u32) -> Option<String> + Send + Sync>;
 
@@ -41,6 +42,7 @@ pub struct OnlineOnlyMountConfig {
     pub dir_cache_ttl: Duration,
     pub new_file_flush_coalesce: Duration,
     pub hydration_notify_threshold_bytes: u64,
+    pub hydration_notify_min_elapsed: Duration,
     pub caller_comm_resolver: Option<CallerCommResolver>,
 }
 
@@ -51,6 +53,7 @@ impl Default for OnlineOnlyMountConfig {
             dir_cache_ttl: DEFAULT_DIR_CACHE_TTL,
             new_file_flush_coalesce: DEFAULT_NEW_FILE_FLUSH_COALESCE,
             hydration_notify_threshold_bytes: DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES,
+            hydration_notify_min_elapsed: Duration::ZERO,
             caller_comm_resolver: None,
         }
     }

@@ -102,11 +102,11 @@ def resolve_runtime_config(
             with open(cfg_path, "r", encoding="utf-8") as fh:
                 loaded = json.load(fh)
             if isinstance(loaded, dict):
-                file_cfg = {
-                    k: str(v)
-                    for k, v in loaded.items()
-                    if isinstance(v, str) and v.strip()
-                }
+                for k, v in loaded.items():
+                    if isinstance(v, str) and v.strip():
+                        file_cfg[k] = v
+                    elif isinstance(v, int):
+                        file_cfg[k] = str(v)
         except Exception:
             file_cfg = {}
 
@@ -131,6 +131,8 @@ def resolve_runtime_config(
         "real_home": home,
         "socket_path": socket_path,
         "exec_path": exec_path,
+        "state_root": file_cfg.get("state_root", "").strip(),
+        "badge_epoch": file_cfg.get("badge_epoch", "0").strip() or "0",
     }
     if use_cache:
         with _RUNTIME_CFG_LOCK:
@@ -144,13 +146,13 @@ def status_to_emblem(status: Optional[str]) -> Optional[str]:
     return STATUS_TO_EMBLEM.get(status.strip().lower())
 
 
-def send_ipc_request(
+def send_ipc_request_detailed(
     socket_path: str,
     request_obj: Dict[str, object],
     timeout: float = 0.5,
-) -> Optional[Dict[str, object]]:
+) -> Tuple[Optional[Dict[str, object]], Optional[str]]:
     if not socket_path or not os.path.exists(socket_path):
-        return None
+        return None, "offline"
     raw_req = (json.dumps(request_obj, separators=(",", ":")) + "\n").encode("utf-8")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -170,11 +172,30 @@ def send_ipc_request(
                 chunks.append(part)
                 total += len(part)
             if not chunks:
-                return None
+                return None, "eof"
             decoded = json.loads(b"".join(chunks).decode("utf-8"))
-            return decoded if isinstance(decoded, dict) else None
+            if isinstance(decoded, dict):
+                return decoded, None
+            return None, "invalid"
+    except (socket.timeout, TimeoutError):
+        return None, "timeout"
     except Exception:
-        return None
+        return None, "offline"
+
+
+def send_ipc_request(
+    socket_path: str,
+    request_obj: Dict[str, object],
+    timeout: float = 0.5,
+) -> Optional[Dict[str, object]]:
+    resp, _ = send_ipc_request_detailed(socket_path, request_obj, timeout=timeout)
+    return resp
+
+
+def _describe_ipc_failure(err_kind: Optional[str]) -> str:
+    if err_kind == "timeout":
+        return "OpenBoxSync is still working on this request; check progress in the system tray"
+    return "OpenBoxSync daemon is not running"
 
 
 def _read_xattr_fallback(path: str) -> Optional[Dict[str, object]]:
@@ -268,13 +289,13 @@ def set_path_pinned(
     pinned: bool,
     timeout: float = 15.0,
 ) -> Tuple[bool, str, Optional[Dict[str, object]]]:
-    resp = send_ipc_request(
+    resp, err_kind = send_ipc_request_detailed(
         socket_path,
         {"op": "set_path_pinned", "path": os.path.normpath(path), "pinned": bool(pinned)},
         timeout=timeout,
     )
     if not resp:
-        return False, "OpenBoxSync daemon is not running", None
+        return False, _describe_ipc_failure(err_kind), None
     if resp.get("status") == "ok" and resp.get("kind") == "path_pin_updated":
         data = resp.get("data")
         if isinstance(data, dict):
@@ -319,13 +340,13 @@ def convert_subtree_mode(
     timeout: float = 120.0,
 ) -> Tuple[bool, str]:
     op = "restore_subtree_local" if restore_local else "make_subtree_online_only"
-    resp = send_ipc_request(
+    resp, err_kind = send_ipc_request_detailed(
         socket_path,
         {"op": op, "path": os.path.normpath(path)},
         timeout=timeout,
     )
     if not resp:
-        return False, "OpenBoxSync daemon is not running"
+        return False, _describe_ipc_failure(err_kind)
     if resp.get("status") == "ok" and resp.get("kind") == "root_updated":
         return True, "Restored folder to local sync" if restore_local else "Converted folder to Online-Only (0 B)"
     if resp.get("status") == "ok" and resp.get("kind") == "dirty_files_blocked":
@@ -418,6 +439,43 @@ class BadgeCache:
                     parent = nxt
 
 
+def _read_existing_gio_emblems(
+    path: str,
+    gio_bin: str,
+    env: Dict[str, str],
+) -> List[str]:
+    try:
+        res = subprocess.run(
+            [gio_bin, "info", "-a", "metadata::emblems", path],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return []
+        for line in res.stdout.splitlines():
+            if "metadata::emblems:" in line:
+                _, rhs = line.split("metadata::emblems:", 1)
+                rhs = rhs.strip()
+                if rhs.startswith("[") and rhs.endswith("]"):
+                    inner = rhs[1:-1].strip()
+                    if not inner:
+                        return []
+                    return [
+                        tok.strip().strip("'\"")
+                        for tok in inner.split(",")
+                        if tok.strip().strip("'\"")
+                    ]
+                if rhs:
+                    return [rhs.strip("'\"")]
+    except Exception:
+        pass
+    return []
+
+
 def apply_gio_emblems(
     paths: Sequence[str],
     socket_path: Optional[str] = None,
@@ -441,16 +499,25 @@ def apply_gio_emblems(
     if not target_paths:
         return 0
 
-    badges = query_path_badges(sock, target_paths, timeout=1.0)
+    badges, ipc_ok = query_path_badges_with_status(sock, target_paths, timeout=1.0)
     env = sanitized_host_env(cfg["real_home"])
     updated = 0
     for p in target_paths:
-        info = badges.get(os.path.normpath(p))
+        norm_p = os.path.normpath(p)
+        info = badges.get(norm_p)
+        if not ipc_ok and info is None:
+            # Daemon is offline/busy and path has no xattr fallback: preserve existing GIO emblems intact.
+            continue
         emblem = status_to_emblem(str(info.get("status", "")) if info else None)
+        existing = _read_existing_gio_emblems(p, gio_bin, env)
+        user_emblems = [e for e in existing if not e.startswith(EMBLEM_PREFIX)]
+        desired = ([emblem] if emblem else []) + user_emblems
+        if existing and desired == existing:
+            continue
         try:
-            if emblem:
+            if desired:
                 res = subprocess.run(
-                    [gio_bin, "set", "-t", "stringv", p, "metadata::emblems", emblem],
+                    [gio_bin, "set", "-t", "stringv", p, "metadata::emblems", *desired],
                     env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -484,15 +551,27 @@ def clear_gio_emblems(
         norm = os.path.normpath(p)
         if not os.path.exists(norm):
             continue
+        existing = _read_existing_gio_emblems(norm, gio_bin, env)
+        user_emblems = [e for e in existing if not e.startswith(EMBLEM_PREFIX)]
         try:
-            res = subprocess.run(
-                [gio_bin, "set", "-t", "unset", norm, "metadata::emblems"],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3.0,
-                check=False,
-            )
+            if user_emblems:
+                res = subprocess.run(
+                    [gio_bin, "set", "-t", "stringv", norm, "metadata::emblems", *user_emblems],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+            else:
+                res = subprocess.run(
+                    [gio_bin, "set", "-t", "unset", norm, "metadata::emblems"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
             if res.returncode == 0:
                 cleared += 1
         except Exception:
@@ -506,7 +585,21 @@ def _uri_to_local_path(uri: str) -> Optional[str]:
     parsed = urllib.parse.urlparse(uri)
     if parsed.scheme != "file":
         return None
+    if parsed.netloc not in ("", "localhost"):
+        return None
     return urllib.parse.unquote(parsed.path)
+
+
+def _build_cli_base_argv(cfg: Dict[str, str]) -> List[str]:
+    exe = cfg.get("exec_path", "").strip() or "openboxsync"
+    state_root = cfg.get("state_root", "").strip()
+    real_home = cfg.get("real_home", "").strip()
+    default_state = os.path.join(real_home, ".local", "share", "openboxsync") if real_home else ""
+    portable_state = exe + ".home"
+    argv = [exe]
+    if state_root and state_root != default_state and state_root != portable_state:
+        argv.extend(["--home", state_root])
+    return argv
 
 
 def _detect_gi_filemanager_module():
@@ -550,13 +643,25 @@ if _GOBJECT is not None and _FM is not None:
         _GLIB = None
 
     _CACHE = BadgeCache()
+    _INVOKE_UPDATE_COMPLETE = getattr(
+        _FM, "info_provider_update_complete_invoke", None
+    ) or getattr(getattr(_FM, "InfoProvider", None), "update_complete_invoke", None)
     _SUPPORTS_ASYNC_INFO = (
         _GLIB is not None
         and hasattr(_FM, "OperationResult")
-        and hasattr(_FM.InfoProvider, "update_complete_invoke")
+        and callable(_INVOKE_UPDATE_COMPLETE)
     )
-    _SYNCING_REFS: Dict[str, object] = {}
+    _SYNCING_REFS: Dict[str, Tuple[object, int]] = {}
     _SYNCING_TIMER_ACTIVE = False
+    _LAST_BADGE_EPOCH = "0"
+
+    def _sync_cache_epoch(cfg: Dict[str, str]) -> None:
+        global _LAST_BADGE_EPOCH
+        ep = cfg.get("badge_epoch", "0")
+        if ep != _LAST_BADGE_EPOCH:
+            if _LAST_BADGE_EPOCH != "0":
+                _CACHE.invalidate(None)
+            _LAST_BADGE_EPOCH = ep
 
     def _invalidate_file_info_on_main_loop(fobj: object) -> None:
         def _do_invalidate(target: object) -> bool:
@@ -576,9 +681,10 @@ if _GOBJECT is not None and _FM is not None:
         if _GLIB is None:
             return
         try:
-            _SYNCING_REFS[norm_path] = weakref.ref(file_info)
+            ref_obj: object = weakref.ref(file_info)
         except TypeError:
-            _SYNCING_REFS[norm_path] = lambda: file_info
+            ref_obj = lambda: file_info
+        _SYNCING_REFS[norm_path] = (ref_obj, 0)
         if not _SYNCING_TIMER_ACTIVE:
             _SYNCING_TIMER_ACTIVE = True
             _GLIB.timeout_add_seconds(max(1, int(SYNCING_CACHE_TTL_SECS)), _poll_syncing_refs)
@@ -591,15 +697,22 @@ if _GOBJECT is not None and _FM is not None:
 
         dead_or_settled: List[str] = []
         to_recheck: List[object] = []
-        for norm_path, ref in list(_SYNCING_REFS.items()):
+        for norm_path, (ref, polls) in list(_SYNCING_REFS.items()):
             fobj = ref() if callable(ref) else None
-            if fobj is None:
+            is_gone = False
+            if fobj is not None and hasattr(fobj, "is_gone"):
+                try:
+                    is_gone = bool(fobj.is_gone())  # type: ignore[attr-defined]
+                except Exception:
+                    is_gone = False
+            if fobj is None or is_gone or polls >= 180 or not os.path.exists(norm_path):
                 dead_or_settled.append(norm_path)
                 continue
             cached = _CACHE.get(norm_path)
             if cached is not None and str(cached.get("status", "")).strip().lower() != "syncing":
                 dead_or_settled.append(norm_path)
                 continue
+            _SYNCING_REFS[norm_path] = (ref, polls + 1)
             _CACHE.invalidate(norm_path)
             to_recheck.append(fobj)
 
@@ -623,6 +736,7 @@ if _GOBJECT is not None and _FM is not None:
         def __init__(self) -> None:
             self._cond = threading.Condition()
             self._pending: List[Tuple[str, object, object, object, object]] = []
+            self._cancelled: "OrderedDict[int, bool]" = OrderedDict()
             self._worker = threading.Thread(
                 target=self._run_loop,
                 name="openboxsync-fm-badges",
@@ -639,8 +753,21 @@ if _GOBJECT is not None and _FM is not None:
             file_info: object,
         ) -> None:
             with self._cond:
+                self._cancelled.pop(id(handle), None)
                 self._pending.append((os.path.normpath(local_path), provider, handle, closure, file_info))
                 self._cond.notify()
+
+        def cancel(self, handle: object) -> None:
+            hid = id(handle)
+            with self._cond:
+                self._cancelled[hid] = True
+                while len(self._cancelled) > 4096:
+                    self._cancelled.popitem(last=False)
+                self._pending = [item for item in self._pending if id(item[2]) != hid]
+
+        def is_cancelled(self, handle: object) -> bool:
+            with self._cond:
+                return id(handle) in self._cancelled
 
         def _run_loop(self) -> None:
             while True:
@@ -660,6 +787,7 @@ if _GOBJECT is not None and _FM is not None:
 
                     unique_paths = list(dict.fromkeys(item[0] for item in batch))
                     cfg = resolve_runtime_config()
+                    _sync_cache_epoch(cfg)
                     fetched, ipc_ok = query_path_badges_with_status(
                         cfg["socket_path"], unique_paths, timeout=0.5
                     )
@@ -676,11 +804,13 @@ if _GOBJECT is not None and _FM is not None:
                         except Exception:
                             pass
 
-        @staticmethod
         def _complete_on_main_loop(
+            self,
             batch: List[Tuple[str, object, object, object, object]],
         ) -> bool:
             for norm_path, provider, handle, closure, file_info in batch:
+                if self.is_cancelled(handle):
+                    continue
                 entry = _CACHE.get(norm_path)
                 status_str = str(entry.get("status", "")).strip().lower() if entry else ""
                 emblem = status_to_emblem(status_str if status_str else None)
@@ -693,15 +823,16 @@ if _GOBJECT is not None and _FM is not None:
                     _track_syncing_file_info(norm_path, file_info)
                 else:
                     _SYNCING_REFS.pop(norm_path, None)
-                try:
-                    _FM.InfoProvider.update_complete_invoke(
-                        closure,
-                        provider,
-                        handle,
-                        _FM.OperationResult.COMPLETE,
-                    )
-                except Exception:
-                    pass
+                if callable(_INVOKE_UPDATE_COMPLETE):
+                    try:
+                        _INVOKE_UPDATE_COMPLETE(
+                            closure,
+                            provider,
+                            handle,
+                            _FM.OperationResult.COMPLETE,
+                        )
+                    except Exception:
+                        pass
             return False
 
     _BATCHER: Optional[_AsyncBadgeBatcher] = _AsyncBadgeBatcher() if _SUPPORTS_ASYNC_INFO else None
@@ -726,6 +857,7 @@ if _GOBJECT is not None and _FM is not None:
                 local_path = _uri_to_local_path(file_info.get_uri())
                 if not local_path:
                     return _FM.OperationResult.COMPLETE
+                _sync_cache_epoch(resolve_runtime_config())
                 entry = _CACHE.get(local_path)
                 if entry is not None:
                     status_str = str(entry.get("status", "")).strip().lower()
@@ -740,15 +872,20 @@ if _GOBJECT is not None and _FM is not None:
                     return _FM.OperationResult.IN_PROGRESS
                 return _FM.OperationResult.COMPLETE
 
+            def cancel_update(self, _provider, handle) -> None:  # noqa: ANN001
+                if _BATCHER is not None:
+                    _BATCHER.cancel(handle)
+
         else:
 
             def update_file_info(self, file_info) -> None:  # noqa: ANN001
                 local_path = _uri_to_local_path(file_info.get_uri())
                 if not local_path:
                     return
+                cfg = resolve_runtime_config()
+                _sync_cache_epoch(cfg)
                 entry = _CACHE.get(local_path)
                 if entry is None:
-                    cfg = resolve_runtime_config()
                     fetched, ipc_ok = query_path_badges_with_status(
                         cfg["socket_path"], [local_path], timeout=0.25
                     )
@@ -762,6 +899,68 @@ if _GOBJECT is not None and _FM is not None:
                 emblem = status_to_emblem(str(entry.get("status", "")))
                 if emblem:
                     file_info.add_emblem(emblem)
+
+        def _wrap_in_submenu(self, prefix: str, child_items: List[object]) -> List[object]:
+            if not child_items:
+                return []
+            if hasattr(_FM, "Menu") and hasattr(_FM.MenuItem, "set_submenu"):
+                try:
+                    root_item = _FM.MenuItem(
+                        name=f"OpenBoxSync::{prefix}Root",
+                        label="OpenBoxSync",
+                        tip="OpenBoxSync cloud sync actions",
+                        icon="folder-cloud",
+                    )
+                    sub = _FM.Menu()
+                    root_item.set_submenu(sub)
+                    for ch in child_items:
+                        sub.append_item(ch)
+                    return [root_item]
+                except Exception:
+                    pass
+            return child_items
+
+        def _spawn_cli_action(
+            self,
+            _menu_item,
+            cli_subargs: List[str],
+            target_paths: List[str],
+            file_objs: List[object],
+            wait_and_invalidate: bool,
+        ) -> None:
+            def _worker() -> None:
+                cfg = resolve_runtime_config()
+                cmd = _build_cli_base_argv(cfg) + list(cli_subargs) + ["--"] + list(target_paths)
+                env = sanitized_host_env(cfg.get("real_home"))
+                try:
+                    if wait_and_invalidate:
+                        subprocess.run(
+                            cmd,
+                            env=env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            check=False,
+                        )
+                    else:
+                        subprocess.Popen(
+                            cmd,
+                            env=env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                except Exception as exc:
+                    _notify_desktop("OpenBoxSync Error", str(exc), is_error=True)
+                finally:
+                    if wait_and_invalidate:
+                        for p in target_paths:
+                            _CACHE.invalidate(p)
+                        for fobj in file_objs:
+                            _invalidate_file_info_on_main_loop(fobj)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def get_file_items(self, *args):  # noqa: ANN002
             files = args[-1] if args else []
@@ -777,6 +976,7 @@ if _GOBJECT is not None and _FM is not None:
                 return []
 
             cfg = resolve_runtime_config()
+            _sync_cache_epoch(cfg)
             missing = [p for p, _ in selected_paths if _CACHE.get(p) is None]
             if missing:
                 fetched, ipc_ok = query_path_badges_with_status(
@@ -787,151 +987,204 @@ if _GOBJECT is not None and _FM is not None:
                     requested_paths=missing if ipc_ok else None,
                 )
 
-            online_only_items: List[Tuple[str, object, Dict[str, object]]] = []
-            disk_sync_dirs: List[Tuple[str, object, Dict[str, object]]] = []
+            in_root_items: List[Tuple[str, object, Dict[str, object]]] = []
             for p, fobj in selected_paths:
                 info = _CACHE.get(p)
-                if not info:
-                    continue
-                if info.get("sync_mode") == "online_only":
-                    online_only_items.append((p, fobj, info))
-                elif (
-                    info.get("sync_mode") in ("active_two_way", "low_freq_clone")
-                    and bool(info.get("is_dir"))
-                ):
-                    disk_sync_dirs.append((p, fobj, info))
+                if info and info.get("sync_root_id") is not None:
+                    in_root_items.append((p, fobj, info))
+            if not in_root_items:
+                return []
 
-            items = []
-            if online_only_items:
-                any_unpinned = any(not bool(i.get("pinned")) for _, _, i in online_only_items)
-                any_pinned = any(bool(i.get("pinned")) for _, _, i in online_only_items)
-                all_dirs = all(bool(i.get("is_dir")) for _, _, i in online_only_items)
+            paths_only = [p for p, _, _ in in_root_items]
+            fobjs_only = [fobj for _, fobj, _ in in_root_items]
+            first_path, _, first_info = in_root_items[0]
+            first_dir = first_path if bool(first_info.get("is_dir")) else os.path.dirname(first_path)
+            any_non_backup = any(
+                i.get("sync_mode") != "backup_upload_only" for _, _, i in in_root_items
+            )
 
-                if any_unpinned or all_dirs:
-                    keep_item = _FM.MenuItem(
-                        name="OpenBoxSync::KeepOffline",
-                        label="OpenBoxSync: Always Keep Offline",
-                        tip="Download and keep selected Box item(s) available offline",
-                        icon="emblem-openboxsync-offline",
-                    )
-                    keep_item.connect(
-                        "activate",
-                        self._on_set_pinned,
-                        [(p, fobj) for p, fobj, _ in online_only_items],
-                        True,
-                    )
-                    items.append(keep_item)
+            use_sub = hasattr(_FM, "Menu") and hasattr(_FM.MenuItem, "set_submenu")
+            pfx = "" if use_sub else "OpenBoxSync: "
+            menu_items: List[object] = []
 
-                if any_pinned or all_dirs:
-                    free_item = _FM.MenuItem(
-                        name="OpenBoxSync::MakeOnlineOnly",
-                        label="OpenBoxSync: Make Online-Only",
-                        tip="Remove clean offline copy to free local disk space while keeping file on Box",
-                        icon="emblem-openboxsync-online-only",
-                    )
-                    free_item.connect(
-                        "activate",
-                        self._on_set_pinned,
-                        [(p, fobj) for p, fobj, _ in online_only_items],
-                        False,
-                    )
-                    items.append(free_item)
+            if any_non_backup:
+                item_pin = _FM.MenuItem(
+                    name="OpenBoxSync::KeepOffline",
+                    label=f"{pfx}Keep on This PC (Offline)",
+                    tip="Download and keep full local copy on this PC",
+                    icon="emblem-openboxsync-offline",
+                )
+                item_pin.connect(
+                    "activate",
+                    self._spawn_cli_action,
+                    ["pin", "--notify"],
+                    paths_only,
+                    fobjs_only,
+                    True,
+                )
+                menu_items.append(item_pin)
 
-                if len(online_only_items) == 1 and all_dirs:
-                    oo_path, oo_fobj, _ = online_only_items[0]
-                    restore_item = _FM.MenuItem(
-                        name="OpenBoxSync::RestoreSubtreeLocal",
-                        label="OpenBoxSync: Restore Subfolder to Local Sync",
-                        tip="Unmount Online-Only subfolder carve-out and restore full local sync inside its parent root",
-                        icon="emblem-openboxsync-offline",
-                    )
-                    restore_item.connect(
-                        "activate",
-                        self._on_convert_subtree,
-                        oo_path,
-                        oo_fobj,
-                        True,
-                    )
-                    items.append(restore_item)
-
-            if len(selected_paths) == 1 and len(disk_sync_dirs) == 1:
-                sub_path, sub_fobj, _ = disk_sync_dirs[0]
-                carve_item = _FM.MenuItem(
-                    name="OpenBoxSync::MakeSubtreeOnlineOnly",
-                    label="OpenBoxSync: Convert Subfolder to Online-Only (0 B)",
-                    tip="Dehydrate clean local files and mount this subfolder on demand via /dev/fuse at 0 B",
+                item_unpin = _FM.MenuItem(
+                    name="OpenBoxSync::MakeOnlineOnly",
+                    label=f"{pfx}Keep Online-Only (0 B Here)",
+                    tip="Free local disk space while keeping item visible on demand at 0 B",
                     icon="emblem-openboxsync-online-only",
                 )
-                carve_item.connect(
+                item_unpin.connect(
                     "activate",
-                    self._on_convert_subtree,
-                    sub_path,
-                    sub_fobj,
+                    self._spawn_cli_action,
+                    ["unpin", "--notify"],
+                    paths_only,
+                    fobjs_only,
+                    True,
+                )
+                menu_items.append(item_unpin)
+
+                item_unsync = _FM.MenuItem(
+                    name="OpenBoxSync::UnsyncFromPc",
+                    label=f"{pfx}Unsync from This PC (Keep on Box)",
+                    tip="Remove clean local copy from this PC and exclude locally while keeping safe on Box",
+                    icon="list-remove",
+                )
+                item_unsync.connect(
+                    "activate",
+                    self._spawn_cli_action,
+                    ["unsync", "--notify"],
+                    paths_only,
+                    fobjs_only,
+                    True,
+                )
+                menu_items.append(item_unsync)
+
+            if len(in_root_items) == 1 and any_non_backup:
+                item_cloud_here = _FM.MenuItem(
+                    name="OpenBoxSync::ShowUnsyncedHere",
+                    label=f"{pfx}Show Unsynced Box Folders Here...",
+                    tip="List Box cloud folders at this location that are not currently synced to this PC",
+                    icon="folder-cloud",
+                )
+                item_cloud_here.connect(
+                    "activate",
+                    self._spawn_cli_action,
+                    ["--ui", "--cloud-here"],
+                    [first_dir],
+                    [],
                     False,
                 )
-                items.append(carve_item)
+                menu_items.append(item_cloud_here)
 
-            return items
+            item_refresh = _FM.MenuItem(
+                name="OpenBoxSync::RefreshFromBox",
+                label=f"{pfx}Refresh from Box",
+                tip="Refresh only the selected folder or item against Box",
+                icon="emblem-openboxsync-syncing",
+            )
+            item_refresh.connect(
+                "activate",
+                self._spawn_cli_action,
+                ["refresh", "--notify"],
+                paths_only,
+                fobjs_only,
+                True,
+            )
+            menu_items.append(item_refresh)
 
-        def _on_convert_subtree(
-            self,
-            _menu_item,
-            path: str,
-            fobj: object,
-            restore_local: bool,
-        ) -> None:
-            def _worker() -> None:
-                cfg = resolve_runtime_config()
-                ok, msg = convert_subtree_mode(cfg["socket_path"], path, restore_local, timeout=120.0)
-                _CACHE.invalidate(path)
-                _invalidate_file_info_on_main_loop(fobj)
-                name = os.path.basename(path.rstrip("/")) or path
-                if ok:
-                    title = "Kept Offline" if restore_local else "Made Online-Only"
-                    _notify_desktop(title, f"'{name}': {msg}", is_error=False)
-                else:
-                    title = "Could Not Keep Offline" if restore_local else "Could Not Make Online-Only"
-                    _notify_desktop(title, f"'{name}': {msg}", is_error=True)
+            item_folders = _FM.MenuItem(
+                name="OpenBoxSync::OpenFoldersUi",
+                label=f"{pfx}Open OpenBoxSync Folders & Cache...",
+                tip="Open My Folders focused on this folder",
+                icon="folder-cloud",
+            )
+            item_folders.connect(
+                "activate",
+                self._spawn_cli_action,
+                ["--ui", "--folders"],
+                [first_path],
+                [],
+                False,
+            )
+            menu_items.append(item_folders)
 
-            threading.Thread(target=_worker, daemon=True).start()
+            return self._wrap_in_submenu("Selection", menu_items)
 
-        def _on_set_pinned(
-            self,
-            _menu_item,
-            targets: Iterable[Tuple[str, object]],
-            pinned: bool,
-        ) -> None:
-            target_list = list(targets)
+        def get_background_items(self, *args):  # noqa: ANN002
+            current_folder = args[-1] if args else None
+            if current_folder is None:
+                return []
+            folder_path = _uri_to_local_path(current_folder.get_uri())
+            if not folder_path:
+                return []
+            norm_dir = os.path.normpath(folder_path)
 
-            def _worker() -> None:
-                cfg = resolve_runtime_config()
-                ok_count = 0
-                errors: List[str] = []
-                for path, fobj in target_list:
-                    ok, msg, _ = set_path_pinned(cfg["socket_path"], path, pinned, timeout=120.0)
-                    _CACHE.invalidate(path)
-                    _invalidate_file_info_on_main_loop(fobj)
-                    if ok:
-                        ok_count += 1
-                    else:
-                        errors.append(msg)
-                if errors:
-                    title = "Could Not Keep Offline" if pinned else "Could Not Make Online-Only"
-                    if ok_count:
-                        body = f"Updated {ok_count} item(s), but {len(errors)} failed: {errors[0]}"
-                    else:
-                        body = errors[0]
-                    _notify_desktop(title, body, is_error=True)
-                elif ok_count:
-                    title = "Kept Offline" if pinned else "Made Online-Only"
-                    body = (
-                        f"Updated {ok_count} items."
-                        if ok_count > 1
-                        else f"Updated '{os.path.basename(target_list[0][0].rstrip('/')) or target_list[0][0]}'."
-                    )
-                    _notify_desktop(title, body, is_error=False)
+            cfg = resolve_runtime_config()
+            _sync_cache_epoch(cfg)
+            info = _CACHE.get(norm_dir)
+            if info is None:
+                fetched, ipc_ok = query_path_badges_with_status(
+                    cfg["socket_path"], [norm_dir], timeout=0.25
+                )
+                _CACHE.put_many(
+                    fetched,
+                    requested_paths=[norm_dir] if ipc_ok else None,
+                )
+                info = _CACHE.get(norm_dir)
+            if not info or info.get("sync_root_id") is None:
+                return []
 
-            threading.Thread(target=_worker, daemon=True).start()
+            use_sub = hasattr(_FM, "Menu") and hasattr(_FM.MenuItem, "set_submenu")
+            pfx = "" if use_sub else "OpenBoxSync: "
+            bg_items: List[object] = []
+
+            if info.get("sync_mode") != "backup_upload_only":
+                item_cloud_here = _FM.MenuItem(
+                    name="OpenBoxSync::BgShowUnsyncedHere",
+                    label=f"{pfx}Show Unsynced Box Folders Here...",
+                    tip="List Box cloud folders inside this directory that are not synced to this PC",
+                    icon="folder-cloud",
+                )
+                item_cloud_here.connect(
+                    "activate",
+                    self._spawn_cli_action,
+                    ["--ui", "--cloud-here"],
+                    [norm_dir],
+                    [],
+                    False,
+                )
+                bg_items.append(item_cloud_here)
+
+            item_refresh = _FM.MenuItem(
+                name="OpenBoxSync::BgRefreshFromBox",
+                label=f"{pfx}Refresh from Box",
+                tip="Refresh this folder against Box",
+                icon="emblem-openboxsync-syncing",
+            )
+            item_refresh.connect(
+                "activate",
+                self._spawn_cli_action,
+                ["refresh", "--notify"],
+                [norm_dir],
+                [current_folder],
+                True,
+            )
+            bg_items.append(item_refresh)
+
+            item_folders = _FM.MenuItem(
+                name="OpenBoxSync::BgOpenFoldersUi",
+                label=f"{pfx}Open OpenBoxSync Folders & Cache...",
+                tip="Open My Folders focused on this folder",
+                icon="folder-cloud",
+            )
+            item_folders.connect(
+                "activate",
+                self._spawn_cli_action,
+                ["--ui", "--folders"],
+                [norm_dir],
+                [],
+                False,
+            )
+            bg_items.append(item_folders)
+
+            return self._wrap_in_submenu("Background", bg_items)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

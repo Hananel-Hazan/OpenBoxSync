@@ -338,7 +338,7 @@ cat > "$APPDIR_STAGE/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-export APPDIR="${APPDIR:-$HERE}"
+export APPDIR="$HERE"
 exec "$APPDIR/usr/bin/openboxsync" "$@"
 EOF
 chmod 0755 "$APPDIR_STAGE/AppRun"

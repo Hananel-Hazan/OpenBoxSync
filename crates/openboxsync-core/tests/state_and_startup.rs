@@ -620,6 +620,8 @@ async fn test_legacy_boxsync_root_marker_passes_startup_validator_and_opt_in_des
     assert!(
         shortcut_v1.contains(&expected_v1)
             || shortcut_v1.contains(&expected_v1.replace('\\', "\\\\"))
+            || shortcut_v1
+                .contains(&openboxsync_core::desktop_args::desktop_format_exec_program(&app_v1))
     );
 
     // 3. Moving AppImage self-heals ~/.local/share/applications/openboxsync.desktop on startup
@@ -643,6 +645,8 @@ async fn test_legacy_boxsync_root_marker_passes_startup_validator_and_opt_in_des
     assert!(
         shortcut_v2.contains(&expected_v2)
             || shortcut_v2.contains(&expected_v2.replace('\\', "\\\\"))
+            || shortcut_v2
+                .contains(&openboxsync_core::desktop_args::desktop_format_exec_program(&app_v2))
     );
     assert!(!shortcut_v2.contains("Apps v1"));
 

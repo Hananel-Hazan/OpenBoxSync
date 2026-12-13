@@ -748,6 +748,99 @@ pub fn dismiss_move_rejection(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationMode {
+    /// Show errors, safety alerts, updates, and explicit user-requested `--notify` confirmations,
+    /// while keeping routine background file opens quiet.
+    #[default]
+    ImportantOnly,
+    /// Also show a single replaceable, auto-dismissing transient popup when a slow uncached
+    /// Online-Only download is in progress.
+    SlowDownloadsProgress,
+    /// Suppress routine and normal popups in favor of the system tray / UI status (critical safety
+    /// stops remain visible).
+    QuietTrayOnly,
+}
+
+impl NotificationMode {
+    pub const ALL: [Self; 3] = [
+        Self::ImportantOnly,
+        Self::SlowDownloadsProgress,
+        Self::QuietTrayOnly,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ImportantOnly => "important_only",
+            Self::SlowDownloadsProgress => "slow_downloads_progress",
+            Self::QuietTrayOnly => "quiet_tray_only",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "slow_downloads" | "slow_downloads_progress" | "minimal_progress" => {
+                Self::SlowDownloadsProgress
+            }
+            "quiet" | "quiet_tray_only" | "tray_only" => Self::QuietTrayOnly,
+            _ => Self::ImportantOnly,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ImportantOnly => "Errors & Important Alerts Only (Recommended)",
+            Self::SlowDownloadsProgress => "Minimal Single-Popup Progress for Slow Downloads",
+            Self::QuietTrayOnly => "Quiet (Tray Only)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ImportantOnly => {
+                "Shows sync errors, conflicts, read-only warnings, updates, and right-click action confirmations. Keeps normal file opens silent."
+            }
+            Self::SlowDownloadsProgress => {
+                "Shows one auto-dismissing progress card when opening a slow uncached Online-Only file (> 1.8s), plus important alerts."
+            }
+            Self::QuietTrayOnly => {
+                "Silences desktop popups in favor of the system tray icon (critical safety stops always remain visible)."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsyncPathResultDto {
+    pub path: String,
+    pub sync_root_id: i64,
+    pub rel_path: String,
+    pub removed_entire_root: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsyncedRemoteFolderEntryDto {
+    pub box_id: String,
+    pub name: String,
+    pub rel_path_in_root: String,
+    #[serde(default)]
+    pub modified_at: Option<String>,
+    pub web_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsyncedRemoteFoldersDto {
+    pub target_dir: String,
+    pub sync_root_id: i64,
+    pub root_name: String,
+    pub sync_mode: SyncMode,
+    pub box_folder_id: String,
+    pub rel_path: String,
+    pub unsynced_folders: Vec<UnsyncedRemoteFolderEntryDto>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferSettingsDto {
     /// Maximum upload rate in KiB/s (`0` = unlimited).
@@ -776,6 +869,8 @@ pub struct DaemonStatus {
     pub desktop_shortcut_enabled: bool,
     #[serde(default)]
     pub badges_enabled: bool,
+    #[serde(default)]
+    pub notification_mode: NotificationMode,
     pub auth_configured: bool,
     pub auth_health: AuthHealth,
     pub watched_roots_count: usize,
@@ -1487,6 +1582,20 @@ pub enum IpcRequest {
     SetFileManagerBadges {
         enabled: bool,
     },
+    SetNotificationMode {
+        mode: NotificationMode,
+    },
+    UnsyncPaths {
+        paths: Vec<String>,
+        #[serde(default)]
+        confirm_entire_root: bool,
+    },
+    ListUnsyncedRemoteFolders {
+        path: String,
+    },
+    RefreshPaths {
+        paths: Vec<String>,
+    },
     ScanAdoption {
         local_dir: String,
         box_folder_id: String,
@@ -1716,6 +1825,12 @@ pub enum IpcPayload {
     },
     PathBadges(Vec<PathBadgeEntry>),
     BadgesStatus(BadgesStatusDto),
+    PathsUnsynced {
+        results: Vec<UnsyncPathResultDto>,
+        message: String,
+        status: DaemonStatus,
+    },
+    UnsyncedRemoteFolders(UnsyncedRemoteFoldersDto),
     AdoptionPreview(Box<AdoptionPreview>),
     AdoptionCompleted {
         report: Box<AdoptionReport>,
@@ -1906,6 +2021,19 @@ mod tests {
             },
             IpcRequest::GetBadgesStatus,
             IpcRequest::SetFileManagerBadges { enabled: true },
+            IpcRequest::SetNotificationMode {
+                mode: NotificationMode::SlowDownloadsProgress,
+            },
+            IpcRequest::UnsyncPaths {
+                paths: vec!["/home/alice/Box/Archive".to_string()],
+                confirm_entire_root: false,
+            },
+            IpcRequest::ListUnsyncedRemoteFolders {
+                path: "/home/alice/Box".to_string(),
+            },
+            IpcRequest::RefreshPaths {
+                paths: vec!["/home/alice/Box/Datasets".to_string()],
+            },
             IpcRequest::ScanAdoption {
                 local_dir: "/home/alice/OldBox".to_string(),
                 box_folder_id: "0".to_string(),
@@ -2017,6 +2145,7 @@ mod tests {
             autostart_enabled: true,
             desktop_shortcut_enabled: false,
             badges_enabled: false,
+            notification_mode: NotificationMode::ImportantOnly,
             auth_configured: true,
             auth_health: AuthHealth::Healthy,
             watched_roots_count: 1,

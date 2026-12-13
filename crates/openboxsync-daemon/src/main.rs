@@ -24,13 +24,14 @@ use openboxsync_core::badges::{
 };
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use openboxsync_core::db::{ExclusionRuleType, StateStore, SyncMode, TransferDirection};
+use openboxsync_core::desktop_args::decode_cli_path_or_file_uri;
 use openboxsync_core::ignore::{validate_user_ignore_pattern, IgnorePresetId};
 use openboxsync_core::ipc::{
     build_ignore_rules_snapshot, evaluate_ignore_path_test, is_socket_alive, AdoptionJobState,
     BadgesStatusDto, DaemonStatus, HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation,
     IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest,
     IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, PathBadgeStatus, RecoveryAction,
-    RootStatusSummary,
+    RootStatusSummary, UnsyncedRemoteFoldersDto,
 };
 use openboxsync_core::logging::{init_daemon_logging_with_format, LogFormat};
 use openboxsync_core::paths::{
@@ -82,11 +83,19 @@ struct Cli {
     #[arg(long, global = true)]
     adopt: bool,
 
+    /// Open temporary popup listing unsynced Box cloud folders at a synced directory
+    #[arg(long, global = true)]
+    cloud_here: bool,
+
     #[arg(long, global = true)]
     conflicts: bool,
 
     #[arg(long, global = true)]
     recovery: bool,
+
+    /// Internal target path or `file://` URI forwarded to `openboxsync-ui`
+    #[arg(long, hide = true, global = true, allow_hyphen_values = true)]
+    target_path: Option<String>,
 
     /// Run purely headless (disables D-Bus tray, desktop notifications, and automatic `--ui` launches; also auto-enabled when `DISPLAY` & `WAYLAND_DISPLAY` are unset or `OPENBOXSYNC_HEADLESS=1`)
     #[arg(long, global = true)]
@@ -148,6 +157,10 @@ struct Cli {
     #[arg(long, global = true, default_value = DEFAULT_BOX_UPLOAD_BASE_URL)]
     upload_base_url: String,
 
+    /// Optional target directory or `file://` URI when launching UI views (`--folders`, `--cloud-here`, `--adopt`)
+    #[arg(hide = true)]
+    ui_targets: Vec<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -193,6 +206,12 @@ enum Commands {
     Pin(PinPathsArgs),
     /// Make file(s) or folder(s) Online-Only (unpins Online-Only items, or converts synced subfolders to 0 B Online-Only)
     Unpin(PinPathsArgs),
+    /// Unsync file(s) or folder(s) from this PC while keeping them untouched on Box
+    Unsync(UnsyncPathsArgs),
+    /// List Box cloud folders at a synced directory that are not currently synced to this PC (or re-include one)
+    CloudHere(CloudHereArgs),
+    /// Refresh specific synced folder(s) or item(s) against Box (or trigger a sync when no paths are given)
+    Refresh(RefreshPathsArgs),
     /// Query status badges (and recursive folder roll-ups) for one or more local paths
     #[command(alias = "path-badges")]
     QueryBadges(QueryBadgesArgs),
@@ -453,9 +472,72 @@ struct CacheMoveArgs {
 
 #[derive(Args, Debug)]
 struct PinPathsArgs {
-    /// One or more local file or folder paths inside a configured sync root
-    #[arg(required = true)]
-    paths: Vec<PathBuf>,
+    /// One or more local file or folder paths (or `file://` URIs) inside a configured sync root
+    #[arg(required = true, allow_hyphen_values = true)]
+    paths: Vec<String>,
+
+    /// Show a desktop notification summarizing completion or errors (used by file manager right-click menus)
+    #[arg(long)]
+    notify: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct UnsyncPathsArgs {
+    /// One or more local file or folder paths (or `file://` URIs) inside a configured sync root
+    #[arg(required = true, allow_hyphen_values = true)]
+    paths: Vec<String>,
+
+    /// Explicitly confirm stopping sync and removing clean local copies when targeting an entire top-level sync root
+    #[arg(short = 'y', long)]
+    yes: bool,
+
+    /// Show a desktop notification summarizing completion or errors (used by file manager right-click menus)
+    #[arg(long)]
+    notify: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct CloudHereArgs {
+    /// Target synced local directory (or `file://` URI; defaults to current directory)
+    #[arg(allow_hyphen_values = true)]
+    dir: Option<String>,
+
+    /// Re-include the matching unsynced Box folder (by name or Box folder ID) and keep it offline on this PC
+    #[arg(
+        long,
+        value_name = "NAME_OR_BOX_ID",
+        conflicts_with = "keep_online_only",
+        allow_hyphen_values = true
+    )]
+    keep_offline: Option<String>,
+
+    /// Re-include the matching unsynced Box folder (by name or Box folder ID) as Online-Only (0 B)
+    #[arg(
+        long,
+        value_name = "NAME_OR_BOX_ID",
+        conflicts_with = "keep_offline",
+        allow_hyphen_values = true
+    )]
+    keep_online_only: Option<String>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct RefreshPathsArgs {
+    /// Optional local file or folder paths (or `file://` URIs) to refresh from Box
+    #[arg(allow_hyphen_values = true)]
+    paths: Vec<String>,
 
     /// Show a desktop notification summarizing completion or errors (used by file manager right-click menus)
     #[arg(long)]
@@ -468,9 +550,9 @@ struct PinPathsArgs {
 
 #[derive(Args, Debug)]
 struct QueryBadgesArgs {
-    /// One or more local file or folder paths to inspect
-    #[arg(required = true)]
-    paths: Vec<PathBuf>,
+    /// One or more local file or folder paths (or `file://` URIs) to inspect
+    #[arg(required = true, allow_hyphen_values = true)]
+    paths: Vec<String>,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -611,8 +693,9 @@ struct AdoptArgs {
 
 #[derive(Args, Debug)]
 struct SubtreePathArgs {
-    /// Local path of the target subfolder
-    path: PathBuf,
+    /// Local path (or `file://` URI) of the target subfolder
+    #[arg(allow_hyphen_values = true)]
+    path: String,
 
     /// Show a desktop notification summarizing completion or errors (used by file manager right-click menus)
     #[arg(long)]
@@ -625,8 +708,9 @@ struct SubtreePathArgs {
 
 #[derive(Args, Debug)]
 struct IncludeSubtreeArgs {
-    /// Local path of the previously excluded subfolder inside a configured sync root
-    path: PathBuf,
+    /// Local path (or `file://` URI) of the previously excluded subfolder inside a configured sync root
+    #[arg(allow_hyphen_values = true)]
+    path: String,
 
     /// Optional Box folder/file ID to also remove paired BoxItemId exclusion rules offline
     #[arg(long)]
@@ -670,6 +754,10 @@ struct TargetRootArgs {
     /// Optional sync_root ID to target (defaults to all enabled roots)
     #[arg(long)]
     root_id: Option<i64>,
+
+    /// Optional local file or folder paths (or `file://` URIs) for a targeted refresh
+    #[arg(allow_hyphen_values = true)]
+    paths: Vec<String>,
 
     /// Show a desktop notification summarizing completion or errors (used by file manager right-click menus)
     #[arg(long)]
@@ -738,11 +826,20 @@ async fn async_main() -> Result<()> {
     }
     let paths = AppPaths::resolve_for_mode(cli.home.clone(), system_mode)?;
 
-    if cli.ui {
+    if cli.has_explicit_ui_flag() {
         if system_mode {
             bail!("`--ui` cannot be combined with `--system`; open `--ui` as your regular desktop user to view read-only system backup status");
         }
         return exec_ui_helper(&paths, &cli).await;
+    }
+    if cli.command.is_none() && !cli.ui_targets.is_empty() {
+        use clap::CommandFactory;
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::InvalidSubcommand,
+                format!("unrecognized subcommand '{}'", cli.ui_targets[0]),
+            )
+            .exit();
     }
 
     match cli.command {
@@ -856,6 +953,13 @@ async fn async_main() -> Result<()> {
         Some(Commands::Unpin(args)) => {
             run_pin_command(&paths, args, false, cli.no_notifications, headless_mode).await
         }
+        Some(Commands::Unsync(args)) => {
+            run_unsync_command(&paths, args, cli.no_notifications, headless_mode).await
+        }
+        Some(Commands::CloudHere(args)) => run_cloud_here_command(&paths, args).await,
+        Some(Commands::Refresh(args)) => {
+            run_refresh_command(&paths, args, cli.no_notifications, headless_mode).await
+        }
         Some(Commands::QueryBadges(args)) => run_query_badges_command(&paths, args).await,
         Some(Commands::Badges(args)) => run_badges_command(&paths, args).await,
         Some(Commands::Adopt(args)) => run_adopt_command(&paths, args).await,
@@ -891,6 +995,24 @@ fn attach_permission_hint(err: anyhow::Error, state_root: &std::path::Path) -> a
         err.context(format_state_root_permission_hint(state_root))
     } else {
         err
+    }
+}
+
+impl Cli {
+    fn has_explicit_ui_flag(&self) -> bool {
+        self.ui
+            || self.setup
+            || self.folders
+            || self.adopt
+            || self.cloud_here
+            || self.conflicts
+            || self.recovery
+    }
+
+    fn effective_ui_target_raw(&self) -> Option<&str> {
+        self.target_path
+            .as_deref()
+            .or_else(|| self.ui_targets.first().map(|s| s.as_str()))
     }
 }
 
@@ -1001,6 +1123,8 @@ async fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
         Some("--recovery")
     } else if cli.conflicts {
         Some("--conflicts")
+    } else if cli.cloud_here {
+        Some("--cloud-here")
     } else if cli.adopt {
         Some("--adopt")
     } else if cli.folders {
@@ -1011,10 +1135,21 @@ async fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
         None
     };
 
+    let decoded_target = match cli.effective_ui_target_raw() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let real_home = RealUserHome::resolve().ok();
+            Some(decode_and_resolve_cli_path(raw, real_home.as_ref())?)
+        }
+        _ => None,
+    };
+
     let mut cmd = std::process::Command::new(&ui_bin);
     cmd.arg("--home").arg(paths.root());
     if let Some(flag) = mode_flag {
         cmd.arg(flag);
+    }
+    if let Some(ref target) = decoded_target {
+        cmd.arg("--target-path").arg(target);
     }
     cmd.arg("--api-base-url")
         .arg(&cli.api_base_url)
@@ -1527,6 +1662,10 @@ fn format_friendly_daemon_error(code: &str, message: &str, item_name: &str) -> S
         "dirty_local_edits" => format!(
             "'{item_name}' has open or unsynced files. Save and close them, wait for sync to finish, and try again."
         ),
+        "confirmation_required" | "confirm_root_unsync_required" => format!(
+            "'{item_name}' is an entire top-level synced folder. Open OpenBoxSync Folders (or pass --yes on the CLI) to stop syncing the whole folder."
+        ),
+        "unsupported_mode" => message.to_string(),
         "invalid_path" if message.contains("overlaps existing sync root") => format!(
             "'{item_name}' already contains an Online-Only subfolder inside it, so it cannot be converted as a whole."
         ),
@@ -1864,6 +2003,17 @@ async fn run_sync_command(
     no_notifications: bool,
     headless_mode: bool,
 ) -> Result<()> {
+    if !args.paths.is_empty() && args.root_id.is_none() {
+        return run_refresh_paths_nonempty(
+            paths,
+            &args.paths,
+            args.notify,
+            args.json,
+            no_notifications,
+            headless_mode,
+        )
+        .await;
+    }
     let (notifier, notify_enabled) =
         build_cli_notifier(args.notify, no_notifications, headless_mode);
     let sock = paths.socket_path();
@@ -1982,8 +2132,9 @@ async fn run_pin_command(
     let mut error_messages = Vec::new();
     let mut first_raw_error: Option<String> = None;
 
-    for p in &args.paths {
-        let abs = resolve_abs_path(p)?;
+    let real_home = RealUserHome::resolve().ok();
+    for raw_p in &args.paths {
+        let abs = decode_and_resolve_cli_path(raw_p, real_home.as_ref())?;
         let abs_str = abs.display().to_string();
         let item_name = display_item_name(&abs);
         let (exists, is_symlink, is_dir) = match std::fs::symlink_metadata(&abs) {
@@ -2279,20 +2430,398 @@ async fn run_pin_command(
     Ok(())
 }
 
-async fn run_query_badges_command(paths: &AppPaths, args: QueryBadgesArgs) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let norm_paths: Vec<String> = args
-        .paths
+async fn run_unsync_command(
+    paths: &AppPaths,
+    args: UnsyncPathsArgs,
+    no_notifications: bool,
+    headless_mode: bool,
+) -> Result<()> {
+    let (notifier, notify_enabled) =
+        build_cli_notifier(args.notify, no_notifications, headless_mode);
+    let real_home = RealUserHome::resolve().ok();
+    let mut resolved_paths = Vec::with_capacity(args.paths.len());
+    for raw in &args.paths {
+        let abs = decode_and_resolve_cli_path(raw, real_home.as_ref())?;
+        resolved_paths.push(abs.display().to_string());
+    }
+    let label = if resolved_paths.len() == 1 {
+        display_item_name(Path::new(&resolved_paths[0]))
+    } else {
+        format!("{} items", resolved_paths.len())
+    };
+    let sock = paths.socket_path();
+    let req = IpcRequest::UnsyncPaths {
+        paths: resolved_paths,
+        confirm_entire_root: args.yes,
+    };
+    let resp = match send_ipc_with_delayed_notice(
+        &sock,
+        &req,
+        LONG_IPC_TIMEOUT,
+        &notifier,
+        notify_enabled,
+        "Unsyncing from This PC...",
+        &format!("Removing local copies of '{label}' (kept safe on Box)..."),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "OpenBoxSync Is Not Running",
+                        "Start OpenBoxSync first, then try again.",
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
+            return Err(err);
+        }
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if matches!(
+            resp,
+            IpcResponse::Error { .. } | IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { .. })
+        ) {
+            bail!("unsync blocked or failed");
+        }
+        return Ok(());
+    }
+
+    match resp {
+        IpcResponse::Ok(IpcPayload::PathsUnsynced { message, .. }) => {
+            println!("{message}");
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "Unsynced from This PC",
+                        &message,
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
+            Ok(())
+        }
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+            rel_path_prefix,
+            dirty_paths,
+        }) => {
+            let body = format_dirty_blocked_message(&label, &dirty_paths, false);
+            if notify_enabled {
+                notifier
+                    .notify("Could Not Unsync", &body, NotificationUrgency::Normal)
+                    .await;
+            }
+            bail!(
+                "Cannot unsync '{rel_path_prefix}' because {} unsynced local file(s) exist:\n  - {}",
+                dirty_paths.len(),
+                dirty_paths.join("\n  - ")
+            );
+        }
+        IpcResponse::Error { code, message } => {
+            let friendly = format_friendly_daemon_error(&code, &message, &label);
+            if notify_enabled {
+                notifier
+                    .notify("Could Not Unsync", &friendly, NotificationUrgency::Normal)
+                    .await;
+            }
+            bail!("daemon error [{code}]: {message}");
+        }
+        IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+    }
+}
+
+fn print_unsynced_remote_folders(dto: &UnsyncedRemoteFoldersDto) {
+    println!(
+        "Unsynced Box Folders at '{}' (root='{}', box_folder_id={}):",
+        dto.target_dir, dto.root_name, dto.box_folder_id
+    );
+    if dto.unsynced_folders.is_empty() {
+        println!("  All Box cloud folders at this location are already visible on this PC.");
+        return;
+    }
+    for entry in &dto.unsynced_folders {
+        let mod_str = entry
+            .modified_at
+            .as_deref()
+            .map(|m| format!(", modified={m}"))
+            .unwrap_or_default();
+        println!(
+            "  - {} (box_id={}{mod_str}, web={})",
+            entry.name, entry.box_id, entry.web_url
+        );
+    }
+}
+
+async fn run_cloud_here_command(paths: &AppPaths, args: CloudHereArgs) -> Result<()> {
+    let real_home = RealUserHome::resolve().ok();
+    let abs_dir = match args.dir.as_deref() {
+        Some(raw) => decode_and_resolve_cli_path(raw, real_home.as_ref())?,
+        None => std::env::current_dir()?,
+    };
+    let sock = paths.socket_path();
+    let resp = IpcClient::send_with_timeout(
+        &sock,
+        &IpcRequest::ListUnsyncedRemoteFolders {
+            path: abs_dir.display().to_string(),
+        },
+        Duration::from_secs(60),
+    )
+    .await
+    .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+
+    let want_action = args
+        .keep_offline
+        .as_ref()
+        .map(|t| (t.as_str(), true))
+        .or_else(|| args.keep_online_only.as_ref().map(|t| (t.as_str(), false)));
+
+    if want_action.is_none() {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if matches!(resp, IpcResponse::Error { .. }) {
+                bail!("daemon returned an error");
+            }
+            return Ok(());
+        }
+        return match resp {
+            IpcResponse::Ok(IpcPayload::UnsyncedRemoteFolders(dto)) => {
+                print_unsynced_remote_folders(&dto);
+                Ok(())
+            }
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+        };
+    }
+
+    let (target_query, keep_offline) = want_action.unwrap();
+    let dto = match resp {
+        IpcResponse::Ok(IpcPayload::UnsyncedRemoteFolders(dto)) => dto,
+        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
+    };
+
+    let matched = dto
+        .unsynced_folders
         .iter()
-        .map(|p| {
-            let abs = if p.is_absolute() {
-                p.clone()
-            } else {
-                cwd.join(p)
-            };
-            abs.display().to_string()
+        .find(|e| e.box_id == target_query || e.name == target_query)
+        .or_else(|| {
+            dto.unsynced_folders
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(target_query))
         })
-        .collect();
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No unsynced Box folder matching '{}' found at '{}'",
+                target_query,
+                dto.target_dir
+            )
+        })?;
+
+    let child_local_path = Path::new(&dto.target_dir)
+        .join(&matched.name)
+        .display()
+        .to_string();
+    let hydrate_in_parent = keep_offline && dto.sync_mode != SyncMode::OnlineOnly;
+    let inc_resp = IpcClient::send_with_timeout(
+        &sock,
+        &IpcRequest::IncludeSubtree {
+            root_id: dto.sync_root_id,
+            rel_path_prefix: matched.rel_path_in_root.clone(),
+            box_item_id: Some(matched.box_id.clone()),
+            hydrate: hydrate_in_parent,
+        },
+        LONG_IPC_TIMEOUT,
+    )
+    .await?;
+    if let IpcResponse::Error { code, message } = inc_resp {
+        bail!("daemon error [{code}]: {message}");
+    }
+
+    let final_resp = if dto.sync_mode == SyncMode::OnlineOnly && keep_offline {
+        IpcClient::send_with_timeout(
+            &sock,
+            &IpcRequest::SetPathPinned {
+                path: child_local_path.clone(),
+                pinned: true,
+            },
+            LONG_IPC_TIMEOUT,
+        )
+        .await?
+    } else if dto.sync_mode != SyncMode::OnlineOnly && !keep_offline {
+        IpcClient::send_with_timeout(
+            &sock,
+            &IpcRequest::UpsertSyncRoot {
+                box_folder_id: matched.box_id.clone(),
+                name: matched.name.clone(),
+                sync_mode: SyncMode::OnlineOnly,
+                local_path: child_local_path.clone(),
+                local_override_path: None,
+            },
+            LONG_IPC_TIMEOUT,
+        )
+        .await?
+    } else {
+        inc_resp
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&final_resp)?);
+        if matches!(final_resp, IpcResponse::Error { .. }) {
+            bail!("daemon returned an error");
+        }
+        return Ok(());
+    }
+
+    match final_resp {
+        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        _ => {
+            if keep_offline {
+                println!(
+                    "Added '{}' on this PC (kept offline at '{}').",
+                    matched.name, child_local_path
+                );
+            } else {
+                println!(
+                    "Added '{}' as Online-Only (0 B) at '{}'.",
+                    matched.name, child_local_path
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn run_refresh_command(
+    paths: &AppPaths,
+    args: RefreshPathsArgs,
+    no_notifications: bool,
+    headless_mode: bool,
+) -> Result<()> {
+    if args.paths.is_empty() {
+        return run_sync_command(
+            paths,
+            TargetRootArgs {
+                root_id: None,
+                paths: Vec::new(),
+                notify: args.notify,
+                json: args.json,
+            },
+            no_notifications,
+            headless_mode,
+        )
+        .await;
+    }
+
+    run_refresh_paths_nonempty(
+        paths,
+        &args.paths,
+        args.notify,
+        args.json,
+        no_notifications,
+        headless_mode,
+    )
+    .await
+}
+
+async fn run_refresh_paths_nonempty(
+    paths: &AppPaths,
+    raw_paths: &[String],
+    notify: bool,
+    as_json: bool,
+    no_notifications: bool,
+    headless_mode: bool,
+) -> Result<()> {
+    let (notifier, notify_enabled) = build_cli_notifier(notify, no_notifications, headless_mode);
+    let real_home = RealUserHome::resolve().ok();
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let abs = decode_and_resolve_cli_path(raw, real_home.as_ref())?;
+        resolved.push(abs.display().to_string());
+    }
+    let label = if resolved.len() == 1 {
+        display_item_name(Path::new(&resolved[0]))
+    } else {
+        format!("{} items", resolved.len())
+    };
+    let sock = paths.socket_path();
+    let req = IpcRequest::RefreshPaths { paths: resolved };
+    let resp = match send_ipc_with_delayed_notice(
+        &sock,
+        &req,
+        LONG_IPC_TIMEOUT,
+        &notifier,
+        notify_enabled,
+        "Refreshing from Box...",
+        &format!("Checking Box for updates in '{label}'..."),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "OpenBoxSync Is Not Running",
+                        "Start OpenBoxSync first, then try again.",
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
+            return Err(err);
+        }
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if let IpcResponse::Error { code, message } = &resp {
+            if notify_enabled {
+                let body = format_friendly_daemon_error(code, message, &label);
+                notifier
+                    .notify("Could Not Refresh", &body, NotificationUrgency::Normal)
+                    .await;
+            }
+            bail!("daemon returned an error");
+        }
+        return Ok(());
+    }
+
+    match resp {
+        IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
+            println!("{message}");
+            if notify_enabled {
+                notifier
+                    .notify("Refreshed from Box", &message, NotificationUrgency::Low)
+                    .await;
+            }
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => {
+            let friendly = format_friendly_daemon_error(&code, &message, &label);
+            if notify_enabled {
+                notifier
+                    .notify("Could Not Refresh", &friendly, NotificationUrgency::Normal)
+                    .await;
+            }
+            bail!("daemon error [{code}]: {message}");
+        }
+        IpcResponse::Ok(other) => {
+            println!("{}", serde_json::to_string_pretty(&other)?);
+            Ok(())
+        }
+    }
+}
+
+async fn run_query_badges_command(paths: &AppPaths, args: QueryBadgesArgs) -> Result<()> {
+    let real_home = RealUserHome::resolve().ok();
+    let mut norm_paths = Vec::with_capacity(args.paths.len());
+    for raw in &args.paths {
+        let abs = decode_and_resolve_cli_path(raw, real_home.as_ref())?;
+        norm_paths.push(abs.display().to_string());
+    }
     run_ipc_command(
         paths,
         IpcRequest::QueryPathBadges { paths: norm_paths },
@@ -2436,12 +2965,17 @@ fn print_path_badges(entries: &[PathBadgeEntry]) {
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
 
-fn resolve_abs_path(p: &PathBuf) -> Result<PathBuf> {
+fn resolve_abs_path(p: &Path) -> Result<PathBuf> {
     if p.is_absolute() {
-        Ok(p.clone())
+        Ok(p.to_path_buf())
     } else {
         Ok(std::env::current_dir()?.join(p))
     }
+}
+
+fn decode_and_resolve_cli_path(raw: &str, real_home: Option<&RealUserHome>) -> Result<PathBuf> {
+    let decoded = decode_cli_path_or_file_uri(raw, real_home).map_err(|e| anyhow::anyhow!(e))?;
+    resolve_abs_path(&decoded)
 }
 
 const ADOPTION_JOB_POLL_INTERVAL: Duration = Duration::from_millis(350);
@@ -2611,7 +3145,8 @@ async fn run_make_online_only_command(
 ) -> Result<()> {
     let (notifier, notify_enabled) =
         build_cli_notifier(args.notify, no_notifications, headless_mode);
-    let abs_path = resolve_abs_path(&args.path)?;
+    let real_home = RealUserHome::resolve().ok();
+    let abs_path = decode_and_resolve_cli_path(&args.path, real_home.as_ref())?;
     let item_name = display_item_name(&abs_path);
     let sock = paths.socket_path();
     let req = IpcRequest::MakeSubtreeOnlineOnly {
@@ -2714,7 +3249,8 @@ async fn run_restore_local_command(
 ) -> Result<()> {
     let (notifier, notify_enabled) =
         build_cli_notifier(args.notify, no_notifications, headless_mode);
-    let abs_path = resolve_abs_path(&args.path)?;
+    let real_home = RealUserHome::resolve().ok();
+    let abs_path = decode_and_resolve_cli_path(&args.path, real_home.as_ref())?;
     let item_name = display_item_name(&abs_path);
     let sock = paths.socket_path();
     let req = IpcRequest::RestoreSubtreeLocal {
@@ -2805,7 +3341,8 @@ async fn run_restore_local_command(
 }
 
 async fn run_include_subtree_command(paths: &AppPaths, args: IncludeSubtreeArgs) -> Result<()> {
-    let abs_path = resolve_abs_path(&args.path)?;
+    let real_home = RealUserHome::resolve().ok();
+    let abs_path = decode_and_resolve_cli_path(&args.path, real_home.as_ref())?;
     let sock = paths.socket_path();
     let status_resp = IpcClient::send(&sock, &IpcRequest::Status)
         .await
@@ -4715,6 +5252,65 @@ mod tests {
         assert!(
             format_dirty_blocked_message("Archive", &["draft.docx".to_string()], false)
                 .contains("1 unsynced local file (draft.docx)")
+        );
+    }
+
+    #[test]
+    fn test_cli_parses_six_item_menu_commands_leading_hyphens_and_ui_targets() {
+        let p_unsync = Cli::try_parse_from([
+            "openboxsync",
+            "unsync",
+            "--notify",
+            "--",
+            "-draft 2026.pdf",
+            "file:///tmp/My%20Box/Notes",
+        ])
+        .unwrap();
+        let Some(Commands::Unsync(unsync_args)) = p_unsync.command else {
+            panic!("expected Unsync");
+        };
+        assert!(unsync_args.notify);
+        assert!(!unsync_args.yes);
+        assert_eq!(
+            unsync_args.paths,
+            vec!["-draft 2026.pdf", "file:///tmp/My%20Box/Notes"]
+        );
+
+        let p_refresh =
+            Cli::try_parse_from(["openboxsync", "refresh", "--notify", "--", "-folder"]).unwrap();
+        let Some(Commands::Refresh(ref_args)) = p_refresh.command else {
+            panic!("expected Refresh");
+        };
+        assert!(ref_args.notify);
+        assert_eq!(ref_args.paths, vec!["-folder"]);
+
+        let p_cloud = Cli::try_parse_from([
+            "openboxsync",
+            "cloud-here",
+            "/tmp/Box",
+            "--keep-online-only",
+            "Archive 2025",
+        ])
+        .unwrap();
+        let Some(Commands::CloudHere(ch_args)) = p_cloud.command else {
+            panic!("expected CloudHere");
+        };
+        assert_eq!(ch_args.dir.as_deref(), Some("/tmp/Box"));
+        assert_eq!(ch_args.keep_online_only.as_deref(), Some("Archive 2025"));
+
+        let p_ui_folders =
+            Cli::try_parse_from(["openboxsync", "--ui", "--folders", "--", "-Project #1"]).unwrap();
+        assert!(p_ui_folders.has_explicit_ui_flag());
+        assert_eq!(p_ui_folders.effective_ui_target_raw(), Some("-Project #1"));
+
+        let p_ui_cloud =
+            Cli::try_parse_from(["openboxsync", "--cloud-here", "file:///tmp/Box/Team%20Docs"])
+                .unwrap();
+        assert!(p_ui_cloud.has_explicit_ui_flag());
+        assert!(p_ui_cloud.cloud_here);
+        assert_eq!(
+            p_ui_cloud.effective_ui_target_raw(),
+            Some("file:///tmp/Box/Team%20Docs")
         );
     }
 }

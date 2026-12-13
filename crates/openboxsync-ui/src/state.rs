@@ -22,7 +22,8 @@ use openboxsync_core::ignore::is_builtin_local_ignored_name;
 use openboxsync_core::ipc::{
     BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonStatus,
     HydrationStatusDto, IgnorePathTestResultDto, IgnoreRulesSnapshotDto, NoisyFolderAdvisorDto,
-    PathBadgeEntry, RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS,
+    PathBadgeEntry, RootStatusSummary, SystemCheckInfo, UnsyncedRemoteFoldersDto,
+    MAX_BADGE_QUERY_PATHS,
 };
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::startup::{
@@ -823,6 +824,27 @@ pub struct SubtreeDirtyModal {
     pub rel_path_prefix: String,
     pub is_restore: bool,
     pub dirty_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnsyncedHereModalState {
+    pub target_dir: String,
+    pub loading: bool,
+    pub result: Option<UnsyncedRemoteFoldersDto>,
+    pub error: Option<String>,
+    pub action_in_flight_ids: HashSet<String>,
+}
+
+impl UnsyncedHereModalState {
+    pub fn loading(target_dir: String) -> Self {
+        Self {
+            target_dir,
+            loading: true,
+            result: None,
+            error: None,
+            action_in_flight_ids: HashSet::new(),
+        }
+    }
 }
 
 const MAX_CLI_OUTPUT_LINES: usize = 200;
@@ -1639,6 +1661,10 @@ pub struct UiAppState {
     pub rename_online_only_modal: Option<RenameOnlineOnlyModal>,
     pub subtree_dirty_modal: Option<SubtreeDirtyModal>,
     pub subtree_dirty_modal_queue: VecDeque<SubtreeDirtyModal>,
+    pub unsynced_here_modal: Option<UnsyncedHereModalState>,
+    pub pending_focus_target_path: Option<String>,
+    pub pending_cloud_here_path: Option<String>,
+    pub focused_target_path: Option<String>,
     pub dir_picker_modal: Option<DirPickerModalState>,
     pub action_queue: StatusActionQueue,
     pub cb_confirm_delete_armed: bool,
@@ -1708,6 +1734,10 @@ impl UiAppState {
             rename_online_only_modal: None,
             subtree_dirty_modal: None,
             subtree_dirty_modal_queue: VecDeque::new(),
+            unsynced_here_modal: None,
+            pending_focus_target_path: None,
+            pending_cloud_here_path: None,
+            focused_target_path: None,
             dir_picker_modal: None,
             action_queue: StatusActionQueue::default(),
             cb_confirm_delete_armed: false,
@@ -1901,6 +1931,75 @@ impl UiAppState {
                     .insert(first_top.box_folder_id.clone());
                 self.mount_points_auto_expanded = true;
             }
+        }
+    }
+
+    /// Opens the temporary "Unsynced Box Folders Here" popup for `path` and triggers an on-demand
+    /// Box query (zero unselected SQLite rows).
+    pub fn open_unsynced_here_modal(&mut self, bridge: &IpcBridge, path: String) {
+        self.unsynced_here_modal = Some(UnsyncedHereModalState::loading(path.clone()));
+        bridge.list_unsynced_remote_folders(path);
+    }
+
+    /// Applies any CLI `--folders <path>` or `--cloud-here [<path>]` deep-link targets once
+    /// `DaemonStatus` has loaded active sync roots.
+    pub fn apply_pending_cli_targets(&mut self, bridge: &IpcBridge) {
+        let Some(roots) = self.daemon_status.as_ref().map(|s| s.roots.clone()) else {
+            return;
+        };
+
+        if let Some(target_raw) = self.pending_focus_target_path.take() {
+            let target_p = Path::new(&target_raw);
+            let top_roots = top_level_sync_roots(&roots);
+            // Match the deepest top-level mount point enclosing `target_p`.
+            let matched_top = top_roots
+                .iter()
+                .filter(|r| {
+                    let rp = Path::new(&r.effective_path);
+                    target_p == rp || is_strict_subpath(target_p, rp)
+                })
+                .max_by_key(|r| r.effective_path.len())
+                .copied();
+
+            if let Some(top) = matched_top {
+                self.active_tab = ActiveTab::Folders;
+                self.mount_points_auto_expanded = true;
+                self.expanded_mount_points.insert(top.id);
+                self.expanded_folders.insert(top.box_folder_id.clone());
+                self.mount_tree_filters.insert(top.id, MountTreeFilter::All);
+                if matches!(
+                    self.folder_cache.state_for(&top.box_folder_id),
+                    FolderChildrenState::NotLoaded
+                ) {
+                    self.folder_cache.set_loading(&top.box_folder_id);
+                    bridge.load_box_folder(top.box_folder_id.clone(), None, false);
+                }
+                if let Ok(rel) = target_p.strip_prefix(Path::new(&top.effective_path)) {
+                    let rel_leaf = rel
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if !rel_leaf.is_empty() {
+                        self.mount_tree_searches.insert(top.id, rel_leaf);
+                    }
+                }
+                self.focused_target_path = Some(target_raw);
+            } else {
+                self.focused_target_path = Some(target_raw);
+            }
+        }
+
+        if let Some(cloud_raw) = self.pending_cloud_here_path.take() {
+            let dir_to_query = if cloud_raw.trim().is_empty() {
+                top_level_sync_roots(&roots)
+                    .into_iter()
+                    .next()
+                    .map(|r| r.effective_path.clone())
+                    .unwrap_or_else(|| self.effective_default_sync_root())
+            } else {
+                cloud_raw
+            };
+            self.open_unsynced_here_modal(bridge, dir_to_query);
         }
     }
 
@@ -2917,6 +3016,7 @@ mod tests {
             autostart_enabled: false,
             desktop_shortcut_enabled: false,
             badges_enabled: true,
+            notification_mode: openboxsync_core::ipc::NotificationMode::default(),
             auth_configured: true,
             auth_health: openboxsync_core::startup::AuthHealth::Healthy,
             watched_roots_count: 0,
@@ -3724,6 +3824,7 @@ mod tests {
             autostart_enabled: false,
             desktop_shortcut_enabled: false,
             badges_enabled: false,
+            notification_mode: openboxsync_core::ipc::NotificationMode::default(),
             auth_configured: true,
             auth_health: openboxsync_core::startup::AuthHealth::Healthy,
             watched_roots_count: 1,
@@ -4061,6 +4162,7 @@ mod tests {
             autostart_enabled: false,
             desktop_shortcut_enabled: true,
             badges_enabled: false,
+            notification_mode: openboxsync_core::ipc::NotificationMode::default(),
             watched_roots_count: 0,
             queue: openboxsync_core::ipc::QueueMetricsDto::default(),
             pending_conflicts: 0,
