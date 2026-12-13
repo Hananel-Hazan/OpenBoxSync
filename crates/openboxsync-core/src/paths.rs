@@ -987,13 +987,35 @@ pub fn spawn_detached_daemon_with_target(
     launch: &DetachedDaemonLaunch,
     relaunch_ui_on_startup: bool,
 ) -> io::Result<u32> {
+    spawn_detached_daemon_with_options(target, launch, relaunch_ui_on_startup, &[])
+}
+
+/// Spawns `target` detached with optional preserved CLI flags (`--headless`, `--log-format`,
+/// `--debounce-ms`) and clean `systemd --user` service handoff (`KillMode=control-group` safe).
+pub fn spawn_detached_daemon_with_options(
+    target: &DaemonLaunchExecutable,
+    launch: &DetachedDaemonLaunch,
+    relaunch_ui_on_startup: bool,
+    extra_args: &[String],
+) -> io::Result<u32> {
     let real_home = RealUserHome::resolve().ok();
 
     #[cfg(target_os = "linux")]
+    if !relaunch_ui_on_startup
+        && try_handoff_systemd_user_service_restart(real_home.as_ref(), &launch.state_root)
+    {
+        return Ok(0);
+    }
+
+    #[cfg(target_os = "linux")]
     if target.is_appimage && should_wrap_in_xdg_systemd_app_scope() {
-        if let Ok(pid) =
-            spawn_via_systemd_app_scope(target, launch, relaunch_ui_on_startup, real_home.as_ref())
-        {
+        if let Ok(pid) = spawn_via_systemd_app_scope(
+            target,
+            launch,
+            relaunch_ui_on_startup,
+            extra_args,
+            real_home.as_ref(),
+        ) {
             return Ok(pid);
         }
     }
@@ -1002,6 +1024,7 @@ pub fn spawn_detached_daemon_with_target(
         target,
         launch,
         relaunch_ui_on_startup,
+        extra_args,
         env::vars_os(),
         real_home.as_ref(),
     );
@@ -1016,10 +1039,74 @@ pub fn spawn_detached_daemon_with_target(
     Ok(pid)
 }
 
+#[cfg(target_os = "linux")]
+fn try_handoff_systemd_user_service_restart(
+    real_home: Option<&RealUserHome>,
+    state_root: &Path,
+) -> bool {
+    if env::var_os("INVOCATION_ID").is_none_or(|v| v.is_empty()) {
+        return false;
+    }
+    if !is_systemd_user_manager_alive(real_home, state_root) {
+        return false;
+    }
+    let mut check = Command::new("systemctl");
+    if let Some(rh) = real_home {
+        sanitize_host_command_env_from_vars(&mut check, env::vars_os(), rh, Some(state_root));
+    } else {
+        for key in APPIMAGE_STRIP_ENV_KEYS {
+            check.env_remove(key);
+        }
+    }
+    let active = check
+        .args(["--user", "is-active", "--quiet", "openboxsync.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !active {
+        return false;
+    }
+
+    let mut restart = Command::new("systemd-run");
+    if let Some(rh) = real_home {
+        sanitize_host_command_env_from_vars(&mut restart, env::vars_os(), rh, Some(state_root));
+    } else {
+        for key in APPIMAGE_STRIP_ENV_KEYS {
+            restart.env_remove(key);
+        }
+    }
+    restart
+        .args([
+            "--user",
+            "--quiet",
+            "--collect",
+            "--",
+            "systemctl",
+            "--user",
+            "restart",
+            "openboxsync.service",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match restart.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn build_daemon_spawn_command<I, K, V>(
     target: &DaemonLaunchExecutable,
     launch: &DetachedDaemonLaunch,
     relaunch_ui_on_startup: bool,
+    extra_args: &[String],
     env_vars: I,
     real_home: Option<&RealUserHome>,
 ) -> Command
@@ -1028,7 +1115,7 @@ where
     K: Into<OsString>,
     V: Into<OsString>,
 {
-    if !relaunch_ui_on_startup {
+    if !relaunch_ui_on_startup && extra_args.is_empty() {
         return build_detached_daemon_command_with(target, launch, env_vars, real_home);
     }
     let mut c = Command::new(&target.program);
@@ -1041,9 +1128,13 @@ where
             }
         }
     }
-    c.arg("--home")
-        .arg(&launch.state_root)
-        .arg("--api-base-url")
+    c.arg("--home").arg(&launch.state_root);
+    if relaunch_ui_on_startup {
+        c.arg("--open-ui-on-startup");
+    } else {
+        c.arg("--no-ui-on-startup");
+    }
+    c.arg("--api-base-url")
         .arg(&launch.api_base_url)
         .arg("--upload-base-url")
         .arg(&launch.upload_base_url);
@@ -1052,6 +1143,9 @@ where
     }
     if launch.no_notifications {
         c.arg("--no-notifications");
+    }
+    for extra in extra_args {
+        c.arg(extra);
     }
     c.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1090,6 +1184,7 @@ fn spawn_via_systemd_app_scope(
     target: &DaemonLaunchExecutable,
     launch: &DetachedDaemonLaunch,
     relaunch_ui_on_startup: bool,
+    extra_args: &[String],
     real_home: Option<&RealUserHome>,
 ) -> io::Result<u32> {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1127,7 +1222,9 @@ fn spawn_via_systemd_app_scope(
         .arg(&target.program)
         .arg("--home")
         .arg(&launch.state_root);
-    if !relaunch_ui_on_startup {
+    if relaunch_ui_on_startup {
+        cmd.arg("--open-ui-on-startup");
+    } else {
         cmd.arg("--no-ui-on-startup");
     }
     cmd.arg("--api-base-url")
@@ -1139,6 +1236,9 @@ fn spawn_via_systemd_app_scope(
     }
     if launch.no_notifications {
         cmd.arg("--no-notifications");
+    }
+    for extra in extra_args {
+        cmd.arg(extra);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

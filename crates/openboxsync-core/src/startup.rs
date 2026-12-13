@@ -585,6 +585,19 @@ pub fn find_fusermount_binary() -> Option<(PathBuf, bool)> {
     None
 }
 
+pub const REQUIRE_REAL_SEAM_TESTS_ENV_VAR: &str = "OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS";
+
+/// Returns `true` when `OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS=1` (or `true`) is set, forcing
+/// real-seam desktop, FUSE, D-Bus, and launcher tests to fail closed rather than skipping.
+pub fn real_seam_tests_required() -> bool {
+    std::env::var(REQUIRE_REAL_SEAM_TESTS_ENV_VAR)
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
 /// Probes whether rootless Linux `/dev/fuse` + `fusermount3` (or `fusermount`) is available on this host.
 pub fn probe_fuse_available() -> bool {
     #[cfg(unix)]
@@ -598,6 +611,21 @@ pub fn probe_fuse_available() -> bool {
     {
         false
     }
+}
+
+/// Test helper: returns `true` when `/dev/fuse` is available; panics fail-closed on Linux when
+/// `OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS=1` is set and `/dev/fuse` or `fusermount3` is unavailable.
+pub fn require_or_probe_fuse_for_tests() -> bool {
+    if probe_fuse_available() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if real_seam_tests_required() {
+        panic!(
+            "{REQUIRE_REAL_SEAM_TESTS_ENV_VAR}=1 requires /dev/fuse and fusermount3 (or fusermount) to be available on Linux"
+        );
+    }
+    false
 }
 
 /// Unmounts a FUSE mountpoint lazily (`fusermount3 -uz` / `fusermount -uz`, with `umount2(MNT_DETACH)`

@@ -12,9 +12,9 @@ use openboxsync_core::ipc::{
 use openboxsync_core::paths::{sanitize_host_command_env, AppPaths, RealUserHome};
 use openboxsync_core::reconciler::ReconcilePolicy;
 use openboxsync_core::startup::{
-    find_fusermount_binary, initialize_sync_root, is_enotconn_error, probe_fuse_available,
-    unmount_fuse_mountpoint, MountTable, StartupEnvironment, StartupMode, StartupValidator,
-    DEFAULT_STALE_BOXPART_AGE,
+    find_fusermount_binary, initialize_sync_root, is_enotconn_error,
+    require_or_probe_fuse_for_tests, unmount_fuse_mountpoint, MountTable, StartupEnvironment,
+    StartupMode, StartupValidator, DEFAULT_STALE_BOXPART_AGE,
 };
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
 use openboxsync_daemon::fuse_mount::{
@@ -225,7 +225,7 @@ impl Drop for MountCleanupGuard {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_fuse_stat_cloud_size_zero_du_blocks_read_hydration_statfs_and_idle_eviction() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE mount test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -440,7 +440,7 @@ async fn test_fuse_stat_cloud_size_zero_du_blocks_read_hydration_statfs_and_idle
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_fuse_editor_atomic_save_scratch_and_rename_preserves_box_file_id() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE atomic-save test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -661,7 +661,7 @@ async fn test_fuse_editor_atomic_save_scratch_and_rename_preserves_box_file_id()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_fuse_caller_pid_thumbnailer_storm_guard_and_pinned_override() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE thumbnailer guard test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -874,7 +874,7 @@ async fn test_fuse_caller_pid_thumbnailer_storm_guard_and_pinned_override() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_fuse_live_events_invalidation_and_hydration_cancel() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE events/cancel test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -1241,7 +1241,7 @@ fn create_real_orphaned_enotconn_mount(mountpoint: &Path, app_paths: &AppPaths) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_orphaned_enotconn_fuse_mount_auto_recovery_on_startup() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping orphaned ENOTCONN test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -1345,7 +1345,7 @@ async fn test_orphaned_enotconn_fuse_mount_auto_recovery_on_startup() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_safe_mode_transitions_active_two_way_and_online_only_with_dirty_guards() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE mode-transition test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -1704,7 +1704,7 @@ async fn test_safe_mode_transitions_active_two_way_and_online_only_with_dirty_gu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_fuse_readonly_403_preserves_local_copy_and_folder_crud_and_move_root() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE 403/CRUD/move test: /dev/fuse or fusermount3 unavailable");
         return;
     }

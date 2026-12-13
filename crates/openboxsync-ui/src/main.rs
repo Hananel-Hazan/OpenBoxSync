@@ -2281,4 +2281,79 @@ mod tests {
         assert_eq!(interval_disc, Duration::from_secs(3));
         assert!(!repaint_disc);
     }
+
+    #[test]
+    fn test_next_repaint_delay_wakes_idle_focused_and_disconnected_without_unfocused_cpu_spin() {
+        // Unfocused/minimized idle window: None (0.0% CPU, zero timers)
+        assert_eq!(
+            compute_next_repaint_delay(
+                false,
+                Duration::from_secs(3),
+                false,
+                Duration::from_millis(200)
+            ),
+            None
+        );
+
+        // Focused idle or disconnected window: wakes at remaining 3s poll interval even with 0 mouse events
+        assert_eq!(
+            compute_next_repaint_delay(
+                true,
+                Duration::from_secs(3),
+                false,
+                Duration::from_millis(800)
+            ),
+            Some(Duration::from_millis(2200))
+        );
+        assert_eq!(
+            compute_next_repaint_delay(true, Duration::from_secs(3), false, Duration::from_secs(5)),
+            Some(Duration::from_millis(50))
+        );
+
+        // Busy transfer / active action: 500ms live progress repaint
+        assert_eq!(
+            compute_next_repaint_delay(
+                true,
+                Duration::from_secs(1),
+                true,
+                Duration::from_millis(100)
+            ),
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn test_single_instance_ui_lock_blocks_second_holder_and_serializes_activation_signal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock_path = tmp.path().join(UI_INSTANCE_LOCK_FILENAME);
+        let first = openboxsync_core::platform::AdvisoryFileLock::try_acquire_exclusive(&lock_path)
+            .unwrap();
+        assert!(first.is_some(), "first UI instance must acquire lock");
+
+        let second =
+            openboxsync_core::platform::AdvisoryFileLock::try_acquire_exclusive(&lock_path)
+                .unwrap();
+        assert!(
+            second.is_none(),
+            "duplicate UI launch must detect active lock and hand off instead of opening a second window"
+        );
+
+        let sig = UiActivationSignal {
+            tab: Some("folders".to_string()),
+            open_adopt: false,
+            open_cloud_here: true,
+            target_path: Some(tmp.path().join("Box/Docs").display().to_string()),
+        };
+        let encoded = serde_json::to_vec(&sig).unwrap();
+        let decoded: UiActivationSignal = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, sig);
+
+        drop(first);
+        let third = openboxsync_core::platform::AdvisoryFileLock::try_acquire_exclusive(&lock_path)
+            .unwrap();
+        assert!(
+            third.is_some(),
+            "closing first UI window must release single-instance lock immediately"
+        );
+    }
 }

@@ -14,7 +14,7 @@ use openboxsync_core::ipc::{
 use openboxsync_core::paths::{AppPaths, RealUserHome};
 use openboxsync_core::reconciler::ReconcilePolicy;
 use openboxsync_core::startup::{
-    effective_sync_root_path, initialize_sync_root, probe_fuse_available, MountTable,
+    effective_sync_root_path, initialize_sync_root, require_or_probe_fuse_for_tests, MountTable,
     StartupEnvironment, DEFAULT_STALE_BOXPART_AGE, ROOT_MARKER_FILENAME,
 };
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
@@ -325,7 +325,7 @@ async fn wait_for_mount(mountpoint: &Path, expect_mounted: bool) -> bool {
 /// - restarting the daemon passes `StartupValidator` cleanly and automatically remounts the carve-out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_make_online_only_dirty_block_0b_dehydration_native_sibling_offline_and_restart() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE subfolder test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -647,7 +647,7 @@ async fn test_make_online_only_dirty_block_0b_dehydration_native_sibling_offline
 /// - reading/listing inside the carved-out FUSE mount never triggers parent root syncs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_mount_safe_non_recursive_inotify_dynamic_subdirs_and_fuse_isolation() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE inotify test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -856,7 +856,7 @@ async fn test_mount_safe_non_recursive_inotify_dynamic_subdirs_and_fuse_isolatio
 /// + `ITEM_MOVE` healing into a nested parent subfolder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_rename_online_only_root_and_remote_events_auto_heal() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE rename test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -1147,7 +1147,7 @@ async fn test_rename_online_only_root_and_remote_events_auto_heal() {
 /// verifies disk-vs-disk `paths_overlap` remains strictly forbidden.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_parent_move_and_deselect_with_nested_online_only_carve_outs_and_overlap_guard() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE parent move/deselect test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -1405,7 +1405,7 @@ async fn test_parent_move_and_deselect_with_nested_online_only_carve_outs_and_ov
 ///   hydrates files back onto native disk inside the parent root, and re-attaches `inotify` watches!
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_restore_subtree_local_dirty_staging_guard_and_rehydration() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE restore-local test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -1591,7 +1591,7 @@ async fn test_restore_subtree_local_dirty_staging_guard_and_rehydration() {
 /// -> `rename-root` -> `restore-local` -> `quit` against a live daemon + `wiremock`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_cli_adopt_make_online_only_rename_root_and_restore_local_end_to_end() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping CLI FUSE end-to-end test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -1849,7 +1849,7 @@ async fn test_cli_adopt_make_online_only_rename_root_and_restore_local_end_to_en
 /// - remote `ITEM_TRASH` on a carved-out `OnlineOnly` root unmounts & cleans it safely without issuing Box `DELETE`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_regression_deselect_subtree_enclosing_online_only_remote_trash_and_pause_guards() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE regression test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -2668,7 +2668,7 @@ async fn test_include_subtree_ipc_and_status_exclusions_with_separate_root_guard
 ///    - `openboxsync unpin <dirty-subfolder>` blocks cleanly when unsynced local edits exist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_cli_smart_pin_unpin_converts_restores_and_explains_rejections() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping smart CLI pin/unpin FUSE test: /dev/fuse or fusermount3 unavailable");
         return;
     }

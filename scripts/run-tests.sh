@@ -137,6 +137,7 @@ if [ "$MODE" = "appimage" ] || [ "$MODE" = "release" ]; then
     arm64) ARCH="aarch64" ;;
   esac
   "./dist/OpenBoxSync-${ARCH}.AppImage" --version
+  "./dist/OpenBoxSync-${ARCH}.AppImage" --smoke-check
   "./dist/OpenBoxSync-${ARCH}.AppImage" --home "$STAGE_SMOKE/smoke.home" --ui --smoke-check
   if [ "$MODE" = "release" ]; then
     echo "==> Building standalone headless tarball and verifying zero-GUI smoke-check..."

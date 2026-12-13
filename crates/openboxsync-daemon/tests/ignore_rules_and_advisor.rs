@@ -11,7 +11,7 @@ use openboxsync_core::ipc::{
 use openboxsync_core::paths::{AppPaths, RealUserHome};
 use openboxsync_core::reconciler::ReconcilePolicy;
 use openboxsync_core::startup::{
-    initialize_sync_root, probe_fuse_available, MountTable, StartupEnvironment,
+    initialize_sync_root, require_or_probe_fuse_for_tests, MountTable, StartupEnvironment,
     DEFAULT_STALE_BOXPART_AGE,
 };
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
@@ -892,7 +892,7 @@ async fn test_cli_ignore_subcommands_analyze_root_and_cross_mode_adoption_and_fu
     )
     .unwrap();
 
-    let fuse_ok = probe_fuse_available();
+    let fuse_ok = require_or_probe_fuse_for_tests();
     let online_dir = tmp.path().join("OnlineMount");
     let online_root_opt = if fuse_ok {
         Some(

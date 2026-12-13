@@ -27,7 +27,7 @@ use openboxsync_core::db::HydrationSettings;
 #[cfg(target_os = "linux")]
 use openboxsync_core::hydration::HydrationConfig;
 #[cfg(target_os = "linux")]
-use openboxsync_core::startup::{probe_fuse_available, unmount_fuse_mountpoint};
+use openboxsync_core::startup::{require_or_probe_fuse_for_tests, unmount_fuse_mountpoint};
 #[cfg(target_os = "linux")]
 use std::io::Write as _;
 #[cfg(target_os = "linux")]
@@ -853,7 +853,7 @@ fn stress_multiprocess_fuse_worker_entrypoint() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_stress_multiprocess_online_only_fuse_and_watched_local_sync() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping multi-process FUSE stress test: /dev/fuse or fusermount3 unavailable");
         return;
     }
@@ -1169,7 +1169,7 @@ async fn test_stress_multiprocess_online_only_fuse_and_watched_local_sync() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_stress_fuse_folder_rename_with_dirty_and_uploading_child_files() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE dirty-folder-rename stress test: /dev/fuse unavailable");
         return;
     }

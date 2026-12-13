@@ -938,6 +938,7 @@ impl StateStore {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
             PRAGMA foreign_keys = ON;
             PRAGMA wal_autocheckpoint = 1000;
             PRAGMA busy_timeout = 5000;
@@ -3679,13 +3680,15 @@ impl StateStore {
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
-        let existing_rel: Option<String> = tx
-            .query_row(
+        let existing_rel: Option<String> = {
+            let mut stmt = tx.prepare_cached(
                 "SELECT rel_path FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
-                params![reloc.folder_box_id, reloc.sync_root_id],
-                |r| r.get(0),
-            )
-            .optional()?;
+            )?;
+            stmt.query_row(params![reloc.folder_box_id, reloc.sync_root_id], |r| {
+                r.get(0)
+            })
+            .optional()?
+        };
         let effective_from = existing_rel
             .as_deref()
             .unwrap_or(reloc.from_rel_path)
@@ -3722,15 +3725,17 @@ impl StateStore {
                 // SQLite `substr(s, start)` uses 1-based Unicode character indexing (NOT UTF-8 bytes).
                 let cut_char_idx = (from_trimmed.chars().count() + 2) as i64;
 
-                let descendants_updated = tx.execute(
-                    "UPDATE tracked_items
-                     SET rel_path = ?1 || substr(rel_path, ?2),
-                         updated_at = ?3
-                     WHERE sync_root_id = ?4
-                       AND rel_path >= ?5
-                       AND rel_path < ?6
-                       AND box_id != ?7;",
-                    params![
+                let descendants_updated = {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE tracked_items
+                         SET rel_path = ?1 || substr(rel_path, ?2),
+                             updated_at = ?3
+                         WHERE sync_root_id = ?4
+                           AND rel_path >= ?5
+                           AND rel_path < ?6
+                           AND box_id != ?7;",
+                    )?;
+                    stmt.execute(params![
                         to_slash,
                         cut_char_idx,
                         now,
@@ -3738,21 +3743,23 @@ impl StateStore {
                         from_lower,
                         from_upper,
                         reloc.folder_box_id,
-                    ],
-                )?;
+                    ])?
+                };
                 total_updated += descendants_updated;
 
                 // Keep any `rejected_uploads` rows under the moved folder aligned with the new prefix.
-                tx.execute(
-                    "UPDATE OR REPLACE rejected_uploads
-                     SET rel_path = CASE
-                         WHEN rel_path = ?1 THEN ?2
-                         ELSE ?3 || substr(rel_path, ?4)
-                     END,
-                         updated_at = ?5
-                     WHERE sync_root_id = ?6
-                       AND (rel_path = ?1 OR (rel_path >= ?7 AND rel_path < ?8));",
-                    params![
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE OR REPLACE rejected_uploads
+                         SET rel_path = CASE
+                             WHEN rel_path = ?1 THEN ?2
+                             ELSE ?3 || substr(rel_path, ?4)
+                         END,
+                             updated_at = ?5
+                         WHERE sync_root_id = ?6
+                           AND (rel_path = ?1 OR (rel_path >= ?7 AND rel_path < ?8));",
+                    )?;
+                    stmt.execute(params![
                         from_trimmed,
                         to_trimmed,
                         to_slash,
@@ -3761,38 +3768,40 @@ impl StateStore {
                         reloc.sync_root_id,
                         from_lower,
                         from_upper,
-                    ],
-                )?;
+                    ])?;
+                }
 
                 // Keep any `RelPath` exclusion rules under the moved folder aligned as well.
                 if let Some((_, to_lower, to_upper)) = rel_path_prefix_bounds(to_trimmed) {
-                    tx.execute(
+                    let mut stmt = tx.prepare_cached(
                         "DELETE FROM exclusion_rules
                          WHERE sync_root_id = ?1
                            AND rule_type = 'rel_path'
                            AND (pattern = ?2 OR (pattern >= ?3 AND pattern < ?4))
                            AND NOT (pattern = ?5 OR (pattern >= ?6 AND pattern < ?7));",
-                        params![
-                            reloc.sync_root_id,
-                            to_trimmed,
-                            to_lower,
-                            to_upper,
-                            from_trimmed,
-                            from_lower,
-                            from_upper,
-                        ],
                     )?;
+                    stmt.execute(params![
+                        reloc.sync_root_id,
+                        to_trimmed,
+                        to_lower,
+                        to_upper,
+                        from_trimmed,
+                        from_lower,
+                        from_upper,
+                    ])?;
                 }
-                tx.execute(
-                    "UPDATE OR IGNORE exclusion_rules
-                     SET pattern = CASE
-                         WHEN pattern = ?1 THEN ?2
-                         ELSE ?3 || substr(pattern, ?4)
-                     END
-                     WHERE sync_root_id = ?5
-                       AND rule_type = 'rel_path'
-                       AND (pattern = ?1 OR (pattern >= ?6 AND pattern < ?7));",
-                    params![
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE OR IGNORE exclusion_rules
+                         SET pattern = CASE
+                             WHEN pattern = ?1 THEN ?2
+                             ELSE ?3 || substr(pattern, ?4)
+                         END
+                         WHERE sync_root_id = ?5
+                           AND rule_type = 'rel_path'
+                           AND (pattern = ?1 OR (pattern >= ?6 AND pattern < ?7));",
+                    )?;
+                    stmt.execute(params![
                         from_trimmed,
                         to_trimmed,
                         to_slash,
@@ -3800,8 +3809,8 @@ impl StateStore {
                         reloc.sync_root_id,
                         from_lower,
                         from_upper,
-                    ],
-                )?;
+                    ])?;
+                }
             }
         }
 

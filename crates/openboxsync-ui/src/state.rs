@@ -4423,4 +4423,220 @@ mod tests {
         assert!(ig.boxignore_editor_text.is_empty());
         assert!(!ig.boxignore_editor_dirty);
     }
+
+    #[test]
+    fn test_adoption_step1_config_change_invalidates_stale_preview_and_override() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir_a = tmp.path().join("BoxOld");
+        let dir_b = tmp.path().join("BoxNew");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let mut modal = AdoptionModalState::open(
+            dir_a.display().to_string(),
+            "0".to_string(),
+            "Box".to_string(),
+            SyncMode::ActiveTwoWay,
+        );
+        modal.local_override_path = Some(dir_a.display().to_string());
+        modal.active_job_id = Some("scan-1".to_string());
+        modal.apply_preview(AdoptionPreview {
+            local_dir: dir_a.clone(),
+            box_folder_id: "0".to_string(),
+            options: AdoptionScanOptions::default(),
+            trust_posix_inodes: true,
+            summary: openboxsync_core::adopt::AdoptionSummary::default(),
+            bulk_copy_anomaly: openboxsync_core::adopt::BulkCopyAnomalyInfo::default(),
+            items: Vec::new(),
+            exact_matches_omitted: 0,
+            non_exact_items_omitted: 0,
+            excluded_absent_top_folders: Vec::new(),
+            subfolder_summaries: Vec::new(),
+            case_collisions: Vec::new(),
+        });
+        assert_eq!(modal.step, AdoptionWizardStep::ReviewDiff);
+        assert!(modal.preview_matches_current_inputs());
+
+        // Changing Local Directory via picker or Step 1 input must invalidate stale preview & override.
+        let mut app = UiAppState::new(
+            AppPaths::from_root(tmp.path().join("ui.home")),
+            ActiveTab::Folders,
+        );
+        app.adoption_modal = Some(modal);
+        app.apply_picked_directory(DirPickTarget::AdoptLocalDir, dir_b.clone());
+
+        let updated = app.adoption_modal.as_ref().unwrap();
+        assert_eq!(updated.local_dir, dir_b.display().to_string());
+        assert!(updated.preview.is_none());
+        assert!(updated.local_override_path.is_none());
+        assert!(updated.completed_scan_job_id.is_none());
+        assert!(!updated.preview_matches_current_inputs());
+    }
+
+    #[test]
+    fn test_confirm_stop_sync_modal_and_folder_pagination_append_error_preserves_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut app = UiAppState::new(
+            AppPaths::from_root(tmp.path().join("ui.home")),
+            ActiveTab::Folders,
+        );
+        let root_path = tmp.path().join("Box").display().to_string();
+        app.confirm_stop_sync_modal = Some(ConfirmStopSyncModal {
+            root_id: 7,
+            root_name: "Box".to_string(),
+            effective_path: root_path.clone(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            target_key: path_action_key(&root_path),
+        });
+        assert!(app.confirm_stop_sync_modal.is_some());
+        assert!(app.action_queue.is_empty());
+
+        // Initial page loads 2 items with a `next_marker`.
+        app.folder_cache.apply_listing(
+            BoxFolderListing {
+                folder_id: "0".to_string(),
+                entries: vec![
+                    openboxsync_core::ipc::BoxFolderItemDto {
+                        id: "10".to_string(),
+                        item_type: "folder".to_string(),
+                        name: "Alpha".to_string(),
+                        size: None,
+                        modified_at: None,
+                        selected_root_id: None,
+                        sync_mode: None,
+                    },
+                    openboxsync_core::ipc::BoxFolderItemDto {
+                        id: "20".to_string(),
+                        item_type: "file".to_string(),
+                        name: "report.pdf".to_string(),
+                        size: Some(1024),
+                        modified_at: None,
+                        selected_root_id: None,
+                        sync_mode: None,
+                    },
+                ],
+                next_marker: Some("m-page-2".to_string()),
+                total_count: Some(50),
+            },
+            false,
+        );
+        app.folder_cache.set_append_loading("0");
+        assert!(app.folder_cache.is_append_loading("0"));
+
+        // Failed `Load More...` (`append = true`) must keep loaded rows & marker intact!
+        app.folder_cache
+            .set_error_for_load("0", "temporary 503".to_string(), true);
+        assert!(!app.folder_cache.is_append_loading("0"));
+        assert_eq!(
+            app.folder_cache.append_error_for("0"),
+            Some("temporary 503")
+        );
+        match app.folder_cache.state_for("0") {
+            FolderChildrenState::Loaded {
+                entries,
+                next_marker,
+                ..
+            } => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(next_marker.as_deref(), Some("m-page-2"));
+            }
+            other => panic!("expected Loaded rows preserved on append error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ignore_rules_load_error_and_dirty_boxignore_preserved_across_preset_updates() {
+        let mut ig = IgnoreRulesUiState {
+            busy: false,
+            load_error: Some("IPC request timed out".to_string()),
+            ..IgnoreRulesUiState::default()
+        };
+        // Non-spin condition: `load_error.is_some()` prevents auto-refetch loop until Retry/Refresh.
+        assert!(ig.snapshot.is_none() && !ig.busy && ig.load_error.is_some());
+
+        ig.boxignore_editor_root_id = Some(1);
+        ig.boxignore_editor_text = "*.scratch\nunsaved_user_line/\n".to_string();
+        ig.boxignore_editor_dirty = true;
+
+        // Applying a snapshot from a preset toggle (where on-disk `.boxignore` is still `*.scratch\n`)
+        // must clear `load_error` AND preserve the user's unsaved `.boxignore` edits.
+        ig.apply_snapshot(IgnoreRulesSnapshotDto {
+            protected_builtin_patterns: Vec::new(),
+            presets: Vec::new(),
+            global_rules: Vec::new(),
+            per_root_rules: vec![openboxsync_core::ipc::RootIgnoreRulesDto {
+                root_id: 1,
+                root_name: "Box".to_string(),
+                effective_path: "/tmp/Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                glob_rules: Vec::new(),
+                has_root_boxignore: true,
+                root_boxignore_content: Some("*.scratch\n".to_string()),
+            }],
+        });
+        assert!(ig.load_error.is_none());
+        assert!(ig.boxignore_editor_dirty);
+        assert_eq!(ig.boxignore_editor_text, "*.scratch\nunsaved_user_line/\n");
+
+        // Once `.boxignore` save completes and snapshot matches editor text, `dirty` clears cleanly.
+        ig.apply_snapshot(IgnoreRulesSnapshotDto {
+            protected_builtin_patterns: Vec::new(),
+            presets: Vec::new(),
+            global_rules: Vec::new(),
+            per_root_rules: vec![openboxsync_core::ipc::RootIgnoreRulesDto {
+                root_id: 1,
+                root_name: "Box".to_string(),
+                effective_path: "/tmp/Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                glob_rules: Vec::new(),
+                has_root_boxignore: true,
+                root_boxignore_content: Some("*.scratch\nunsaved_user_line/\n".to_string()),
+            }],
+        });
+        assert!(!ig.boxignore_editor_dirty);
+    }
+
+    #[test]
+    fn test_timeout_vs_socket_down_and_move_cache_dirty_preservation() {
+        assert!(is_daemon_timeout_error("IPC request timed out after 30s"));
+        assert!(!is_daemon_socket_down_error(
+            "IPC request timed out after 30s"
+        ));
+        assert!(is_daemon_socket_down_error(
+            "daemon socket not available: Connection refused"
+        ));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("ui.home"));
+        let mut form = HydrationUiForm::from_paths(&paths);
+        let typed_custom = tmp
+            .path()
+            .join("custom-fast-ssd-cache")
+            .display()
+            .to_string();
+        form.cache_dir_input = typed_custom.clone();
+        form.cache_dir_dirty = true;
+
+        // Periodic `GetHydrationStatus` poll arriving after a failed `MoveHydrationCache`
+        // (`cache_dir_dirty == true`) must NOT silently revert `cache_dir_input` back to old path!
+        let old_dto = HydrationStatusDto {
+            cache_dir: paths.default_hydration_cache_dir().display().to_string(),
+            default_cache_dir: paths.default_hydration_cache_dir().display().to_string(),
+            is_default_cache_dir: true,
+            max_cache_bytes: 10 * 1024 * 1024 * 1024,
+            idle_evict_secs: 300,
+            thumbnailer_guard_bytes: 8 * 1024 * 1024,
+            clean_block_count: 0,
+            clean_cache_bytes: 0,
+            active_read_blocks: 0,
+            dirty_file_count: 0,
+            dirty_locked_bytes: 0,
+            pinned_file_count: 0,
+            pinned_bytes: 0,
+            mounted_online_only_roots: 1,
+        };
+        form.sync_from_dto(&old_dto, false);
+        assert_eq!(form.cache_dir_input, typed_custom);
+        assert!(form.cache_dir_dirty);
+    }
 }

@@ -133,6 +133,10 @@ struct Cli {
     #[arg(long, global = true)]
     no_ui_on_startup: bool,
 
+    /// Internal post-upgrade flag to open --ui once the upgraded daemon finishes booting
+    #[arg(long, hide = true, global = true)]
+    open_ui_on_startup: bool,
+
     /// Do not automatically start the background sync daemon when launching --ui
     #[arg(long, hide = true, global = true)]
     no_auto_start_daemon: bool,
@@ -826,6 +830,14 @@ async fn async_main() -> Result<()> {
     }
     let paths = AppPaths::resolve_for_mode(cli.home.clone(), system_mode)?;
 
+    if cli.smoke_check && !cli.has_explicit_ui_flag() && cli.command.is_none() {
+        println!(
+            "openboxsync smoke-check ok (version={}, arch={})",
+            openboxsync_core::APP_VERSION,
+            std::env::consts::ARCH
+        );
+        return Ok(());
+    }
     if cli.has_explicit_ui_flag() {
         if system_mode {
             bail!("`--ui` cannot be combined with `--system`; open `--ui` as your regular desktop user to view read-only system backup status");
@@ -1063,6 +1075,21 @@ async fn run_daemon_entrypoint(
     cfg.enable_background_update_checks = !system_mode;
     cfg.spawn_ui_on_startup =
         !headless_mode && !cli.no_ui_on_startup && !cli.no_tray && has_graphical_display;
+    cfg.force_spawn_ui_on_startup =
+        cli.open_ui_on_startup && !headless_mode && has_graphical_display;
+    let mut extra_relaunch = Vec::new();
+    if cli.headless {
+        extra_relaunch.push("--headless".to_string());
+    }
+    if let Some(ref fmt) = cli.log_format {
+        extra_relaunch.push("--log-format".to_string());
+        extra_relaunch.push(fmt.clone());
+    }
+    if cli.debounce_ms != 1500 {
+        extra_relaunch.push("--debounce-ms".to_string());
+        extra_relaunch.push(cli.debounce_ms.to_string());
+    }
+    cfg.relaunch_extra_cli_args = extra_relaunch;
     cfg.settle_debounce = Duration::from_millis(cli.debounce_ms.max(50));
     cfg.initial_max_upload_kbps = cli.max_upload_kbps;
     cfg.initial_max_download_kbps = cli.max_download_kbps;
@@ -3853,6 +3880,10 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
     }
 
     if daemon_running {
+        let old_pid = match IpcClient::send(&sock, &IpcRequest::Status).await {
+            Ok(IpcResponse::Ok(IpcPayload::Status(st))) => Some(st.pid),
+            _ => None,
+        };
         let resp = IpcClient::send_with_timeout(
             &sock,
             &IpcRequest::ApplySelfUpdate {
@@ -3872,13 +3903,23 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
                 },
             ) => {
                 if restarting_daemon {
-                    // Wait briefly for the old daemon to release `run.sock` and the upgraded daemon to bind.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    for _ in 0..35 {
-                        if is_socket_alive(&sock).await {
-                            break;
-                        }
+                    // Wait for the old daemon PID to release `run.sock` and the newly spawned
+                    // daemon PID to bind and answer `Status` (never mistaking the shutting-down
+                    // old socket for the upgraded daemon).
+                    for _ in 0..80 {
                         tokio::time::sleep(Duration::from_millis(100)).await;
+                        if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+                            IpcClient::send_with_timeout(
+                                &sock,
+                                &IpcRequest::Status,
+                                Duration::from_millis(500),
+                            )
+                            .await
+                        {
+                            if old_pid.is_none_or(|prev| st.pid != prev) {
+                                break;
+                            }
+                        }
                     }
                 }
                 if args.json {

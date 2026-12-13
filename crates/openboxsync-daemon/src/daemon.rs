@@ -63,7 +63,7 @@ use openboxsync_core::ipc::{
     MAX_IPC_MESSAGE_BYTES,
 };
 use openboxsync_core::paths::{
-    open_url_on_host, spawn_detached_daemon_with_target, write_file_atomic_preserve_dir, AppPaths,
+    open_url_on_host, spawn_detached_daemon_with_options, write_file_atomic_preserve_dir, AppPaths,
     DaemonLaunchExecutable, DetachedDaemonLaunch,
 };
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
@@ -89,9 +89,10 @@ use openboxsync_core::startup::{
 use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
 use openboxsync_core::updater::{
     check_for_updates, download_verify_and_swap_appimage, is_periodic_update_check_due,
-    load_cached_update_status, resolve_installed_appimage_path, set_auto_update_check_enabled,
-    set_skipped_update_version, skipped_update_version, UpdaterConfig,
-    META_UPDATE_LAST_NOTIFIED_VERSION,
+    load_cached_update_status, resolve_installed_appimage_path, rollback_from_prev_appimage,
+    set_auto_update_check_enabled, set_skipped_update_version, skipped_update_version,
+    sweep_stale_appimage_update_artifacts, SemVer, UpdaterConfig,
+    META_PENDING_UPGRADE_COMPLETE_NOTICE, META_UPDATE_LAST_NOTIFIED_VERSION,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -145,6 +146,8 @@ pub struct DaemonConfig {
     pub initial_max_download_kbps: Option<u64>,
     pub initial_low_freq_scan_interval_secs: Option<u64>,
     pub spawn_ui_on_startup: bool,
+    pub force_spawn_ui_on_startup: bool,
+    pub relaunch_extra_cli_args: Vec<String>,
     pub settle_debounce: Duration,
     pub low_freq_check_interval: Duration,
     pub event_poll_fallback_interval: Duration,
@@ -179,6 +182,8 @@ impl DaemonConfig {
             initial_max_download_kbps: None,
             initial_low_freq_scan_interval_secs: None,
             spawn_ui_on_startup: false,
+            force_spawn_ui_on_startup: false,
+            relaunch_extra_cli_args: Vec::new(),
             settle_debounce: DEFAULT_SETTLE_DEBOUNCE,
             low_freq_check_interval: Duration::from_secs(60),
             event_poll_fallback_interval: Duration::from_secs(30),
@@ -385,6 +390,8 @@ pub struct DaemonController {
     bandwidth_limiter: Arc<BandwidthLimiter>,
     low_freq_scan_interval_ms: AtomicU64,
     spawn_relaunch_after_shutdown: bool,
+    relaunch_extra_cli_args: Vec<String>,
+    self_update_in_progress: Arc<AtomicBool>,
     last_notified_move_rejection_id: AtomicI64,
     pending_self_update_relaunch: StdMutex<Option<PendingSelfUpdateRelaunch>>,
     last_adoption_preview: Arc<Mutex<Option<(Instant, AdoptionPreview)>>>,
@@ -530,7 +537,12 @@ impl DaemonHandle {
                     no_tray: !self.controller.enable_tray,
                     no_notifications: !self.controller.enable_notifications,
                 };
-                match spawn_detached_daemon_with_target(&target, &launch, relaunch.relaunch_ui) {
+                match spawn_detached_daemon_with_options(
+                    &target,
+                    &launch,
+                    relaunch.relaunch_ui,
+                    &self.controller.relaunch_extra_cli_args,
+                ) {
                     Ok(new_pid) => {
                         tracing::info!(
                             new_pid,
@@ -540,9 +552,12 @@ impl DaemonHandle {
                         );
                     }
                     Err(err) => {
+                        let rolled_back =
+                            rollback_from_prev_appimage(&relaunch.appimage_path).unwrap_or(false);
                         tracing::error!(
                             error = %err,
                             appimage = %relaunch.appimage_path.display(),
+                            rolled_back,
                             "failed to relaunch upgraded OpenBoxSync AppImage after shutdown"
                         );
                     }
@@ -842,6 +857,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         bandwidth_limiter: Arc::clone(&bandwidth_limiter),
         low_freq_scan_interval_ms: AtomicU64::new(initial_low_freq_ms),
         spawn_relaunch_after_shutdown: config.spawn_relaunch_after_shutdown,
+        relaunch_extra_cli_args: config.relaunch_extra_cli_args.clone(),
+        self_update_in_progress: Arc::new(AtomicBool::new(false)),
         last_notified_move_rejection_id: AtomicI64::new(initial_activity_watermark),
         pending_self_update_relaunch: StdMutex::new(None),
         last_adoption_preview: Arc::new(Mutex::new(None)),
@@ -952,6 +969,44 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             .await;
     } else if initial_phase == DaemonPhase::NeedsFirstRunSetup && config.spawn_ui_on_startup {
         controller.spawn_ui_helper("--setup");
+    } else if config.force_spawn_ui_on_startup {
+        controller.spawn_ui_helper("");
+    }
+
+    // Sweep any leftover `.prev` rollback backup or dead `.new.<pid>` staging artifacts now that
+    // the upgraded daemon has passed startup validation, and emit any pending upgrade-complete notice.
+    if let Some(appimage_file) =
+        resolve_installed_appimage_path(controller.appimage_path_override.as_deref())
+    {
+        sweep_stale_appimage_update_artifacts(&appimage_file);
+    }
+    if let Ok(Some(pending_notice)) = controller
+        .store
+        .get_meta(META_PENDING_UPGRADE_COMPLETE_NOTICE)
+    {
+        let target_ver = pending_notice
+            .split_once("->")
+            .map(|(_, rhs)| rhs.trim())
+            .unwrap_or(pending_notice.trim());
+        let matches_current = match (
+            SemVer::parse(&controller.current_version),
+            SemVer::parse(target_ver),
+        ) {
+            (Ok(cur), Ok(tgt)) => cur >= tgt,
+            _ => controller.current_version == target_ver,
+        };
+        let _ = controller
+            .store
+            .delete_meta(META_PENDING_UPGRADE_COMPLETE_NOTICE);
+        if matches_current {
+            notifier
+                .notify(
+                    &format!("OpenBoxSync Upgraded to v{}", controller.current_version),
+                    "All settings and sync folders preserved.",
+                    NotificationUrgency::Normal,
+                )
+                .await;
+        }
     }
 
     // 2. StatusNotifierItem system tray (never pass SQLite `store` into live D-Bus `AboutToShow`)
@@ -7105,7 +7160,54 @@ impl DaemonController {
             ));
         };
 
+        if self
+            .self_update_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err((
+                "update_in_progress",
+                "An OpenBoxSync upgrade is already in progress.".to_string(),
+            ));
+        }
+
+        struct SelfUpdateGuard {
+            flag: Arc<AtomicBool>,
+            exec: TwoLaneExecutor,
+            resume_on_drop: bool,
+        }
+        impl Drop for SelfUpdateGuard {
+            fn drop(&mut self) {
+                self.flag.store(false, Ordering::Release);
+                if self.resume_on_drop {
+                    self.exec.resume();
+                }
+            }
+        }
+        let was_user_paused = self.state.lock().await.user_paused;
+        self.executor.pause();
+        let mut update_guard = SelfUpdateGuard {
+            flag: Arc::clone(&self.self_update_in_progress),
+            exec: self.executor.clone(),
+            resume_on_drop: !was_user_paused,
+        };
+
         // Ensure no active OnlineOnly staging file is currently mid-upload or active transfer in flight.
+        if let Some(hyd) = self.current_hydration().await {
+            if tokio::time::timeout(
+                Duration::from_secs(5),
+                hyd.wait_for_active_uploads(Some(&self.shutdown_cancel)),
+            )
+            .await
+            .is_err()
+            {
+                return Err((
+                    "transfers_in_flight",
+                    "Please wait for active Online-Only file uploads to finish before upgrading."
+                        .to_string(),
+                ));
+            }
+        }
         let metrics = self.executor.metrics();
         if metrics.fast_in_flight + metrics.heavy_in_flight > 0 {
             return Err((
@@ -7135,6 +7237,15 @@ impl DaemonController {
             ));
         };
 
+        let recheck_metrics = self.executor.metrics();
+        if recheck_metrics.fast_in_flight + recheck_metrics.heavy_in_flight > 0 {
+            return Err((
+                "transfers_in_flight",
+                "A file transfer started while checking for updates — please retry once transfers finish."
+                    .to_string(),
+            ));
+        }
+
         let outcome = download_verify_and_swap_appimage(
             &self.updater_config,
             &release,
@@ -7143,6 +7254,12 @@ impl DaemonController {
         )
         .await
         .map_err(|e| ("update_failed", e.to_string()))?;
+
+        update_guard.resume_on_drop = false;
+        let _ = self.store.set_meta(
+            META_PENDING_UPGRADE_COMPLETE_NOTICE,
+            &format!("{}->{}", outcome.old_version, outcome.new_version),
+        );
 
         if skipped_update_version(&self.store)
             .ok()

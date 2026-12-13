@@ -1,4 +1,5 @@
 use crate::db::{format_utc, DbError, StateStore};
+use crate::paths::{sanitize_host_command_env, RealUserHome};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -25,6 +27,7 @@ pub const META_UPDATE_LAST_CHECKED_AT: &str = "update_last_checked_at";
 pub const META_UPDATE_SKIPPED_VERSION: &str = "update_skipped_version";
 pub const META_UPDATE_CACHED_RELEASE_JSON: &str = "update_cached_release_json";
 pub const META_UPDATE_LAST_NOTIFIED_VERSION: &str = "update_last_notified_version";
+pub const META_PENDING_UPGRADE_COMPLETE_NOTICE: &str = "update_pending_complete_notice";
 
 const MAX_CHECKSUM_BYTES: usize = 256 * 1024;
 const MAX_APPIMAGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -72,6 +75,11 @@ pub enum UpdateError {
         "downloaded AppImage failed binary header check ({0}); existing binary was left untouched"
     )]
     InvalidAppImageHeader(String),
+
+    #[error(
+        "downloaded AppImage failed pre-swap `--smoke-check` execution ({0}); existing binary was left untouched"
+    )]
+    SmokeCheckFailed(String),
 
     #[error("downloaded asset exceeded maximum allowed size ({max_bytes} bytes)")]
     AssetTooLarge { max_bytes: u64 },
@@ -273,6 +281,7 @@ pub struct UpdaterConfig {
     pub download_timeout: Duration,
     pub arch: Option<TargetArch>,
     pub require_appimage_magic: bool,
+    pub run_smoke_check_before_swap: bool,
 }
 
 impl Default for UpdaterConfig {
@@ -289,6 +298,7 @@ impl Default for UpdaterConfig {
             download_timeout: Duration::from_secs(300),
             arch: TargetArch::current().ok(),
             require_appimage_magic: true,
+            run_smoke_check_before_swap: true,
         }
     }
 }
@@ -327,20 +337,142 @@ pub struct SwappedUpdateOutcome {
     pub appimage_path: PathBuf,
     pub sha256_hex: String,
     pub bytes_written: u64,
+    #[serde(default)]
+    pub prev_backup_path: Option<PathBuf>,
 }
 
-/// Resolves the installed outer `.AppImage` path (`--appimage-path` override or `$APPIMAGE`).
+fn canonicalize_if_symlink(path: &Path) -> PathBuf {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(resolved) = fs::canonicalize(path) {
+            return crate::platform::strip_windows_extended_prefix_path(&resolved);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Resolves the installed outer `.AppImage` path (`--appimage-path` override or `$APPIMAGE`),
+/// dereferencing symlinks so atomic `rename(2)` updates the underlying binary rather than
+/// clobbering a user's `~/bin/openboxsync` symlink.
 pub fn resolve_installed_appimage_path(override_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(explicit) = override_path.filter(|p| !p.as_os_str().is_empty()) {
         if explicit.is_file() {
-            return Some(explicit.to_path_buf());
+            return Some(canonicalize_if_symlink(explicit));
         }
     }
     let from_env = env::var_os("APPIMAGE").map(PathBuf::from)?;
     if !from_env.as_os_str().is_empty() && from_env.is_file() {
-        Some(from_env)
+        Some(canonicalize_if_symlink(&from_env))
     } else {
         None
+    }
+}
+
+/// Returns `true` when both `appimage_path` and its parent directory are writable by the current
+/// user (false for root-owned system installs such as `/opt` or `/usr/local/bin`).
+pub fn is_appimage_target_writable(appimage_path: &Path) -> bool {
+    let parent_dir = appimage_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !appimage_path.is_file() || !parent_dir.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_file) = CString::new(appimage_path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let Ok(c_dir) = CString::new(parent_dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe {
+            libc::access(c_file.as_ptr(), libc::W_OK) == 0
+                && libc::access(c_dir.as_ptr(), libc::W_OK) == 0
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(appimage_path).is_ok_and(|m| !m.permissions().readonly())
+            && fs::metadata(parent_dir).is_ok_and(|m| !m.permissions().readonly())
+    }
+}
+
+/// Returns the sibling rollback backup path `<parent>/.<filename>.prev` for `target_appimage_path`.
+pub fn sibling_prev_appimage_path(target_appimage_path: &Path) -> PathBuf {
+    let parent_dir = target_appimage_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = target_appimage_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("OpenBoxSync.AppImage");
+    parent_dir.join(format!(".{base_name}.prev"))
+}
+
+/// Atomically restores `<parent>/.<filename>.prev` over `target_appimage_path` if a pre-handoff
+/// relaunch of the newly swapped AppImage fails.
+pub fn rollback_from_prev_appimage(target_appimage_path: &Path) -> io::Result<bool> {
+    let prev = sibling_prev_appimage_path(target_appimage_path);
+    if !prev.is_file() {
+        return Ok(false);
+    }
+    fs::rename(&prev, target_appimage_path)?;
+    Ok(true)
+}
+
+/// Sweeps any leftover `.<filename>.prev` rollback backup and orphan `.<filename>.new.<dead_pid>.*`
+/// staging files next to `target_appimage_path` once the upgraded daemon has started healthy.
+pub fn sweep_stale_appimage_update_artifacts(target_appimage_path: &Path) {
+    let parent_dir = target_appimage_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(base_name) = target_appimage_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let prev_name = format!(".{base_name}.prev");
+    let new_prefix = format!(".{base_name}.new.");
+    let my_pid = std::process::id();
+
+    let Ok(rd) = fs::read_dir(parent_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str == prev_name {
+            let _ = fs::remove_file(entry.path());
+        } else if let Some(rest) = name_str.strip_prefix(&new_prefix) {
+            let pid_alive = rest
+                .split('.')
+                .next()
+                .and_then(|p| p.parse::<u32>().ok())
+                .is_some_and(|pid| pid == my_pid || is_pid_currently_alive(pid));
+            if !pid_alive {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn is_pid_currently_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -414,7 +546,7 @@ pub fn load_cached_update_status(
     let last_checked_at = store.get_meta(META_UPDATE_LAST_CHECKED_AT).ok().flatten();
     let skipped_version = skipped_update_version(store).ok().flatten();
     let appimage = resolve_installed_appimage_path(override_appimage_path);
-    let can_self_update_in_place = appimage.is_some();
+    let can_self_update_in_place = appimage.as_deref().is_some_and(is_appimage_target_writable);
     let appimage_path = appimage.map(|p| p.display().to_string());
 
     let cached_release: Option<ReleaseInfo> = store
@@ -583,6 +715,9 @@ pub async fn download_verify_and_swap_appimage(
         .arch
         .ok_or_else(|| UpdateError::UnsupportedArch(env::consts::ARCH.to_string()))?;
 
+    let target_resolved = canonicalize_if_symlink(target_appimage_path);
+    let target_appimage_path = target_resolved.as_path();
+
     let parent_dir = target_appimage_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -591,6 +726,13 @@ pub async fn download_verify_and_swap_appimage(
         return Err(UpdateError::TargetNotWritable {
             path: target_appimage_path.display().to_string(),
             detail: format!("parent directory '{}' does not exist", parent_dir.display()),
+        });
+    }
+    if target_appimage_path.exists() && !is_appimage_target_writable(target_appimage_path) {
+        return Err(UpdateError::TargetNotWritable {
+            path: target_appimage_path.display().to_string(),
+            detail: "install directory or AppImage file is read-only for the current user"
+                .to_string(),
         });
     }
 
@@ -674,9 +816,37 @@ pub async fn download_verify_and_swap_appimage(
     // 5. Mandatory ELF64 + CPU architecture + Type-2 AppImage header verification.
     verify_appimage_elf_header(&temp_path, arch, config.require_appimage_magic)?;
 
-    // 6. Set `0755` executable permissions and atomically `rename(2)` over `target_appimage_path`.
+    // 6. Set `0755` executable permissions (tolerating non-POSIX `exFAT`/`NTFS` `chmod` errors),
+    //    run `<AppImage>.new --smoke-check` to prove host `glibc` & mount execution before touching
+    //    the installed binary, save a `.<filename>.prev` rollback backup, and atomically `rename(2)`.
     #[cfg(unix)]
-    fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755))?;
+    if let Err(chmod_err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)) {
+        let non_posix_perm_err = matches!(
+            chmod_err.raw_os_error(),
+            Some(libc::EPERM | libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+        );
+        if !non_posix_perm_err {
+            return Err(UpdateError::Io(chmod_err));
+        }
+    }
+
+    if config.run_smoke_check_before_swap {
+        let smoke_target = temp_path.clone();
+        tokio::task::spawn_blocking(move || run_appimage_smoke_check(&smoke_target))
+            .await
+            .map_err(|e| UpdateError::SmokeCheckFailed(format!("smoke-check join error: {e}")))??;
+    }
+
+    let prev_backup_path = if target_appimage_path.is_file() {
+        let prev = sibling_prev_appimage_path(target_appimage_path);
+        let _ = fs::remove_file(&prev);
+        let backed_up = fs::hard_link(target_appimage_path, &prev)
+            .or_else(|_| fs::copy(target_appimage_path, &prev).map(|_| ()))
+            .is_ok();
+        backed_up.then_some(prev)
+    } else {
+        None
+    };
 
     fs::rename(&temp_path, target_appimage_path)?;
     guard.armed = false;
@@ -693,7 +863,63 @@ pub async fn download_verify_and_swap_appimage(
         appimage_path: target_appimage_path.to_path_buf(),
         sha256_hex: actual_sha256,
         bytes_written,
+        prev_backup_path,
     })
+}
+
+fn run_appimage_smoke_check(candidate_path: &Path) -> Result<(), UpdateError> {
+    let mut cmd = Command::new(candidate_path);
+    if let Ok(rh) = RealUserHome::resolve() {
+        sanitize_host_command_env(&mut cmd, &rh, None);
+    }
+    cmd.arg("--smoke-check")
+        .env("APPIMAGE_EXTRACT_AND_RUN", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        UpdateError::SmokeCheckFailed(format!(
+            "failed to execute `{}`: {e}",
+            candidate_path.display()
+        ))
+    })?;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut stderr_buf = String::new();
+                if let Some(mut err_pipe) = child.stderr.take() {
+                    let _ = err_pipe.read_to_string(&mut stderr_buf);
+                }
+                let detail = summarize_release_notes(stderr_buf.trim(), 240);
+                return Err(UpdateError::SmokeCheckFailed(if detail.is_empty() {
+                    format!("exited with status {status}")
+                } else {
+                    format!("exited with status {status}: {detail}")
+                }));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(UpdateError::SmokeCheckFailed(
+                        "timed out after 20s".to_string(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(UpdateError::SmokeCheckFailed(format!("wait error: {e}")));
+            }
+        }
+    }
 }
 
 async fn resolve_expected_sha256(

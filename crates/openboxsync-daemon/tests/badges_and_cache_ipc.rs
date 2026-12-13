@@ -14,7 +14,7 @@ use openboxsync_core::startup::{
     initialize_sync_root, MountTable, StartupEnvironment, DEFAULT_STALE_BOXPART_AGE,
 };
 #[cfg(target_os = "linux")]
-use openboxsync_core::startup::{probe_fuse_available, unmount_fuse_mountpoint};
+use openboxsync_core::startup::{require_or_probe_fuse_for_tests, unmount_fuse_mountpoint};
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
 use serde_json::json;
 use sha1::{Digest, Sha1};
@@ -250,7 +250,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_hydration_cache_ipc_settings_move_empty_and_pin_unpin() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping hydration cache IPC + FUSE test: /dev/fuse unavailable");
         return;
     }
@@ -824,7 +824,7 @@ async fn test_query_path_badges_recursive_rollup_across_disk_roots_precedence() 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_fuse_xattr_status_and_pin_read_write_remove_and_rollup() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping FUSE xattr test: /dev/fuse unavailable");
         return;
     }
@@ -1009,7 +1009,7 @@ async fn test_fuse_xattr_status_and_pin_read_write_remove_and_rollup() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_python_filemanager_extension_ipc_and_gio_emblems() {
-    if !probe_fuse_available() {
+    if !require_or_probe_fuse_for_tests() {
         eprintln!("skipping Python badge integration test: /dev/fuse unavailable");
         return;
     }

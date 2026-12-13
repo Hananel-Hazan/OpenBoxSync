@@ -344,162 +344,158 @@ struct WatcherCallbackCtx {
 
 impl WatcherCallbackCtx {
     fn create_recommended_watcher(&self) -> Result<RecommendedWatcher, notify::Error> {
-        let state_for_cb = Arc::clone(&self.state);
-        let suppress_for_cb = Arc::clone(&self.suppression);
-        let dyn_tx_for_cb = self.dyn_tx.clone();
-        let raw_tx_for_cb = self.raw_tx.clone();
-
-        // NOTE: Never call `watcher.watch` / `watcher.unwatch` or issue VFS syscalls into FUSE
-        // mounts from inside `notify`'s event-loop callback; forward dynamic watch updates over
-        // `dyn_tx_for_cb` to `dynamic_watch_task` so no deadlock with `notify`'s EventLoop can occur.
+        let ctx_for_cb = self.clone();
         notify::recommended_watcher(move |res: notify::Result<Event>| {
-            let event = match res {
-                Ok(ev) => ev,
-                Err(err) => {
-                    tracing::warn!(error = %err, "inotify watcher reported error");
-                    return;
-                }
+            ctx_for_cb.handle_notify_event(res);
+        })
+    }
+
+    fn handle_notify_event(&self, res: notify::Result<Event>) {
+        let state_for_cb = &self.state;
+        let suppress_for_cb = &self.suppression;
+        let dyn_tx_for_cb = &self.dyn_tx;
+        let raw_tx_for_cb = &self.raw_tx;
+
+        let event = match res {
+            Ok(ev) => ev,
+            Err(err) => {
+                tracing::warn!(error = %err, "inotify watcher reported error");
+                return;
+            }
+        };
+
+        // Check `need_rescan()` (`IN_Q_OVERFLOW`) BEFORE `is_relevant_event_kind` because
+        // kernel queue overflow arrives as `EventKind::Other` with `Flag::Rescan`.
+        let need_rescan = event.need_rescan();
+        if !need_rescan && !is_relevant_event_kind(&event.kind) {
+            return;
+        }
+
+        let now = Instant::now();
+
+        if need_rescan && event.paths.is_empty() {
+            let root_pairs: Vec<(i64, PathBuf)> = {
+                let guard = state_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .roots
+                    .iter()
+                    .map(|(&id, st)| (id, st.root_dir.clone()))
+                    .collect()
             };
-
-            // Check `need_rescan()` (`IN_Q_OVERFLOW`) BEFORE `is_relevant_event_kind` because
-            // kernel queue overflow arrives as `EventKind::Other` with `Flag::Rescan`.
-            let need_rescan = event.need_rescan();
-            if !need_rescan && !is_relevant_event_kind(&event.kind) {
-                return;
-            }
-
-            let now = Instant::now();
-
-            if need_rescan && event.paths.is_empty() {
-                let root_pairs: Vec<(i64, PathBuf)> = {
-                    let guard = state_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .roots
-                        .iter()
-                        .map(|(&id, st)| (id, st.root_dir.clone()))
-                        .collect()
-                };
-                for (root_id, root_dir) in &root_pairs {
-                    let _ =
-                        dyn_tx_for_cb.send(DynamicWatchCmd::ResyncRootDirs { root_id: *root_id });
-                    let suppressed = {
-                        let mut guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.is_root_suppressed(*root_id, now)
-                    };
-                    if !suppressed {
-                        let _ = raw_tx_for_cb.send(RawWatchChange {
-                            root_id: *root_id,
-                            path: root_dir.clone(),
-                            dirty_prefix: None,
-                            boxignore_dir: None,
-                            shallow_dir: false,
-                            top_leaf: false,
-                            shallow_root: false,
-                            force_full: true,
-                        });
-                    }
-                }
-                return;
-            }
-
-            for path in event.paths {
-                if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(is_builtin_local_ignored_name)
-                {
-                    continue;
-                }
-
-                // Match the deepest watched ActiveTwoWay root containing this path and check
-                // lexical exclusions / carved-out OnlineOnly skip paths BEFORE any VFS syscalls.
-                let matched = {
-                    let guard = state_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .roots
-                        .iter()
-                        .filter(|(_, st)| path == st.root_dir || path.starts_with(&st.root_dir))
-                        .max_by_key(|(_, st)| st.root_dir.as_os_str().len())
-                        .map(|(&id, st)| {
-                            let is_watched_dir = st.watched_dirs.contains(&path);
-                            (
-                                id,
-                                st.root_dir.clone(),
-                                st.is_event_excluded_lexical(&path, is_watched_dir),
-                                is_watched_dir,
-                            )
-                        })
-                };
-
-                let Some((root_id, root_dir, is_excluded, is_watched_dir)) = matched else {
-                    continue;
-                };
-                if is_excluded {
-                    continue;
-                }
-
-                // Maintain per-directory `NonRecursive` watches even during `suppress_until`
-                // so remote sync downloads creating new subdirectories are immediately watched.
-                if need_rescan {
-                    let _ = dyn_tx_for_cb.send(DynamicWatchCmd::ResyncRootDirs { root_id });
-                } else {
-                    match &event.kind {
-                        EventKind::Create(
-                            CreateKind::Folder | CreateKind::Any | CreateKind::Other,
-                        ) => {
-                            let _ = dyn_tx_for_cb.send(DynamicWatchCmd::EnsureDirTree {
-                                root_id,
-                                path: path.clone(),
-                            });
-                        }
-                        EventKind::Modify(ModifyKind::Name(_))
-                        | EventKind::Remove(
-                            RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other,
-                        ) => {
-                            let _ =
-                                dyn_tx_for_cb.send(DynamicWatchCmd::RefreshAfterRenameOrRemove {
-                                    root_id,
-                                    path: path.clone(),
-                                });
-                        }
-                        _ => {}
-                    }
-                }
-
+            for (root_id, root_dir) in &root_pairs {
+                let _ = dyn_tx_for_cb.send(DynamicWatchCmd::ResyncRootDirs { root_id: *root_id });
                 let suppressed = {
                     let mut guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.is_path_suppressed(root_id, &root_dir, &path, now)
+                    guard.is_root_suppressed(*root_id, now)
                 };
-                if suppressed {
-                    continue;
+                if !suppressed {
+                    let _ = raw_tx_for_cb.send(RawWatchChange {
+                        root_id: *root_id,
+                        path: root_dir.clone(),
+                        dirty_prefix: None,
+                        boxignore_dir: None,
+                        shallow_dir: false,
+                        top_leaf: false,
+                        shallow_root: false,
+                        force_full: true,
+                    });
                 }
-
-                let is_known_or_folder_event = is_watched_dir
-                    || matches!(
-                        event.kind,
-                        EventKind::Create(CreateKind::Folder)
-                            | EventKind::Remove(RemoveKind::Folder)
-                    );
-                let (dirty_prefix, boxignore_dir, shallow_dir, top_leaf, shallow_root, force_full) =
-                    classify_watch_path(
-                        &root_dir,
-                        &path,
-                        &event.kind,
-                        is_known_or_folder_event,
-                        need_rescan,
-                    );
-                let _ = raw_tx_for_cb.send(RawWatchChange {
-                    root_id,
-                    path,
-                    dirty_prefix,
-                    boxignore_dir,
-                    shallow_dir,
-                    top_leaf,
-                    shallow_root,
-                    force_full,
-                });
             }
-        })
+            return;
+        }
+
+        for path in event.paths {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_builtin_local_ignored_name)
+            {
+                continue;
+            }
+
+            // Match the deepest watched ActiveTwoWay root containing this path and check
+            // lexical exclusions / carved-out OnlineOnly skip paths BEFORE any VFS syscalls.
+            let matched = {
+                let guard = state_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .roots
+                    .iter()
+                    .filter(|(_, st)| path == st.root_dir || path.starts_with(&st.root_dir))
+                    .max_by_key(|(_, st)| st.root_dir.as_os_str().len())
+                    .map(|(&id, st)| {
+                        let is_watched_dir = st.watched_dirs.contains(&path);
+                        (
+                            id,
+                            st.root_dir.clone(),
+                            st.is_event_excluded_lexical(&path, is_watched_dir),
+                            is_watched_dir,
+                        )
+                    })
+            };
+
+            let Some((root_id, root_dir, is_excluded, is_watched_dir)) = matched else {
+                continue;
+            };
+            if is_excluded {
+                continue;
+            }
+
+            // Maintain per-directory `NonRecursive` watches even during `suppress_until`
+            // so remote sync downloads creating new subdirectories are immediately watched.
+            if need_rescan {
+                let _ = dyn_tx_for_cb.send(DynamicWatchCmd::ResyncRootDirs { root_id });
+            } else {
+                match &event.kind {
+                    EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other) => {
+                        let _ = dyn_tx_for_cb.send(DynamicWatchCmd::EnsureDirTree {
+                            root_id,
+                            path: path.clone(),
+                        });
+                    }
+                    EventKind::Modify(ModifyKind::Name(_))
+                    | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other) =>
+                    {
+                        let _ = dyn_tx_for_cb.send(DynamicWatchCmd::RefreshAfterRenameOrRemove {
+                            root_id,
+                            path: path.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            let suppressed = {
+                let mut guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
+                guard.is_path_suppressed(root_id, &root_dir, &path, now)
+            };
+            if suppressed {
+                continue;
+            }
+
+            let is_known_or_folder_event = is_watched_dir
+                || matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+                );
+            let (dirty_prefix, boxignore_dir, shallow_dir, top_leaf, shallow_root, force_full) =
+                classify_watch_path(
+                    &root_dir,
+                    &path,
+                    &event.kind,
+                    is_known_or_folder_event,
+                    need_rescan,
+                );
+            let _ = raw_tx_for_cb.send(RawWatchChange {
+                root_id,
+                path,
+                dirty_prefix,
+                boxignore_dir,
+                shallow_dir,
+                top_leaf,
+                shallow_root,
+                force_full,
+            });
+        }
     }
 }
 
@@ -575,6 +571,12 @@ impl ActiveFolderWatcher {
     /// Synchronizes `inotify` per-directory `NonRecursive` watches with no extra SQLite exclusions.
     pub fn sync_roots(&mut self, roots: &[SyncRoot]) -> Result<(), notify::Error> {
         self.sync_roots_with_exclusions(roots, &HashMap::new())
+    }
+
+    /// Feeds a synthetic `notify::Event` (such as an `IN_Q_OVERFLOW` `Flag::Rescan` event) directly
+    /// through the watcher's live callback classification & debounce pipeline.
+    pub fn inject_notify_event_for_test(&self, event: Event) {
+        self.cb_ctx.handle_notify_event(Ok(event));
     }
 
     /// Synchronizes mount-boundary-safe `NonRecursive` `inotify` watches so ONLY enabled

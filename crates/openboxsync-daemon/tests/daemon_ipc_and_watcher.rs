@@ -1750,6 +1750,7 @@ async fn test_self_update_ipc_rejects_tampered_checksum_and_atomically_swaps_ver
         download_timeout: Duration::from_secs(10),
         arch: Some(arch),
         require_appimage_magic: true,
+        run_smoke_check_before_swap: false,
     };
 
     let daemon = start_daemon(cfg).await.unwrap();
