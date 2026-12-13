@@ -44,7 +44,21 @@ pub const DEFAULT_MAX_LOCAL_DELETES_PER_BATCH: usize = 50;
 pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_REMOTE_CRAWL_CONCURRENCY: usize = 8;
 pub const DEFAULT_REMOTE_FOLDER_CREATE_CONCURRENCY: usize = 8;
+pub const DEFAULT_BACKUP_SUBTREE_CHECKPOINT_THRESHOLD: usize = 2_000;
 const FOLDER_CREATE_DB_BATCH_SIZE: usize = 64;
+const BACKUP_CHECKPOINT_ROOT_FILES_UNIT: &str = "__root_files__";
+
+/// Persistent SQLite `meta` key storing incremental top-level subtree completion progress
+/// for large `BackupUploadOnly` roots so restarts skip already-completed subtrees cleanly.
+pub fn backup_checkpoint_meta_key(sync_root_id: i64) -> String {
+    format!("backup_scan_checkpoint:{sync_root_id}")
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct BackupScanCheckpoint {
+    completed_units: Vec<String>,
+    started_at: String,
+}
 
 /// Advises GNU libc on Linux to return freed heap arenas back to the OS after large local tree
 /// scans or multi-thousand-item reconciliation plans so steady-state daemon RSS stays low.
@@ -809,6 +823,82 @@ fn scan_local_direct_children_checked(
         entries,
         case_collisions,
     })
+}
+
+/// Fast bounded probe deciding whether a `BackupUploadOnly` root should use incremental top-level
+/// subtree checkpointing (`>= 2` non-ignored top-level folders AND either an existing checkpoint
+/// or at least `threshold` non-ignored entries). Exits in milliseconds once `threshold` is reached.
+fn probe_backup_top_level_units(
+    root_dir: &Path,
+    base_ignore: &IgnoreFilter,
+    trust_posix_inodes: bool,
+    threshold: usize,
+    has_existing_ckpt: bool,
+    cancel: Option<&CancelSignal>,
+) -> Result<bool, ReconcileError> {
+    check_cancelled(cancel)?;
+    let direct =
+        scan_local_direct_children_checked(root_dir, "", base_ignore, None, trust_posix_inodes)?;
+    let top_dirs: Vec<String> = direct
+        .entries
+        .iter()
+        .filter(|e| e.item_type == ItemType::Folder)
+        .map(|e| e.rel_path.clone())
+        .collect();
+    if top_dirs.len() < 2 {
+        return Ok(false);
+    }
+    if has_existing_ckpt {
+        return Ok(true);
+    }
+
+    let mut counted = direct.entries.len();
+    if counted >= threshold {
+        return Ok(true);
+    }
+
+    let mut queue: VecDeque<(PathBuf, String)> = top_dirs
+        .into_iter()
+        .map(|d| (root_dir.join(&d), d))
+        .collect();
+    while let Some((dir_path, dir_rel)) = queue.pop_front() {
+        check_cancelled(cancel)?;
+        let Ok(read_dir) = fs::read_dir(to_os_fs_path(&dir_path)) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let file_name_os = entry.file_name();
+            let Some(name) = file_name_os.to_str() else {
+                continue;
+            };
+            let rel = format!("{dir_rel}/{name}");
+            if base_ignore.matches_builtin_or_db_exclusion_local(&rel) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            if !is_dir && !ft.is_file() {
+                continue;
+            }
+            if base_ignore.should_ignore_local(&rel, is_dir) {
+                continue;
+            }
+            counted += 1;
+            if counted >= threshold {
+                return Ok(true);
+            }
+            if is_dir {
+                queue.push_back((entry.path(), rel));
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 struct RawDirChild {
@@ -1704,6 +1794,11 @@ where
             (Some(l), None) => {
                 handled_local_rels.insert(l.rel_path.clone());
                 if b.item_type == ItemType::File && is_local_dirty(b, l, &mut get_local_sha1) {
+                    // Untrack the vanished remote Box ID before uploading a fresh copy so
+                    // `UNIQUE(sync_root_id, rel_path)` never collides with the deleted Box ID.
+                    actions.push(SyncAction::UntrackItem {
+                        box_id: b.box_id.clone(),
+                    });
                     actions.push(SyncAction::UploadNewFile {
                         rel_path: l.rel_path.clone(),
                         name: l.name.clone(),
@@ -2371,6 +2466,7 @@ pub struct SyncEngine {
     pub mount_table_override: Option<MountTable>,
     pub local_write_hook: Option<LocalWriteHook>,
     pub enforce_windows_filename_rules: bool,
+    pub backup_subtree_checkpoint_threshold: usize,
 }
 
 impl SyncEngine {
@@ -2390,11 +2486,17 @@ impl SyncEngine {
             mount_table_override: None,
             local_write_hook: None,
             enforce_windows_filename_rules: cfg!(windows),
+            backup_subtree_checkpoint_threshold: DEFAULT_BACKUP_SUBTREE_CHECKPOINT_THRESHOLD,
         }
     }
 
     pub fn with_windows_filename_rules(mut self, enforce: bool) -> Self {
         self.enforce_windows_filename_rules = enforce;
+        self
+    }
+
+    pub fn with_backup_subtree_checkpoint_threshold(mut self, threshold: usize) -> Self {
+        self.backup_subtree_checkpoint_threshold = threshold;
         self
     }
 
@@ -2431,6 +2533,7 @@ impl SyncEngine {
             mount_table_override: self.mount_table_override.clone(),
             local_write_hook: self.local_write_hook.clone(),
             enforce_windows_filename_rules: self.enforce_windows_filename_rules,
+            backup_subtree_checkpoint_threshold: self.backup_subtree_checkpoint_threshold,
         }
     }
 
@@ -2683,6 +2786,54 @@ impl SyncEngine {
         let pre_untracked_actions = untrack_rep.untracked_files + untrack_rep.untracked_folders;
 
         let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
+
+        // For large uncompleted (or mid-checkpoint) `BackupUploadOnly` roots with >= 2 top-level
+        // folders, process and checkpoint one top-level subtree at a time so multi-terabyte initial
+        // backups stay bounded in RAM and resume cleanly without rescanning finished subtrees.
+        if root.sync_mode == SyncMode::BackupUploadOnly
+            && self.backup_subtree_checkpoint_threshold > 0
+        {
+            let ckpt_key = backup_checkpoint_meta_key(root.id);
+            let existing_ckpt: Option<BackupScanCheckpoint> = self
+                .store
+                .get_meta(&ckpt_key)?
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            if root.last_full_scan_at.is_none() || existing_ckpt.is_some() {
+                let probe_root_dir = root_dir.clone();
+                let probe_ignore = base_ignore.clone();
+                let probe_cancel = cancel.cloned();
+                let threshold = self.backup_subtree_checkpoint_threshold;
+                let has_ckpt = existing_ckpt.is_some();
+                let should_chunk = tokio::task::spawn_blocking(move || {
+                    probe_backup_top_level_units(
+                        &probe_root_dir,
+                        &probe_ignore,
+                        trust_inodes,
+                        threshold,
+                        has_ckpt,
+                        probe_cancel.as_ref(),
+                    )
+                })
+                .await
+                .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+
+                if should_chunk {
+                    return self
+                        .reconcile_backup_upload_only_chunked_with_hooks(
+                            root,
+                            &root_dir,
+                            trust_inodes,
+                            pre_untracked_actions,
+                            &base_ignore,
+                            existing_ckpt,
+                            cancel,
+                            progress,
+                        )
+                        .await;
+                }
+            }
+        }
+
         let all_baseline = self.store.list_tracked_items_for_root(root.id)?;
         let tracked_rels: HashSet<String> =
             all_baseline.iter().map(|b| b.rel_path.clone()).collect();
@@ -2810,6 +2961,7 @@ impl SyncEngine {
         }
 
         if scoped_baseline_by_id.is_empty() && scoped_local_by_rel.is_empty() {
+            let _ = self.store.delete_meta(&backup_checkpoint_meta_key(root.id));
             self.store
                 .update_sync_root_last_full_scan(root.id, Utc::now())?;
             return Ok(SyncRunReport::Completed {
@@ -3349,8 +3501,770 @@ impl SyncEngine {
                     )
                     .await?;
                 trim_allocator_heap();
+                let _ = self.store.delete_meta(&backup_checkpoint_meta_key(root.id));
                 self.store
                     .update_sync_root_last_full_scan(root.id, Utc::now())?;
+                Ok(report)
+            }
+        }
+    }
+
+    /// Runs an initial (or checkpoint-resumed) `BackupUploadOnly` pass one top-level subtree at a
+    /// time, persisting completed units in `meta` (`backup_scan_checkpoint:<root_id>`) and
+    /// trimming heap arenas between subtrees so multi-terabyte backups stay bounded in memory and
+    /// skip finished top-level folders immediately after restarts.
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_backup_upload_only_chunked_with_hooks(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        pre_untracked_actions: usize,
+        base_ignore: &IgnoreFilter,
+        existing_ckpt: Option<BackupScanCheckpoint>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
+        let ckpt_key = backup_checkpoint_meta_key(root.id);
+        let mut checkpoint = existing_ckpt.unwrap_or_else(|| BackupScanCheckpoint {
+            completed_units: Vec::new(),
+            started_at: format_utc(Utc::now()),
+        });
+        let mut completed_set: HashSet<String> =
+            checkpoint.completed_units.iter().cloned().collect();
+
+        let direct_baseline =
+            self.store
+                .list_direct_tracked_children(root.id, &root.box_folder_id, "")?;
+        let direct_tracked_rels: HashSet<String> =
+            direct_baseline.iter().map(|b| b.rel_path.clone()).collect();
+
+        let direct_scan = scan_local_direct_children_checked(
+            root_dir,
+            "",
+            base_ignore,
+            Some(&direct_tracked_rels),
+            trust_inodes,
+        )?;
+        let root_existing_rejected: Vec<RejectedUpload> = self
+            .store
+            .list_rejected_uploads_for_root(root.id)?
+            .into_iter()
+            .filter(|r| parent_rel_of(&r.rel_path).is_empty())
+            .collect();
+        let root_case_collisions = self.sync_case_collisions(
+            root.id,
+            &root_existing_rejected,
+            &direct_scan.case_collisions,
+        )?;
+        drop(root_existing_rejected);
+
+        let mut root_files: Vec<LocalSnapshotEntry> = Vec::new();
+        let mut top_dirs: Vec<String> = Vec::new();
+        for entry in direct_scan.entries {
+            match entry.item_type {
+                ItemType::File => root_files.push(entry),
+                ItemType::Folder => top_dirs.push(entry.rel_path),
+            }
+        }
+        let mut top_dir_set: HashSet<String> = top_dirs.iter().cloned().collect();
+        let mut root_file_baseline: Vec<TrackedItem> = Vec::new();
+        for base in direct_baseline {
+            match base.item_type {
+                ItemType::File => root_file_baseline.push(base),
+                ItemType::Folder => {
+                    if !top_dir_set.contains(&base.rel_path)
+                        && !base_ignore.is_box_id_excluded(&base.box_id)
+                        && !base_ignore.should_ignore_local(&base.rel_path, true)
+                    {
+                        top_dir_set.insert(base.rel_path.clone());
+                        top_dirs.push(base.rel_path);
+                    }
+                }
+            }
+        }
+        top_dirs.sort();
+        drop(top_dir_set);
+        drop(direct_tracked_rels);
+
+        let total_units = 1 + top_dirs.len();
+        tracing::info!(
+            root = %root.name,
+            total_top_folders = top_dirs.len(),
+            already_completed = completed_set.len(),
+            "running incremental subtree-checkpointed backup pass"
+        );
+
+        let mut actions_executed = pre_untracked_actions;
+        let mut uploads = 0usize;
+        let mut downloads = 0usize;
+        let mut remote_moves = 0usize;
+        let mut local_moves = 0usize;
+        let mut remote_deletes = 0usize;
+        let mut local_deletes = 0usize;
+        let mut small_conflicts_resolved = 0usize;
+        let mut large_conflicts_flagged = 0usize;
+        let mut read_only_preserved = 0usize;
+        let mut read_only_restored = 0usize;
+        let mut uploads_rejected = 0usize;
+        let mut case_collisions_skipped = root_case_collisions;
+
+        // 1. Root-level regular files unit.
+        if !completed_set.contains(BACKUP_CHECKPOINT_ROOT_FILES_UNIT) {
+            check_cancelled(cancel)?;
+            if !root_files.is_empty() || !root_file_baseline.is_empty() {
+                emit_progress(
+                    progress,
+                    format!("Checking local changes in '{}' (root files)", root.name),
+                    None,
+                    None,
+                );
+                let rep = self
+                    .reconcile_backup_unit_slice(
+                        root,
+                        root_dir,
+                        trust_inodes,
+                        base_ignore,
+                        root_file_baseline,
+                        root_files,
+                        None,
+                        0,
+                        cancel,
+                        progress,
+                    )
+                    .await?;
+                match rep {
+                    SyncRunReport::CircuitBreakerTripped { .. } => return Ok(rep),
+                    SyncRunReport::Completed {
+                        actions_executed: a,
+                        uploads: u,
+                        downloads: d,
+                        remote_moves: rm,
+                        local_moves: lm,
+                        remote_deletes: rd,
+                        local_deletes: ld,
+                        small_conflicts_resolved: scr,
+                        large_conflicts_flagged: lcf,
+                        read_only_preserved: rop,
+                        read_only_restored: ror,
+                        uploads_rejected: ur,
+                        case_collisions_skipped: ccs,
+                    } => {
+                        actions_executed += a;
+                        uploads += u;
+                        downloads += d;
+                        remote_moves += rm;
+                        local_moves += lm;
+                        remote_deletes += rd;
+                        local_deletes += ld;
+                        small_conflicts_resolved += scr;
+                        large_conflicts_flagged += lcf;
+                        read_only_preserved += rop;
+                        read_only_restored += ror;
+                        uploads_rejected += ur;
+                        case_collisions_skipped += ccs;
+                    }
+                }
+            }
+            completed_set.insert(BACKUP_CHECKPOINT_ROOT_FILES_UNIT.to_string());
+            checkpoint
+                .completed_units
+                .push(BACKUP_CHECKPOINT_ROOT_FILES_UNIT.to_string());
+            if let Ok(json) = serde_json::to_string(&checkpoint) {
+                self.store.set_meta(&ckpt_key, &json)?;
+            }
+            trim_allocator_heap();
+        } else {
+            drop(root_file_baseline);
+            drop(root_files);
+        }
+
+        // 2. Top-level folder subtrees, one by one with persistent checkpointing.
+        let total_top_dirs = top_dirs.len();
+        for (idx, top_dir) in top_dirs.iter().enumerate() {
+            check_cancelled(cancel)?;
+            if completed_set.contains(top_dir) {
+                continue;
+            }
+
+            emit_progress(
+                progress,
+                format!(
+                    "Checking local changes in '{}' ({}/{}: {})",
+                    root.name,
+                    idx + 1,
+                    total_top_dirs,
+                    top_dir
+                ),
+                Some(idx),
+                Some(total_top_dirs),
+            );
+
+            let unit_baseline = self.store.list_tracked_items_by_prefix(root.id, top_dir)?;
+            let unit_tracked_rels: HashSet<String> =
+                unit_baseline.iter().map(|b| b.rel_path.clone()).collect();
+
+            let scan_root_dir = root_dir.to_path_buf();
+            let scan_top_dir = top_dir.clone();
+            let scan_ignore = base_ignore.clone();
+            let scan_cancel = cancel.cloned();
+            let scan_progress = progress.cloned();
+            let scan_root_name = root.name.clone();
+            let scan_out = tokio::task::spawn_blocking(move || {
+                scan_local_subtree_checked_with_progress(
+                    &scan_root_dir,
+                    &scan_top_dir,
+                    &scan_ignore,
+                    Some(&unit_tracked_rels),
+                    trust_inodes,
+                    scan_cancel.as_ref(),
+                    |p| {
+                        if p.dirs_scanned > 0 && p.dirs_scanned % 250 == 0 {
+                            emit_progress(
+                                scan_progress.as_ref(),
+                                format!(
+                                    "Checking local changes in '{}/{}' ({} folders)",
+                                    scan_root_name, scan_top_dir, p.dirs_scanned
+                                ),
+                                Some(p.dirs_scanned),
+                                None,
+                            );
+                        }
+                    },
+                )
+            })
+            .await
+            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+            check_cancelled(cancel)?;
+
+            let unit_existing_rejected = self
+                .store
+                .list_rejected_uploads_by_prefix(root.id, top_dir)?;
+            let unit_case_collisions = self.sync_case_collisions(
+                root.id,
+                &unit_existing_rejected,
+                &scan_out.case_collisions,
+            )?;
+            drop(unit_existing_rejected);
+
+            let rep = self
+                .reconcile_backup_unit_slice(
+                    root,
+                    root_dir,
+                    trust_inodes,
+                    base_ignore,
+                    unit_baseline,
+                    scan_out.entries,
+                    Some(top_dir.as_str()),
+                    unit_case_collisions,
+                    cancel,
+                    progress,
+                )
+                .await?;
+            match rep {
+                SyncRunReport::CircuitBreakerTripped { .. } => return Ok(rep),
+                SyncRunReport::Completed {
+                    actions_executed: a,
+                    uploads: u,
+                    downloads: d,
+                    remote_moves: rm,
+                    local_moves: lm,
+                    remote_deletes: rd,
+                    local_deletes: ld,
+                    small_conflicts_resolved: scr,
+                    large_conflicts_flagged: lcf,
+                    read_only_preserved: rop,
+                    read_only_restored: ror,
+                    uploads_rejected: ur,
+                    case_collisions_skipped: ccs,
+                } => {
+                    actions_executed += a;
+                    uploads += u;
+                    downloads += d;
+                    remote_moves += rm;
+                    local_moves += lm;
+                    remote_deletes += rd;
+                    local_deletes += ld;
+                    small_conflicts_resolved += scr;
+                    large_conflicts_flagged += lcf;
+                    read_only_preserved += rop;
+                    read_only_restored += ror;
+                    uploads_rejected += ur;
+                    case_collisions_skipped += ccs;
+                }
+            }
+
+            completed_set.insert(top_dir.clone());
+            checkpoint.completed_units.push(top_dir.clone());
+            if let Ok(json) = serde_json::to_string(&checkpoint) {
+                self.store.set_meta(&ckpt_key, &json)?;
+            }
+            tracing::info!(
+                root = %root.name,
+                unit = %top_dir,
+                completed_units = checkpoint.completed_units.len(),
+                total_units,
+                "checkpointed completed backup subtree"
+            );
+            trim_allocator_heap();
+        }
+
+        let _ = self.store.delete_meta(&ckpt_key)?;
+        self.store
+            .update_sync_root_last_full_scan(root.id, Utc::now())?;
+        tracing::info!(
+            root = %root.name,
+            total_units,
+            "completed all backup subtrees and cleared scan checkpoint"
+        );
+        trim_allocator_heap();
+
+        Ok(SyncRunReport::Completed {
+            actions_executed,
+            uploads,
+            downloads,
+            remote_moves,
+            local_moves,
+            remote_deletes,
+            local_deletes,
+            small_conflicts_resolved,
+            large_conflicts_flagged,
+            read_only_preserved,
+            read_only_restored,
+            uploads_rejected,
+            case_collisions_skipped,
+        })
+    }
+
+    /// Reconciles and executes a single top-level unit slice (root files or one top-level folder)
+    /// for a `BackupUploadOnly` root without loading sibling subtrees into memory.
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_backup_unit_slice(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        unit_baseline: Vec<TrackedItem>,
+        unit_local: Vec<LocalSnapshotEntry>,
+        unit_rejected_prefix: Option<&str>,
+        case_collisions_skipped: usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        let local_by_rel: HashMap<&str, &LocalSnapshotEntry> = unit_local
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e))
+            .collect();
+        let baseline_by_rel: HashMap<&str, &TrackedItem> = unit_baseline
+            .iter()
+            .map(|b| (b.rel_path.as_str(), b))
+            .collect();
+
+        let mut scoped_baseline_by_id: HashMap<String, TrackedItem> = HashMap::new();
+        let mut scoped_local_by_rel: HashMap<String, LocalSnapshotEntry> = HashMap::new();
+        let mut missing_folders: Vec<&TrackedItem> = Vec::new();
+        let mut missing_or_modified_files: Vec<&TrackedItem> = Vec::new();
+
+        let mut sub_ignore_cache: HashMap<String, IgnoreFilter> = HashMap::new();
+        for base in &unit_baseline {
+            let parent_rel = base.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            let eff_ignore = if parent_rel.is_empty() {
+                base_ignore
+            } else {
+                sub_ignore_cache
+                    .entry(parent_rel.to_string())
+                    .or_insert_with(|| ignore_for_rel_prefix(root_dir, &base.rel_path, base_ignore))
+            };
+            if eff_ignore.is_box_id_excluded(&base.box_id)
+                || eff_ignore
+                    .should_ignore_local(&base.rel_path, base.item_type == ItemType::Folder)
+            {
+                scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                continue;
+            }
+            if let Some(loc) = local_by_rel.get(base.rel_path.as_str()) {
+                let unchanged_locally = base.item_type == loc.item_type
+                    && matches!(
+                        base.sync_state,
+                        SyncState::Synced | SyncState::ConflictPendingUser
+                    )
+                    && (base.item_type == ItemType::Folder
+                        || (base.size == loc.size as i64
+                            && base.local_mtime_ns == Some(loc.mtime_ns)));
+                if !unchanged_locally {
+                    scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                    scoped_local_by_rel.insert(loc.rel_path.clone(), (*loc).clone());
+                    if base.item_type == ItemType::File {
+                        missing_or_modified_files.push(base);
+                    } else {
+                        missing_folders.push(base);
+                    }
+                }
+            } else {
+                scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                match base.item_type {
+                    ItemType::Folder => missing_folders.push(base),
+                    ItemType::File => missing_or_modified_files.push(base),
+                }
+            }
+        }
+        drop(local_by_rel);
+        drop(sub_ignore_cache);
+
+        for loc in unit_local {
+            if !baseline_by_rel.contains_key(loc.rel_path.as_str()) {
+                scoped_local_by_rel.insert(loc.rel_path.clone(), loc);
+            }
+        }
+
+        if scoped_baseline_by_id.is_empty() && scoped_local_by_rel.is_empty() {
+            return Ok(SyncRunReport::Completed {
+                actions_executed: 0,
+                uploads: 0,
+                downloads: 0,
+                remote_moves: 0,
+                local_moves: 0,
+                remote_deletes: 0,
+                local_deletes: 0,
+                small_conflicts_resolved: 0,
+                large_conflicts_flagged: 0,
+                read_only_preserved: 0,
+                read_only_restored: 0,
+                uploads_rejected: 0,
+                case_collisions_skipped,
+            });
+        }
+
+        let mut shared_sha1_cache: HashMap<String, Option<String>> = HashMap::new();
+        let mut scoped_baseline: Vec<TrackedItem> = scoped_baseline_by_id.into_values().collect();
+        scoped_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let mut scoped_local: Vec<LocalSnapshotEntry> = scoped_local_by_rel.into_values().collect();
+        scoped_local.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let empty_set: HashSet<String> = HashSet::new();
+        let pre_folder_moves = detect_local_folder_subtree_moves(
+            &scoped_baseline,
+            &scoped_local,
+            &empty_set,
+            &empty_set,
+            |b| !base_ignore.should_ignore_local(&b.rel_path, b.item_type == ItemType::Folder),
+            |_| true,
+            trust_inodes,
+            &mut |l: &LocalSnapshotEntry| {
+                if let Some(ref s) = l.sha1 {
+                    return Some(s.clone());
+                }
+                shared_sha1_cache
+                    .entry(l.rel_path.clone())
+                    .or_insert_with(|| compute_sha1_hex_sync(&root_dir.join(&l.rel_path)).ok())
+                    .clone()
+            },
+        );
+        let mut pre_moved_box_ids: HashSet<String> = HashSet::new();
+        for mv in &pre_folder_moves {
+            pre_moved_box_ids.insert(mv.folder_box_id.clone());
+            for (child_box_id, _) in &mv.matched_descendants {
+                pre_moved_box_ids.insert(child_box_id.clone());
+            }
+        }
+
+        let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
+        let mut parent_listing_cache: HashMap<String, Vec<BoxEntry>> = HashMap::new();
+
+        if !pre_moved_box_ids.is_empty() {
+            for b in &scoped_baseline {
+                if pre_moved_box_ids.contains(&b.box_id) {
+                    remote_by_id.insert(b.box_id.clone(), remote_snapshot_from_tracked(b));
+                }
+            }
+        }
+
+        let unmatched_missing_folder_rels: Vec<String> = missing_folders
+            .iter()
+            .filter(|f| !pre_moved_box_ids.contains(&f.box_id))
+            .map(|f| f.rel_path.clone())
+            .collect();
+        let topmost_missing_folder_rels: Vec<String> =
+            coalesce_rel_prefixes(&unmatched_missing_folder_rels).unwrap_or_default();
+        let mut covered_folder_prefixes: Vec<String> = Vec::new();
+
+        for (idx, rel) in topmost_missing_folder_rels.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let Some(tracked) = baseline_by_rel.get(rel.as_str()).copied() else {
+                continue;
+            };
+            emit_progress(
+                progress,
+                format!(
+                    "Checking removed folder ({}/{}): {rel}",
+                    idx + 1,
+                    topmost_missing_folder_rels.len()
+                ),
+                Some(idx + 1),
+                Some(topmost_missing_folder_rels.len()),
+            );
+            match await_cancellable_api(cancel, self.client.get_folder_info(&tracked.box_id)).await
+            {
+                Ok(entry) => {
+                    let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                    if is_active {
+                        let pfx_ignore = ignore_for_rel_prefix(root_dir, rel, base_ignore);
+                        remote_by_id.insert(
+                            entry.id.clone(),
+                            RemoteSnapshotEntry {
+                                box_id: entry.id.clone(),
+                                parent_box_id: entry
+                                    .parent
+                                    .as_ref()
+                                    .map(|p| p.id.clone())
+                                    .or_else(|| tracked.parent_box_id.clone()),
+                                rel_path: rel.clone(),
+                                name: entry.name.clone(),
+                                item_type: ItemType::Folder,
+                                size: 0,
+                                sha1: None,
+                                etag: entry.etag.clone(),
+                                modified_at: entry.modified_at.clone(),
+                                content_modified_at: entry.content_modified_at.clone(),
+                            },
+                        );
+                        let sub_entries = fetch_remote_subtrees_concurrent(
+                            &self.client,
+                            vec![(tracked.box_id.clone(), rel.clone())],
+                            &pfx_ignore,
+                            DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                            cancel,
+                            |_| {},
+                        )
+                        .await?;
+                        for sub in sub_entries {
+                            remote_by_id.insert(sub.box_id.clone(), sub);
+                        }
+                    }
+                    covered_folder_prefixes.push(rel.clone());
+                }
+                Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                    covered_folder_prefixes.push(rel.clone());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let remaining_files: Vec<&TrackedItem> = missing_or_modified_files
+            .into_iter()
+            .filter(|f| {
+                !pre_moved_box_ids.contains(&f.box_id)
+                    && !is_equal_or_under_any_prefix(&f.rel_path, &covered_folder_prefixes)
+            })
+            .collect();
+        let total_files_to_check = remaining_files.len();
+        let mut parent_counts: HashMap<String, usize> = HashMap::new();
+        let mut resolved_parents: Vec<(&TrackedItem, Option<String>)> =
+            Vec::with_capacity(remaining_files.len());
+        for tracked in remaining_files {
+            let parent_box_id = tracked.parent_box_id.clone().or_else(|| {
+                let p_rel = parent_rel_of(&tracked.rel_path);
+                if p_rel.is_empty() {
+                    Some(root.box_folder_id.clone())
+                } else {
+                    baseline_by_rel.get(p_rel).map(|b| b.box_id.clone())
+                }
+            });
+            if let Some(ref pid) = parent_box_id {
+                *parent_counts.entry(pid.clone()).or_insert(0) += 1;
+            }
+            resolved_parents.push((tracked, parent_box_id));
+        }
+
+        for (idx, (tracked, parent_box_id_opt)) in resolved_parents.into_iter().enumerate() {
+            check_cancelled(cancel)?;
+            if total_files_to_check > 1 && (idx == 0 || (idx + 1) % 5 == 0) {
+                emit_progress(
+                    progress,
+                    format!(
+                        "Verifying changed file ({}/{}): {}",
+                        idx + 1,
+                        total_files_to_check,
+                        tracked.name
+                    ),
+                    Some(idx + 1),
+                    Some(total_files_to_check),
+                );
+            }
+
+            let mut resolved_via_parent = false;
+            if let Some(ref pid) = parent_box_id_opt {
+                let batch_this_parent = parent_listing_cache.contains_key(pid)
+                    || parent_counts.get(pid).copied().unwrap_or(0) >= 2;
+                if batch_this_parent {
+                    if !parent_listing_cache.contains_key(pid) {
+                        let entries = match await_cancellable_api(
+                            cancel,
+                            self.client.list_all_folder_items(pid),
+                        )
+                        .await
+                        {
+                            Ok(list) => list,
+                            Err(ReconcileError::Api(BoxApiError::NotFound(_))) => Vec::new(),
+                            Err(err) => return Err(err),
+                        };
+                        parent_listing_cache.insert(pid.clone(), entries);
+                    }
+                    if let Some(entry) = parent_listing_cache
+                        .get(pid)
+                        .and_then(|list| list.iter().find(|e| e.id == tracked.box_id))
+                        .cloned()
+                    {
+                        resolved_via_parent = true;
+                        let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                        if is_active && entry.name == tracked.name {
+                            remote_by_id.insert(
+                                entry.id.clone(),
+                                remote_snapshot_from_entry(
+                                    &entry,
+                                    &tracked.rel_path,
+                                    entry.size.unwrap_or(0),
+                                    entry.sha1.clone(),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if resolved_via_parent {
+                continue;
+            }
+
+            match await_cancellable_api(cancel, self.client.get_file_info(&tracked.box_id)).await {
+                Ok(entry) => {
+                    let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                    if is_active {
+                        let same_name = entry.name == tracked.name;
+                        let same_parent = match (
+                            entry.parent.as_ref().map(|p| p.id.as_str()),
+                            tracked.parent_box_id.as_deref(),
+                        ) {
+                            (Some(ep), Some(tp)) => ep == tp,
+                            _ => true,
+                        };
+                        if same_name && same_parent {
+                            remote_by_id.insert(
+                                entry.id.clone(),
+                                remote_snapshot_from_entry(
+                                    &entry,
+                                    &tracked.rel_path,
+                                    entry.size.unwrap_or(0),
+                                    entry.sha1.clone(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        check_cancelled(cancel)?;
+        drop(missing_folders);
+        drop(baseline_by_rel);
+        drop(unit_baseline);
+        drop(parent_listing_cache);
+        drop(pre_folder_moves);
+        drop(pre_moved_box_ids);
+
+        let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
+        remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let outcome = reconcile_three_way_with_inode_policy(
+            root.id,
+            &scoped_baseline,
+            Some(&scoped_local),
+            &remote_entries,
+            &self.policy,
+            trust_inodes,
+            |rel_path| {
+                shared_sha1_cache
+                    .entry(rel_path.to_string())
+                    .or_insert_with(|| compute_sha1_hex_sync(&root_dir.join(rel_path)).ok())
+                    .clone()
+            },
+        );
+        drop(scoped_baseline);
+        drop(remote_entries);
+        drop(shared_sha1_cache);
+
+        match outcome {
+            ReconcileOutcome::CircuitBreakerTripped {
+                sync_root_id: _,
+                detected_file_deletes,
+                total_bytes,
+                limit,
+                topmost_missing_prefixes,
+                folder_summaries,
+                sample_paths,
+            } => Ok(self.record_circuit_breaker(
+                root,
+                detected_file_deletes,
+                total_bytes,
+                limit,
+                topmost_missing_prefixes,
+                folder_summaries,
+                sample_paths,
+            )),
+            ReconcileOutcome::Planned { actions } => {
+                let rejected = match unit_rejected_prefix {
+                    Some(prefix) => self
+                        .store
+                        .list_rejected_uploads_by_prefix(root.id, prefix)?,
+                    None => self
+                        .store
+                        .list_rejected_uploads_for_root(root.id)?
+                        .into_iter()
+                        .filter(|r| parent_rel_of(&r.rel_path).is_empty())
+                        .collect(),
+                };
+                let filtered_actions = self.filter_unchanged_rejected_actions(
+                    root.id,
+                    &scoped_local,
+                    &rejected,
+                    actions,
+                )?;
+                drop(scoped_local);
+                drop(rejected);
+                if filtered_actions.is_empty() {
+                    return Ok(SyncRunReport::Completed {
+                        actions_executed: 0,
+                        uploads: 0,
+                        downloads: 0,
+                        remote_moves: 0,
+                        local_moves: 0,
+                        remote_deletes: 0,
+                        local_deletes: 0,
+                        small_conflicts_resolved: 0,
+                        large_conflicts_flagged: 0,
+                        read_only_preserved: 0,
+                        read_only_restored: 0,
+                        uploads_rejected: 0,
+                        case_collisions_skipped,
+                    });
+                }
+                trim_allocator_heap();
+                let report = self
+                    .execute_plan_with_hooks(
+                        root,
+                        root_dir,
+                        trust_inodes,
+                        case_collisions_skipped,
+                        filtered_actions,
+                        cancel,
+                        progress,
+                    )
+                    .await?;
+                trim_allocator_heap();
                 Ok(report)
             }
         }

@@ -3492,6 +3492,13 @@ impl StateStore {
             if removed == 0 {
                 return Err(DbError::NotFound(format!("sync_root {sync_root_id}")));
             }
+            tx.execute(
+                "DELETE FROM meta WHERE key IN (?1, ?2);",
+                params![
+                    format!("root_scan_priority:{sync_root_id}"),
+                    format!("backup_scan_checkpoint:{sync_root_id}"),
+                ],
+            )?;
             tx.commit()?;
             (items, sessions)
         };

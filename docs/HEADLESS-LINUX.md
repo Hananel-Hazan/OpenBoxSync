@@ -282,9 +282,9 @@ sudo systemctl enable --now openboxsync-system.service
 - Even if compromised, the kernel enforces read-only access to `/home` while `auth/` (`0700`), `state.sqlite` (`0600`), and `run.sock` (`0600`) remain unreadable to ordinary local users.
 - Exports only sanitized health summary metrics (daemon state, last sync timestamp, active transfer count, active root/stage progress counts, Box API/rate-limit counters, and root names/modes — zero tokens, file paths, or account emails) to `/var/lib/openboxsync/public-status.json` (`0644`), which desktop users can view automatically in the read-only **System Backup Service** monitor card inside `openboxsync --ui` (**Settings**).
 
-### Fast-Root-First Scheduling & Explicit Scan Priority
+### Fast-Root-First Scheduling, Subtree Checkpointing & Explicit Scan Priority
 
-When multiple uncompleted `BackupUploadOnly` or `LowFreqClone` roots are due at once, OpenBoxSync automatically probes each root with a bounded millisecond-scale check (`<= 2,000` entries / `50 ms`) and runs small critical roots (such as `/etc`) first before multi-terabyte drives so system configuration is backed up within minutes. You can also set explicit scan priority per root:
+When multiple uncompleted `BackupUploadOnly` or `LowFreqClone` roots are due at once, OpenBoxSync automatically probes each root with a bounded millisecond-scale check (`<= 2,000` entries / `50 ms`) and runs small critical roots (such as `/etc`) first before multi-terabyte drives so system configuration is backed up within minutes. For large initial `BackupUploadOnly` volumes (`>= 2` top-level folders and `>= 2,000` entries, such as `/home` or `/mnt/data1`), OpenBoxSync automatically scans, uploads, and checkpoints one top-level folder at a time in SQLite `meta` (releasing memory between subtrees) so server restarts skip already-completed top-level folders immediately without rescanning millions of files. You can also set explicit scan priority per root:
 
 ```bash
 sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-priority 4 high

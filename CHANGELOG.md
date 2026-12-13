@@ -7,6 +7,14 @@
 
 ---
 
+## [0.5.11] — 2026-12-12
+
+### Highlights
+- **Incremental Top-Level Subtree Checkpointing for Large `BackupUploadOnly` Roots:** Large uncompleted `BackupUploadOnly` roots (`>= 2` top-level folders and `>= 2,000` non-ignored entries) now scan, plan, and upload one top-level folder at a time (starting with root-level files), persisting completed subtrees in SQLite `meta` (`backup_scan_checkpoint:<root_id>`) and releasing allocator arenas between subtrees. Server reboots or restarts now skip finished top-level folders immediately without rescanning untouched trees, peak scan/upload RSS stays bounded to a single top-level folder instead of the entire volume, sibling `case_collision` records remain strictly isolated per subtree, and the checkpoint clears automatically once all subtrees complete (and on root removal).
+- **Remote-Deleted + Locally-Modified Re-Upload Safety Fix:** Fixed a 3-way reconciliation edge case where a file deleted on Box while modified locally emitted `UploadNewFile` without untracking the vanished Box ID first, which could hit SQLite's `UNIQUE(sync_root_id, rel_path)` constraint upon upload completion.
+
+---
+
 ## [0.5.10] — 2026-12-12
 
 ### Highlights

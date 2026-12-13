@@ -5153,3 +5153,314 @@ async fn test_backup_upload_only_resume_skips_parent_folder_get_items_and_uses_s
         .unwrap();
     assert_eq!(tracked_big.sha1.as_deref(), Some(big_sha1_hex.as_str()));
 }
+
+#[tokio::test]
+async fn test_backup_upload_only_incremental_subtree_checkpointing_and_resumed_skip() {
+    use openboxsync_core::reconciler::{backup_checkpoint_meta_key, CancelSignal};
+
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("BoxRoot")).unwrap();
+    let (store, root, root_dir) = setup_root(&tmp, SyncMode::BackupUploadOnly);
+
+    // Build a BackupUploadOnly tree with a root-level file + 3 top-level folders.
+    fs::write(root_dir.join("top.txt"), b"root-level file").unwrap();
+    fs::create_dir_all(root_dir.join("alpha/sub")).unwrap();
+    fs::write(root_dir.join("alpha/a1.txt"), b"alpha one").unwrap();
+    fs::write(root_dir.join("alpha/sub/a2.txt"), b"alpha two").unwrap();
+    #[cfg(not(windows))]
+    {
+        fs::write(root_dir.join("alpha/DUP.txt"), b"kept upper").unwrap();
+        fs::write(root_dir.join("alpha/dup.txt"), b"skipped lower").unwrap();
+    }
+    fs::create_dir_all(root_dir.join("beta")).unwrap();
+    fs::write(root_dir.join("beta/b1.txt"), b"beta one").unwrap();
+    fs::create_dir_all(root_dir.join("gamma")).unwrap();
+    fs::write(root_dir.join("gamma/g1.txt"), b"gamma one").unwrap();
+
+    let server = MockServer::start().await;
+    let cancel_run1 = CancelSignal::new();
+    let cancel_trigger = cancel_run1.clone();
+    let cancel_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_once_srv = Arc::clone(&cancel_once);
+    let next_id = Arc::new(AtomicUsize::new(100));
+    let next_id_f = Arc::clone(&next_id);
+    let created_folders = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let created_folders_srv = Arc::clone(&created_folders);
+
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let name = body["name"].as_str().unwrap().to_string();
+            let parent_id = body["parent"]["id"].as_str().unwrap().to_string();
+            created_folders_srv.lock().unwrap().push(name.clone());
+            // Simulate a daemon restart / cancellation right as top-level folder `beta` starts.
+            if name == "beta" && !cancel_once_srv.swap(true, Ordering::SeqCst) {
+                cancel_trigger.cancel();
+            }
+            let id = format!("box-dir-{}", next_id_f.fetch_add(1, Ordering::SeqCst));
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "type": "folder",
+                "id": id,
+                "name": name,
+                "etag": "1",
+                "parent": { "id": parent_id, "type": "folder" }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let uploaded_files = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let uploaded_files_srv = Arc::clone(&uploaded_files);
+    let next_id_u = Arc::clone(&next_id);
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            let attrs_line = body
+                .lines()
+                .find(|l| l.trim_start().starts_with('{') && l.contains("\"name\":"))
+                .expect("multipart attributes JSON");
+            let attrs: serde_json::Value = serde_json::from_str(attrs_line.trim()).unwrap();
+            let name = attrs["name"].as_str().unwrap().to_string();
+            let parent_id = attrs["parent"]["id"].as_str().unwrap().to_string();
+            uploaded_files_srv.lock().unwrap().push(name.clone());
+            let size = match name.as_str() {
+                "top.txt" => b"root-level file".len(),
+                "a1.txt" => b"alpha one".len(),
+                "a2.txt" => b"alpha two".len(),
+                "DUP.txt" => b"kept upper".len(),
+                "b1.txt" => b"beta one".len(),
+                "g1.txt" => b"gamma one".len(),
+                "after_ckpt.txt" => b"added after alpha done".len(),
+                _ => 10,
+            };
+            let id = format!("box-file-{}", next_id_u.fetch_add(1, Ordering::SeqCst));
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [{
+                    "type": "file",
+                    "id": id,
+                    "name": name,
+                    "size": size,
+                    "etag": "1",
+                    "sha1": "0000000000000000000000000000000000000000",
+                    "parent": { "id": parent_id, "type": "folder" }
+                }]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    // Threshold = 3 engages incremental top-level subtree checkpointing on this tree.
+    let engine = SyncEngine::new(
+        make_client(&server),
+        store.clone(),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        test_policy(),
+    )
+    .with_backup_subtree_checkpoint_threshold(3);
+
+    // Run 1: finishes `__root_files__` and `alpha`, then gets cancelled inside `beta`.
+    let err = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, Some(&cancel_run1), None)
+        .await
+        .expect_err("run 1 should stop cleanly when cancelled during beta");
+    assert!(
+        matches!(err, ReconcileError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+
+    let ckpt_key = backup_checkpoint_meta_key(root.id);
+    let ckpt_raw = store
+        .get_meta(&ckpt_key)
+        .unwrap()
+        .expect("checkpoint should persist completed units in app_meta");
+    let ckpt_val: serde_json::Value = serde_json::from_str(&ckpt_raw).unwrap();
+    let completed: Vec<String> = ckpt_val["completed_units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(completed, vec!["__root_files__", "alpha"]);
+    assert!(
+        store
+            .get_sync_root(root.id)
+            .unwrap()
+            .unwrap()
+            .last_full_scan_at
+            .is_none(),
+        "interrupted pass must not set last_full_scan_at yet"
+    );
+    {
+        let uploaded = uploaded_files.lock().unwrap();
+        assert!(uploaded.contains(&"top.txt".to_string()));
+        assert!(uploaded.contains(&"a1.txt".to_string()));
+        assert!(uploaded.contains(&"a2.txt".to_string()));
+        assert!(!uploaded.contains(&"g1.txt".to_string()));
+    }
+
+    // Add a new file inside already-checkpointed `alpha/` BEFORE resuming to prove Run 2 skips
+    // `alpha/` completely (zero disk walk / zero upload for completed checkpointed subtrees).
+    fs::write(
+        root_dir.join("alpha/after_ckpt.txt"),
+        b"added after alpha done",
+    )
+    .unwrap();
+    uploaded_files.lock().unwrap().clear();
+
+    // Run 2: resumes from checkpoint, skips `__root_files__` & `alpha`, finishes `beta` & `gamma`.
+    let root_run2 = store.get_sync_root(root.id).unwrap().unwrap();
+    let rep2 = engine
+        .reconcile_local_full_disk_diff(&root_run2)
+        .await
+        .expect("resumed pass should finish remaining subtrees");
+    match rep2 {
+        SyncRunReport::Completed { uploads, .. } => assert_eq!(uploads, 2),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    {
+        let uploaded = uploaded_files.lock().unwrap();
+        assert!(uploaded.contains(&"b1.txt".to_string()));
+        assert!(uploaded.contains(&"g1.txt".to_string()));
+        assert!(
+            !uploaded.contains(&"after_ckpt.txt".to_string()),
+            "resumed pass must skip already-checkpointed alpha subtree"
+        );
+    }
+    assert!(
+        store.get_meta(&ckpt_key).unwrap().is_none(),
+        "checkpoint must be cleared once all top-level subtrees complete"
+    );
+    let root_after = store.get_sync_root(root.id).unwrap().unwrap();
+    assert!(
+        root_after.last_full_scan_at.is_some(),
+        "completed chunked backup must record last_full_scan_at"
+    );
+
+    // On Unix/case-sensitive disks, verify sibling subtree passes preserved `alpha/dup.txt` collision.
+    #[cfg(not(windows))]
+    {
+        let rejected = store.list_rejected_uploads_for_root(root.id).unwrap();
+        assert!(
+            rejected.iter().any(|r| r.rel_path == "alpha/dup.txt"),
+            "beta/gamma passes must not wipe alpha case_collision warnings: {rejected:?}"
+        );
+    }
+
+    // Run 3: now that `last_full_scan_at` is set and checkpoint is cleared, a regular full-root
+    // scan runs and picks up `alpha/after_ckpt.txt`.
+    uploaded_files.lock().unwrap().clear();
+    let rep3 = engine
+        .reconcile_local_full_disk_diff(&root_after)
+        .await
+        .expect("post-initial regular rescan should pick up new files in alpha");
+    match rep3 {
+        SyncRunReport::Completed { uploads, .. } => assert_eq!(uploads, 1),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    assert_eq!(
+        *uploaded_files.lock().unwrap(),
+        vec!["after_ckpt.txt".to_string()]
+    );
+
+    // Deleting/deselecting the root must clean up any backup checkpoint metadata key cleanly.
+    store
+        .set_meta(&ckpt_key, "{\"completed_units\":[\"alpha\"]}")
+        .unwrap();
+    store.deselect_sync_root(root.id).unwrap();
+    assert!(store.get_meta(&ckpt_key).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_remote_deleted_and_locally_modified_file_untracks_old_box_id_before_reupload() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("BoxRoot")).unwrap();
+    let (store, root, root_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let file_path = root_dir.join("notes.txt");
+    fs::write(&file_path, b"updated local content after remote delete").unwrap();
+
+    // Seed baseline with an older Box ID and older size.
+    let now = format_utc(Utc::now());
+    store
+        .upsert_tracked_item(&TrackedItem {
+            box_id: "box-old-gone".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::File,
+            rel_path: "notes.txt".to_string(),
+            name: "notes.txt".to_string(),
+            size: 5,
+            sha1: Some("oldsha1".to_string()),
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now.clone()),
+            local_mtime_ns: Some(123),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now,
+        })
+        .unwrap();
+
+    let server = MockServer::start().await;
+    // Remote file was deleted on Box (404).
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/box-old-gone"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "type": "error",
+            "status": 404,
+            "code": "not_found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Fresh upload returns a brand-new Box ID for the same `rel_path`.
+    let new_len = b"updated local content after remote delete".len();
+    let new_sha1 = hex::encode(Sha1::digest(b"updated local content after remote delete"));
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [{
+                "type": "file",
+                "id": "box-new-fresh",
+                "name": "notes.txt",
+                "size": new_len,
+                "etag": "1",
+                "sha1": new_sha1,
+                "parent": { "id": "0", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let engine = SyncEngine::new(
+        make_client(&server),
+        store.clone(),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        test_policy(),
+    );
+    let rep = engine.reconcile_local_full_disk_diff(&root).await.expect(
+        "re-uploading locally modified file after remote delete must not hit UNIQUE constraint",
+    );
+    match rep {
+        SyncRunReport::Completed { uploads, .. } => assert_eq!(uploads, 1),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+    assert!(store
+        .get_tracked_item_by_box_id("box-old-gone")
+        .unwrap()
+        .is_none());
+    let fresh = store
+        .get_tracked_item_by_box_id("box-new-fresh")
+        .unwrap()
+        .expect("new Box ID should now be tracked");
+    assert_eq!(fresh.rel_path, "notes.txt");
+}
