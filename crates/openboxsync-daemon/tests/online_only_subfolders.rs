@@ -2656,3 +2656,228 @@ async fn test_include_subtree_ipc_and_status_exclusions_with_separate_root_guard
     daemon.shutdown();
     daemon.wait().await;
 }
+
+/// 7. Verifies the unified Dolphin/Thunar CLI workflow (`openboxsync unpin` / `openboxsync pin`):
+///    - `openboxsync unpin <synced-subfolder>` automatically converts a clean local subfolder inside
+///      an `ActiveTwoWay` root into a 0 B Online-Only FUSE mount (instead of failing `unsupported_mode`);
+///    - `openboxsync unpin <single-file>` and `openboxsync unpin <top-level-root>` fail cleanly with
+///      plain-English explanations;
+///    - `openboxsync pin <carved-out-online-only-subfolder>` automatically restores the carved-out
+///      subfolder back to native local sync;
+///    - `openboxsync pin <local-subfolder>` succeeds cleanly as an already-offline no-op;
+///    - `openboxsync unpin <dirty-subfolder>` blocks cleanly when unsynced local edits exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_cli_smart_pin_unpin_converts_restores_and_explains_rejections() {
+    if !probe_fuse_available() {
+        eprintln!("skipping smart CLI pin/unpin FUSE test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("smart-cli-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let _parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let archive_bytes = Arc::new(deterministic_bytes(32 * 1024, 0x55));
+    let root_file_bytes = Arc::new(b"top-level note".to_vec());
+    let mtime = "2026-10-01T12:00:00Z";
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                folder_entry("300", "Archive", "0"),
+                file_entry("302", "notes.txt", "0", &root_file_bytes, mtime)
+            ],
+            "total_count": 2
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/300/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("301", "data.bin", "300", &archive_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/301/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&archive_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/302/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&root_file_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "smart-cli-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    let bin = env!("CARGO_BIN_EXE_openboxsync");
+    let archive_dir = box_dir.join("Archive");
+    let root_file = box_dir.join("notes.txt");
+    assert!(archive_dir.join("data.bin").is_file());
+    assert!(root_file.is_file());
+
+    // 1. Smart `unpin` on a single file inside regular synced `Box` fails cleanly with clear reason.
+    let single_file_out = TokioCommand::new(bin)
+        .arg("--home")
+        .arg(app_paths.root())
+        .arg("--no-notifications")
+        .args(["unpin", "--notify"])
+        .arg(&root_file)
+        .output()
+        .await
+        .unwrap();
+    assert!(!single_file_out.status.success());
+    let sf_err = String::from_utf8_lossy(&single_file_out.stderr);
+    assert!(
+        sf_err.contains("single file") && sf_err.contains("right-click its folder"),
+        "expected helpful single-file explanation, got: {sf_err}"
+    );
+
+    // 2. Smart `unpin` on the top-level `Box` root fails cleanly instead of dehydrating everything.
+    let top_root_out = TokioCommand::new(bin)
+        .arg("--home")
+        .arg(app_paths.root())
+        .arg("--no-notifications")
+        .args(["unpin", "--notify"])
+        .arg(&box_dir)
+        .output()
+        .await
+        .unwrap();
+    assert!(!top_root_out.status.success());
+    let tr_err = String::from_utf8_lossy(&top_root_out.stderr);
+    assert!(
+        tr_err.contains("top-level synced folder"),
+        "expected top-level root explanation, got: {tr_err}"
+    );
+
+    // 3. Smart `unpin` on synced subfolder `Box/Archive` converts it to 0 B Online-Only FUSE!
+    let unpin_sub_out = TokioCommand::new(bin)
+        .arg("--home")
+        .arg(app_paths.root())
+        .arg("--no-notifications")
+        .args(["unpin", "--notify", "--json"])
+        .arg(&archive_dir)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        unpin_sub_out.status.success(),
+        "smart unpin on local subfolder failed: stderr={}",
+        String::from_utf8_lossy(&unpin_sub_out.stderr)
+    );
+    assert!(wait_for_mount(&archive_dir, true).await);
+    let unpin_json: Value = serde_json::from_slice(&unpin_sub_out.stdout).unwrap();
+    assert_eq!(unpin_json[0]["status"], "online_only");
+
+    // 4. Smart `pin` on the carved-out Online-Only subfolder restores it back to native local sync!
+    let pin_restore_out = TokioCommand::new(bin)
+        .arg("--home")
+        .arg(app_paths.root())
+        .arg("--no-notifications")
+        .args(["pin", "--notify"])
+        .arg(&archive_dir)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        pin_restore_out.status.success(),
+        "smart pin restore failed: stderr={}",
+        String::from_utf8_lossy(&pin_restore_out.stderr)
+    );
+    assert!(wait_for_mount(&archive_dir, false).await);
+    assert_eq!(
+        fs::read(archive_dir.join("data.bin")).unwrap(),
+        *archive_bytes
+    );
+
+    // 5. Smart `pin` on an already-local subfolder succeeds cleanly as an informative no-op!
+    let pin_again_out = TokioCommand::new(bin)
+        .arg("--home")
+        .arg(app_paths.root())
+        .arg("--no-notifications")
+        .args(["pin", "--notify"])
+        .arg(&archive_dir)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        pin_again_out.status.success(),
+        "smart pin on already-local folder failed: stderr={}",
+        String::from_utf8_lossy(&pin_again_out.stderr)
+    );
+    let pin_again_stdout = String::from_utf8_lossy(&pin_again_out.stdout);
+    assert!(
+        pin_again_stdout.contains("already kept offline"),
+        "expected already-offline message, got: {pin_again_stdout}"
+    );
+
+    // 6. Smart `unpin` on a local subfolder with an unsynced edit blocks safely and explains why!
+    fs::write(archive_dir.join("unsynced.tmp"), b"local unsynced work").unwrap();
+    let dirty_out = TokioCommand::new(bin)
+        .arg("--home")
+        .arg(app_paths.root())
+        .arg("--no-notifications")
+        .args(["unpin", "--notify"])
+        .arg(&archive_dir)
+        .output()
+        .await
+        .unwrap();
+    assert!(!dirty_out.status.success());
+    let dirty_err = String::from_utf8_lossy(&dirty_out.stderr);
+    assert!(
+        dirty_err.contains("unsynced local file") && dirty_err.contains("unsynced.tmp"),
+        "expected dirty-file block explanation, got: {dirty_err}"
+    );
+    assert!(wait_for_mount(&archive_dir, false).await);
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

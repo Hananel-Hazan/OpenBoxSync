@@ -7,6 +7,13 @@
 
 ---
 
+## [0.5.1] — 2026-12-11
+
+### Highlights
+- **Unified Smart Right-Click Actions & Desktop Notifications (`Dolphin`, `Thunar`, `Nautilus`, `Nemo`, `Caja`):** Merged the duplicate file-manager right-click items into two smart actions (**Always Keep Offline** and **Make Online-Only**) that automatically do the right thing depending on what you right-click: **Make Online-Only** (`openboxsync unpin`) now automatically converts clean synced subfolders inside regular local folders to `0 B` Online-Only mounts as well as unpinning items inside existing Online-Only folders, while **Always Keep Offline** (`openboxsync pin`) restores carved-out Online-Only subfolders back to native local sync as well as pinning items inside Online-Only folders. Added `--notify` desktop notifications across right-click actions (`pin`, `unpin`, `make-online-only`, `restore-local`, `sync`) plus Nautilus/Nemo/Caja menu actions (with a delayed progress notice for multi-second transfers) so completions, already-offline items, and blocked actions (such as unsynced edits, single files inside regular local roots, top-level roots, paused sync, or a stopped daemon) are always clearly reported instead of failing silently.
+
+---
+
 ## [0.5.0] — 2026-12-06
 
 ### Highlights

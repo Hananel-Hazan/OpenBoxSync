@@ -30,17 +30,18 @@ Any selected folder can be set to **`Online-Only (On-Demand)`** using OpenBoxSyn
 - **Editor atomic-save preservation:** Editors that save via temp-file rename (`rename(tmp, target)`, such as Kate, LibreOffice, and GIO/GTK apps) update the existing Box file ID as a new version—preserving Box version history and shared links—while keeping temporary/lock files strictly local.
 - **Thumbnailer & indexer download-storm guard:** Background desktop crawlers (`kioworker`, `kio_thumbnail`, `baloo_file_extractor`, `tumblerd`, `tracker-extract-3`, `localsearch-extractor`, `ffmpegthumbnailer`, `totem-video-thumbnailer`, `gsf-office-thumbnailer`, `updatedb`, `plocate`) are automatically blocked from triggering giant downloads on unpinned files above the **Thumbnailer Guard** threshold (default `2 MiB`).
 
-### Pinning Files & Subfolders (*Always Keep Offline*)
+### Pinning Files & Subfolders (*Always Keep Offline* / *Make Online-Only*)
 
-Keep specific files or subfolders inside an `Online-Only` folder permanently available offline:
+Keep specific files or folders available offline, or free local space by switching items to Online-Only:
 
 - **GUI:** Toggle *Keep Offline* / *Make Online-Only* in `openboxsync --ui --folders`.
-- **File Manager:** Right-click menu once opt-in badges are enabled.
+- **File Manager:** Right-click *OpenBoxSync → Always Keep Offline* or *Make Online-Only* once opt-in badges are enabled. Both actions work automatically across Online-Only items and regular synced subfolders (and display desktop notifications when completed or blocked).
 - **CLI:**
   ```bash
   ./OpenBoxSync-x86_64.AppImage pin ~/Box/Archive/important.pdf ~/Box/Archive/Papers
   ./OpenBoxSync-x86_64.AppImage unpin ~/Box/Archive/important.pdf
   ```
+  `pin` pins items inside Online-Only folders (or restores a carved-out Online-Only subfolder back to local sync); `unpin` unpins items inside Online-Only folders (or converts a clean synced subfolder to `0 B` Online-Only). Pass `--notify` to show a desktop notification summarizing the result.
 - **Extended attributes (`xattr`):**
   ```bash
   setfattr -n user.openboxsync.pin -v 1 ~/Box/Archive/important.pdf

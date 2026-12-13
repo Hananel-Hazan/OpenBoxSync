@@ -285,6 +285,33 @@ def set_path_pinned(
     return False, err_msg, None
 
 
+def _notify_desktop(title: str, body: str, is_error: bool = False) -> None:
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return
+    try:
+        subprocess.run(
+            [
+                "notify-send",
+                "-a",
+                "OpenBoxSync",
+                "-i",
+                "folder-cloud",
+                "-u",
+                "normal" if is_error else "low",
+                title,
+                body,
+            ],
+            env=sanitized_host_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 def convert_subtree_mode(
     socket_path: str,
     path: str,
@@ -302,7 +329,14 @@ def convert_subtree_mode(
     if resp.get("status") == "ok" and resp.get("kind") == "root_updated":
         return True, "Restored folder to local sync" if restore_local else "Converted folder to Online-Only (0 B)"
     if resp.get("status") == "ok" and resp.get("kind") == "dirty_files_blocked":
-        return False, "Blocked by unsynced local files"
+        data = resp.get("data")
+        dirty = data.get("dirty_paths") if isinstance(data, dict) else None
+        if isinstance(dirty, list) and dirty:
+            return (
+                False,
+                f"Blocked by {len(dirty)} unsynced file(s) (including {dirty[0]}). Wait for sync to finish and try again.",
+            )
+        return False, "Blocked by unsynced local files. Wait for sync to finish and try again."
     return False, str(resp.get("message") or "Operation failed")
 
 
@@ -848,9 +882,16 @@ if _GOBJECT is not None and _FM is not None:
         ) -> None:
             def _worker() -> None:
                 cfg = resolve_runtime_config()
-                convert_subtree_mode(cfg["socket_path"], path, restore_local, timeout=120.0)
+                ok, msg = convert_subtree_mode(cfg["socket_path"], path, restore_local, timeout=120.0)
                 _CACHE.invalidate(path)
                 _invalidate_file_info_on_main_loop(fobj)
+                name = os.path.basename(path.rstrip("/")) or path
+                if ok:
+                    title = "Kept Offline" if restore_local else "Made Online-Only"
+                    _notify_desktop(title, f"'{name}': {msg}", is_error=False)
+                else:
+                    title = "Could Not Keep Offline" if restore_local else "Could Not Make Online-Only"
+                    _notify_desktop(title, f"'{name}': {msg}", is_error=True)
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -864,10 +905,31 @@ if _GOBJECT is not None and _FM is not None:
 
             def _worker() -> None:
                 cfg = resolve_runtime_config()
+                ok_count = 0
+                errors: List[str] = []
                 for path, fobj in target_list:
-                    set_path_pinned(cfg["socket_path"], path, pinned, timeout=30.0)
+                    ok, msg, _ = set_path_pinned(cfg["socket_path"], path, pinned, timeout=120.0)
                     _CACHE.invalidate(path)
                     _invalidate_file_info_on_main_loop(fobj)
+                    if ok:
+                        ok_count += 1
+                    else:
+                        errors.append(msg)
+                if errors:
+                    title = "Could Not Keep Offline" if pinned else "Could Not Make Online-Only"
+                    if ok_count:
+                        body = f"Updated {ok_count} item(s), but {len(errors)} failed: {errors[0]}"
+                    else:
+                        body = errors[0]
+                    _notify_desktop(title, body, is_error=True)
+                elif ok_count:
+                    title = "Kept Offline" if pinned else "Made Online-Only"
+                    body = (
+                        f"Updated {ok_count} items."
+                        if ok_count > 1
+                        else f"Updated '{os.path.basename(target_list[0][0].rstrip('/')) or target_list[0][0]}'."
+                    )
+                    _notify_desktop(title, body, is_error=False)
 
             threading.Thread(target=_worker, daemon=True).start()
 

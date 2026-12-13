@@ -98,9 +98,9 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage cache move <NEW_CACHE_DIR>
 ./OpenBoxSync-x86_64.AppImage cache empty             # Immediately purges clean unpinned cache to 0 B (aliases: purge, clear)
 
-# Per-file and subfolder pinning inside Online-Only roots
-./OpenBoxSync-x86_64.AppImage pin <PATH>...           # Always Keep Offline
-./OpenBoxSync-x86_64.AppImage unpin <PATH>...         # Make Online-Only (free clean local space)
+# Smart Keep Offline / Make Online-Only (works on Online-Only items & synced subfolders; pass --notify for desktop feedback)
+./OpenBoxSync-x86_64.AppImage pin [--notify] <PATH>...     # Always Keep Offline (pins Online-Only items or restores carved-out subfolders)
+./OpenBoxSync-x86_64.AppImage unpin [--notify] <PATH>...   # Make Online-Only (unpins Online-Only items or converts synced subfolders to 0 B)
 
 # In-place folder adoption (zero-transfer linking for existing local Box directories)
 ./OpenBoxSync-x86_64.AppImage adopt <LOCAL_DIR> --box-folder-id 0 --dry-run

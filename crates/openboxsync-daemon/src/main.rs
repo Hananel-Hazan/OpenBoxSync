@@ -24,7 +24,8 @@ use openboxsync_core::ipc::{
     build_ignore_rules_snapshot, evaluate_ignore_path_test, is_socket_alive, AdoptionJobState,
     BadgesStatusDto, DaemonStatus, HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation,
     IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest,
-    IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, RecoveryAction,
+    IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, PathBadgeStatus, RecoveryAction,
+    RootStatusSummary,
 };
 use openboxsync_core::logging::{init_daemon_logging_with_format, LogFormat};
 use openboxsync_core::paths::{
@@ -32,8 +33,9 @@ use openboxsync_core::paths::{
     is_system_mode_enabled, spawn_detached_daemon, AppPaths, DetachedDaemonLaunch, RealUserHome,
 };
 use openboxsync_core::startup::{
-    effective_sync_root_path, normalize_lexical_path, validate_cache_path_not_in_sync_roots,
-    StartupEnvironment, StartupMode, StartupValidator,
+    active_openboxsync_fuse_mounts, effective_sync_root_path, is_strict_subpath,
+    normalize_lexical_path, resolve_existing_prefix_with_fuse_mounts,
+    validate_cache_path_not_in_sync_roots, StartupEnvironment, StartupMode, StartupValidator,
 };
 use openboxsync_core::transfers::format_human_bytes;
 use openboxsync_core::updater::{
@@ -43,7 +45,11 @@ use openboxsync_core::updater::{
 };
 use openboxsync_core::UNOFFICIAL_NOTICE;
 use openboxsync_daemon::daemon::{resolve_ui_binary_path, start_daemon, DaemonConfig};
-use std::path::PathBuf;
+use openboxsync_daemon::notifications::{
+    DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier,
+};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -176,9 +182,9 @@ enum Commands {
     Resume(OutputArgs),
     /// Manage the Online-Only hydration cache (status, limits, location, or immediate purge)
     Cache(CacheCommandArgs),
-    /// Pin Online-Only file(s) or folder(s) offline ("Always Keep Offline")
+    /// Keep file(s) or folder(s) offline (pins Online-Only items, or restores carved-out Online-Only subfolders to local sync)
     Pin(PinPathsArgs),
-    /// Unpin Online-Only file(s) or folder(s) ("Make Online-Only" to free local space)
+    /// Make file(s) or folder(s) Online-Only (unpins Online-Only items, or converts synced subfolders to 0 B Online-Only)
     Unpin(PinPathsArgs),
     /// Query status badges (and recursive folder roll-ups) for one or more local paths
     #[command(alias = "path-badges")]
@@ -440,9 +446,13 @@ struct CacheMoveArgs {
 
 #[derive(Args, Debug)]
 struct PinPathsArgs {
-    /// One or more local file or folder paths inside an Online-Only sync root
+    /// One or more local file or folder paths inside a configured sync root
     #[arg(required = true)]
     paths: Vec<PathBuf>,
+
+    /// Show a desktop notification summarizing completion or errors (used by file manager right-click menus)
+    #[arg(long)]
+    notify: bool,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -597,6 +607,10 @@ struct SubtreePathArgs {
     /// Local path of the target subfolder
     path: PathBuf,
 
+    /// Show a desktop notification summarizing completion or errors (used by file manager right-click menus)
+    #[arg(long)]
+    notify: bool,
+
     /// Emit raw JSON response
     #[arg(long)]
     json: bool,
@@ -649,6 +663,10 @@ struct TargetRootArgs {
     /// Optional sync_root ID to target (defaults to all enabled roots)
     #[arg(long)]
     root_id: Option<i64>,
+
+    /// Show a desktop notification summarizing completion or errors (used by file manager right-click menus)
+    #[arg(long)]
+    notify: bool,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -778,14 +796,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Status(args)) => run_status_command(&paths, args, print_status).await,
         Some(Commands::Sync(args)) => {
-            run_ipc_command(
-                &paths,
-                IpcRequest::SyncNow {
-                    root_id: args.root_id,
-                },
-                args.json,
-            )
-            .await
+            run_sync_command(&paths, args, cli.no_notifications, headless_mode).await
         }
         Some(Commands::Scan(args)) => {
             run_ipc_command(
@@ -802,13 +813,21 @@ async fn main() -> Result<()> {
             run_ipc_command(&paths, IpcRequest::Resume, args.json).await
         }
         Some(Commands::Cache(args)) => run_cache_command(&paths, args).await,
-        Some(Commands::Pin(args)) => run_pin_command(&paths, args, true).await,
-        Some(Commands::Unpin(args)) => run_pin_command(&paths, args, false).await,
+        Some(Commands::Pin(args)) => {
+            run_pin_command(&paths, args, true, cli.no_notifications, headless_mode).await
+        }
+        Some(Commands::Unpin(args)) => {
+            run_pin_command(&paths, args, false, cli.no_notifications, headless_mode).await
+        }
         Some(Commands::QueryBadges(args)) => run_query_badges_command(&paths, args).await,
         Some(Commands::Badges(args)) => run_badges_command(&paths, args).await,
         Some(Commands::Adopt(args)) => run_adopt_command(&paths, args).await,
-        Some(Commands::MakeOnlineOnly(args)) => run_make_online_only_command(&paths, args).await,
-        Some(Commands::RestoreLocal(args)) => run_restore_local_command(&paths, args).await,
+        Some(Commands::MakeOnlineOnly(args)) => {
+            run_make_online_only_command(&paths, args, cli.no_notifications, headless_mode).await
+        }
+        Some(Commands::RestoreLocal(args)) => {
+            run_restore_local_command(&paths, args, cli.no_notifications, headless_mode).await
+        }
         Some(Commands::IncludeSubtree(args)) => run_include_subtree_command(&paths, args).await,
         Some(Commands::RenameRoot(args)) => run_rename_root_command(&paths, args).await,
         Some(Commands::CircuitBreaker(args)) => run_circuit_breaker_command(&paths, args).await,
@@ -1435,45 +1454,790 @@ async fn run_cache_command(paths: &AppPaths, args: CacheCommandArgs) -> Result<(
     }
 }
 
-async fn run_pin_command(paths: &AppPaths, args: PinPathsArgs, pinned: bool) -> Result<()> {
-    let sock = paths.socket_path();
-    let mut results = Vec::with_capacity(args.paths.len());
-    for p in &args.paths {
-        let abs = if p.is_absolute() {
-            p.clone()
-        } else {
-            std::env::current_dir()?.join(p)
-        };
-        let resp = IpcClient::send(
-            &sock,
-            &IpcRequest::SetPathPinned {
-                path: abs.display().to_string(),
-                pinned,
-            },
-        )
-        .await
-        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
-        match resp {
-            IpcResponse::Ok(IpcPayload::PathPinUpdated { entry, message }) => {
-                if !args.json {
-                    println!(
-                        "{message} (status={}, pinned={})",
-                        entry.status.as_str(),
-                        entry.pinned
-                    );
-                }
-                results.push(entry);
-            }
-            IpcResponse::Error { code, message } => {
-                bail!("daemon error [{code}]: {message}");
-            }
-            IpcResponse::Ok(other) => {
-                bail!("unexpected response payload: {other:?}");
+const CLI_PROGRESS_NOTICE_DELAY: Duration = Duration::from_millis(1500);
+
+fn build_cli_notifier(
+    notify: bool,
+    no_notifications: bool,
+    headless_mode: bool,
+) -> (Arc<dyn Notifier>, bool) {
+    if notify && !no_notifications && !headless_mode {
+        (Arc::new(DesktopNotifier), true)
+    } else {
+        (Arc::new(NoopNotifier), false)
+    }
+}
+
+fn display_item_name(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn format_friendly_daemon_error(code: &str, message: &str, item_name: &str) -> String {
+    match code {
+        "paused" => "OpenBoxSync is paused. Resume syncing and try again.".to_string(),
+        "auth_missing" => {
+            "OpenBoxSync is not signed in. Open OpenBoxSync to sign in to Box first.".to_string()
+        }
+        "fuse_unavailable" => {
+            "Online-Only mode requires Linux fuse3 to be installed on this computer.".to_string()
+        }
+        "not_on_box" => format!(
+            "'{item_name}' is not synced to Box yet. Wait for sync to finish and try again."
+        ),
+        "dirty_local_edits" => format!(
+            "'{item_name}' has open or unsynced files. Save and close them, wait for sync to finish, and try again."
+        ),
+        "invalid_path" if message.contains("overlaps existing sync root") => format!(
+            "'{item_name}' already contains an Online-Only subfolder inside it, so it cannot be converted as a whole."
+        ),
+        _ => message.to_string(),
+    }
+}
+
+fn format_dirty_blocked_message(
+    item_name: &str,
+    dirty_paths: &[String],
+    restoring_local: bool,
+) -> String {
+    let sample = dirty_paths
+        .first()
+        .map(|s| s.as_str())
+        .unwrap_or("unsynced item");
+    match (dirty_paths.len(), restoring_local) {
+        (1, false) => format!(
+            "'{item_name}' has 1 unsynced local file ({sample}). Wait for sync to finish and try again."
+        ),
+        (n, false) => format!(
+            "'{item_name}' has {n} unsynced local files (including {sample}). Wait for sync to finish and try again."
+        ),
+        (1, true) => format!(
+            "'{item_name}' has 1 unsynced change waiting to upload ({sample}). Wait for upload to finish and try again."
+        ),
+        (n, true) => format!(
+            "'{item_name}' has {n} unsynced changes waiting to upload (including {sample}). Wait for upload to finish and try again."
+        ),
+    }
+}
+
+fn normalize_rel_components(rel: &Path) -> String {
+    rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn match_path_to_root_summaries<'a>(
+    target: &Path,
+    roots: &'a [RootStatusSummary],
+) -> Option<(&'a RootStatusSummary, String)> {
+    let lex_target = normalize_lexical_path(target);
+    let mut best_lex: Option<(&RootStatusSummary, String, usize)> = None;
+    for root in roots {
+        let lex_root = normalize_lexical_path(Path::new(&root.effective_path));
+        if let Ok(rel) = lex_target.strip_prefix(&lex_root) {
+            let depth = lex_root.components().count();
+            if best_lex.as_ref().is_none_or(|(_, _, d)| depth > *d) {
+                best_lex = Some((root, normalize_rel_components(rel), depth));
             }
         }
     }
+    if let Some((root, rel, _)) = best_lex {
+        return Some((root, rel));
+    }
+
+    let fuse_mounts = active_openboxsync_fuse_mounts();
+    let res_target = resolve_existing_prefix_with_fuse_mounts(target, &fuse_mounts);
+    let mut best_res: Option<(&RootStatusSummary, String, usize)> = None;
+    for root in roots {
+        let res_root =
+            resolve_existing_prefix_with_fuse_mounts(Path::new(&root.effective_path), &fuse_mounts);
+        if let Ok(rel) = res_target.strip_prefix(&res_root) {
+            let depth = res_root.components().count();
+            if best_res.as_ref().is_none_or(|(_, _, d)| depth > *d) {
+                best_res = Some((root, normalize_rel_components(rel), depth));
+            }
+        }
+    }
+    best_res.map(|(root, rel, _)| (root, rel))
+}
+
+fn has_enclosing_disk_root_summary(
+    root: &RootStatusSummary,
+    all_roots: &[RootStatusSummary],
+) -> bool {
+    let root_path = Path::new(&root.effective_path);
+    all_roots.iter().any(|other| {
+        other.id != root.id
+            && matches!(
+                other.sync_mode,
+                SyncMode::ActiveTwoWay | SyncMode::LowFreqClone
+            )
+            && is_strict_subpath(root_path, Path::new(&other.effective_path))
+    })
+}
+
+fn rel_path_matches_exclusion(rel_path: &str, excluded_rel_paths: &[String]) -> bool {
+    let norm = openboxsync_core::ignore::normalize_rel_path(rel_path);
+    if norm.is_empty() {
+        return false;
+    }
+    excluded_rel_paths.iter().any(|raw| {
+        let ex = openboxsync_core::ignore::normalize_rel_path(raw);
+        !ex.is_empty() && (norm == ex || norm.starts_with(&format!("{ex}/")))
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SmartOfflineAction {
+    SetPinned { pinned: bool },
+    ConvertSubtreeToOnlineOnly,
+    RestoreSubtreeToLocal,
+    AlreadyOffline { root_name: String },
+    Rejected { code: &'static str, message: String },
+}
+
+fn plan_smart_offline_action(
+    target: &Path,
+    roots: &[RootStatusSummary],
+    pinned: bool,
+    is_dir: bool,
+    is_symlink: bool,
+    exists: bool,
+) -> SmartOfflineAction {
+    let item_name = display_item_name(target);
+    let Some((root, rel_path)) = match_path_to_root_summaries(target, roots) else {
+        return SmartOfflineAction::Rejected {
+            code: "not_in_sync_root",
+            message: format!("'{item_name}' is not inside any synced OpenBoxSync folder."),
+        };
+    };
+
+    if root.sync_mode == SyncMode::OnlineOnly {
+        if pinned && rel_path.is_empty() && has_enclosing_disk_root_summary(root, roots) {
+            return SmartOfflineAction::RestoreSubtreeToLocal;
+        }
+        return SmartOfflineAction::SetPinned { pinned };
+    }
+
+    if pinned {
+        if !rel_path.is_empty() && rel_path_matches_exclusion(&rel_path, &root.excluded_rel_paths) {
+            return SmartOfflineAction::Rejected {
+                code: "excluded_subtree",
+                message: format!(
+                    "'{item_name}' is currently skipped in selective sync. Re-include it in OpenBoxSync Folders to keep it offline."
+                ),
+            };
+        }
+        return SmartOfflineAction::AlreadyOffline {
+            root_name: root.name.clone(),
+        };
+    }
+
+    if root.sync_mode == SyncMode::BackupUploadOnly {
+        return SmartOfflineAction::Rejected {
+            code: "unsupported_mode",
+            message: format!(
+                "'{}' is a read-only One-Way Backup folder and cannot be made Online-Only.",
+                root.name
+            ),
+        };
+    }
+    if rel_path.is_empty() {
+        return SmartOfflineAction::Rejected {
+            code: "top_level_root",
+            message: format!(
+                "'{}' is a top-level synced folder. Open OpenBoxSync Folders to switch the whole folder to Online-Only, or right-click a subfolder inside it.",
+                root.name
+            ),
+        };
+    }
+    if !exists {
+        return SmartOfflineAction::Rejected {
+            code: "not_found",
+            message: format!("'{item_name}' was not found on disk."),
+        };
+    }
+    if is_symlink {
+        return SmartOfflineAction::Rejected {
+            code: "invalid_path",
+            message: format!("'{item_name}' is a symbolic link and cannot be made Online-Only."),
+        };
+    }
+    if !is_dir {
+        return SmartOfflineAction::Rejected {
+            code: "single_file_in_local_root",
+            message: format!(
+                "'{item_name}' is a single file inside regular synced folder '{}'. Individual files cannot be made Online-Only on their own; right-click its folder instead.",
+                root.name
+            ),
+        };
+    }
+
+    SmartOfflineAction::ConvertSubtreeToOnlineOnly
+}
+
+fn summarize_pin_batch_notification(
+    pinned: bool,
+    changed: &[String],
+    already: &[String],
+    errors: &[String],
+) -> (String, String, NotificationUrgency) {
+    let ok_verb = if pinned {
+        "Kept Offline"
+    } else {
+        "Made Online-Only"
+    };
+    let fail_verb = if pinned {
+        "Could Not Keep Offline"
+    } else {
+        "Could Not Make Online-Only"
+    };
+    let partial_verb = if pinned {
+        "Keep Offline Partially Completed"
+    } else {
+        "Make Online-Only Partially Completed"
+    };
+
+    if errors.is_empty() {
+        if changed.len() == 1 && already.is_empty() {
+            return (
+                ok_verb.to_string(),
+                changed[0].clone(),
+                NotificationUrgency::Normal,
+            );
+        }
+        if changed.is_empty() && already.len() == 1 {
+            return (
+                "Already Kept Offline".to_string(),
+                already[0].clone(),
+                NotificationUrgency::Low,
+            );
+        }
+        if changed.is_empty() {
+            return (
+                "Already Kept Offline".to_string(),
+                format!(
+                    "All {} selected items are already kept offline.",
+                    already.len()
+                ),
+                NotificationUrgency::Low,
+            );
+        }
+        let body = if already.is_empty() {
+            format!("Updated {} items.", changed.len())
+        } else {
+            format!(
+                "Updated {} item(s) ({} already kept offline).",
+                changed.len(),
+                already.len()
+            )
+        };
+        return (ok_verb.to_string(), body, NotificationUrgency::Normal);
+    }
+
+    let ok_total = changed.len() + already.len();
+    if ok_total == 0 {
+        let body = if errors.len() == 1 {
+            errors[0].clone()
+        } else {
+            format!("Could not update {} items: {}", errors.len(), errors[0])
+        };
+        return (fail_verb.to_string(), body, NotificationUrgency::Normal);
+    }
+
+    let body = format!(
+        "Updated {ok_total} item(s), but {} failed: {}",
+        errors.len(),
+        errors[0]
+    );
+    (partial_verb.to_string(), body, NotificationUrgency::Normal)
+}
+
+async fn send_ipc_with_delayed_notice(
+    sock: &Path,
+    req: &IpcRequest,
+    timeout: Duration,
+    notifier: &Arc<dyn Notifier>,
+    notify_progress: bool,
+    progress_title: &str,
+    progress_body: &str,
+) -> Result<IpcResponse> {
+    let progress_task = if notify_progress {
+        let notifier_bg = Arc::clone(notifier);
+        let title_bg = progress_title.to_string();
+        let body_bg = progress_body.to_string();
+        Some(tokio::spawn(async move {
+            tokio::time::sleep(CLI_PROGRESS_NOTICE_DELAY).await;
+            notifier_bg
+                .notify(&title_bg, &body_bg, NotificationUrgency::Low)
+                .await;
+        }))
+    } else {
+        None
+    };
+
+    let res = IpcClient::send_with_timeout(sock, req, timeout).await;
+    if let Some(handle) = progress_task {
+        handle.abort();
+        let _ = handle.await;
+    }
+    res.with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))
+}
+
+async fn query_badge_after_subtree_change(
+    sock: &Path,
+    abs_str: &str,
+    fallback_mode: SyncMode,
+    fallback_status: PathBadgeStatus,
+    fallback_pinned: bool,
+    root_id: Option<i64>,
+) -> PathBadgeEntry {
+    if let Ok(IpcResponse::Ok(IpcPayload::PathBadges(mut entries))) = IpcClient::send(
+        sock,
+        &IpcRequest::QueryPathBadges {
+            paths: vec![abs_str.to_string()],
+        },
+    )
+    .await
+    {
+        if let Some(entry) = entries.pop() {
+            return entry;
+        }
+    }
+    PathBadgeEntry {
+        path: abs_str.to_string(),
+        status: fallback_status,
+        pinned: fallback_pinned,
+        sync_mode: Some(fallback_mode),
+        sync_root_id: root_id,
+        is_dir: true,
+        detail: None,
+    }
+}
+
+async fn run_sync_command(
+    paths: &AppPaths,
+    args: TargetRootArgs,
+    no_notifications: bool,
+    headless_mode: bool,
+) -> Result<()> {
+    let (notifier, notify_enabled) =
+        build_cli_notifier(args.notify, no_notifications, headless_mode);
+    let sock = paths.socket_path();
+    let req = IpcRequest::SyncNow {
+        root_id: args.root_id,
+    };
+    let resp = match IpcClient::send(&sock, &req).await {
+        Ok(r) => r,
+        Err(err) => {
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "OpenBoxSync Is Not Running",
+                        "Start OpenBoxSync first, then try syncing again.",
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
+            return Err(err).with_context(|| {
+                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
+            });
+        }
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        if let IpcResponse::Error { code, message } = &resp {
+            if notify_enabled {
+                let body = format_friendly_daemon_error(code, message, "OpenBoxSync");
+                notifier
+                    .notify("Could Not Sync", &body, NotificationUrgency::Normal)
+                    .await;
+            }
+            bail!("daemon returned an error");
+        }
+        return Ok(());
+    }
+
+    match resp {
+        IpcResponse::Ok(IpcPayload::Ack { message, status }) => {
+            println!("{message}");
+            print_status(&status);
+            if notify_enabled {
+                notifier
+                    .notify("Sync Started", &message, NotificationUrgency::Low)
+                    .await;
+            }
+            Ok(())
+        }
+        IpcResponse::Error { code, message } => {
+            if notify_enabled {
+                let body = format_friendly_daemon_error(&code, &message, "OpenBoxSync");
+                notifier
+                    .notify("Could Not Sync", &body, NotificationUrgency::Normal)
+                    .await;
+            }
+            bail!("daemon error [{code}]: {message}");
+        }
+        IpcResponse::Ok(other) => {
+            println!("{}", serde_json::to_string_pretty(&other)?);
+            Ok(())
+        }
+    }
+}
+
+async fn run_pin_command(
+    paths: &AppPaths,
+    args: PinPathsArgs,
+    pinned: bool,
+    no_notifications: bool,
+    headless_mode: bool,
+) -> Result<()> {
+    let (notifier, notify_enabled) =
+        build_cli_notifier(args.notify, no_notifications, headless_mode);
+    let sock = paths.socket_path();
+
+    let status_resp = match IpcClient::send(&sock, &IpcRequest::Status).await {
+        Ok(r) => r,
+        Err(err) => {
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "OpenBoxSync Is Not Running",
+                        "Start OpenBoxSync first, then try again.",
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
+            return Err(err).with_context(|| {
+                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
+            });
+        }
+    };
+    let mut roots = match status_resp {
+        IpcResponse::Ok(IpcPayload::Status(st)) => st.roots,
+        IpcResponse::Error { code, message } => {
+            let body = format_friendly_daemon_error(&code, &message, "OpenBoxSync");
+            if notify_enabled {
+                let title = if pinned {
+                    "Could Not Keep Offline"
+                } else {
+                    "Could Not Make Online-Only"
+                };
+                notifier
+                    .notify(title, &body, NotificationUrgency::Normal)
+                    .await;
+            }
+            bail!("daemon error [{code}]: {message}");
+        }
+        IpcResponse::Ok(other) => bail!("unexpected status response payload: {other:?}"),
+    };
+
+    let mut results = Vec::with_capacity(args.paths.len());
+    let mut changed_messages = Vec::new();
+    let mut already_messages = Vec::new();
+    let mut error_messages = Vec::new();
+    let mut first_raw_error: Option<String> = None;
+
+    for p in &args.paths {
+        let abs = resolve_abs_path(p)?;
+        let abs_str = abs.display().to_string();
+        let item_name = display_item_name(&abs);
+        let (exists, is_symlink, is_dir) = match std::fs::symlink_metadata(&abs) {
+            Ok(meta) => {
+                let sym = meta.file_type().is_symlink();
+                (true, sym, !sym && meta.is_dir())
+            }
+            Err(_) => (false, false, false),
+        };
+
+        let action = plan_smart_offline_action(&abs, &roots, pinned, is_dir, is_symlink, exists);
+
+        match action {
+            SmartOfflineAction::SetPinned { pinned: want_pin } => {
+                let (progress_title, progress_body) = if want_pin {
+                    (
+                        "Keeping Offline...",
+                        format!("Downloading '{item_name}' for offline use..."),
+                    )
+                } else {
+                    (
+                        "Making Online-Only...",
+                        format!("Clearing local cached copy of '{item_name}'..."),
+                    )
+                };
+                match send_ipc_with_delayed_notice(
+                    &sock,
+                    &IpcRequest::SetPathPinned {
+                        path: abs_str.clone(),
+                        pinned: want_pin,
+                    },
+                    LONG_IPC_TIMEOUT,
+                    &notifier,
+                    notify_enabled,
+                    progress_title,
+                    &progress_body,
+                )
+                .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::PathPinUpdated { entry, message })) => {
+                        if !args.json {
+                            println!(
+                                "{message} (status={}, pinned={})",
+                                entry.status.as_str(),
+                                entry.pinned
+                            );
+                        }
+                        let friendly = if want_pin {
+                            format!("'{item_name}' is now kept offline.")
+                        } else {
+                            format!("'{item_name}' is now Online-Only.")
+                        };
+                        changed_messages.push(friendly);
+                        results.push(entry);
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        let friendly = format_friendly_daemon_error(&code, &message, &item_name);
+                        eprintln!("Error [{code}]: {friendly}");
+                        error_messages.push(friendly);
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(format!("daemon error [{code}]: {message}"));
+                        }
+                    }
+                    Ok(other) => {
+                        let raw = format!("unexpected response payload: {other:?}");
+                        eprintln!("Error: {raw}");
+                        error_messages.push(raw.clone());
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(raw);
+                        }
+                    }
+                    Err(err) => {
+                        let raw = err.to_string();
+                        eprintln!("Error: {raw}");
+                        error_messages.push(
+                            "Lost connection to OpenBoxSync while updating this item.".to_string(),
+                        );
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(raw);
+                        }
+                    }
+                }
+            }
+            SmartOfflineAction::ConvertSubtreeToOnlineOnly => {
+                match send_ipc_with_delayed_notice(
+                    &sock,
+                    &IpcRequest::MakeSubtreeOnlineOnly {
+                        path: abs_str.clone(),
+                    },
+                    LONG_IPC_TIMEOUT,
+                    &notifier,
+                    notify_enabled,
+                    "Making Online-Only...",
+                    &format!("Converting '{item_name}' to Online-Only (0 B)..."),
+                )
+                .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::RootUpdated { root, .. })) => {
+                        let msg = format!("'{item_name}' is now Online-Only (0 B).");
+                        if !args.json {
+                            println!(
+                                "Converted '{}' to Online-Only (0 B) (root_id={}, box_folder_id={}).",
+                                root.effective_path, root.id, root.box_folder_id
+                            );
+                        }
+                        changed_messages.push(msg);
+                        results.push(
+                            query_badge_after_subtree_change(
+                                &sock,
+                                &abs_str,
+                                SyncMode::OnlineOnly,
+                                PathBadgeStatus::OnlineOnly,
+                                false,
+                                Some(root.id),
+                            )
+                            .await,
+                        );
+                        if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+                            IpcClient::send(&sock, &IpcRequest::Status).await
+                        {
+                            roots = st.roots;
+                        }
+                    }
+                    Ok(IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    })) => {
+                        let friendly =
+                            format_dirty_blocked_message(&item_name, &dirty_paths, false);
+                        eprintln!("Cannot convert '{rel_path_prefix}' to Online-Only: {friendly}");
+                        error_messages.push(friendly.clone());
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(friendly);
+                        }
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        let friendly = format_friendly_daemon_error(&code, &message, &item_name);
+                        eprintln!("Error [{code}]: {friendly}");
+                        error_messages.push(friendly);
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(format!("daemon error [{code}]: {message}"));
+                        }
+                    }
+                    Ok(other) => {
+                        let raw = format!("unexpected response payload: {other:?}");
+                        eprintln!("Error: {raw}");
+                        error_messages.push(raw.clone());
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(raw);
+                        }
+                    }
+                    Err(err) => {
+                        let raw = err.to_string();
+                        eprintln!("Error: {raw}");
+                        error_messages.push(
+                            "Lost connection to OpenBoxSync while converting this folder."
+                                .to_string(),
+                        );
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(raw);
+                        }
+                    }
+                }
+            }
+            SmartOfflineAction::RestoreSubtreeToLocal => {
+                match send_ipc_with_delayed_notice(
+                    &sock,
+                    &IpcRequest::RestoreSubtreeLocal {
+                        path: abs_str.clone(),
+                    },
+                    LONG_IPC_TIMEOUT,
+                    &notifier,
+                    notify_enabled,
+                    "Keeping Offline...",
+                    &format!("Restoring '{item_name}' to local offline sync..."),
+                )
+                .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::RootUpdated { root, .. })) => {
+                        let msg =
+                            format!("'{item_name}' is now kept offline (local sync restored).");
+                        if !args.json {
+                            println!(
+                                "Restored '{}' to local sync inside '{}' (root_id={}, tracked_items={}).",
+                                abs.display(),
+                                root.name,
+                                root.id,
+                                root.tracked_items
+                            );
+                        }
+                        changed_messages.push(msg);
+                        results.push(
+                            query_badge_after_subtree_change(
+                                &sock,
+                                &abs_str,
+                                root.sync_mode,
+                                PathBadgeStatus::Offline,
+                                true,
+                                Some(root.id),
+                            )
+                            .await,
+                        );
+                        if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+                            IpcClient::send(&sock, &IpcRequest::Status).await
+                        {
+                            roots = st.roots;
+                        }
+                    }
+                    Ok(IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+                        rel_path_prefix,
+                        dirty_paths,
+                    })) => {
+                        let friendly = format_dirty_blocked_message(&item_name, &dirty_paths, true);
+                        eprintln!("Cannot restore '{rel_path_prefix}' to local sync: {friendly}");
+                        error_messages.push(friendly.clone());
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(friendly);
+                        }
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        let friendly = format_friendly_daemon_error(&code, &message, &item_name);
+                        eprintln!("Error [{code}]: {friendly}");
+                        error_messages.push(friendly);
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(format!("daemon error [{code}]: {message}"));
+                        }
+                    }
+                    Ok(other) => {
+                        let raw = format!("unexpected response payload: {other:?}");
+                        eprintln!("Error: {raw}");
+                        error_messages.push(raw.clone());
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(raw);
+                        }
+                    }
+                    Err(err) => {
+                        let raw = err.to_string();
+                        eprintln!("Error: {raw}");
+                        error_messages.push(
+                            "Lost connection to OpenBoxSync while restoring this folder."
+                                .to_string(),
+                        );
+                        if first_raw_error.is_none() {
+                            first_raw_error = Some(raw);
+                        }
+                    }
+                }
+            }
+            SmartOfflineAction::AlreadyOffline { root_name } => {
+                let msg = format!("'{item_name}' is already kept offline inside '{root_name}'.");
+                if !args.json {
+                    println!("{msg}");
+                }
+                already_messages.push(msg);
+                let matched_root = match_path_to_root_summaries(&abs, &roots).map(|(r, _)| r);
+                results.push(PathBadgeEntry {
+                    path: abs_str,
+                    status: PathBadgeStatus::Offline,
+                    pinned: true,
+                    sync_mode: matched_root.map(|r| r.sync_mode),
+                    sync_root_id: matched_root.map(|r| r.id),
+                    is_dir,
+                    detail: Some("already_offline".to_string()),
+                });
+            }
+            SmartOfflineAction::Rejected { code, message } => {
+                eprintln!("Error [{code}]: {message}");
+                error_messages.push(message.clone());
+                if first_raw_error.is_none() {
+                    first_raw_error = Some(format!("daemon error [{code}]: {message}"));
+                }
+            }
+        }
+    }
+
+    if notify_enabled {
+        let (title, body, urgency) = summarize_pin_batch_notification(
+            pinned,
+            &changed_messages,
+            &already_messages,
+            &error_messages,
+        );
+        notifier.notify(&title, &body, urgency).await;
+    }
+
     if args.json {
         println!("{}", serde_json::to_string_pretty(&results)?);
+    }
+
+    if let Some(err_msg) = first_raw_error {
+        bail!("{err_msg}");
     }
     Ok(())
 }
@@ -1802,15 +2566,45 @@ async fn run_adopt_command(paths: &AppPaths, args: AdoptArgs) -> Result<()> {
     }
 }
 
-async fn run_make_online_only_command(paths: &AppPaths, args: SubtreePathArgs) -> Result<()> {
+async fn run_make_online_only_command(
+    paths: &AppPaths,
+    args: SubtreePathArgs,
+    no_notifications: bool,
+    headless_mode: bool,
+) -> Result<()> {
+    let (notifier, notify_enabled) =
+        build_cli_notifier(args.notify, no_notifications, headless_mode);
     let abs_path = resolve_abs_path(&args.path)?;
+    let item_name = display_item_name(&abs_path);
     let sock = paths.socket_path();
     let req = IpcRequest::MakeSubtreeOnlineOnly {
         path: abs_path.display().to_string(),
     };
-    let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
-        .await
-        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+    let resp = match send_ipc_with_delayed_notice(
+        &sock,
+        &req,
+        LONG_IPC_TIMEOUT,
+        &notifier,
+        notify_enabled,
+        "Making Online-Only...",
+        &format!("Converting '{item_name}' to Online-Only (0 B)..."),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "OpenBoxSync Is Not Running",
+                        "Start OpenBoxSync first, then try again.",
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
+            return Err(err);
+        }
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
         if matches!(
@@ -1827,32 +2621,93 @@ async fn run_make_online_only_command(paths: &AppPaths, args: SubtreePathArgs) -
                 "Converted '{}' to Online-Only (0 B) (root_id={}, box_folder_id={}).",
                 root.effective_path, root.id, root.box_folder_id
             );
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "Made Online-Only",
+                        &format!("'{item_name}' is now Online-Only (0 B)."),
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
             Ok(())
         }
         IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
             rel_path_prefix,
             dirty_paths,
         }) => {
+            if notify_enabled {
+                let body = format_dirty_blocked_message(&item_name, &dirty_paths, false);
+                notifier
+                    .notify(
+                        "Could Not Make Online-Only",
+                        &body,
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
             bail!(
                 "Cannot convert '{rel_path_prefix}' to Online-Only because {} unsynced local file(s) exist:\n  - {}",
                 dirty_paths.len(),
                 dirty_paths.join("\n  - ")
             );
         }
-        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        IpcResponse::Error { code, message } => {
+            if notify_enabled {
+                let body = format_friendly_daemon_error(&code, &message, &item_name);
+                notifier
+                    .notify(
+                        "Could Not Make Online-Only",
+                        &body,
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
+            bail!("daemon error [{code}]: {message}");
+        }
         IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
     }
 }
 
-async fn run_restore_local_command(paths: &AppPaths, args: SubtreePathArgs) -> Result<()> {
+async fn run_restore_local_command(
+    paths: &AppPaths,
+    args: SubtreePathArgs,
+    no_notifications: bool,
+    headless_mode: bool,
+) -> Result<()> {
+    let (notifier, notify_enabled) =
+        build_cli_notifier(args.notify, no_notifications, headless_mode);
     let abs_path = resolve_abs_path(&args.path)?;
+    let item_name = display_item_name(&abs_path);
     let sock = paths.socket_path();
     let req = IpcRequest::RestoreSubtreeLocal {
         path: abs_path.display().to_string(),
     };
-    let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
-        .await
-        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+    let resp = match send_ipc_with_delayed_notice(
+        &sock,
+        &req,
+        LONG_IPC_TIMEOUT,
+        &notifier,
+        notify_enabled,
+        "Keeping Offline...",
+        &format!("Restoring '{item_name}' to local offline sync..."),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "OpenBoxSync Is Not Running",
+                        "Start OpenBoxSync first, then try again.",
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
+            return Err(err);
+        }
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
         if matches!(
@@ -1872,19 +2727,42 @@ async fn run_restore_local_command(paths: &AppPaths, args: SubtreePathArgs) -> R
                 root.id,
                 root.tracked_items
             );
+            if notify_enabled {
+                notifier
+                    .notify(
+                        "Kept Offline",
+                        &format!("'{item_name}' is now kept offline (local sync restored)."),
+                        NotificationUrgency::Normal,
+                    )
+                    .await;
+            }
             Ok(())
         }
         IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
             rel_path_prefix,
             dirty_paths,
         }) => {
+            if notify_enabled {
+                let body = format_dirty_blocked_message(&item_name, &dirty_paths, true);
+                notifier
+                    .notify("Could Not Keep Offline", &body, NotificationUrgency::Normal)
+                    .await;
+            }
             bail!(
                 "Cannot restore '{rel_path_prefix}' to local sync because {} unsynced staged file(s) exist:\n  - {}",
                 dirty_paths.len(),
                 dirty_paths.join("\n  - ")
             );
         }
-        IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+        IpcResponse::Error { code, message } => {
+            if notify_enabled {
+                let body = format_friendly_daemon_error(&code, &message, &item_name);
+                notifier
+                    .notify("Could Not Keep Offline", &body, NotificationUrgency::Normal)
+                    .await;
+            }
+            bail!("daemon error [{code}]: {message}");
+        }
         IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
     }
 }
@@ -3467,5 +4345,292 @@ mod tests {
             Some("logger openboxsync-alert")
         );
         assert!(st_args.json);
+    }
+
+    #[test]
+    fn test_cli_parses_notify_flags_for_context_menu_commands() {
+        let p_pin = Cli::try_parse_from(["openboxsync", "pin", "--notify", "a", "b"]).unwrap();
+        let Some(Commands::Pin(pin_args)) = p_pin.command else {
+            panic!("expected Pin");
+        };
+        assert!(pin_args.notify);
+        assert_eq!(pin_args.paths.len(), 2);
+
+        let p_unpin = Cli::try_parse_from(["openboxsync", "unpin", "--notify", "a"]).unwrap();
+        let Some(Commands::Unpin(unpin_args)) = p_unpin.command else {
+            panic!("expected Unpin");
+        };
+        assert!(unpin_args.notify);
+
+        let p_oo =
+            Cli::try_parse_from(["openboxsync", "make-online-only", "--notify", "sub"]).unwrap();
+        let Some(Commands::MakeOnlineOnly(oo_args)) = p_oo.command else {
+            panic!("expected MakeOnlineOnly");
+        };
+        assert!(oo_args.notify);
+
+        let p_rl =
+            Cli::try_parse_from(["openboxsync", "restore-local", "--notify", "sub"]).unwrap();
+        let Some(Commands::RestoreLocal(rl_args)) = p_rl.command else {
+            panic!("expected RestoreLocal");
+        };
+        assert!(rl_args.notify);
+
+        let p_sync = Cli::try_parse_from(["openboxsync", "sync", "--notify"]).unwrap();
+        let Some(Commands::Sync(sync_args)) = p_sync.command else {
+            panic!("expected Sync");
+        };
+        assert!(sync_args.notify);
+    }
+
+    #[test]
+    fn test_plan_smart_offline_action_covers_all_sync_modes_and_edges() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let box_root_path = tmp.path().join("Box");
+        let carved_oo_path = box_root_path.join("Archive");
+        let standalone_oo_path = tmp.path().join("CloudOnly");
+        let backup_root_path = tmp.path().join("PhotoBackup");
+
+        let make_summary =
+            |id: i64, name: &str, mode: SyncMode, eff: &Path, excluded: Vec<String>| {
+                RootStatusSummary {
+                    id,
+                    box_folder_id: id.to_string(),
+                    name: name.to_string(),
+                    sync_mode: mode,
+                    effective_path: eff.display().to_string(),
+                    enabled: true,
+                    watched_by_inotify: mode == SyncMode::ActiveTwoWay,
+                    tracked_items: 10,
+                    last_full_scan_at: None,
+                    excluded_rel_paths: excluded,
+                    excluded_box_ids: Vec::new(),
+                }
+            };
+
+        let roots = vec![
+            make_summary(
+                1,
+                "Box",
+                SyncMode::ActiveTwoWay,
+                &box_root_path,
+                vec!["SkippedDir".to_string()],
+            ),
+            make_summary(2, "Archive", SyncMode::OnlineOnly, &carved_oo_path, vec![]),
+            make_summary(
+                3,
+                "CloudOnly",
+                SyncMode::OnlineOnly,
+                &standalone_oo_path,
+                vec![],
+            ),
+            make_summary(
+                4,
+                "PhotoBackup",
+                SyncMode::BackupUploadOnly,
+                &backup_root_path,
+                vec![],
+            ),
+        ];
+
+        // 1. Subfolder inside ActiveTwoWay + Make Online-Only -> converts subfolder to Online-Only
+        assert_eq!(
+            plan_smart_offline_action(
+                &box_root_path.join("Projects"),
+                &roots,
+                false,
+                true,
+                false,
+                true
+            ),
+            SmartOfflineAction::ConvertSubtreeToOnlineOnly
+        );
+
+        // 2. Single file inside ActiveTwoWay + Make Online-Only -> rejected with clear guidance
+        assert!(matches!(
+            plan_smart_offline_action(
+                &box_root_path.join("notes.txt"),
+                &roots,
+                false,
+                false,
+                false,
+                true
+            ),
+            SmartOfflineAction::Rejected {
+                code: "single_file_in_local_root",
+                ..
+            }
+        ));
+
+        // 3. Top-level ActiveTwoWay root itself + Make Online-Only -> rejected (never silently dehydrates entire root)
+        assert!(matches!(
+            plan_smart_offline_action(&box_root_path, &roots, false, true, false, true),
+            SmartOfflineAction::Rejected {
+                code: "top_level_root",
+                ..
+            }
+        ));
+
+        // 4. Symlink or missing path inside ActiveTwoWay + Make Online-Only -> rejected
+        assert!(matches!(
+            plan_smart_offline_action(&box_root_path.join("sym"), &roots, false, false, true, true),
+            SmartOfflineAction::Rejected {
+                code: "invalid_path",
+                ..
+            }
+        ));
+        assert!(matches!(
+            plan_smart_offline_action(
+                &box_root_path.join("missing"),
+                &roots,
+                false,
+                false,
+                false,
+                false
+            ),
+            SmartOfflineAction::Rejected {
+                code: "not_found",
+                ..
+            }
+        ));
+
+        // 5. BackupUploadOnly subfolder + Make Online-Only -> rejected
+        assert!(matches!(
+            plan_smart_offline_action(
+                &backup_root_path.join("2026"),
+                &roots,
+                false,
+                true,
+                false,
+                true
+            ),
+            SmartOfflineAction::Rejected {
+                code: "unsupported_mode",
+                ..
+            }
+        ));
+
+        // 6. Carved-out OnlineOnly subfolder root + Always Keep Offline -> restores to native local sync
+        assert_eq!(
+            plan_smart_offline_action(&carved_oo_path, &roots, true, true, false, true),
+            SmartOfflineAction::RestoreSubtreeToLocal
+        );
+
+        // 7. File or subfolder inside carved-out OnlineOnly + Always Keep Offline -> pins just that item
+        assert_eq!(
+            plan_smart_offline_action(
+                &carved_oo_path.join("clip.mp4"),
+                &roots,
+                true,
+                false,
+                false,
+                true
+            ),
+            SmartOfflineAction::SetPinned { pinned: true }
+        );
+
+        // 8. Carved-out OnlineOnly subfolder root + Make Online-Only -> unpins any pinned items inside
+        assert_eq!(
+            plan_smart_offline_action(&carved_oo_path, &roots, false, true, false, true),
+            SmartOfflineAction::SetPinned { pinned: false }
+        );
+
+        // 9. Standalone OnlineOnly root (no enclosing local parent) + Always Keep Offline -> pins offline
+        assert_eq!(
+            plan_smart_offline_action(&standalone_oo_path, &roots, true, true, false, true),
+            SmartOfflineAction::SetPinned { pinned: true }
+        );
+
+        // 10. Regular synced subfolder + Always Keep Offline -> informative AlreadyOffline
+        assert_eq!(
+            plan_smart_offline_action(
+                &box_root_path.join("Projects"),
+                &roots,
+                true,
+                true,
+                false,
+                true
+            ),
+            SmartOfflineAction::AlreadyOffline {
+                root_name: "Box".to_string()
+            }
+        );
+
+        // 11. Selective-sync excluded subfolder + Always Keep Offline -> clear rejection
+        assert!(matches!(
+            plan_smart_offline_action(
+                &box_root_path.join("SkippedDir/sub"),
+                &roots,
+                true,
+                true,
+                false,
+                true
+            ),
+            SmartOfflineAction::Rejected {
+                code: "excluded_subtree",
+                ..
+            }
+        ));
+
+        // 12. Path outside all sync roots -> clear rejection
+        assert!(matches!(
+            plan_smart_offline_action(
+                &tmp.path().join("Outside"),
+                &roots,
+                false,
+                true,
+                false,
+                true
+            ),
+            SmartOfflineAction::Rejected {
+                code: "not_in_sync_root",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_summarize_pin_batch_notification_and_friendly_errors() {
+        let (t1, b1, u1) = summarize_pin_batch_notification(
+            false,
+            &["'Archive' is now Online-Only (0 B).".to_string()],
+            &[],
+            &[],
+        );
+        assert_eq!(t1, "Made Online-Only");
+        assert!(b1.contains("Archive"));
+        assert_eq!(u1, NotificationUrgency::Normal);
+
+        let (t2, b2, u2) = summarize_pin_batch_notification(
+            true,
+            &[],
+            &["'Docs' is already kept offline inside 'Box'.".to_string()],
+            &[],
+        );
+        assert_eq!(t2, "Already Kept Offline");
+        assert!(b2.contains("Docs"));
+        assert_eq!(u2, NotificationUrgency::Low);
+
+        let (t3, b3, _) = summarize_pin_batch_notification(
+            false,
+            &["'A' is now Online-Only (0 B).".to_string()],
+            &[],
+            &["'notes.txt' is a single file".to_string()],
+        );
+        assert_eq!(t3, "Make Online-Only Partially Completed");
+        assert!(b3.contains("Updated 1 item(s), but 1 failed"));
+
+        assert!(format_friendly_daemon_error("paused", "raw", "Archive")
+            .contains("OpenBoxSync is paused"));
+        assert!(format_friendly_daemon_error(
+            "invalid_path",
+            "Cannot convert 'X' to Online-Only because it overlaps existing sync root 'Y'",
+            "Parent"
+        )
+        .contains("already contains an Online-Only subfolder"));
+        assert!(
+            format_dirty_blocked_message("Archive", &["draft.docx".to_string()], false)
+                .contains("1 unsynced local file (draft.docx)")
+        );
     }
 }
