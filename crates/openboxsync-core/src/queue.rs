@@ -427,6 +427,116 @@ impl TwoLaneExecutor {
             .map(|item| item.unwrap_or_else(|| Err(on_cancelled())))
             .collect()
     }
+
+    /// Executes a potentially huge batch of lane-tagged work items lazily, constructing each future
+    /// via `make_fut` ONLY when a bounded window slot opens and streaming each result directly
+    /// into `on_result` without pre-allocating millions of unpolled async futures or a full
+    /// `Vec<Result<T, E>>` in memory.
+    pub async fn execute_all_lazy_streaming_cancellable<I, Item, MakeFut, F, T, E, C, R>(
+        &self,
+        items: I,
+        mut make_fut: MakeFut,
+        cancel: Option<&CancelSignal>,
+        on_cancelled: C,
+        mut on_result: R,
+    ) where
+        I: IntoIterator<Item = (TransferLane, Item)>,
+        MakeFut: FnMut(Item) -> F,
+        F: Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+        C: Fn() -> E + Send + Sync + Clone + 'static,
+        R: FnMut(Result<T, E>),
+    {
+        let mut fast_pending = std::collections::VecDeque::new();
+        let mut heavy_pending = std::collections::VecDeque::new();
+        for (lane, item) in items {
+            match lane {
+                TransferLane::Fast => fast_pending.push_back(item),
+                TransferLane::Heavy => heavy_pending.push_back(item),
+            }
+        }
+        if fast_pending.is_empty() && heavy_pending.is_empty() {
+            return;
+        }
+
+        let max_fast_window = self.config.fast_lane_workers.max(1).saturating_mul(2);
+        let max_heavy_window = self.config.heavy_lane_workers.max(1).saturating_mul(2);
+        let mut fast_spawned = 0usize;
+        let mut heavy_spawned = 0usize;
+        let mut set: JoinSet<(TransferLane, Result<T, E>)> = JoinSet::new();
+        let cancel_owned = cancel.cloned();
+
+        loop {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                while fast_pending.pop_front().is_some() {
+                    on_result(Err(on_cancelled()));
+                }
+                while heavy_pending.pop_front().is_some() {
+                    on_result(Err(on_cancelled()));
+                }
+            } else {
+                while fast_spawned < max_fast_window {
+                    let Some(item) = fast_pending.pop_front() else {
+                        break;
+                    };
+                    let fut = make_fut(item);
+                    fast_spawned += 1;
+                    let exec = self.clone();
+                    let cancel_opt = cancel_owned.clone();
+                    let on_cancel = on_cancelled.clone();
+                    set.spawn(async move {
+                        let res = exec
+                            .run_in_lane_cancellable(
+                                TransferLane::Fast,
+                                cancel_opt.as_ref(),
+                                on_cancel,
+                                fut,
+                            )
+                            .await;
+                        (TransferLane::Fast, res)
+                    });
+                }
+                while heavy_spawned < max_heavy_window {
+                    let Some(item) = heavy_pending.pop_front() else {
+                        break;
+                    };
+                    let fut = make_fut(item);
+                    heavy_spawned += 1;
+                    let exec = self.clone();
+                    let cancel_opt = cancel_owned.clone();
+                    let on_cancel = on_cancelled.clone();
+                    set.spawn(async move {
+                        let res = exec
+                            .run_in_lane_cancellable(
+                                TransferLane::Heavy,
+                                cancel_opt.as_ref(),
+                                on_cancel,
+                                fut,
+                            )
+                            .await;
+                        (TransferLane::Heavy, res)
+                    });
+                }
+            }
+
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            match joined {
+                Ok((lane, res)) => {
+                    match lane {
+                        TransferLane::Fast => fast_spawned = fast_spawned.saturating_sub(1),
+                        TransferLane::Heavy => heavy_spawned = heavy_spawned.saturating_sub(1),
+                    }
+                    on_result(res);
+                }
+                Err(_) => {
+                    on_result(Err(on_cancelled()));
+                }
+            }
+        }
+    }
 }
 
 struct InFlightGuard<'a>(&'a AtomicUsize);
@@ -624,6 +734,94 @@ mod tests {
             "peak active tasks must not exceed fast_workers + heavy_workers (6), got {}",
             peak.load(Ordering::SeqCst)
         );
+        assert_eq!(exec.metrics().fast_in_flight, 0);
+        assert_eq!(exec.metrics().heavy_in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn test_lazy_streaming_executor_constructs_futures_on_demand_and_respects_cancel() {
+        let exec = TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 4,
+            heavy_lane_workers: 2,
+            heavy_threshold_bytes: 20 * 1024 * 1024,
+        });
+
+        // 1. Verify cancellation while paused never constructs futures beyond the initial window.
+        exec.pause();
+        let constructed = Arc::new(AtomicUsize::new(0));
+        let constructed_c = Arc::clone(&constructed);
+        let cancel = CancelSignal::new();
+        let cancel_trigger = cancel.clone();
+        let exec_c = exec.clone();
+
+        let handle = tokio::spawn(async move {
+            let items = (0..500usize).map(|i| {
+                let lane = if i.is_multiple_of(10) {
+                    TransferLane::Heavy
+                } else {
+                    TransferLane::Fast
+                };
+                (lane, i)
+            });
+            let mut cancelled_count = 0usize;
+            exec_c
+                .execute_all_lazy_streaming_cancellable(
+                    items,
+                    |i| {
+                        constructed_c.fetch_add(1, Ordering::SeqCst);
+                        async move { Ok::<usize, &'static str>(i) }
+                    },
+                    Some(&cancel),
+                    || "cancelled",
+                    |res| {
+                        if res == Err("cancelled") {
+                            cancelled_count += 1;
+                        }
+                    },
+                )
+                .await;
+            cancelled_count
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Bounded window is 4*2 + 2*2 = 12 futures max, NOT 500!
+        assert!(
+            constructed.load(Ordering::SeqCst) <= 12,
+            "lazy executor must only build futures for the active window (<= 12), built {}",
+            constructed.load(Ordering::SeqCst)
+        );
+        cancel_trigger.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("cancel while paused must finish promptly")
+            .unwrap();
+        assert_eq!(cancelled, 500);
+        assert!(constructed.load(Ordering::SeqCst) <= 12);
+
+        // 2. Resume and stream 300 tasks cleanly without pre-allocating a result Vec.
+        exec.resume();
+        let mut completed_sum = 0usize;
+        let mut completed_count = 0usize;
+        exec.execute_all_lazy_streaming_cancellable(
+            (0..300usize).map(|i| {
+                let lane = if i.is_multiple_of(15) {
+                    TransferLane::Heavy
+                } else {
+                    TransferLane::Fast
+                };
+                (lane, i)
+            }),
+            |i| async move { Ok::<usize, &'static str>(i) },
+            None,
+            || "cancelled",
+            |res| {
+                completed_sum += res.unwrap();
+                completed_count += 1;
+            },
+        )
+        .await;
+        assert_eq!(completed_count, 300);
+        assert_eq!(completed_sum, (0..300usize).sum::<usize>());
         assert_eq!(exec.metrics().fast_in_flight, 0);
         assert_eq!(exec.metrics().heavy_in_flight, 0);
     }

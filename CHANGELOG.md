@@ -7,6 +7,13 @@
 
 ---
 
+## [0.5.5] — 2026-12-11
+
+### Highlights
+- **Eliminate Multi-Gigabyte Pre-Allocated Transfer-Future RAM Spike (`~10 GB -> ~130 KB`):** Added `TwoLaneExecutor::execute_all_lazy_streaming_cancellable` and switched `execute_plan_with_hooks` from eagerly materializing `N` unpolled `async move` transfer futures + `N`-slot result vectors up front (which allocated `~10 GB` of RAM on 1.5M-file initial backups) to lazy on-demand future construction bounded strictly to the active worker window (`<= 20` futures in memory at once) with zero-allocation streaming result tallying.
+
+---
+
 ## [0.5.4] — 2026-12-11
 
 ### Highlights

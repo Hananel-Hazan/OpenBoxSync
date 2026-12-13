@@ -7050,12 +7050,20 @@ impl SyncEngine {
             runnable_transfers.push(action);
         }
 
-        // Execute file transfers via Two-Lane Executor!
+        // Execute file transfers via Two-Lane Executor using lazy on-demand future construction
+        // and streaming result tallying so multi-million-file syncs keep at most O(workers)
+        // futures in RAM instead of pre-allocating gigabytes of unpolled async state machines.
         let total_transfers = runnable_transfers.len();
         let completed_transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let shared_folder_map = Arc::new(folder_id_map);
-        let mut transfer_tasks = Vec::with_capacity(runnable_transfers.len());
-        for action in runnable_transfers {
+        let shared_root_box_folder_id: Arc<str> = Arc::from(root.box_folder_id.as_str());
+        let shared_root_dir: Arc<Path> = Arc::from(root_dir);
+        let shared_transfer_cfg = Arc::new(self.transfer_config.clone());
+        let shared_policy = Arc::new(self.policy.clone());
+        let root_id = root.id;
+        let root_sync_mode = root.sync_mode;
+
+        let lane_items = runnable_transfers.into_iter().map(|action| {
             let lane = match &action {
                 SyncAction::UploadNewFile { local, .. }
                 | SyncAction::UploadFileVersion { local, .. } => {
@@ -7067,107 +7075,119 @@ impl SyncEngine {
                 }
                 _ => TransferLane::Fast,
             };
-            let action_label = match &action {
-                SyncAction::UploadNewFile { rel_path, .. }
-                | SyncAction::UploadFileVersion { rel_path, .. } => {
-                    format!("Uploading {rel_path}")
-                }
-                SyncAction::DownloadFile { remote } => format!("Downloading {}", remote.rel_path),
-                SyncAction::ResolveSmallConflict { rel_path, .. } => {
-                    format!("Resolving {rel_path}")
-                }
-                _ => "Syncing file".to_string(),
-            };
+            (lane, action)
+        });
 
-            let client = self.client.clone();
-            let store = Arc::clone(&self.store);
-            let transfer_cfg = self.transfer_config.clone();
-            let policy = self.policy.clone();
-            let root_id = root.id;
-            let root_sync_mode = root.sync_mode;
-            let root_box_folder_id = root.box_folder_id.clone();
-            let root_dir = root_dir.to_path_buf();
-            let folder_map_snapshot = Arc::clone(&shared_folder_map);
-            let cancel_c = cancel.cloned();
-            let progress_c = progress.cloned();
-            let done_ctr = Arc::clone(&completed_transfers);
-            let local_write_hook = self.local_write_hook.clone();
-
-            transfer_tasks.push((lane, async move {
-                if cancel_c.as_ref().is_some_and(CancelSignal::is_cancelled) {
-                    return Err(ReconcileError::Cancelled);
-                }
-                let out = execute_single_transfer_action(
-                    &client,
-                    &store,
-                    &transfer_cfg,
-                    &policy,
-                    root_id,
-                    root_sync_mode,
-                    &root_box_folder_id,
-                    &root_dir,
-                    &folder_map_snapshot,
-                    trust_inodes,
-                    local_write_hook.as_ref(),
-                    action,
-                )
-                .await;
-                let done_now = done_ctr.fetch_add(1, Ordering::Relaxed) + 1;
-                emit_progress(
-                    progress_c.as_ref(),
-                    format!("{action_label} ({done_now}/{total_transfers})"),
-                    Some(done_now),
-                    Some(total_transfers),
-                );
-                out
-            }));
-        }
-
-        let transfer_results = self
-            .executor
-            .execute_all_cancellable(transfer_tasks, cancel, || ReconcileError::Cancelled)
-            .await;
         let mut saw_cancelled = false;
-        for res in transfer_results {
-            match res {
-                Err(ReconcileError::Cancelled) => {
-                    saw_cancelled = true;
-                }
-                Err(err) => return Err(err),
-                Ok(TransferOutcomeKind::Uploaded) => {
-                    uploads += 1;
-                    actions_executed += 1;
-                }
-                Ok(TransferOutcomeKind::Downloaded) => {
-                    downloads += 1;
-                    actions_executed += 1;
-                }
-                Ok(TransferOutcomeKind::SmallConflictResolved { uploaded_copy }) => {
-                    small_conflicts_resolved += 1;
-                    downloads += 1;
-                    if uploaded_copy {
+        let mut first_fatal_err: Option<ReconcileError> = None;
+        self.executor
+            .execute_all_lazy_streaming_cancellable(
+                lane_items,
+                |action| {
+                    let action_label = match &action {
+                        SyncAction::UploadNewFile { rel_path, .. }
+                        | SyncAction::UploadFileVersion { rel_path, .. } => {
+                            format!("Uploading {rel_path}")
+                        }
+                        SyncAction::DownloadFile { remote } => {
+                            format!("Downloading {}", remote.rel_path)
+                        }
+                        SyncAction::ResolveSmallConflict { rel_path, .. } => {
+                            format!("Resolving {rel_path}")
+                        }
+                        _ => "Syncing file".to_string(),
+                    };
+
+                    let client = self.client.clone();
+                    let store = Arc::clone(&self.store);
+                    let transfer_cfg = Arc::clone(&shared_transfer_cfg);
+                    let policy = Arc::clone(&shared_policy);
+                    let root_box_folder_id = Arc::clone(&shared_root_box_folder_id);
+                    let root_dir_c = Arc::clone(&shared_root_dir);
+                    let folder_map_snapshot = Arc::clone(&shared_folder_map);
+                    let cancel_c = cancel.cloned();
+                    let progress_c = progress.cloned();
+                    let done_ctr = Arc::clone(&completed_transfers);
+                    let local_write_hook = self.local_write_hook.clone();
+
+                    async move {
+                        if cancel_c.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                            return Err(ReconcileError::Cancelled);
+                        }
+                        let out = execute_single_transfer_action(
+                            &client,
+                            &store,
+                            &transfer_cfg,
+                            &policy,
+                            root_id,
+                            root_sync_mode,
+                            &root_box_folder_id,
+                            &root_dir_c,
+                            &folder_map_snapshot,
+                            trust_inodes,
+                            local_write_hook.as_ref(),
+                            action,
+                        )
+                        .await;
+                        let done_now = done_ctr.fetch_add(1, Ordering::Relaxed) + 1;
+                        emit_progress(
+                            progress_c.as_ref(),
+                            format!("{action_label} ({done_now}/{total_transfers})"),
+                            Some(done_now),
+                            Some(total_transfers),
+                        );
+                        out
+                    }
+                },
+                cancel,
+                || ReconcileError::Cancelled,
+                |res| match res {
+                    Err(ReconcileError::Cancelled) => {
+                        saw_cancelled = true;
+                    }
+                    Err(err) => {
+                        if first_fatal_err.is_none() {
+                            first_fatal_err = Some(err);
+                        }
+                    }
+                    Ok(TransferOutcomeKind::Uploaded) => {
                         uploads += 1;
-                    } else {
+                        actions_executed += 1;
+                    }
+                    Ok(TransferOutcomeKind::Downloaded) => {
+                        downloads += 1;
+                        actions_executed += 1;
+                    }
+                    Ok(TransferOutcomeKind::SmallConflictResolved { uploaded_copy }) => {
+                        small_conflicts_resolved += 1;
+                        downloads += 1;
+                        if uploaded_copy {
+                            uploads += 1;
+                        } else {
+                            uploads_rejected += 1;
+                        }
+                        actions_executed += 1;
+                    }
+                    Ok(TransferOutcomeKind::LargeConflictFlagged) => {
+                        large_conflicts_flagged += 1;
+                        actions_executed += 1;
+                    }
+                    Ok(TransferOutcomeKind::ReadOnlyPreserved) => {
+                        read_only_preserved += 1;
+                        downloads += 1;
+                        actions_executed += 1;
+                    }
+                    Ok(TransferOutcomeKind::UploadRejected) => {
                         uploads_rejected += 1;
                     }
-                    actions_executed += 1;
-                }
-                Ok(TransferOutcomeKind::LargeConflictFlagged) => {
-                    large_conflicts_flagged += 1;
-                    actions_executed += 1;
-                }
-                Ok(TransferOutcomeKind::ReadOnlyPreserved) => {
-                    read_only_preserved += 1;
-                    downloads += 1;
-                    actions_executed += 1;
-                }
-                Ok(TransferOutcomeKind::UploadRejected) => {
-                    uploads_rejected += 1;
-                }
-                Ok(TransferOutcomeKind::AdoptedExisting) => {
-                    actions_executed += 1;
-                }
-            }
+                    Ok(TransferOutcomeKind::AdoptedExisting) => {
+                        actions_executed += 1;
+                    }
+                },
+            )
+            .await;
+        if let Some(err) = first_fatal_err {
+            return Err(err);
         }
         if saw_cancelled || cancel.is_some_and(CancelSignal::is_cancelled) {
             return Err(ReconcileError::Cancelled);
