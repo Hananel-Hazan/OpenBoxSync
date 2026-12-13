@@ -269,12 +269,18 @@ pub fn render_kde_service_menu(
     let icon_val = icon_path
         .map(|p| escape_desktop_keyfile_string(&p.to_string_lossy()))
         .unwrap_or_else(|| "folder-cloud".to_string());
+    // NOTE: In KDE Frameworks 6 `KFileItemActions`, `KConfigGroup::readEntry("X-KDE-Protocols", QStringList())`
+    // uses KConfig's comma list separator (NOT XDG `;`), so a trailing semicolon (`file;`) parses literally
+    // as protocol `"file;"` (`"file;" != "file"`) and silently hides the entire service menu in Dolphin!
+    // `X-KDE-Priority=TopLevel` places `OpenBoxSync >` directly on Dolphin's main right-click menu.
     format!(
         "[Desktop Entry]\n\
          Type=Service\n\
-         MimeType=application/octet-stream;inode/directory;all/all;\n\
+         MimeType=application/octet-stream;all/allfiles;inode/directory;\n\
+         ServiceTypes=KonqPopupMenu/Plugin\n\
          X-KDE-ServiceTypes=KonqPopupMenu/Plugin\n\
-         X-KDE-Protocols=file;\n\
+         X-KDE-Protocols=file\n\
+         X-KDE-Priority=TopLevel\n\
          X-KDE-Submenu=OpenBoxSync\n\
          Icon={icon_val}\n\
          Actions=KeepOffline;MakeOnlineOnly;UnsyncFromPc;ShowUnsyncedHere;RefreshFromBox;OpenFoldersUi;\n\
@@ -705,7 +711,7 @@ pub fn install_file_manager_badges(
         .map(|c| c.badge_epoch.saturating_add(1))
         .unwrap_or(1);
     let runtime_cfg = BadgesRuntimeConfig {
-        version: 2,
+        version: 3,
         app_version: crate::APP_VERSION.to_string(),
         socket_path: app_paths.socket_path().to_string_lossy().into_owned(),
         exec_path: exec_path.to_string_lossy().into_owned(),
@@ -979,11 +985,19 @@ pub fn heal_file_manager_badges_with_cache_refresh(
     let cfg_path = badges_config_path(real_home);
     if let Ok(raw) = fs::read_to_string(&cfg_path) {
         if let Ok(existing) = serde_json::from_str::<BadgesRuntimeConfig>(&raw) {
-            if existing.version >= 2
+            let icon_path = app_paths.root().join("openboxsync.svg");
+            let expected_kde = render_kde_service_menu(
+                exec_path,
+                app_paths,
+                real_home,
+                icon_path.is_file().then_some(icon_path.as_path()),
+            );
+            let current_kde = fs::read_to_string(kde_service_menu_path(real_home)).ok();
+            if existing.version >= 3
                 && existing.exec_path == exec_path.to_string_lossy()
                 && existing.socket_path == app_paths.socket_path().to_string_lossy()
                 && existing.app_version == crate::APP_VERSION
-                && kde_service_menu_path(real_home).is_file()
+                && current_kde.as_deref() == Some(expected_kde.as_str())
             {
                 return Ok(false);
             }
@@ -1322,7 +1336,15 @@ mod tests {
             &real_home,
             None,
         );
-        assert!(rendered.contains("X-KDE-Protocols=file;\n"));
+        assert!(rendered.contains("X-KDE-Protocols=file\n"));
+        assert!(
+            !rendered.contains("X-KDE-Protocols=file;"),
+            "trailing semicolon breaks KF6 KConfigGroup::readEntry(X-KDE-Protocols, QStringList)"
+        );
+        assert!(rendered.contains("X-KDE-Priority=TopLevel\n"));
+        assert!(
+            rendered.contains("MimeType=application/octet-stream;all/allfiles;inode/directory;\n")
+        );
         assert!(rendered.contains(
             "Actions=KeepOffline;MakeOnlineOnly;UnsyncFromPc;ShowUnsyncedHere;RefreshFromBox;OpenFoldersUi;"
         ));

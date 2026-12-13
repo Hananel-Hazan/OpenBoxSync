@@ -592,6 +592,91 @@ if gvfs_supported:
         String::from_utf8_lossy(&py_ext_out.stderr)
     );
 
+    // 5b. Real KDE Frameworks 6 `KFileItemActions::addActionsTo(&menu)` verification (when KF6
+    //     KIOWidgets headers + g++ are installed on the Linux host): proves Dolphin actually
+    //     populates the top-level `OpenBoxSync` submenu and all 6 actions on both files and folders!
+    if std::path::Path::new("/usr/include/KF6/KIOWidgets/KFileItemActions").is_file() {
+        let probe_cpp = tmp.path().join("kf6_menu_probe.cpp");
+        let probe_bin = tmp.path().join("kf6_menu_probe");
+        fs::write(
+            &probe_cpp,
+            r#"
+#include <QApplication>
+#include <QMenu>
+#include <QUrl>
+#include <KFileItem>
+#include <KFileItemListProperties>
+#include <KFileItemActions>
+#include <iostream>
+
+static void dumpMenu(QMenu *m, int depth = 0) {
+    for (QAction *a : m->actions()) {
+        if (a->isSeparator()) continue;
+        std::cout << std::string(depth * 2, ' ') << a->text().toStdString() << "\n";
+        if (a->menu()) dumpMenu(a->menu(), depth + 1);
+    }
+}
+
+int main(int argc, char **argv) {
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication app(argc, argv);
+    KFileItemList list;
+    for (int i = 1; i < argc; ++i) {
+        list.append(KFileItem(QUrl::fromLocalFile(QString::fromUtf8(argv[i]))));
+    }
+    KFileItemListProperties props(list);
+    KFileItemActions actions;
+    actions.setItemListProperties(props);
+    QMenu menu;
+    actions.addActionsTo(&menu);
+    dumpMenu(&menu);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+
+        let compile_script = format!(
+            "g++ -std=c++17 '{}' -o '{}' $(pkg-config --cflags --libs Qt6Widgets) \
+             -I/usr/include/KF6/KIOWidgets -I/usr/include/KF6/KIOCore -I/usr/include/KF6/KIO \
+             -I/usr/include/KF6/KConfig -I/usr/include/KF6/KConfigCore -I/usr/include/KF6/KCoreAddons -I/usr/include/KF6/KService \
+             -lKF6KIOWidgets -lKF6KIOCore -lKF6CoreAddons -lKF6ConfigCore -lKF6Service",
+            probe_cpp.display(),
+            probe_bin.display()
+        );
+        if Command::new("sh")
+            .args(["-c", &compile_script])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            for target_p in [&emblem_file, &sync_dir] {
+                let kf6_out = Command::new(&probe_bin)
+                    .env("XDG_DATA_HOME", real_home_dir.join(".local/share"))
+                    .env("XDG_CONFIG_HOME", real_home_dir.join(".config"))
+                    .arg(target_p)
+                    .output()
+                    .unwrap();
+                assert!(kf6_out.status.success());
+                let menu_txt = String::from_utf8_lossy(&kf6_out.stdout);
+                for required_label in [
+                    "OpenBoxSync",
+                    "Keep on This PC (Offline)",
+                    "Keep Online-Only (0 B Here)",
+                    "Unsync from This PC (Keep on Box)",
+                    "Show Unsynced Box Folders Here...",
+                    "Refresh from Box",
+                    "Open OpenBoxSync Folders && Cache...",
+                ] {
+                    assert!(
+                        menu_txt.contains(required_label),
+                        "KF6 Dolphin KFileItemActions missing '{required_label}' for {}:\n{menu_txt}",
+                        target_p.display()
+                    );
+                }
+            }
+        }
+    }
+
     // 6. Clean `badges uninstall` removes all managed files cleanly.
     let un_report = uninstall_file_manager_badges(None, &paths, &real_home, false).unwrap();
     assert!(un_report.removed_files.len() >= 10);
