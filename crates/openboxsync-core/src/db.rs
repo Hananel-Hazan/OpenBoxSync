@@ -652,8 +652,51 @@ pub struct NewDirtyStagingFile {
 pub const OP_PRIORITY_INTERACTIVE: i32 = 1;
 /// Priority tier for incremental local/remote/FUSE sync operations.
 pub const OP_PRIORITY_INCREMENTAL_SYNC: i32 = 2;
-/// Priority tier for heavy background work (scheduled scans, full sync).
+/// Priority tier for high-priority or fast small-root heavy background scans.
 pub const OP_PRIORITY_HEAVY_BACKGROUND: i32 = 3;
+/// Priority tier for normal large-root heavy background scans.
+pub const OP_PRIORITY_HEAVY_BACKGROUND_NORMAL: i32 = 4;
+/// Priority tier for explicitly deprioritized low-priority heavy background scans.
+pub const OP_PRIORITY_HEAVY_BACKGROUND_LOW: i32 = 5;
+/// Upper bound of runnable background operation priorities when unpaused.
+pub const OP_PRIORITY_BACKGROUND_MAX: i32 = OP_PRIORITY_HEAVY_BACKGROUND_LOW;
+
+/// User-configurable scan priority for scheduled `LowFreqClone` / `BackupUploadOnly` sync roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RootScanPriority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl RootScanPriority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high" => Some(Self::High),
+            "normal" | "default" => Some(Self::Normal),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+
+    pub fn to_background_op_priority(self) -> i32 {
+        match self {
+            Self::High => OP_PRIORITY_HEAVY_BACKGROUND,
+            Self::Normal => OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            Self::Low => OP_PRIORITY_HEAVY_BACKGROUND_LOW,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -784,6 +827,21 @@ impl StateStore {
     /// and creating all schema tables + ring-buffer trigger.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         Self::open_with_parent_mode(path, false)
+    }
+
+    /// Opens an ephemeral in-memory SQLite state store with the full schema (zero disk footprint),
+    /// used by standalone restore operations and unit tests.
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            may_have_dirty_staging: AtomicBool::new(false),
+            may_have_pending_operations: AtomicBool::new(false),
+        };
+        store.set_meta("schema_version", "2")?;
+        Ok(store)
     }
 
     fn open_with_parent_mode(path: &Path, preserve_public_parent: bool) -> Result<Self, DbError> {
@@ -4914,6 +4972,48 @@ impl StateStore {
         self.may_have_pending_operations
             .store(true, Ordering::Release);
         Ok(row)
+    }
+
+    /// Reads the configured [`RootScanPriority`] for `root_id` from `app_meta` (defaults to `Normal`).
+    pub fn get_root_scan_priority(&self, root_id: i64) -> Result<RootScanPriority, DbError> {
+        let key = format!("root_scan_priority:{root_id}");
+        let raw = self.get_meta(&key)?;
+        Ok(raw
+            .as_deref()
+            .and_then(RootScanPriority::parse)
+            .unwrap_or(RootScanPriority::Normal))
+    }
+
+    /// Persists the configured [`RootScanPriority`] for `root_id` in `app_meta` (deleting the key
+    /// when reset to `Normal` so `app_meta` stays compact).
+    pub fn set_root_scan_priority(
+        &self,
+        root_id: i64,
+        priority: RootScanPriority,
+    ) -> Result<(), DbError> {
+        let key = format!("root_scan_priority:{root_id}");
+        match priority {
+            RootScanPriority::Normal => self.delete_meta(&key).map(|_| ()),
+            other => self.set_meta(&key, other.as_str()),
+        }
+    }
+
+    /// Updates the priority of any queued/preempted pending operation matching `dedup_key`
+    /// (without touching running operations or resetting backoff timers).
+    pub fn update_queued_pending_operation_priority(
+        &self,
+        dedup_key: &str,
+        priority: i32,
+    ) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let affected = conn.execute(
+            "UPDATE pending_operations
+             SET priority = ?1, updated_at = ?2
+             WHERE dedup_key = ?3 AND status IN ('queued', 'preempted');",
+            params![priority, now, dedup_key],
+        )?;
+        Ok(affected)
     }
 
     /// Atomically claims the highest-priority runnable pending operation (`priority <= max_priority`

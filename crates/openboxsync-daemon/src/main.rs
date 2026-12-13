@@ -4,10 +4,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cli_headless::{
     run_auth_test_command, run_bandwidth_command, run_conflicts_command,
-    run_deselect_subtree_command, run_ls_command, run_recovery_command, run_roots_command,
-    run_service_command, run_setup_command, run_status_command, AuthTestCommandArgs,
-    BandwidthCommandArgs, ConflictsCommandArgs, DeselectSubtreeArgs, LsCommandArgs,
-    RecoveryCommandArgs, RootsCommandArgs, ServiceCommandArgs, SetupCommandArgs, StatusCommandArgs,
+    run_deselect_subtree_command, run_ls_command, run_recovery_command, run_restore_command,
+    run_roots_command, run_service_command, run_setup_command, run_status_command,
+    AuthTestCommandArgs, BandwidthCommandArgs, ConflictsCommandArgs, DeselectSubtreeArgs,
+    LsCommandArgs, RecoveryCommandArgs, RestoreCommandArgs, RootsCommandArgs, ServiceCommandArgs,
+    SetupCommandArgs, StatusCommandArgs,
 };
 use openboxsync_core::adopt::{
     AdoptionAction, AdoptionPlan, AdoptionPolicyPreset, AdoptionPreview, AdoptionReport,
@@ -155,8 +156,10 @@ enum Commands {
     Setup(SetupCommandArgs),
     /// List files and folders inside a Box cloud directory (`"0"` = All Files)
     Ls(LsCommandArgs),
-    /// List, add, move, remove, or switch mode of configured Box sync roots
+    /// List, add, move, remove, switch mode, or set priority of configured Box sync roots
     Roots(RootsCommandArgs),
+    /// Perform a one-way, SHA-1-verified, resumable restore from a Box folder into a local directory
+    Restore(RestoreCommandArgs),
     /// Skip/deselect a specific subfolder or file locally while keeping it safe on Box
     DeselectSubtree(DeselectSubtreeArgs),
     /// List or resolve pending large (`>= 500 MB`) file conflicts
@@ -755,6 +758,17 @@ async fn main() -> Result<()> {
                 system_mode,
                 &cli.api_base_url,
                 &cli.upload_base_url,
+                args,
+            )
+            .await
+        }
+        Some(Commands::Restore(args)) => {
+            run_restore_command(
+                &paths,
+                system_mode,
+                &cli.api_base_url,
+                &cli.upload_base_url,
+                cli.max_download_kbps,
                 args,
             )
             .await

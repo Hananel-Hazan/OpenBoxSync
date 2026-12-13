@@ -280,4 +280,28 @@ sudo systemctl enable --now openboxsync-system.service
 
 - Runs as `User=openboxsync` (`Group=openboxsync`) with **`AmbientCapabilities=CAP_DAC_READ_SEARCH`**, **`CapabilityBoundingSet=CAP_DAC_READ_SEARCH`**, **`NoNewPrivileges=yes`**, **`ProtectSystem=strict`**, **`ProtectHome=read-only`**, and `ReadWritePaths=/var/lib/openboxsync`.
 - Even if compromised, the kernel enforces read-only access to `/home` while `auth/` (`0700`), `state.sqlite` (`0600`), and `run.sock` (`0600`) remain unreadable to ordinary local users.
-- Exports only sanitized health summary metrics (daemon state, last sync timestamp, active transfer count, root names/modes — zero tokens, file paths, or account emails) to `/var/lib/openboxsync/public-status.json` (`0644`), which desktop users can view automatically in the read-only **System Backup Service** monitor card inside `openboxsync --ui` (**Settings**).
+- Exports only sanitized health summary metrics (daemon state, last sync timestamp, active transfer count, active root/stage progress counts, Box API/rate-limit counters, and root names/modes — zero tokens, file paths, or account emails) to `/var/lib/openboxsync/public-status.json` (`0644`), which desktop users can view automatically in the read-only **System Backup Service** monitor card inside `openboxsync --ui` (**Settings**).
+
+### Fast-Root-First Scheduling & Explicit Scan Priority
+
+When multiple uncompleted `BackupUploadOnly` or `LowFreqClone` roots are due at once, OpenBoxSync automatically probes each root with a bounded millisecond-scale check (`<= 2,000` entries / `50 ms`) and runs small critical roots (such as `/etc`) first before multi-terabyte drives so system configuration is backed up within minutes. You can also set explicit scan priority per root:
+
+```bash
+sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-priority 4 high
+sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-priority 3 low
+```
+
+### Disaster-Recovery Verified Restore (`openboxsync restore`)
+
+Because `BackupUploadOnly` strictly never writes to local disk, use the dedicated one-way `restore` command to rebuild a server cleanly from Box after a crash (resumable, SHA-1-verified, timestamp-preserving, and strictly read-only against Box):
+
+```bash
+# 1. Preview folders, files, and total bytes without writing to disk
+openboxsync restore --box-folder-id "<BOX_BACKUP_FOLDER_ID>" --to /mnt/recovery/etc --dry-run
+
+# 2. Restore with SHA-1 verification and automatic resume if interrupted
+openboxsync restore --box-folder-id "<BOX_BACKUP_FOLDER_ID>" --to /mnt/recovery/etc --concurrency 4
+
+# Optional: overwrite differing existing files (default safely preserves differing local files)
+openboxsync restore --box-folder-id "<BOX_BACKUP_FOLDER_ID>" --to /mnt/recovery/etc --overwrite
+```

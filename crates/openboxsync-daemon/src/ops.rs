@@ -515,12 +515,28 @@ impl OperationCoordinator {
         root_id: i64,
         root_name: &str,
     ) -> Result<PendingOperation, String> {
+        self.enqueue_low_freq_scan_with_priority(root_id, root_name, OP_PRIORITY_HEAVY_BACKGROUND)
+    }
+
+    /// Enqueues (or coalesces) a scheduled `LowFreqClone` / `BackupUploadOnly` local scan for
+    /// `root_id` at an explicit background priority tier (`>= OP_PRIORITY_HEAVY_BACKGROUND`).
+    pub fn enqueue_low_freq_scan_with_priority(
+        &self,
+        root_id: i64,
+        root_name: &str,
+        priority: i32,
+    ) -> Result<PendingOperation, String> {
+        let clamped_priority = priority.max(OP_PRIORITY_HEAVY_BACKGROUND);
         let payload = DurableOpPayload::LowFreqScan { root_id };
         let label = format!("Scheduled local scan of '{root_name}'");
+        let dedup_key = format!("low_freq_scan:root={root_id}");
+        let _ = self
+            .store
+            .update_queued_pending_operation_priority(&dedup_key, clamped_priority);
         let new_op = NewPendingOperation {
-            priority: OP_PRIORITY_HEAVY_BACKGROUND,
+            priority: clamped_priority,
             op_kind: payload.op_kind().to_string(),
-            dedup_key: format!("low_freq_scan:root={root_id}"),
+            dedup_key,
             sync_root_id: Some(root_id),
             label: label.clone(),
             payload_json: payload.to_json(),

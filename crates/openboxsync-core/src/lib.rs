@@ -11,6 +11,7 @@ pub mod paths;
 pub mod platform;
 pub mod queue;
 pub mod reconciler;
+pub mod restore;
 pub mod service;
 pub mod startup;
 pub mod transfers;

@@ -15,7 +15,8 @@ use openboxsync_core::auth::{
     resolve_configured_api_urls, AuthError, AuthModeConfig, AuthProvider, BoxCloudPreset,
 };
 use openboxsync_core::box_api::{
-    BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL,
+    BandwidthLimiter, BoxApiClient, BoxApiConfig, DEFAULT_BOX_API_BASE_URL,
+    DEFAULT_BOX_UPLOAD_BASE_URL,
 };
 use openboxsync_core::db::{ExclusionRuleType, StateStore, SyncMode, SyncRoot, SyncState};
 use openboxsync_core::ignore::normalize_rel_path;
@@ -29,6 +30,9 @@ use openboxsync_core::paths::{write_file_atomic_preserve_dir, AppPaths, RealUser
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
     ConflictResolutionChoice, DeselectDirtyPolicy, ReconcilePolicy, SyncEngine,
+};
+use openboxsync_core::restore::{
+    execute_verified_restore, RestoreConflictPolicy, RestoreOptions, DEFAULT_RESTORE_CONCURRENCY,
 };
 use openboxsync_core::service::{
     evaluate_daemon_health_check, install_systemd_user_service, query_systemd_user_service_status,
@@ -1150,6 +1154,23 @@ pub struct RootsCommandArgs {
     pub action: RootsSubcommand,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootPriorityCliArg {
+    High,
+    Normal,
+    Low,
+}
+
+impl From<RootPriorityCliArg> for openboxsync_core::db::RootScanPriority {
+    fn from(v: RootPriorityCliArg) -> Self {
+        match v {
+            RootPriorityCliArg::High => Self::High,
+            RootPriorityCliArg::Normal => Self::Normal,
+            RootPriorityCliArg::Low => Self::Low,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum RootsSubcommand {
     /// List configured sync roots
@@ -1163,6 +1184,8 @@ pub enum RootsSubcommand {
     Remove(RootsRemoveArgs),
     /// Switch the sync mode of an existing sync root
     SetMode(RootsSetModeArgs),
+    /// Set scheduled backup/scan priority (`high`, `normal`, or `low`) for a sync root
+    SetPriority(RootsSetPriorityArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1192,6 +1215,10 @@ pub struct RootsAddArgs {
     /// Optional secondary-drive override path
     #[arg(long)]
     pub override_path: Option<PathBuf>,
+
+    /// Optional scheduled scan priority (`high`, `normal`, `low`) for backup/low-freq roots
+    #[arg(long, value_enum, default_value_t = RootPriorityCliArg::Normal)]
+    pub priority: RootPriorityCliArg,
 
     #[arg(long)]
     pub json: bool,
@@ -1242,6 +1269,19 @@ pub struct RootsSetModeArgs {
     /// Target sync mode (`active-two-way`, `low-freq-clone`, `online-only`, `backup-upload-only`)
     #[arg(value_enum)]
     pub mode: SyncModeCliArg,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RootsSetPriorityArgs {
+    /// Sync root ID (e.g. `1`) or local path
+    pub root: String,
+
+    /// Scheduled scan priority (`high`, `normal`, or `low`)
+    #[arg(value_enum)]
+    pub priority: RootPriorityCliArg,
 
     #[arg(long)]
     pub json: bool,
@@ -1312,6 +1352,14 @@ pub async fn run_roots_command(
                 )
                 .await?;
                 if let IpcResponse::Ok(IpcPayload::RootUpdated { ref root, .. }) = resp {
+                    let prio: openboxsync_core::db::RootScanPriority = add_args.priority.into();
+                    if prio != openboxsync_core::db::RootScanPriority::Normal {
+                        if let Ok(store) =
+                            StateStore::open_in_app_paths_for_mode(paths, system_mode)
+                        {
+                            let _ = store.set_root_scan_priority(root.id, prio);
+                        }
+                    }
                     if mode == SyncMode::BackupUploadOnly {
                         let _ = IpcClient::send(
                             &sock,
@@ -1352,6 +1400,10 @@ pub async fn run_roots_command(
                 &add_args.path,
                 add_args.override_path,
             )?;
+            let prio: openboxsync_core::db::RootScanPriority = add_args.priority.into();
+            if prio != openboxsync_core::db::RootScanPriority::Normal {
+                store.set_root_scan_priority(root.id, prio)?;
+            }
             let summary = offline_root_summary(&store, &root);
             if add_args.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -1505,6 +1557,35 @@ pub async fn run_roots_command(
                     summary.id,
                     summary.name,
                     summary.sync_mode.as_str()
+                );
+            }
+            Ok(())
+        }
+        RootsSubcommand::SetPriority(sp_args) => {
+            let root = resolve_root_by_id_or_path(paths, system_mode, &sp_args.root)?;
+            let prio: openboxsync_core::db::RootScanPriority = sp_args.priority.into();
+            let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+            store.set_root_scan_priority(root.id, prio)?;
+            let dedup_key = format!("low_freq_scan:root={}", root.id);
+            let _ = store.update_queued_pending_operation_priority(
+                &dedup_key,
+                prio.to_background_op_priority(),
+            );
+            if sp_args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "root_id": root.id,
+                        "name": root.name,
+                        "priority": prio.as_str(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Updated sync root #{} '{}' -> scan priority {}",
+                    root.id,
+                    root.name,
+                    prio.as_str()
                 );
             }
             Ok(())
@@ -2586,5 +2667,170 @@ fn print_transfer_settings(dto: &TransferSettingsDto, as_json: bool) -> Result<(
         "  Low-Freq Scan Interval: {}s",
         dto.low_freq_scan_interval_secs
     );
+    Ok(())
+}
+
+// ============================================================================
+// 11. `openboxsync restore` (One-Way SHA-1-Verified Disaster-Recovery Restore)
+// ============================================================================
+
+#[derive(Args, Debug)]
+pub struct RestoreCommandArgs {
+    /// Box folder ID to restore from (`"0"` for All Files, or a specific Box backup folder ID)
+    #[arg(long, conflicts_with = "root")]
+    pub box_folder_id: Option<String>,
+
+    /// Existing configured sync root ID, name, or local path whose Box folder should be restored
+    #[arg(long, conflicts_with = "box_folder_id")]
+    pub root: Option<String>,
+
+    /// Target local directory where files will be restored (must be outside OpenBoxSync's state dir)
+    #[arg(long = "to")]
+    pub target_dir: PathBuf,
+
+    /// Preview folders, files, and total bytes to restore without writing anything to disk
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Atomically overwrite existing local files whose content differs from Box (default: keep existing differing files)
+    #[arg(long)]
+    pub overwrite: bool,
+
+    /// Concurrent file download workers (1..=16)
+    #[arg(long, default_value_t = DEFAULT_RESTORE_CONCURRENCY)]
+    pub concurrency: usize,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub async fn run_restore_command(
+    paths: &AppPaths,
+    system_mode: bool,
+    api_base_url: &str,
+    upload_base_url: &str,
+    max_download_kbps: Option<u64>,
+    args: RestoreCommandArgs,
+) -> Result<()> {
+    let box_folder_id = match (args.box_folder_id, args.root) {
+        (Some(id), None) => {
+            let trimmed = id.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("--box-folder-id cannot be empty");
+            }
+            trimmed
+        }
+        (None, Some(selector)) => {
+            let root = resolve_root_by_id_or_path(paths, system_mode, &selector)?;
+            root.box_folder_id
+        }
+        (None, None) => {
+            bail!("provide either --box-folder-id <ID> or --root <ROOT_ID_OR_PATH>");
+        }
+        (Some(_), Some(_)) => unreachable!("clap conflicts_with enforces mutual exclusion"),
+    };
+
+    let norm_target = normalize_lexical_path(&args.target_dir);
+    let norm_state = normalize_lexical_path(paths.root());
+    if norm_target == norm_state
+        || norm_target.starts_with(&norm_state)
+        || norm_state.starts_with(&norm_target)
+    {
+        bail!(
+            "refusing to restore into '{}' because it overlaps OpenBoxSync state directory '{}'",
+            norm_target.display(),
+            norm_state.display()
+        );
+    }
+
+    let provider = resolve_auth_provider(paths).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Box authentication is not configured in {}; run `openboxsync auth-test --login` (or `--provider ccg` / `--provider jwt`) first",
+            paths.root().display()
+        )
+    })?;
+    let (eff_api, eff_up) = resolve_configured_api_urls(paths, api_base_url, upload_base_url);
+    let cfg = BoxApiConfig {
+        api_base_url: eff_api,
+        upload_base_url: eff_up,
+        ..BoxApiConfig::default()
+    };
+    let mut client = BoxApiClient::new(provider, cfg)?;
+    if let Some(dl_kbps) = max_download_kbps.filter(|&v| v > 0) {
+        client = client.with_bandwidth_limiter(Arc::new(BandwidthLimiter::new(0, dl_kbps)));
+    }
+
+    let report = execute_verified_restore(
+        &client,
+        &RestoreOptions {
+            box_folder_id,
+            target_dir: norm_target,
+            dry_run: args.dry_run,
+            conflict_policy: if args.overwrite {
+                RestoreConflictPolicy::Overwrite
+            } else {
+                RestoreConflictPolicy::SkipExisting
+            },
+            concurrency: args.concurrency,
+        },
+    )
+    .await?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let mode_label = if report.dry_run {
+            "DRY-RUN PREVIEW"
+        } else {
+            "RESTORE COMPLETE"
+        };
+        println!("OpenBoxSync Verified Restore ({mode_label})");
+        println!("  Box Folder ID:          {}", report.box_folder_id);
+        println!("  Target Directory:       {}", report.target_dir);
+        println!("  Folders Discovered:     {}", report.folders_discovered);
+        println!("  Files Discovered:       {}", report.files_discovered);
+        if report.dry_run {
+            println!(
+                "  Planned Downloads:      {} ({})",
+                report.files_to_download,
+                format_human_bytes(report.bytes_planned)
+            );
+        } else {
+            println!("  Folders Created:        {}", report.folders_created);
+            println!(
+                "  Files Restored (SHA-1): {} ({})",
+                report.files_downloaded,
+                format_human_bytes(report.bytes_downloaded)
+            );
+        }
+        println!(
+            "  Already Verified (Skip):{}",
+            report.files_skipped_verified
+        );
+        println!(
+            "  Existing Differ (Skip): {}",
+            report.files_skipped_different
+        );
+        if report.files_skipped_unsafe_path > 0 {
+            println!(
+                "  Unsafe Paths Skipped:   {}",
+                report.files_skipped_unsafe_path
+            );
+        }
+        println!("  Failed Files:           {}", report.files_failed);
+        for fail in report.failures.iter().take(10) {
+            println!(
+                "    - {} (box_id={}): {}",
+                fail.rel_path, fail.box_id, fail.error
+            );
+        }
+    }
+
+    if report.files_failed > 0 {
+        bail!(
+            "restore finished with {} failed file(s); re-run the same command to resume safely",
+            report.files_failed
+        );
+    }
     Ok(())
 }

@@ -7,6 +7,14 @@
 
 ---
 
+## [0.5.10] — 2026-12-12
+
+### Highlights
+- **Built-In Verified Disaster-Recovery Restore CLI (`openboxsync restore`):** Added a standalone, one-way, SHA-1-verified, resumable restore command (`openboxsync restore --box-folder-id <ID>|--root <ROOT> --to <DIR> [--dry-run] [--overwrite] [--concurrency N] [--json]`) powered by `openboxsync_core::restore::execute_verified_restore`. Crawls Box concurrently, validates all remote names against path traversal, skips already-verified identical local files for seamless crash-recovery resume, preserves differing local files unless `--overwrite` is requested, honors `--max-download-kbps`, and never writes to Box or the daemon's sync database.
+- **Fast-Root-First Initial Backup Ordering & Per-Root Priority (`roots set-priority`):** Added bounded millisecond-scale directory probing (`<= 2,000` entries / `50 ms`) and explicit per-root scan priorities (`openboxsync roots set-priority <ROOT> high|normal|low` + `roots add --priority ...`) so small critical initial backups (such as `/etc`) finish within minutes ahead of multi-terabyte volumes, while already-started large backups resume ahead of untouched large volumes.
+
+---
+
 ## [0.5.9] — 2026-12-12
 
 ### Highlights

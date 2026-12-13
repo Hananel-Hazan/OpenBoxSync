@@ -1475,3 +1475,212 @@ async fn test_backup_upload_only_daemon_never_polls_remote_events_or_tightens_sy
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[tokio::test]
+async fn test_cli_verified_restore_and_roots_set_priority_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("obs-state");
+    let source_dir = tmp.path().join("etc-source");
+    let restore_dir = tmp.path().join("restored-etc");
+    fs::create_dir_all(&source_dir).unwrap();
+
+    let server = MockServer::start().await;
+    let mock_uri = server.uri();
+    let payload = b"hostname=backup-srv-01\n";
+    let payload_sha1 = sha1_hex(payload);
+
+    Mock::given(method("POST"))
+        .and(path("/oauth2/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ccg-restore-tok",
+            "expires_in": 3600,
+            "token_type": "bearer"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "101",
+            "name": "Backup Admin",
+            "login": "admin@example.edu"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "folder",
+            "id": "0",
+            "name": "All Files",
+            "item_collection": { "total_count": 0, "entries": [] }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/backup-etc/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [{
+                "type": "file",
+                "id": "etc-file-1",
+                "name": "hostname",
+                "size": payload.len(),
+                "sha1": payload_sha1,
+                "etag": "e1",
+                "content_modified_at": "2026-12-10T10:00:00Z",
+                "item_status": "active"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/etc-file-1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.to_vec()))
+        .mount(&server)
+        .await;
+
+    // 1. Authenticate headless state root with CCG.
+    let auth_out = headless_cli_cmd(&state_dir, &mock_uri)
+        .args([
+            "auth-test",
+            "--provider",
+            "ccg",
+            "--client-id",
+            "cid-restore",
+            "--client-secret",
+            "csec-restore",
+            "--subject-type",
+            "enterprise",
+            "--subject-id",
+            "ent-restore",
+            "--token-url",
+            &format!("{mock_uri}/oauth2/token"),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        auth_out.status.success(),
+        "auth-test failed: {}",
+        String::from_utf8_lossy(&auth_out.stderr)
+    );
+
+    // 2. Register a BackupUploadOnly root and set its scan priority to `high`.
+    let add_out = headless_cli_cmd(&state_dir, &mock_uri)
+        .args([
+            "roots",
+            "add",
+            "--box-folder-id",
+            "backup-etc",
+            "--path",
+            source_dir.to_str().unwrap(),
+            "--name",
+            "etc",
+            "--mode",
+            "backup-upload-only",
+            "--priority",
+            "low",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "roots add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let prio_out = headless_cli_cmd(&state_dir, &mock_uri)
+        .args(["roots", "set-priority", "1", "high", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        prio_out.status.success(),
+        "roots set-priority failed: {}",
+        String::from_utf8_lossy(&prio_out.stderr)
+    );
+    let prio_json: serde_json::Value = serde_json::from_slice(&prio_out.stdout).unwrap();
+    assert_eq!(prio_json["priority"], "high");
+
+    // 3. Refuse restoring into the state root itself.
+    let bad_restore = headless_cli_cmd(&state_dir, &mock_uri)
+        .args([
+            "restore",
+            "--box-folder-id",
+            "backup-etc",
+            "--to",
+            state_dir.join("inside-state").to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad_restore.status.success());
+
+    // 4. Dry-run restore via `--root 1` previews exact download without creating files.
+    let dry_out = headless_cli_cmd(&state_dir, &mock_uri)
+        .args([
+            "restore",
+            "--root",
+            "1",
+            "--to",
+            restore_dir.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "restore --dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["files_to_download"], 1);
+    assert_eq!(dry_json["files_downloaded"], 0);
+    assert!(!restore_dir.exists());
+
+    // 5. Real restore downloads and SHA-1-verifies the file cleanly.
+    let real_out = headless_cli_cmd(&state_dir, &mock_uri)
+        .args([
+            "restore",
+            "--box-folder-id",
+            "backup-etc",
+            "--to",
+            restore_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        real_out.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&real_out.stderr)
+    );
+    let real_json: serde_json::Value = serde_json::from_slice(&real_out.stdout).unwrap();
+    assert_eq!(real_json["files_downloaded"], 1);
+    assert_eq!(real_json["files_failed"], 0);
+    assert_eq!(fs::read(restore_dir.join("hostname")).unwrap(), payload);
+
+    // 6. Second run skips the verified file cleanly (0 downloads).
+    let resume_out = headless_cli_cmd(&state_dir, &mock_uri)
+        .args([
+            "restore",
+            "--box-folder-id",
+            "backup-etc",
+            "--to",
+            restore_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(resume_out.status.success());
+    let resume_json: serde_json::Value = serde_json::from_slice(&resume_out.stdout).unwrap();
+    assert_eq!(resume_json["files_skipped_verified"], 1);
+    assert_eq!(resume_json["files_downloaded"], 0);
+}

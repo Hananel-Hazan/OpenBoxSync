@@ -32,8 +32,9 @@ use openboxsync_core::box_api::{
 };
 use openboxsync_core::db::{
     format_utc, ActivityLevel, DirtyStagingState, ExclusionRule, ExclusionRuleType, ItemType,
-    NewActivityEntry, PendingOperation, StateStore, SyncMode, SyncRoot, SyncState,
-    OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_INTERACTIVE,
+    NewActivityEntry, PendingOperation, RootScanPriority, StateStore, SyncMode, SyncRoot,
+    SyncState, OP_PRIORITY_BACKGROUND_MAX, OP_PRIORITY_HEAVY_BACKGROUND,
+    OP_PRIORITY_HEAVY_BACKGROUND_LOW, OP_PRIORITY_HEAVY_BACKGROUND_NORMAL, OP_PRIORITY_INTERACTIVE,
 };
 use openboxsync_core::hydration::{
     validate_cache_path_not_in_sync_roots, HydrationCacheManager, HydrationConfig, HydrationError,
@@ -5326,16 +5327,31 @@ impl DaemonController {
                 .max(1),
         );
         let now = Utc::now();
-        for root in roots.into_iter().filter(|r| {
-            r.enabled
-                && matches!(
-                    r.sync_mode,
-                    SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
-                )
-                && !self.ops.is_low_freq_scan_active(r.id)
-                && is_low_freq_scan_due(r, now, &dyn_policy)
-        }) {
-            let _ = self.ops.enqueue_low_freq_scan(root.id, &root.name);
+        let due_roots: Vec<SyncRoot> = roots
+            .into_iter()
+            .filter(|r| {
+                r.enabled
+                    && matches!(
+                        r.sync_mode,
+                        SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
+                    )
+                    && !self.ops.is_low_freq_scan_active(r.id)
+                    && is_low_freq_scan_due(r, now, &dyn_policy)
+            })
+            .collect();
+        if due_roots.is_empty() {
+            return;
+        }
+        let store_c = Arc::clone(&self.store);
+        let ordered = tokio::task::spawn_blocking(move || {
+            order_due_low_freq_roots_for_enqueue(&store_c, due_roots)
+        })
+        .await
+        .unwrap_or_default();
+        for (root, op_priority) in ordered {
+            let _ = self
+                .ops
+                .enqueue_low_freq_scan_with_priority(root.id, &root.name, op_priority);
         }
     }
 
@@ -5584,7 +5600,7 @@ impl DaemonController {
                 {
                     OP_PRIORITY_INTERACTIVE
                 } else {
-                    OP_PRIORITY_HEAVY_BACKGROUND
+                    OP_PRIORITY_BACKGROUND_MAX
                 }
             };
 
@@ -12148,4 +12164,248 @@ fn pick_non_colliding_copy_rel_path(root_dir: &Path, desired_rel_path: &str) -> 
         }
     }
     norm
+}
+
+/// Entry cap for fast bounded directory-scale probing used to prioritize small critical initial
+/// backup roots (such as `/etc`) ahead of multi-terabyte volumes in milliseconds.
+const QUICK_ROOT_PROBE_ENTRY_CAP: usize = 2_000;
+const QUICK_ROOT_PROBE_TIME_CAP: Duration = Duration::from_millis(50);
+
+/// Walks at most `entry_cap` entries or `time_cap` inside `root_dir` (non-recursively skipping
+/// symlinks and unreadable entries) and returns `(hit_cap, counted_entries)`.
+fn quick_estimate_root_entries(
+    root_dir: &Path,
+    entry_cap: usize,
+    time_cap: Duration,
+) -> (bool, usize) {
+    let started = std::time::Instant::now();
+    let mut stack = vec![root_dir.to_path_buf()];
+    let mut count = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        if count >= entry_cap || started.elapsed() >= time_cap {
+            return (true, count);
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            count += 1;
+            if count >= entry_cap || started.elapsed() >= time_cap {
+                return (true, count);
+            }
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() && !ft.is_symlink() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    (false, count)
+}
+
+/// Orders due `LowFreqClone` / `BackupUploadOnly` roots so explicit `High` priority roots and
+/// fast small uncompleted initial backups (e.g., `/etc` with `< 2,000` entries) finish within
+/// minutes before multi-terabyte volumes, while already-started large backups resume ahead of
+/// untouched large volumes.
+pub(crate) fn order_due_low_freq_roots_for_enqueue(
+    store: &StateStore,
+    roots: Vec<SyncRoot>,
+) -> Vec<(SyncRoot, i32)> {
+    struct RankedRoot {
+        root: SyncRoot,
+        op_priority: i32,
+        is_small_uncompleted: bool,
+        estimated_entries: usize,
+        tracked_items: i64,
+        last_scan_sort: String,
+    }
+
+    let mut ranked = Vec::with_capacity(roots.len());
+    for root in roots {
+        let user_prio = store
+            .get_root_scan_priority(root.id)
+            .unwrap_or(RootScanPriority::Normal);
+        let tracked_items = store.count_tracked_items_for_root(root.id).unwrap_or(0);
+        let uncompleted = root.last_full_scan_at.is_none();
+        let (hit_cap, estimated_entries) = if uncompleted {
+            let eff_path = effective_sync_root_path(&root);
+            quick_estimate_root_entries(
+                eff_path,
+                QUICK_ROOT_PROBE_ENTRY_CAP,
+                QUICK_ROOT_PROBE_TIME_CAP,
+            )
+        } else {
+            (true, usize::MAX)
+        };
+        let is_small_uncompleted = uncompleted && !hit_cap;
+        let op_priority = match user_prio {
+            RootScanPriority::High => OP_PRIORITY_HEAVY_BACKGROUND,
+            RootScanPriority::Low => OP_PRIORITY_HEAVY_BACKGROUND_LOW,
+            RootScanPriority::Normal => {
+                if is_small_uncompleted {
+                    OP_PRIORITY_HEAVY_BACKGROUND
+                } else {
+                    OP_PRIORITY_HEAVY_BACKGROUND_NORMAL
+                }
+            }
+        };
+        let last_scan_sort = root.last_full_scan_at.clone().unwrap_or_default();
+        ranked.push(RankedRoot {
+            root,
+            op_priority,
+            is_small_uncompleted,
+            estimated_entries,
+            tracked_items,
+            last_scan_sort,
+        });
+    }
+
+    ranked.sort_by(|a, b| {
+        a.op_priority
+            .cmp(&b.op_priority)
+            .then_with(|| b.is_small_uncompleted.cmp(&a.is_small_uncompleted))
+            .then_with(|| a.estimated_entries.cmp(&b.estimated_entries))
+            .then_with(|| b.tracked_items.cmp(&a.tracked_items))
+            .then_with(|| a.last_scan_sort.cmp(&b.last_scan_sort))
+            .then_with(|| a.root.id.cmp(&b.root.id))
+    });
+
+    ranked
+        .into_iter()
+        .map(|r| (r.root, r.op_priority))
+        .collect()
+}
+
+#[cfg(test)]
+mod fast_root_priority_tests {
+    use super::*;
+    use openboxsync_core::db::{ItemType, NewSyncRoot, SyncState, TrackedItem};
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_order_due_low_freq_roots_prioritizes_small_initial_and_explicit_priority() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+
+        let big_home = tmp.path().join("home");
+        let big_disk = tmp.path().join("data1");
+        let small_etc = tmp.path().join("etc");
+        let low_archive = tmp.path().join("archive");
+        std::fs::create_dir_all(&big_home).unwrap();
+        std::fs::create_dir_all(&big_disk).unwrap();
+        std::fs::create_dir_all(&small_etc).unwrap();
+        std::fs::create_dir_all(&low_archive).unwrap();
+
+        // Populate `home` and `data1` past QUICK_ROOT_PROBE_ENTRY_CAP (2,000), while `etc` and
+        // `archive` stay tiny (< 20 entries).
+        for idx in 0..2_050usize {
+            std::fs::write(big_home.join(format!("h_{idx}.txt")), b"x").unwrap();
+            std::fs::write(big_disk.join(format!("d_{idx}.txt")), b"y").unwrap();
+        }
+        for idx in 0..10usize {
+            std::fs::write(small_etc.join(format!("cfg_{idx}.conf")), b"z").unwrap();
+            std::fs::write(low_archive.join(format!("old_{idx}.dat")), b"a").unwrap();
+        }
+
+        let r_home = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "b-home".to_string(),
+                name: "home".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: big_home.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "u-home".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let r_disk = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "b-disk".to_string(),
+                name: "data1".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: big_disk.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "u-disk".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let r_etc = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "b-etc".to_string(),
+                name: "etc".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: small_etc.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "u-etc".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let r_archive = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "b-arch".to_string(),
+                name: "archive".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: low_archive.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "u-arch".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // Mark `home` as already partially synced (resuming) and `archive` as explicit Low priority.
+        let now = format_utc(Utc::now());
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: "f-1".to_string(),
+                sync_root_id: r_home.id,
+                parent_box_id: Some("b-home".to_string()),
+                item_type: ItemType::File,
+                rel_path: "h_0.txt".to_string(),
+                name: "h_0.txt".to_string(),
+                size: 1,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now.clone()),
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now,
+            })
+            .unwrap();
+        store
+            .set_root_scan_priority(r_archive.id, RootScanPriority::Low)
+            .unwrap();
+
+        let ordered =
+            order_due_low_freq_roots_for_enqueue(&store, vec![r_disk, r_home, r_archive, r_etc]);
+        let summary: Vec<(String, i32)> = ordered
+            .into_iter()
+            .map(|(r, prio)| (r.name, prio))
+            .collect();
+        // Expected order:
+        // 1. `etc` (small uncompleted initial root -> priority 3)
+        // 2. `home` (large resuming root with tracked_items=1 -> priority 4)
+        // 3. `data1` (large untouched root -> priority 4)
+        // 4. `archive` (explicit Low priority -> priority 5)
+        assert_eq!(
+            summary,
+            vec![
+                ("etc".to_string(), OP_PRIORITY_HEAVY_BACKGROUND),
+                ("home".to_string(), OP_PRIORITY_HEAVY_BACKGROUND_NORMAL),
+                ("data1".to_string(), OP_PRIORITY_HEAVY_BACKGROUND_NORMAL),
+                ("archive".to_string(), OP_PRIORITY_HEAVY_BACKGROUND_LOW),
+            ]
+        );
+    }
 }
