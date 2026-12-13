@@ -1707,7 +1707,7 @@ impl DaemonController {
                     mounts.join(", ")
                 };
                 self.executor.pause();
-                self.mount_manager.unmount_all().await;
+                self.mount_manager.unmount_all_temporary().await;
                 self.sync_watcher_from_store_async().await;
                 {
                     let mut st = self.state.lock().await;
@@ -3032,7 +3032,7 @@ impl DaemonController {
                 let mut h_guard = self.hydration.lock().await;
                 *h_guard = None;
             }
-            self.mount_manager.unmount_all().await;
+            self.mount_manager.unmount_all_temporary().await;
             {
                 let mut st = self.state.lock().await;
                 st.auth_configured = false;
@@ -5074,7 +5074,7 @@ impl DaemonController {
                         DaemonPhase::PausedNeedsRecovery
                     };
                 }
-                self.mount_manager.unmount_all().await;
+                self.mount_manager.unmount_all_temporary().await;
                 if waiting_only {
                     let label = if waiting_mounts.is_empty() {
                         "sync drive".to_string()
@@ -5130,6 +5130,10 @@ impl DaemonController {
 
         // Flush any pending dirty OnlineOnly staged files across target OnlineOnly roots.
         if let Some(hyd) = self.current_hydration().await {
+            if !hyd.wait_for_active_uploads(cancel).await {
+                self.clear_syncing_phase_without_error().await;
+                return Err(SyncOpError::Cancelled);
+            }
             for root in targets
                 .iter()
                 .filter(|r| r.sync_mode == SyncMode::OnlineOnly)

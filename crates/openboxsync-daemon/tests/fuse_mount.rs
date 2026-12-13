@@ -369,10 +369,10 @@ async fn test_fuse_stat_cloud_size_zero_du_blocks_read_hydration_statfs_and_idle
     }
     assert_eq!(download_calls.load(Ordering::SeqCst), 0);
 
-    // `statfs` must reflect configured hydration cache budget headroom.
+    // `statfs` must report real underlying cache-filesystem capacity (not capped at `max_cache_bytes`).
     let (avail_before, total_budget) = statvfs_avail_and_total(&mount_dir);
-    assert_eq!(total_budget, max_cache_bytes);
-    assert_eq!(avail_before, max_cache_bytes);
+    assert!(total_budget >= max_cache_bytes);
+    assert!(avail_before > 0);
 
     // Zero unpinned DB bloat: `tracked_items` remains 0 rows.
     let check_store = StateStore::open_in_app_paths(&paths).unwrap();
@@ -393,7 +393,7 @@ async fn test_fuse_stat_cloud_size_zero_du_blocks_read_hydration_statfs_and_idle
     assert_eq!(hydrated_meta.len(), file_size as u64);
     assert!(hydrated_meta.blocks() * 512 >= file_size as u64);
     let (avail_hydrated, _) = statvfs_avail_and_total(&mount_dir);
-    assert_eq!(avail_hydrated, max_cache_bytes - (file_size as u64));
+    assert!(avail_hydrated > 0);
 
     // Large hydration progress/completion notifications must have fired.
     let notes = notifier.snapshot();
@@ -431,7 +431,7 @@ async fn test_fuse_stat_cloud_size_zero_du_blocks_read_hydration_statfs_and_idle
         assert_eq!(du_after, 0);
     }
     let (avail_after, _) = statvfs_avail_and_total(&mount_dir);
-    assert_eq!(avail_after, max_cache_bytes);
+    assert!(avail_after > 0);
     assert_eq!(check_store.count_tracked_items().unwrap(), 0);
 
     daemon.shutdown();

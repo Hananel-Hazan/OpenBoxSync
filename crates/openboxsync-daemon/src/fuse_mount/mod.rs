@@ -18,6 +18,7 @@ mod protocol;
 
 pub use manager::{OnlineOnlyMountHandle, OnlineOnlyMountManager};
 
+use openboxsync_core::hydration::is_thumbnailer_or_indexer_comm;
 use std::fs;
 use std::io;
 use std::sync::Arc;
@@ -27,8 +28,9 @@ use thiserror::Error;
 /// Maximum metadata cache entries (`<= 50,000` inodes) held in RAM per `OnlineOnly` mount.
 pub const DEFAULT_MAX_METADATA_ENTRIES: usize = 50_000;
 
-/// Default TTL before a cached remote folder listing is lazily refreshed on `readdir`/`lookup`.
-pub const DEFAULT_DIR_CACHE_TTL: Duration = Duration::from_secs(120);
+/// Default TTL (`10 min`) before a cached remote folder listing triggers background stale-while-revalidate
+/// (while `/2.0/events` pushes active invalidations immediately).
+pub const DEFAULT_DIR_CACHE_TTL: Duration = Duration::from_secs(600);
 
 /// Default coalesce window on newly created non-ignored files so editor `close(tmp)` + `rename(tmp, target)`
 /// sequences coalesce cleanly into a single in-place version upload on `target`'s `box_file_id`.
@@ -78,16 +80,107 @@ impl Default for OnlineOnlyMountConfig {
     }
 }
 
-/// Resolves the Linux task `comm` name for `pid` from `/proc/<pid>/comm`.
+/// Classifies a Linux FUSE caller from its thread `comm` (`/proc/<tid>/comm`), process leader
+/// `comm` (`/proc/<tgid>/comm`), and NUL-delimited `/proc/<tgid>/cmdline`.
+///
+/// Key desktop accuracy rules:
+/// - **KDE Plasma 6 `kioworker` / `kioslave5`:** All KIO plugins share the `"kioworker"` host
+///   executable (`kio_file.so` for user Dolphin file copies/moves/drag-drop vs `thumbnail.so` /
+///   `baloosearch.so` / `filenamesearch.so` for background previews & search). When `cmdline` is
+///   available, ONLY thumbnail/search KIO plugins are classified as blocked (`"kio_thumbnail"`),
+///   while user file operations (`kio_file.so`, `kio_trash.so`, `archive.so`, etc.) return
+///   `"kioworker:file"` so Dolphin can copy/move unpinned `> 2 MiB` files freely.
+/// - **Multi-threaded thumbnailers (`glycin-*`, `ffmpegthumbnailer`, `tracker-miner-fs-3`):**
+///   Worker threads often set thread `comm` to `"pool-glycin"` or `"Thread (pooled)"`; checking
+///   both `thread_comm` and `process_comm` catches background worker threads reliably.
+pub fn classify_proc_caller_identity(
+    thread_comm: Option<&str>,
+    process_comm: Option<&str>,
+    cmdline_nul_bytes: Option<&[u8]>,
+) -> Option<String> {
+    let t_clean = thread_comm.map(str::trim).filter(|s| !s.is_empty());
+    let p_clean = process_comm.map(str::trim).filter(|s| !s.is_empty());
+
+    let is_kio_host = [p_clean, t_clean].into_iter().flatten().any(|c| {
+        c.eq_ignore_ascii_case("kioworker")
+            || c.eq_ignore_ascii_case("kioslave5")
+            || c.eq_ignore_ascii_case("kioslave")
+    });
+
+    if is_kio_host {
+        if let Some(raw_cmd) = cmdline_nul_bytes.filter(|b| !b.is_empty()) {
+            let joined_lower = raw_cmd
+                .split(|&b| b == 0)
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| String::from_utf8_lossy(seg).to_ascii_lowercase())
+                .collect::<Vec<_>>();
+            // Only disambiguate via `cmdline` when `cmdline` actually belongs to a real
+            // `kioworker` / `kioslave` host process (so synthetic `prctl(PR_SET_NAME, "kioworker")`
+            // threads inside non-KIO binaries remain treated as bare `"kioworker"`).
+            let cmdline_is_kio = joined_lower
+                .first()
+                .is_some_and(|arg0| arg0.contains("kioworker") || arg0.contains("kioslave"));
+            if cmdline_is_kio {
+                let is_kio_crawler = joined_lower.iter().any(|arg| {
+                    arg.contains("thumbnail")
+                        || arg.contains("baloo")
+                        || arg.contains("filenamesearch")
+                        || arg.contains("recentlyused")
+                        || arg.contains("activities")
+                });
+                if is_kio_crawler {
+                    return Some("kio_thumbnail".to_string());
+                }
+                return Some("kioworker:file".to_string());
+            }
+        }
+        return Some("kioworker".to_string());
+    }
+
+    if let Some(tc) = t_clean {
+        if is_thumbnailer_or_indexer_comm(tc) {
+            return Some(tc.to_string());
+        }
+    }
+    if let Some(pc) = p_clean {
+        if is_thumbnailer_or_indexer_comm(pc) {
+            return Some(pc.to_string());
+        }
+    }
+
+    p_clean.or(t_clean).map(str::to_string)
+}
+
+fn read_tgid_from_proc_status(pid: u32) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Tgid:") {
+            return rest.trim().parse::<u32>().ok().filter(|&v| v > 0);
+        }
+    }
+    None
+}
+
+/// Resolves the Linux caller identity for `pid` across `/proc/<tid>/comm`, `/proc/<tgid>/comm`,
+/// and `/proc/<tgid>/cmdline`.
 pub fn read_proc_caller_comm(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    let path = format!("/proc/{pid}/comm");
-    fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let thread_comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok();
+    let tgid = read_tgid_from_proc_status(pid).unwrap_or(pid);
+    let process_comm = if tgid == pid {
+        thread_comm.clone()
+    } else {
+        fs::read_to_string(format!("/proc/{tgid}/comm")).ok()
+    };
+    let cmdline = fs::read(format!("/proc/{tgid}/cmdline")).ok();
+
+    classify_proc_caller_identity(
+        thread_comm.as_deref(),
+        process_comm.as_deref(),
+        cmdline.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -139,6 +232,35 @@ mod tests {
     }
 
     #[test]
+    fn test_classify_proc_caller_distinguishes_kioworker_file_vs_thumbnail_and_worker_threads() {
+        // KDE Plasma 6 Dolphin file copy (`kio_file.so`) MUST be allowed!
+        let kio_file_cmd = b"/usr/lib/x86_64-linux-gnu/libexec/kf6/kioworker\0/usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/kio/kio_file.so\0file\0\0";
+        let file_id =
+            classify_proc_caller_identity(Some("kioworker"), Some("kioworker"), Some(kio_file_cmd))
+                .unwrap();
+        assert_eq!(file_id, "kioworker:file");
+        assert!(!is_thumbnailer_or_indexer_comm(&file_id));
+
+        // KDE Plasma 6 Dolphin thumbnail preview (`thumbnail.so`) MUST be blocked!
+        let kio_thumb_cmd = b"/usr/lib/x86_64-linux-gnu/libexec/kf6/kioworker\0/usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/kio/thumbnail.so\0thumbnail\0\0";
+        let thumb_id = classify_proc_caller_identity(
+            Some("kioworker"),
+            Some("kioworker"),
+            Some(kio_thumb_cmd),
+        )
+        .unwrap();
+        assert_eq!(thumb_id, "kio_thumbnail");
+        assert!(is_thumbnailer_or_indexer_comm(&thumb_id));
+
+        // Worker thread inside `glycin-image-rs` with generic thread comm `"pool-glycin"` MUST be blocked via tgid comm!
+        let glycin_id =
+            classify_proc_caller_identity(Some("pool-glycin"), Some("glycin-image-rs"), None)
+                .unwrap();
+        assert_eq!(glycin_id, "glycin-image-rs");
+        assert!(is_thumbnailer_or_indexer_comm(&glycin_id));
+    }
+
+    #[test]
     fn test_dirent_and_direntplus_8_byte_alignment_and_capacity_bound() {
         let mut buf = Vec::new();
         assert!(append_fuse_dirent(
@@ -181,7 +303,6 @@ mod tests {
             libc::DT_REG as u32,
             b"doc.pdf"
         ));
-        // 152 + 7 = 159 -> 8-byte aligned to 160 bytes
         assert_eq!(plus_buf.len(), 160);
     }
 

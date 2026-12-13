@@ -924,10 +924,10 @@ async fn test_fuse_xattr_status_and_pin_read_write_remove_and_rollup() {
         let p_doc1 = mdir.join("doc1.txt");
         let p_doc2 = mdir.join("doc2.txt");
 
-        // 1. `llistxattr` exposes `user.openboxsync.status` and `user.openboxsync.pin`
+        // 1. `llistxattr` hides virtual read-only `user.openboxsync.*` xattrs so `cp -a` / `mv` / `rsync -X`
+        //    never fail copying virtual status xattrs, while explicit `lgetxattr` / `lsetxattr` stay active.
         let names = llistxattr_names(&p_doc1).unwrap();
-        assert!(names.contains(&XATTR_OPENBOXSYNC_STATUS.to_string()));
-        assert!(names.contains(&XATTR_OPENBOXSYNC_PIN.to_string()));
+        assert!(names.is_empty());
 
         // 2. Initial state: `online_only` + `pin="0"`
         assert_eq!(

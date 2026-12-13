@@ -48,6 +48,7 @@ pub(crate) struct InodeRecord {
     pub backing: NodeBacking,
     pub nlookup: u64,
     pub open_handles: usize,
+    pub unlinked: bool,
     pub last_used_seq: u64,
 }
 
@@ -130,6 +131,7 @@ impl MetadataTable {
                 },
                 nlookup: 1,
                 open_handles: 0,
+                unlinked: false,
                 last_used_seq: 1,
             },
         );
@@ -286,12 +288,177 @@ impl MetadataTable {
                 backing,
                 nlookup: 0,
                 open_handles: 0,
+                unlinked: false,
                 last_used_seq: seq,
             },
         );
 
-        self.evict_excess_if_needed();
+        let _ = self.evict_excess_if_needed();
         ino
+    }
+
+    /// Rebinds `src_ino` in-place to `(new_parent_ino, new_name, dst_rel, new_backing)` so
+    /// Linux VFS `d_move(old_dentry, new_dentry)` continues resolving `src_ino` at the target
+    /// name while any overwritten target inode (`other_ino != src_ino`) is retired cleanly.
+    pub(crate) fn rebind_inode_on_rename(
+        &mut self,
+        src_ino: u64,
+        new_parent_ino: u64,
+        new_name: String,
+        dst_rel: String,
+        new_backing: NodeBacking,
+    ) -> u64 {
+        self.negative_cache
+            .remove(&(new_parent_ino, new_name.clone()));
+        let norm_dst = normalize_rel(&dst_rel);
+        let new_box_id = match &new_backing {
+            NodeBacking::RemoteFolder { box_id, .. } | NodeBacking::RemoteFile { box_id, .. } => {
+                Some(box_id.clone())
+            }
+            _ => None,
+        };
+
+        if src_ino == FUSE_ROOT_ID || !self.inodes.contains_key(&src_ino) {
+            return self.upsert_node(new_parent_ino, new_name, norm_dst, new_backing);
+        }
+
+        // Retire any displaced target inode (`other_ino != src_ino`) occupying `norm_dst` or `new_box_id`.
+        let mut displaced: Vec<u64> = Vec::new();
+        if let Some(&rel_ino) = self.by_rel_path.get(&norm_dst) {
+            if rel_ino != src_ino && rel_ino != FUSE_ROOT_ID {
+                displaced.push(rel_ino);
+            }
+        }
+        if let Some(ref bid) = new_box_id {
+            if let Some(&bid_ino) = self.by_box_id.get(bid) {
+                if bid_ino != src_ino && bid_ino != FUSE_ROOT_ID && !displaced.contains(&bid_ino) {
+                    displaced.push(bid_ino);
+                }
+            }
+        }
+        for other_ino in displaced {
+            let has_open = self
+                .inodes
+                .get(&other_ino)
+                .is_some_and(|r| r.open_handles > 0);
+            if has_open {
+                self.mark_inode_unlinked_while_open(other_ino);
+            } else {
+                self.remove_inode_completely(other_ino);
+            }
+        }
+
+        let seq = self.touch_seq();
+        let (old_parent_ino, old_rel, old_box_id) = {
+            let rec = self.inodes.get(&src_ino).expect("checked contains_key");
+            let obid = match &rec.backing {
+                NodeBacking::RemoteFolder { box_id, .. }
+                | NodeBacking::RemoteFile { box_id, .. } => Some(box_id.clone()),
+                _ => None,
+            };
+            (rec.parent_ino, rec.rel_path.clone(), obid)
+        };
+
+        if old_rel != norm_dst && self.by_rel_path.get(&old_rel) == Some(&src_ino) {
+            self.by_rel_path.remove(&old_rel);
+        }
+        if let Some(ref obid) = old_box_id {
+            if new_box_id.as_deref() != Some(obid.as_str())
+                && self.by_box_id.get(obid) == Some(&src_ino)
+            {
+                self.by_box_id.remove(obid);
+            }
+        }
+        if old_parent_ino != new_parent_ino {
+            if let Some(set) = self.children_by_parent.get_mut(&old_parent_ino) {
+                set.remove(&src_ino);
+                if set.is_empty() {
+                    self.children_by_parent.remove(&old_parent_ino);
+                }
+            }
+            if let Some(old_listing) = self.dir_cache.get_mut(&old_parent_ino) {
+                old_listing.child_inos.retain(|&c| c != src_ino);
+            }
+        }
+
+        self.by_rel_path.insert(norm_dst.clone(), src_ino);
+        if let Some(ref bid) = new_box_id {
+            self.by_box_id.insert(bid.clone(), src_ino);
+        }
+        self.children_by_parent
+            .entry(new_parent_ino)
+            .or_default()
+            .insert(src_ino);
+        if let Some(new_listing) = self.dir_cache.get_mut(&new_parent_ino) {
+            if !new_listing.child_inos.contains(&src_ino) {
+                new_listing.child_inos.push(src_ino);
+            }
+        }
+
+        if let Some(rec) = self.inodes.get_mut(&src_ino) {
+            rec.parent_ino = new_parent_ino;
+            rec.name = new_name;
+            rec.rel_path = norm_dst;
+            rec.backing = new_backing;
+            rec.unlinked = false;
+            rec.last_used_seq = seq;
+        }
+
+        src_ino
+    }
+
+    pub(crate) fn count_direct_subdirs(&self, dir_ino: u64) -> u32 {
+        self.children_by_parent
+            .get(&dir_ino)
+            .map(|set| {
+                set.iter()
+                    .filter(|&&c_ino| {
+                        c_ino != dir_ino
+                            && self
+                                .inodes
+                                .get(&c_ino)
+                                .is_some_and(|r| !r.unlinked && r.is_dir())
+                    })
+                    .count() as u32
+            })
+            .unwrap_or(0)
+    }
+
+    /// Detaches an open inode from all directory/path/box_id indexes (`st_nlink = 0`) while keeping
+    /// its `InodeRecord` alive in `self.inodes` until its last open file handle closes.
+    pub(crate) fn mark_inode_unlinked_while_open(&mut self, ino: u64) {
+        if ino == FUSE_ROOT_ID {
+            return;
+        }
+        let Some(rec) = self.inodes.get_mut(&ino) else {
+            return;
+        };
+        rec.unlinked = true;
+        let rel = rec.rel_path.clone();
+        let parent_ino = rec.parent_ino;
+        let box_id_opt = match &rec.backing {
+            NodeBacking::RemoteFolder { box_id, .. } | NodeBacking::RemoteFile { box_id, .. } => {
+                Some(box_id.clone())
+            }
+            _ => None,
+        };
+        if self.by_rel_path.get(&rel) == Some(&ino) {
+            self.by_rel_path.remove(&rel);
+        }
+        if let Some(bid) = box_id_opt {
+            if self.by_box_id.get(&bid) == Some(&ino) {
+                self.by_box_id.remove(&bid);
+            }
+        }
+        if let Some(set) = self.children_by_parent.get_mut(&parent_ino) {
+            set.remove(&ino);
+            if set.is_empty() {
+                self.children_by_parent.remove(&parent_ino);
+            }
+        }
+        if let Some(parent_listing) = self.dir_cache.get_mut(&parent_ino) {
+            parent_listing.child_inos.retain(|&c| c != ino);
+        }
     }
 
     pub(crate) fn remove_inode_completely(&mut self, ino: u64) -> Option<InodeRecord> {
@@ -376,23 +543,33 @@ impl MetadataTable {
         }
     }
 
-    pub(crate) fn forget(&mut self, ino: u64, nlookup: u64) {
+    pub(crate) fn forget(&mut self, ino: u64, nlookup: u64) -> Vec<(u64, String)> {
         if ino == FUSE_ROOT_ID {
-            return;
+            return Vec::new();
         }
+        let mut drop_unlinked = false;
         if let Some(rec) = self.inodes.get_mut(&ino) {
             rec.nlookup = rec.nlookup.saturating_sub(nlookup);
+            if rec.unlinked && rec.open_handles == 0 && rec.nlookup == 0 {
+                drop_unlinked = true;
+            }
+        }
+        if drop_unlinked {
+            self.remove_inode_completely(ino);
         }
         if self.inodes.len() > self.max_entries {
-            self.evict_excess_if_needed();
+            return self.evict_excess_if_needed();
         }
+        Vec::new()
     }
 
     /// Bounds dynamic in-memory metadata entries strictly to `<= self.max_entries` (`50,000` default)
     /// without ever touching SQLite or evicting active open handles / local scratch / dirty files.
-    pub(crate) fn evict_excess_if_needed(&mut self) {
+    /// Returns any `(parent_ino, name)` entries whose `nlookup > 0` had to be evicted under extreme
+    /// capacity pressure so the caller can push `FUSE_NOTIFY_INVAL_ENTRY`.
+    pub(crate) fn evict_excess_if_needed(&mut self) -> Vec<(u64, String)> {
         if self.inodes.len() <= self.max_entries {
-            return;
+            return Vec::new();
         }
 
         let parent_inos_in_use: HashSet<u64> = self.inodes.values().map(|r| r.parent_ino).collect();
@@ -414,37 +591,60 @@ impl MetadataTable {
 
         candidates.sort_unstable();
 
-        for (_, _, victim_ino) in candidates {
+        let mut kernel_invals = Vec::new();
+        for (nlookup_tier, _, victim_ino) in candidates {
             if self.inodes.len() <= self.max_entries {
                 break;
             }
-            if let Some(parent_ino) = self.inodes.get(&victim_ino).map(|r| r.parent_ino) {
-                self.dir_cache.remove(&parent_ino);
+            if let Some(rec) = self.inodes.get(&victim_ino) {
+                let p_ino = rec.parent_ino;
+                if nlookup_tier > 0 && !rec.name.is_empty() {
+                    kernel_invals.push((p_ino, rec.name.clone()));
+                }
+                self.dir_cache.remove(&p_ino);
             }
             self.remove_inode_completely(victim_ino);
         }
+        kernel_invals
     }
 
-    pub(crate) fn invalidate_folder_by_ino(&mut self, folder_ino: u64) {
+    pub(crate) fn invalidate_folder_by_ino(&mut self, folder_ino: u64) -> Vec<(u64, String)> {
         self.dir_cache.remove(&folder_ino);
-        self.negative_cache
-            .retain(|(p_ino, _), _| *p_ino != folder_ino);
+        let mut evicted_neg = Vec::new();
+        self.negative_cache.retain(|(p_ino, name), _| {
+            if *p_ino == folder_ino {
+                evicted_neg.push((*p_ino, name.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        evicted_neg
     }
 
-    pub(crate) fn invalidate_folder_by_box_id(&mut self, folder_box_id: &str) {
+    pub(crate) fn invalidate_folder_by_box_id(
+        &mut self,
+        folder_box_id: &str,
+    ) -> Vec<(u64, String)> {
         if let Some(&ino) = self.by_box_id.get(folder_box_id) {
-            self.invalidate_folder_by_ino(ino);
+            self.invalidate_folder_by_ino(ino)
+        } else {
+            Vec::new()
         }
     }
 
-    pub(crate) fn invalidate_all_dirs(&mut self) {
+    pub(crate) fn invalidate_all_dirs(&mut self) -> Vec<(u64, String)> {
         self.dir_cache.clear();
-        self.negative_cache.clear();
+        self.negative_cache.drain().map(|(k, _)| k).collect()
     }
 
-    pub(crate) fn invalidate_for_ignore_change(&mut self, ignore: &IgnoreFilter) {
+    pub(crate) fn invalidate_for_ignore_change(
+        &mut self,
+        ignore: &IgnoreFilter,
+    ) -> Vec<(u64, String)> {
         self.dir_cache.clear();
-        self.negative_cache.clear();
+        let mut kernel_invals: Vec<(u64, String)> =
+            self.negative_cache.drain().map(|(k, _)| k).collect();
         let to_evict: Vec<u64> = self
             .inodes
             .values()
@@ -477,8 +677,13 @@ impl MetadataTable {
             })
             .collect();
         for ino in to_evict {
-            self.remove_inode_completely(ino);
+            if let Some(removed) = self.remove_inode_completely(ino) {
+                if !removed.name.is_empty() {
+                    kernel_invals.push((removed.parent_ino, removed.name));
+                }
+            }
         }
+        kernel_invals
     }
 }
 

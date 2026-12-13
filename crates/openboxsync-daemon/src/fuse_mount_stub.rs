@@ -14,7 +14,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 pub const DEFAULT_MAX_METADATA_ENTRIES: usize = 50_000;
-pub const DEFAULT_DIR_CACHE_TTL: Duration = Duration::from_secs(30);
+pub const DEFAULT_DIR_CACHE_TTL: Duration = Duration::from_secs(600);
 pub const DEFAULT_NEW_FILE_FLUSH_COALESCE: Duration = Duration::from_millis(500);
 pub const DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -56,7 +56,18 @@ impl Default for OnlineOnlyMountConfig {
     }
 }
 
+pub const VIRTUAL_NOINDEX_FILENAME: &str = ".noindex";
+pub const XDG_ROBOTS_INDEX_XATTR: &str = "user.xdg.robots.index";
+
 pub fn read_proc_caller_comm(_pid: u32) -> Option<String> {
+    None
+}
+
+pub fn classify_proc_caller_identity(
+    _thread_comm: Option<&str>,
+    _process_comm: Option<&str>,
+    _cmdline_nul_bytes: Option<&[u8]>,
+) -> Option<String> {
     None
 }
 
@@ -109,6 +120,8 @@ impl OnlineOnlyMountManager {
     pub async fn unmount_root(&self, _root_id: i64) -> io::Result<bool> {
         Ok(false)
     }
+
+    pub async fn unmount_all_temporary(&self) {}
 
     pub async fn unmount_all(&self) {}
 

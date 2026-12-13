@@ -53,8 +53,16 @@ pub const THUMBNAILER_AND_INDEXER_COMMS: &[&str] = &[
     "tumblerd",
     "tracker-extract-3",
     "tracker-extract",
+    "tracker-miner-fs-3",
+    "tracker-miner-fs",
     "localsearch-extractor",
     "localsearch-3",
+    "glycin-image-rs",
+    "glycin-svg",
+    "glycin-heif",
+    "glycin-jxl",
+    "papers-thumbnailer",
+    "recollindex",
     "ffmpegthumbnailer",
     "totem-video-thumbnailer",
     "gsf-office-thumbnailer",
@@ -307,8 +315,10 @@ pub struct HydrationCacheManager {
     settings: RwLock<HydrationSettings>,
     pool: Mutex<BlockPoolState>,
     open_writers: Mutex<HashMap<(i64, String), usize>>,
+    open_cloud_readers: Mutex<HashMap<String, usize>>,
     dirty_mutation_seq: Mutex<HashMap<(i64, String), u64>>,
     active_upload_paths: Mutex<HashMap<PathBuf, usize>>,
+    upload_done_notify: tokio::sync::Notify,
     next_dirty_seq: AtomicU64,
     write_staging_lock: AsyncMutex<()>,
     migration_lock: RwLock<()>,
@@ -350,8 +360,10 @@ impl HydrationCacheManager {
             settings: RwLock::new(settings),
             pool: Mutex::new(BlockPoolState::default()),
             open_writers: Mutex::new(HashMap::new()),
+            open_cloud_readers: Mutex::new(HashMap::new()),
             dirty_mutation_seq: Mutex::new(HashMap::new()),
             active_upload_paths: Mutex::new(HashMap::new()),
+            upload_done_notify: tokio::sync::Notify::new(),
             next_dirty_seq: AtomicU64::new(1),
             write_staging_lock: AsyncMutex::new(()),
             migration_lock: RwLock::new(()),
@@ -363,6 +375,37 @@ impl HydrationCacheManager {
 
     pub fn config(&self) -> &HydrationConfig {
         &self.config
+    }
+
+    pub fn clean_pool_bytes(&self) -> u64 {
+        self.lock_pool().clean_bytes
+    }
+
+    pub fn register_open_cloud_reader(&self, box_file_id: &str) {
+        if box_file_id.is_empty() {
+            return;
+        }
+        let mut map = self
+            .open_cloud_readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *map.entry(box_file_id.to_string()).or_insert(0) += 1;
+    }
+
+    pub fn unregister_open_cloud_reader(&self, box_file_id: &str) {
+        if box_file_id.is_empty() {
+            return;
+        }
+        let mut map = self
+            .open_cloud_readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = map.get_mut(box_file_id) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                map.remove(box_file_id);
+            }
+        }
     }
 
     pub async fn settings(&self) -> HydrationSettings {
@@ -630,7 +673,7 @@ impl HydrationCacheManager {
     /// 2. A verified local `PinnedOffline` file if pinned and hydrated, or
     /// 3. The `4 MiB` HTTP `Range` + `If-Range` read-block LRU pool bounded by `max_cache_bytes`.
     pub async fn read_at(
-        &self,
+        self: &Arc<Self>,
         spec: &RemoteFileSpec,
         offset: u64,
         buf: &mut [u8],
@@ -641,7 +684,7 @@ impl HydrationCacheManager {
     /// Caller-aware variant of [`Self::read_at`] enforcing the thumbnailer/indexer anti-storm guard
     /// when `caller_comm` is provided.
     pub async fn read_at_for_caller(
-        &self,
+        self: &Arc<Self>,
         spec: &RemoteFileSpec,
         offset: u64,
         buf: &mut [u8],
@@ -657,9 +700,12 @@ impl HydrationCacheManager {
         if let Some(dirty) = self
             .store
             .get_dirty_staging_by_rel_path(spec.sync_root_id, &norm_rel)?
-            .or(self
-                .store
-                .get_dirty_staging_by_box_id(spec.sync_root_id, &spec.box_file_id)?)
+            .or_else(|| {
+                self.store
+                    .get_dirty_staging_by_box_id(spec.sync_root_id, &spec.box_file_id)
+                    .ok()
+                    .flatten()
+            })
         {
             let stg_path = PathBuf::from(&dirty.staging_path);
             if stg_path.is_file() {
@@ -731,6 +777,9 @@ impl HydrationCacheManager {
                 .await?;
             if copied == 0 {
                 break;
+            }
+            if block_idx >= 1 || (in_block_offset + copied) as u64 * 2 >= block_size {
+                self.maybe_prefetch_next_block(spec, block_idx + 1);
             }
             total_copied += copied;
             if copied < want_from_block {
@@ -804,6 +853,7 @@ impl HydrationCacheManager {
 
             match action {
                 LookupAction::Hit(path) => {
+                    let _mig_guard = self.migration_lock.read().await;
                     let _reader_guard = ActiveBlockReaderGuard {
                         manager: self,
                         key: key.clone(),
@@ -863,6 +913,75 @@ impl HydrationCacheManager {
         }
     }
 
+    fn maybe_prefetch_next_block(self: &Arc<Self>, spec: &RemoteFileSpec, next_block_idx: u64) {
+        let block_size = self.config.block_size_bytes;
+        let next_start = next_block_idx.saturating_mul(block_size);
+        if block_size == 0 || next_start >= spec.size {
+            return;
+        }
+        if self.client.active_rate_limit_cooldown_remaining().is_some() {
+            return;
+        }
+        let Ok(settings_guard) = self.settings.try_read() else {
+            return;
+        };
+        let max_cache = settings_guard.max_cache_bytes;
+        drop(settings_guard);
+        if max_cache < block_size.saturating_mul(3) {
+            return;
+        }
+
+        let etag_tag = sanitize_etag_tag(spec.etag.as_deref());
+        let next_key = BlockKey {
+            box_file_id: spec.box_file_id.clone(),
+            etag_tag,
+            block_idx: next_block_idx,
+        };
+
+        let tx = {
+            let mut pool = self.lock_pool();
+            if pool.blocks.contains_key(&next_key) || pool.in_flight.contains_key(&next_key) {
+                return;
+            }
+            let (tx, _rx) = watch::channel(None);
+            let tx = Arc::new(tx);
+            pool.in_flight.insert(next_key.clone(), Arc::clone(&tx));
+            tx
+        };
+
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            let _ = self.lock_pool().in_flight.remove(&next_key);
+            return;
+        };
+
+        let mgr = Arc::clone(self);
+        let spec_cloned = spec.clone();
+        let next_end = (next_start + block_size - 1).min(spec.size - 1);
+        let expected_len = (next_end - next_start + 1) as usize;
+
+        rt.spawn(async move {
+            let mut guard = InFlightBlockGuard {
+                manager: &mgr,
+                key: next_key.clone(),
+                tx,
+                completed: false,
+            };
+            match mgr
+                .fetch_and_populate_block(
+                    &spec_cloned,
+                    &next_key,
+                    next_start,
+                    next_end,
+                    expected_len,
+                )
+                .await
+            {
+                Ok(data) => guard.complete(Some(data)),
+                Err(_) => guard.complete(None),
+            }
+        });
+    }
+
     async fn fetch_and_populate_block(
         &self,
         spec: &RemoteFileSpec,
@@ -878,6 +997,7 @@ impl HydrationCacheManager {
             .saturating_add(1)
             .clamp(1, 4);
         let mut attempt = 0usize;
+        let mut effective_etag_tag = key.etag_tag.clone();
         let data = loop {
             let resp = self
                 .client
@@ -898,11 +1018,36 @@ impl HydrationCacheManager {
                 .headers()
                 .get(ETAG)
                 .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim_matches('"').to_string());
+                .map(|s| {
+                    s.trim()
+                        .trim_start_matches("W/")
+                        .trim_matches('"')
+                        .to_string()
+                });
 
-            if let (Some(expected_etag), Some(actual_etag)) = (&spec.etag, &resp_etag) {
-                if actual_etag != expected_etag {
-                    self.invalidate_file_blocks_except_etag(&spec.box_file_id, Some(actual_etag));
+            let etag_changed_mid_read = match (&spec.etag, &resp_etag) {
+                (Some(expected_etag), Some(actual_etag)) => {
+                    actual_etag != expected_etag.trim().trim_matches('"')
+                }
+                (Some(_), None) => status == StatusCode::OK,
+                (None, _) => false,
+            };
+
+            if etag_changed_mid_read {
+                self.invalidate_file_blocks_except_etag(&spec.box_file_id, resp_etag.as_deref());
+                if block_start > 0 {
+                    // Never stitch block N of v2 onto blocks 0..N-1 of v1, and never re-download
+                    // O(N^2) bytes from offset 0 on every chunk when a remote file changed mid-stream.
+                    return Err(HydrationError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "remote Box file '{}' changed version mid-read at offset {block_start}; reopen to read consistent version",
+                            spec.rel_path
+                        ),
+                    )));
+                }
+                if let Some(ref actual) = resp_etag {
+                    effective_etag_tag = sanitize_etag_tag(Some(actual));
                 }
             }
 
@@ -935,14 +1080,6 @@ impl HydrationCacheManager {
                     None => Ok(out.freeze()),
                 }
             } else {
-                // 200 OK (e.g. `If-Range` mismatched because remote file updated, or server ignored Range):
-                // stream in O(1) RAM, skipping `[0..block_start)` and capturing `[block_start..=block_end_inclusive]`.
-                if block_start > 0 && spec.etag.is_some() {
-                    self.invalidate_file_blocks_except_etag(
-                        &spec.box_file_id,
-                        resp_etag.as_deref(),
-                    );
-                }
                 extract_window_from_stream(
                     resp,
                     block_start,
@@ -997,7 +1134,7 @@ impl HydrationCacheManager {
                 let blk_path = blk_dir.join(format!(
                     "{}_{}_{}.blk",
                     sanitize_id(&key.box_file_id),
-                    sanitize_id(&key.etag_tag),
+                    sanitize_id(&effective_etag_tag),
                     key.block_idx
                 ));
 
@@ -1016,8 +1153,13 @@ impl HydrationCacheManager {
                         pool.reserved_bytes = pool.reserved_bytes.saturating_sub(data_len);
                         pool.next_seq = pool.next_seq.wrapping_add(1);
                         let seq = pool.next_seq;
+                        let store_key = BlockKey {
+                            box_file_id: key.box_file_id.clone(),
+                            etag_tag: effective_etag_tag,
+                            block_idx: key.block_idx,
+                        };
                         if let Some(prev) = pool.insert_block(
-                            key.clone(),
+                            store_key,
                             CachedBlockEntry {
                                 path: blk_path,
                                 size_bytes: data_len,
@@ -2421,6 +2563,22 @@ impl HydrationCacheManager {
         Ok(results)
     }
 
+    /// Waits for any currently in-flight background dirty-staging upload tasks to finish
+    /// (returning `false` if cancelled while waiting).
+    pub async fn wait_for_active_uploads(&self, cancel: Option<&CancelSignal>) -> bool {
+        while self.has_active_uploads() {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return false;
+            }
+            let notified = self.upload_done_notify.notified();
+            if !self.has_active_uploads() {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
+        }
+        true
+    }
+
     /// Cooperative cancellable variant of `flush_all_dirty_files` used by the daemon operation
     /// coordinator so interactive user commands or shutdown can preempt multi-file FUSE uploads
     /// between files without losing progress. Returns `(completed_results, was_preempted)`.
@@ -2435,6 +2593,10 @@ impl HydrationCacheManager {
         ),
         HydrationError,
     > {
+        if !self.wait_for_active_uploads(cancel).await {
+            return Ok((Vec::new(), true));
+        }
+
         let rows: Vec<DirtyStagingFile> = self
             .store
             .list_all_dirty_staging_files()?
@@ -2733,24 +2895,42 @@ impl HydrationCacheManager {
             });
         }
 
-        let conflict_rel =
+        let base_conflict_rel =
             self.unique_hydration_conflict_rel_path(dirty.sync_root_id, &dirty.rel_path)?;
-        match upload_file_smart(
-            &self.client,
-            &self.store,
-            &UploadRequest {
-                sync_root_id: dirty.sync_root_id,
-                rel_path: &conflict_rel,
-                parent_folder_id: &dirty.parent_box_id,
-                existing_file_id: None,
-                if_match_etag: None,
-                local_path: stg_path,
-                content_modified_at: mtime_rfc,
-            },
-            &self.config.transfer_config,
-        )
-        .await
-        {
+        let mut conflict_rel = base_conflict_rel.clone();
+        let mut last_up_res = Err(TransferError::Io(io::Error::other(
+            "conflict upload not attempted",
+        )));
+        for collision_attempt in 1usize..=8 {
+            if collision_attempt > 1 {
+                conflict_rel = append_collision_index(&base_conflict_rel, collision_attempt);
+            }
+            let attempt_res = upload_file_smart(
+                &self.client,
+                &self.store,
+                &UploadRequest {
+                    sync_root_id: dirty.sync_root_id,
+                    rel_path: &conflict_rel,
+                    parent_folder_id: &dirty.parent_box_id,
+                    existing_file_id: None,
+                    if_match_etag: None,
+                    local_path: stg_path,
+                    content_modified_at: mtime_rfc,
+                },
+                &self.config.transfer_config,
+            )
+            .await;
+            match attempt_res {
+                Err(TransferError::Api(BoxApiError::Conflict { .. })) if collision_attempt < 8 => {
+                    continue;
+                }
+                other => {
+                    last_up_res = other;
+                    break;
+                }
+            }
+        }
+        match last_up_res {
             Ok(conf_up) => {
                 if let Some(ref bid) = dirty.box_file_id {
                     self.invalidate_file_blocks_except_etag(bid, None);
@@ -3022,11 +3202,18 @@ impl HydrationCacheManager {
         let mut evicted_bytes = 0u64;
         let (remaining_clean_bytes, active_read_blocks) = {
             let mut pool = self.lock_pool();
+            let open_readers = self
+                .open_cloud_readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             let expired_keys: Vec<BlockKey> = pool
                 .blocks
                 .iter()
-                .filter(|(_, e)| {
-                    e.active_readers == 0 && now.duration_since(e.last_accessed) >= min_idle
+                .filter(|(k, e)| {
+                    e.active_readers == 0
+                        && !open_readers.contains_key(&k.box_file_id)
+                        && now.duration_since(e.last_accessed) >= min_idle
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -3765,6 +3952,8 @@ impl Drop for ActiveUploadPathGuard<'_> {
                 map.remove(&self.path);
             }
         }
+        drop(map);
+        self.manager.upload_done_notify.notify_waiters();
     }
 }
 

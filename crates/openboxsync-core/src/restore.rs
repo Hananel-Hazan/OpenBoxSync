@@ -108,7 +108,7 @@ pub fn is_safe_restore_component(name: &str) -> bool {
     }
     #[cfg(windows)]
     {
-        if crate::platform::check_windows_filename_issue(name).is_some() {
+        if crate::platform::validate_windows_component_name(name).is_err() {
             return false;
         }
     }

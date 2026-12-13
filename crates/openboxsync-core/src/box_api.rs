@@ -25,6 +25,7 @@ use reqwest::{Method, Response, StatusCode};
 use ring::digest as ring_digest;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -725,6 +726,26 @@ fn paced_upload_body(bytes: Bytes, limiter: Arc<BandwidthLimiter>) -> reqwest::B
     reqwest::Body::wrap_stream(stream)
 }
 
+const DOWNLOAD_REDIRECT_CACHE_MAX_ENTRIES: usize = 512;
+const DOWNLOAD_REDIRECT_CACHE_TTL: Duration = Duration::from_secs(8 * 60);
+
+#[derive(Debug, Clone)]
+struct CachedDownloadRedirect {
+    signed_url: String,
+    expires_at: tokio::time::Instant,
+}
+
+fn format_if_range_entity_tag(etag: &str) -> String {
+    let trimmed = etag.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || trimmed.starts_with("W/\"")
+    {
+        trimmed.to_string()
+    } else {
+        format!("\"{}\"", trimmed.trim_matches('"'))
+    }
+}
+
 /// Box REST v2.0 HTTP/2 client backed by `reqwest` + `rustls` and `AuthProvider`.
 #[derive(Clone)]
 pub struct BoxApiClient {
@@ -737,6 +758,9 @@ pub struct BoxApiClient {
     /// Shared client-wide `429 Retry-After` cooldown deadline and adaptive concurrency state so
     /// concurrent workers pause and throttle cooperatively during rate-limit bursts.
     rate_limit_state: Arc<Mutex<RateLimitThrottleState>>,
+    /// Short-lived cache of pre-signed `dl.boxcloud.com` redirect URLs keyed by `(file_id, etag)`
+    /// so sequential `4 MiB` hydration chunks stream directly from Box CDN (`256` fewer API calls/GB).
+    download_redirect_cache: Arc<Mutex<HashMap<(String, String), CachedDownloadRedirect>>>,
     /// Shared atomic API call, `429`, and retry telemetry counters.
     telemetry: Arc<BoxApiTelemetry>,
     /// Shared optional upload/download bandwidth limiter (`0` = unlimited).
@@ -777,6 +801,7 @@ impl BoxApiClient {
             auth,
             config,
             rate_limit_state: Arc::new(Mutex::new(RateLimitThrottleState::default())),
+            download_redirect_cache: Arc::new(Mutex::new(HashMap::new())),
             telemetry: Arc::new(BoxApiTelemetry::default()),
             bandwidth: Arc::new(BandwidthLimiter::default()),
             shutdown_cancel: CancelSignal::new(),
@@ -2010,20 +2035,100 @@ impl BoxApiClient {
             HeaderValue::from_str(&range_val).map_err(|e| BoxApiError::Http(e.to_string()))?,
         );
         if let Some(etag) = if_range_etag {
+            let quoted = format_if_range_entity_tag(etag);
             headers.insert(
                 IF_RANGE,
-                HeaderValue::from_str(etag).map_err(|e| BoxApiError::Http(e.to_string()))?,
+                HeaderValue::from_str(&quoted).map_err(|e| BoxApiError::Http(e.to_string()))?,
             );
         }
 
-        self.send_with_retry_allowing_416(|| {
-            let mut req = self.http.get(&url);
-            if !headers.is_empty() {
-                req = req.headers(headers.clone());
+        // Fast path: reuse a fresh pre-signed `dl.boxcloud.com` redirect URL for `(file_id, etag)`
+        // without consuming `api.box.com` quota or leaking the Bearer token to the CDN.
+        if let Some(etag) = if_range_etag.filter(|e| !e.is_empty()) {
+            let clean_etag = etag.trim().trim_matches('"').to_string();
+            let cached_signed = {
+                let mut cache = self
+                    .download_redirect_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let key = (file_id.to_string(), clean_etag.clone());
+                match cache.get(&key) {
+                    Some(entry) if entry.expires_at > tokio::time::Instant::now() => {
+                        Some(entry.signed_url.clone())
+                    }
+                    Some(_) => {
+                        cache.remove(&key);
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if let Some(signed_url) = cached_signed {
+                if self.active_rate_limit_cooldown_remaining().is_none() {
+                    let direct_res = self
+                        .http
+                        .get(&signed_url)
+                        .headers(headers.clone())
+                        .send()
+                        .await;
+                    match direct_res {
+                        Ok(resp)
+                            if matches!(
+                                resp.status(),
+                                StatusCode::PARTIAL_CONTENT
+                                    | StatusCode::OK
+                                    | StatusCode::RANGE_NOT_SATISFIABLE
+                            ) =>
+                        {
+                            return Ok(resp);
+                        }
+                        _ => {
+                            let mut cache = self
+                                .download_redirect_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            cache.remove(&(file_id.to_string(), clean_etag));
+                        }
+                    }
+                }
             }
-            Ok(req)
-        })
-        .await
+        }
+
+        let resp = self
+            .send_with_retry_allowing_416(|| {
+                let mut req = self.http.get(&url);
+                if !headers.is_empty() {
+                    req = req.headers(headers.clone());
+                }
+                Ok(req)
+            })
+            .await?;
+
+        if let Some(etag) = if_range_etag.filter(|e| !e.is_empty()) {
+            if resp.status() == StatusCode::PARTIAL_CONTENT && resp.url().as_str() != url {
+                let clean_etag = etag.trim().trim_matches('"').to_string();
+                let mut cache = self
+                    .download_redirect_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= DOWNLOAD_REDIRECT_CACHE_MAX_ENTRIES {
+                    let now = tokio::time::Instant::now();
+                    cache.retain(|_, v| v.expires_at > now);
+                    if cache.len() >= DOWNLOAD_REDIRECT_CACHE_MAX_ENTRIES {
+                        cache.clear();
+                    }
+                }
+                cache.insert(
+                    (file_id.to_string(), clean_etag),
+                    CachedDownloadRedirect {
+                        signed_url: resp.url().to_string(),
+                        expires_at: tokio::time::Instant::now() + DOWNLOAD_REDIRECT_CACHE_TTL,
+                    },
+                );
+            }
+        }
+
+        Ok(resp)
     }
 
     async fn request_json<T: serde::de::DeserializeOwned>(

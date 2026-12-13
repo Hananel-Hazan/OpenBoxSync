@@ -25,11 +25,37 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
+
+const MAX_POOLED_FUSE_READ_BUFFERS: usize = 4;
+
+fn shared_fuse_read_buffer_pool() -> &'static StdMutex<Vec<Vec<u8>>> {
+    static POOL: OnceLock<StdMutex<Vec<Vec<u8>>>> = OnceLock::new();
+    POOL.get_or_init(|| StdMutex::new(Vec::new()))
+}
+
+fn checkout_fuse_read_buffer() -> Vec<u8> {
+    let mut pool = shared_fuse_read_buffer_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    pool.pop().unwrap_or_else(|| vec![0u8; FUSE_READ_BUF_BYTES])
+}
+
+fn checkin_fuse_read_buffer(buf: Vec<u8>) {
+    if buf.len() != FUSE_READ_BUF_BYTES {
+        return;
+    }
+    let mut pool = shared_fuse_read_buffer_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_POOLED_FUSE_READ_BUFFERS {
+        pool.push(buf);
+    }
+}
 
 pub struct OnlineOnlyMountHandle {
     root_id: i64,
@@ -88,13 +114,13 @@ impl OnlineOnlyMountHandle {
             initial_root_boxignore,
             shutdown_rx.clone(),
         );
+        fs.set_fuse_fd(async_fd.get_ref().as_raw_fd());
         let (init_tx, init_rx) = oneshot::channel::<()>();
 
         let fs_for_loop = Arc::clone(&fs);
         let fd_for_loop = Arc::clone(&async_fd);
         let loop_task = tokio::spawn(async move {
             let mut init_tx_opt = Some(init_tx);
-            let mut read_buf = vec![0u8; FUSE_READ_BUF_BYTES];
 
             loop {
                 tokio::select! {
@@ -108,7 +134,10 @@ impl OnlineOnlyMountHandle {
                             break;
                         };
                         let raw_fd = guard.get_inner().as_raw_fd();
-                        match guard.try_io(|_| read_one_fuse_packet(raw_fd, &mut read_buf)) {
+                        let mut read_buf = checkout_fuse_read_buffer();
+                        let io_res = guard.try_io(|_| read_one_fuse_packet(raw_fd, &mut read_buf));
+                        checkin_fuse_read_buffer(read_buf);
+                        match io_res {
                             Ok(Ok(Some(packet))) => {
                                 let is_init = packet.len() >= size_of::<FuseInHeader>() && {
                                     let hdr: FuseInHeader = unsafe { read_pod_unaligned(&packet, 0) };
@@ -119,6 +148,8 @@ impl OnlineOnlyMountHandle {
                                     if let Some(tx) = init_tx_opt.take() {
                                         let _ = tx.send(());
                                     }
+                                    // Asynchronously warm root directory listing right after FUSE_INIT.
+                                    fs_for_loop.spawn_warm_root_prefetch();
                                 } else {
                                     let fs_task = Arc::clone(&fs_for_loop);
                                     let fd_keepalive = Arc::clone(&fd_for_loop);
@@ -180,14 +211,7 @@ impl OnlineOnlyMountHandle {
     }
 
     pub async fn invalidate_for_ignore_change(&self) {
-        self.fs.refresh_overlay();
-        let ignore = self
-            .fs
-            .store
-            .load_online_root_ignore_filter(self.root_id, self.fs.initial_root_boxignore.as_deref())
-            .unwrap_or_default();
-        let mut meta = self.fs.meta.lock().await;
-        meta.invalidate_for_ignore_change(&ignore);
+        self.fs.invalidate_for_ignore_change_and_notify().await;
     }
 
     pub async fn cancel_hydration(&self, box_file_id: &str) -> bool {
@@ -218,6 +242,7 @@ impl OnlineOnlyMountHandle {
     /// Cleanly unmounts this `OnlineOnly` mount via `fusermount3 -uz` and waits for the
     /// `/dev/fuse` loop task to exit (preventing any orphaned `ENOTCONN` mountpoint).
     pub async fn unmount(self) -> io::Result<()> {
+        self.fs.clear_fuse_fd();
         let _ = self.shutdown_tx.send(true);
         {
             let inflight = self
@@ -385,11 +410,21 @@ impl OnlineOnlyMountManager {
             by_depth.entry(depth).or_default().push((rid, root));
         }
 
+        let mut first_err: Option<FuseMountError> = None;
+        let mut failed_mountpoints: Vec<PathBuf> = Vec::new();
+
         for (_depth, mut tier) in by_depth {
             tier.sort_by_key(|(rid, _)| *rid);
             let sem = Arc::new(tokio::sync::Semaphore::new(8));
             let mut join_set = tokio::task::JoinSet::new();
             for (rid, root) in tier {
+                let mp = effective_sync_root_path(&root).to_path_buf();
+                if failed_mountpoints
+                    .iter()
+                    .any(|failed_p| mp.starts_with(failed_p))
+                {
+                    continue;
+                }
                 let app_paths = self.app_paths.clone();
                 let store = Arc::clone(&self.store);
                 let client = Arc::clone(&client);
@@ -403,16 +438,22 @@ impl OnlineOnlyMountManager {
                         root, app_paths, store, client, hydration, notifier, config,
                     )
                     .await;
-                    (rid, res)
+                    (rid, mp, res)
                 });
             }
 
-            let mut first_err: Option<FuseMountError> = None;
             let mut mounted_batch = Vec::new();
             while let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok((rid, Ok(handle))) => mounted_batch.push((rid, handle)),
-                    Ok((_rid, Err(err))) => {
+                    Ok((rid, _mp, Ok(handle))) => mounted_batch.push((rid, handle)),
+                    Ok((rid, mp, Err(err))) => {
+                        tracing::warn!(
+                            root_id = rid,
+                            mountpoint = %mp.display(),
+                            error = %err,
+                            "OnlineOnly mount failed for single root; continuing remaining mounts"
+                        );
+                        failed_mountpoints.push(mp);
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
@@ -438,13 +479,12 @@ impl OnlineOnlyMountManager {
                     guard.insert(rid, handle);
                 }
             }
-            if let Some(err) = first_err {
-                self.initial_mounts_ready.store(true, Ordering::SeqCst);
-                return Err(err);
-            }
         }
 
         self.initial_mounts_ready.store(true, Ordering::SeqCst);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -459,6 +499,19 @@ impl OnlineOnlyMountManager {
         }
     }
 
+    /// Temporarily unmounts all active `OnlineOnly` mounts (e.g. during removable-drive disconnect,
+    /// recovery pause, or auth sign-out) **without** latching `shutting_down`, so subsequent
+    /// `sync_mounts` calls remount cleanly once the drive or session recovers.
+    pub async fn unmount_all_temporary(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let all: Vec<OnlineOnlyMountHandle> = {
+            let mut guard = self.mounts.lock().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        unmount_handles_parallel_deepest_first(all).await;
+    }
+
+    /// Final daemon-shutdown unmount: permanently latches `shutting_down = true` and detaches all mounts.
     pub async fn unmount_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         let _lifecycle = self.lifecycle_lock.lock().await;

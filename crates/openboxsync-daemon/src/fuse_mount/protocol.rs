@@ -77,10 +77,8 @@ pub(crate) const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 pub(crate) const FOPEN_CACHE_DIR: u32 = 1 << 3;
 
 // FUSE kernel asynchronous notification codes (`FuseOutHeader.unique = 0`, `error = FUSE_NOTIFY_*`)
-#[allow(dead_code)]
-pub(crate) const FUSE_NOTIFY_INVAL_INODE: i32 = -2;
-#[allow(dead_code)]
-pub(crate) const FUSE_NOTIFY_INVAL_ENTRY: i32 = -3;
+pub(crate) const FUSE_NOTIFY_INVAL_INODE: i32 = 2;
+pub(crate) const FUSE_NOTIFY_INVAL_ENTRY: i32 = 3;
 
 // FUSE SETATTR `valid` bitmasks
 pub(crate) const FATTR_SIZE: u32 = 1 << 3;
@@ -742,6 +740,17 @@ pub(crate) fn box_api_err_to_errno(err: BoxApiError) -> i32 {
         BoxApiError::Api {
             code: Some(ref c), ..
         } if c.contains("not_empty") => libc::ENOTEMPTY,
+        BoxApiError::Api {
+            code: Some(ref c), ..
+        } if c.contains("item_name_too_long") => libc::ENAMETOOLONG,
+        BoxApiError::Api {
+            code: Some(ref c), ..
+        } if c.contains("item_name_invalid") => libc::EINVAL,
+        BoxApiError::Api {
+            status: 400,
+            ref message,
+            ..
+        } if message.contains("255") => libc::ENAMETOOLONG,
         BoxApiError::Io(io_err) => io_err_to_errno(io_err),
         _ => libc::EIO,
     }
@@ -752,8 +761,13 @@ pub(crate) fn hydration_err_to_errno(err: HydrationError) -> i32 {
         HydrationError::ThumbnailerBlocked { .. } => libc::EACCES,
         HydrationError::Api(api_err) => box_api_err_to_errno(api_err),
         HydrationError::Io(io_err) => io_err_to_errno(io_err),
-        HydrationError::Transfer(_)
-        | HydrationError::Db(_)
-        | HydrationError::InvalidCachePath(_) => libc::EIO,
+        HydrationError::Transfer(openboxsync_core::transfers::TransferError::Api(api_err)) => {
+            box_api_err_to_errno(api_err)
+        }
+        HydrationError::Transfer(openboxsync_core::transfers::TransferError::Io(io_err)) => {
+            io_err_to_errno(io_err)
+        }
+        HydrationError::InvalidCachePath(_) => libc::EINVAL,
+        HydrationError::Transfer(_) | HydrationError::Db(_) => libc::EIO,
     }
 }
