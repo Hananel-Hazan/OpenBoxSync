@@ -3087,189 +3087,197 @@ impl SyncEngine {
         // 3c. Topmost newly added local items (excluding pre-matched moved folder subtrees):
         //     check their tracked Box parent folder once (fetched concurrently in adaptive waves
         //     and indexed by lowercase name so large resumes stay O(N)).
-        added_local_rels.retain(|rel| !pre_moved_local_rels.contains(rel));
-        added_local_rels.sort();
-        let topmost_added_rels: Vec<String> =
-            coalesce_rel_prefixes(&added_local_rels).unwrap_or_default();
-        drop(added_local_rels);
+        //     Skipped for `BackupUploadOnly` roots: one-way backups never download remote siblings,
+        //     and both `create_remote_folders` and `UploadNewFile` already adopt or version-update
+        //     any pre-existing Box item on HTTP 409 — avoiding 100,000+ redundant `GET /items`
+        //     listings and multi-hour stalls when resuming million-file server backups.
+        if root.sync_mode != SyncMode::BackupUploadOnly {
+            added_local_rels.retain(|rel| !pre_moved_local_rels.contains(rel));
+            added_local_rels.sort();
+            let topmost_added_rels: Vec<String> =
+                coalesce_rel_prefixes(&added_local_rels).unwrap_or_default();
+            drop(added_local_rels);
 
-        let mut added_with_tracked_parent: Vec<(String, String, String, String)> = Vec::new();
-        let mut missing_parent_ids_set: HashSet<String> = HashSet::new();
-        let mut missing_parent_ids: Vec<String> = Vec::new();
-        for rel in topmost_added_rels {
-            let (parent_rel, base_name) = match rel.rsplit_once('/') {
-                Some((p, n)) => (p, n),
-                None => ("", rel.as_str()),
-            };
-            let parent_box_id = if parent_rel.is_empty() {
-                root.box_folder_id.clone()
-            } else if let Some(parent_tracked) = baseline_by_rel.get(parent_rel).copied() {
-                parent_tracked.box_id.clone()
-            } else {
-                continue;
-            };
-            if !parent_listing_cache.contains_key(&parent_box_id)
-                && missing_parent_ids_set.insert(parent_box_id.clone())
-            {
-                missing_parent_ids.push(parent_box_id.clone());
+            let mut added_with_tracked_parent: Vec<(String, String, String, String)> = Vec::new();
+            let mut missing_parent_ids_set: HashSet<String> = HashSet::new();
+            let mut missing_parent_ids: Vec<String> = Vec::new();
+            for rel in topmost_added_rels {
+                let (parent_rel, base_name) = match rel.rsplit_once('/') {
+                    Some((p, n)) => (p, n),
+                    None => ("", rel.as_str()),
+                };
+                let parent_box_id = if parent_rel.is_empty() {
+                    root.box_folder_id.clone()
+                } else if let Some(parent_tracked) = baseline_by_rel.get(parent_rel).copied() {
+                    parent_tracked.box_id.clone()
+                } else {
+                    continue;
+                };
+                if !parent_listing_cache.contains_key(&parent_box_id)
+                    && missing_parent_ids_set.insert(parent_box_id.clone())
+                {
+                    missing_parent_ids.push(parent_box_id.clone());
+                }
+                added_with_tracked_parent.push((
+                    parent_rel.to_string(),
+                    base_name.to_string(),
+                    parent_box_id,
+                    rel,
+                ));
             }
-            added_with_tracked_parent.push((
-                parent_rel.to_string(),
-                base_name.to_string(),
-                parent_box_id,
-                rel,
-            ));
-        }
-        drop(missing_parent_ids_set);
+            drop(missing_parent_ids_set);
 
-        if !missing_parent_ids.is_empty() {
-            let total_parents = missing_parent_ids.len();
-            let mut fetched_parents = 0usize;
-            let mut parent_iter = missing_parent_ids.into_iter();
-            let mut in_flight = FuturesUnordered::new();
+            if !missing_parent_ids.is_empty() {
+                let total_parents = missing_parent_ids.len();
+                let mut fetched_parents = 0usize;
+                let mut parent_iter = missing_parent_ids.into_iter();
+                let mut in_flight = FuturesUnordered::new();
 
-            loop {
-                let target_conc = self
-                    .client
-                    .effective_crawl_concurrency(DEFAULT_REMOTE_CRAWL_CONCURRENCY);
-                while in_flight.len() < target_conc {
-                    if cancel.is_some_and(CancelSignal::is_cancelled) {
+                loop {
+                    let target_conc = self
+                        .client
+                        .effective_crawl_concurrency(DEFAULT_REMOTE_CRAWL_CONCURRENCY);
+                    while in_flight.len() < target_conc {
+                        if cancel.is_some_and(CancelSignal::is_cancelled) {
+                            break;
+                        }
+                        let Some(pid) = parent_iter.next() else {
+                            break;
+                        };
+                        let client = self.client.clone();
+                        in_flight.push(async move {
+                            let res = client.list_all_folder_items(&pid).await;
+                            (pid, res)
+                        });
+                    }
+                    if in_flight.is_empty() {
                         break;
                     }
-                    let Some(pid) = parent_iter.next() else {
+                    let next_parent = if let Some(sig) = cancel {
+                        tokio::select! {
+                            biased;
+                            _ = sig.cancelled() => return Err(ReconcileError::Cancelled),
+                            item = in_flight.next() => item,
+                        }
+                    } else {
+                        in_flight.next().await
+                    };
+                    let Some((pid, res)) = next_parent else {
                         break;
                     };
-                    let client = self.client.clone();
-                    in_flight.push(async move {
-                        let res = client.list_all_folder_items(&pid).await;
-                        (pid, res)
-                    });
-                }
-                if in_flight.is_empty() {
-                    break;
-                }
-                let next_parent = if let Some(sig) = cancel {
-                    tokio::select! {
-                        biased;
-                        _ = sig.cancelled() => return Err(ReconcileError::Cancelled),
-                        item = in_flight.next() => item,
+                    let entries = res?;
+                    parent_listing_cache.insert(pid, entries);
+                    fetched_parents += 1;
+                    if total_parents > 1
+                        && (total_parents <= 25
+                            || fetched_parents == 1
+                            || fetched_parents.is_multiple_of(25)
+                            || fetched_parents == total_parents)
+                    {
+                        emit_progress(
+                            progress,
+                            format!(
+                                "Checking Box parent folders in '{}' ({fetched_parents}/{total_parents})",
+                                root.name
+                            ),
+                            Some(fetched_parents),
+                            Some(total_parents),
+                        );
                     }
-                } else {
-                    in_flight.next().await
-                };
-                let Some((pid, res)) = next_parent else {
-                    break;
-                };
-                let entries = res?;
-                parent_listing_cache.insert(pid, entries);
-                fetched_parents += 1;
-                if total_parents > 1
-                    && (total_parents <= 25
-                        || fetched_parents == 1
-                        || fetched_parents.is_multiple_of(25)
-                        || fetched_parents == total_parents)
-                {
-                    emit_progress(
-                        progress,
-                        format!(
-                            "Checking Box parent folders in '{}' ({fetched_parents}/{total_parents})",
-                            root.name
-                        ),
-                        Some(fetched_parents),
-                        Some(total_parents),
-                    );
                 }
             }
-        }
 
-        // Index active entries per cached parent folder by lowercase name for O(1) lookup.
-        let mut parent_active_by_lower: HashMap<&str, HashMap<String, &BoxEntry>> =
-            HashMap::with_capacity(parent_listing_cache.len());
-        for (pid, entries) in &parent_listing_cache {
-            let mut by_name = HashMap::with_capacity(entries.len());
-            for e in entries {
-                if e.item_status.as_deref().is_none_or(|s| s == "active") {
-                    by_name.entry(e.name.to_ascii_lowercase()).or_insert(e);
+            // Index active entries per cached parent folder by lowercase name for O(1) lookup.
+            let mut parent_active_by_lower: HashMap<&str, HashMap<String, &BoxEntry>> =
+                HashMap::with_capacity(parent_listing_cache.len());
+            for (pid, entries) in &parent_listing_cache {
+                let mut by_name = HashMap::with_capacity(entries.len());
+                for e in entries {
+                    if e.item_status.as_deref().is_none_or(|s| s == "active") {
+                        by_name.entry(e.name.to_ascii_lowercase()).or_insert(e);
+                    }
                 }
+                parent_active_by_lower.insert(pid.as_str(), by_name);
             }
-            parent_active_by_lower.insert(pid.as_str(), by_name);
-        }
 
-        for (parent_rel, base_name, parent_box_id, rel) in &added_with_tracked_parent {
-            check_cancelled(cancel)?;
-            if let Some(matched) = parent_active_by_lower
-                .get(parent_box_id.as_str())
-                .and_then(|by_name| by_name.get(&base_name.to_ascii_lowercase()))
-                .copied()
-                .cloned()
-            {
-                let pfx_ignore = ignore_for_rel_prefix(&root_dir, rel, &base_ignore);
-                let matched_rel = if parent_rel.is_empty() {
-                    matched.name.clone()
-                } else {
-                    format!("{parent_rel}/{}", matched.name)
-                };
-                if !pfx_ignore.should_ignore_remote(
-                    &matched.id,
-                    &matched.item_type,
-                    &matched_rel,
-                    &matched.name,
-                ) && !remote_by_id.contains_key(&matched.id)
+            for (parent_rel, base_name, parent_box_id, rel) in &added_with_tracked_parent {
+                check_cancelled(cancel)?;
+                if let Some(matched) = parent_active_by_lower
+                    .get(parent_box_id.as_str())
+                    .and_then(|by_name| by_name.get(&base_name.to_ascii_lowercase()))
+                    .copied()
+                    .cloned()
                 {
-                    match matched.item_type.as_str() {
-                        "file" => {
-                            remote_by_id.insert(
-                                matched.id.clone(),
-                                remote_snapshot_from_entry(
-                                    &matched,
-                                    &matched_rel,
-                                    matched.size.unwrap_or(0),
-                                    matched.sha1.clone(),
-                                ),
-                            );
-                        }
-                        "folder" => {
-                            let matched_id = matched.id.clone();
-                            remote_by_id.insert(
-                                matched.id.clone(),
-                                RemoteSnapshotEntry {
-                                    box_id: matched.id,
-                                    parent_box_id: matched
-                                        .parent
-                                        .as_ref()
-                                        .map(|p| p.id.clone())
-                                        .or_else(|| Some(parent_box_id.clone())),
-                                    rel_path: matched_rel.clone(),
-                                    name: matched.name,
-                                    item_type: ItemType::Folder,
-                                    size: 0,
-                                    sha1: None,
-                                    etag: matched.etag,
-                                    modified_at: matched.modified_at,
-                                    content_modified_at: matched.content_modified_at,
-                                },
-                            );
-                            let sub_entries = fetch_remote_subtrees_concurrent(
-                                &self.client,
-                                vec![(matched_id, matched_rel)],
-                                &pfx_ignore,
-                                DEFAULT_REMOTE_CRAWL_CONCURRENCY,
-                                cancel,
-                                |_| {},
-                            )
-                            .await?;
-                            for sub in sub_entries {
-                                remote_by_id.insert(sub.box_id.clone(), sub);
+                    let pfx_ignore = ignore_for_rel_prefix(&root_dir, rel, &base_ignore);
+                    let matched_rel = if parent_rel.is_empty() {
+                        matched.name.clone()
+                    } else {
+                        format!("{parent_rel}/{}", matched.name)
+                    };
+                    if !pfx_ignore.should_ignore_remote(
+                        &matched.id,
+                        &matched.item_type,
+                        &matched_rel,
+                        &matched.name,
+                    ) && !remote_by_id.contains_key(&matched.id)
+                    {
+                        match matched.item_type.as_str() {
+                            "file" => {
+                                remote_by_id.insert(
+                                    matched.id.clone(),
+                                    remote_snapshot_from_entry(
+                                        &matched,
+                                        &matched_rel,
+                                        matched.size.unwrap_or(0),
+                                        matched.sha1.clone(),
+                                    ),
+                                );
                             }
+                            "folder" => {
+                                let matched_id = matched.id.clone();
+                                remote_by_id.insert(
+                                    matched.id.clone(),
+                                    RemoteSnapshotEntry {
+                                        box_id: matched.id,
+                                        parent_box_id: matched
+                                            .parent
+                                            .as_ref()
+                                            .map(|p| p.id.clone())
+                                            .or_else(|| Some(parent_box_id.clone())),
+                                        rel_path: matched_rel.clone(),
+                                        name: matched.name,
+                                        item_type: ItemType::Folder,
+                                        size: 0,
+                                        sha1: None,
+                                        etag: matched.etag,
+                                        modified_at: matched.modified_at,
+                                        content_modified_at: matched.content_modified_at,
+                                    },
+                                );
+                                let sub_entries = fetch_remote_subtrees_concurrent(
+                                    &self.client,
+                                    vec![(matched_id, matched_rel)],
+                                    &pfx_ignore,
+                                    DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                                    cancel,
+                                    |_| {},
+                                )
+                                .await?;
+                                for sub in sub_entries {
+                                    remote_by_id.insert(sub.box_id.clone(), sub);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
+            drop(parent_active_by_lower);
+            drop(added_with_tracked_parent);
+        } else {
+            drop(added_local_rels);
         }
         check_cancelled(cancel)?;
-        drop(parent_active_by_lower);
-        drop(added_with_tracked_parent);
         drop(missing_folders);
         drop(baseline_by_rel);
         drop(all_baseline);

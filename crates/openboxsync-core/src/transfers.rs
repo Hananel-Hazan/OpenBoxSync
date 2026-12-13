@@ -223,6 +223,15 @@ pub async fn hash_file_parts_streaming(
     part_size: u64,
     buf_size: usize,
 ) -> Result<FileHashManifest, TransferError> {
+    hash_file_parts_streaming_with_options(path, part_size, buf_size, true).await
+}
+
+async fn hash_file_parts_streaming_with_options(
+    path: &Path,
+    part_size: u64,
+    buf_size: usize,
+    compute_sha512: bool,
+) -> Result<FileHashManifest, TransferError> {
     if part_size == 0 {
         return Err(TransferError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -243,7 +252,7 @@ pub async fn hash_file_parts_streaming(
     while offset < total_size {
         let this_part_len = (total_size - offset).min(part_size);
         let mut part_sha1 = Sha1::new();
-        let mut part_sha512 = Sha512::new();
+        let mut part_sha512 = compute_sha512.then(Sha512::new);
         let mut remaining = this_part_len;
 
         while remaining > 0 {
@@ -257,18 +266,22 @@ pub async fn hash_file_parts_streaming(
             }
             file_sha1.update(&buf[..n]);
             part_sha1.update(&buf[..n]);
-            part_sha512.update(&buf[..n]);
+            if let Some(ref mut sha512) = part_sha512 {
+                sha512.update(&buf[..n]);
+            }
             remaining -= n as u64;
         }
 
         let p_sha1 = part_sha1.finalize();
-        let p_sha512 = part_sha512.finalize();
+        let sha512_hex = part_sha512
+            .map(|h| hex::encode(h.finalize()))
+            .unwrap_or_default();
         parts.push(PartHash {
             offset,
             size: this_part_len,
             sha1_base64: BASE64.encode(p_sha1),
             sha1_hex: hex::encode(p_sha1),
-            sha512_hex: hex::encode(p_sha512),
+            sha512_hex,
         });
         offset += this_part_len;
     }
@@ -388,45 +401,92 @@ async fn upload_file_chunked_delta(
         resolve_or_create_upload_session(client, store, req, file_name, total_size, now).await?;
 
     let local_os_path = to_os_fs_path(req.local_path);
-    let manifest =
-        hash_file_parts_streaming(&local_os_path, part_size, config.hash_buffer_bytes).await?;
-    let total_parts = manifest.parts.len();
+    let effective_concurrency =
+        effective_part_upload_concurrency(config.part_upload_concurrency, part_size);
+    let plan_url = if config.enable_delta_plan {
+        endpoints.plan.clone().or_else(|| {
+            req.existing_file_id.map(|_| {
+                format!(
+                    "{}/api/2.0/files/upload_sessions/{session_id}/plan",
+                    client.config().upload_base_url.trim_end_matches('/')
+                )
+            })
+        })
+    } else {
+        None
+    };
 
     let mut part_map: BTreeMap<u64, UploadedPart> = BTreeMap::new();
     let mut parts_reused = 0usize;
+    let mut parts_uploaded: usize;
+    let manifest: FileHashManifest;
+    let total_parts: usize;
 
-    // Seed any parts already uploaded in an interrupted session if their size still matches.
-    let part_index: HashMap<u64, &PartHash> =
-        manifest.parts.iter().map(|p| (p.offset, p)).collect();
-    for part in resumed_parts.drain(..) {
-        if let Some(expected) = part_index.get(&part.offset) {
-            if expected.size == part.size {
-                let hash_matches = part
-                    .sha1
-                    .as_deref()
-                    .map(|s| s.eq_ignore_ascii_case(&expected.sha1_hex))
-                    .unwrap_or(true);
-                if hash_matches {
-                    part_map.insert(part.offset, part);
-                    parts_reused += 1;
+    if plan_url.is_none() && resumed_parts.is_empty() && total_size > 0 && part_size > 0 {
+        // Single-pass streaming upload for brand-new large files: reads each chunk sequentially
+        // once, updates the whole-file SHA-1 incrementally without computing unused SHA-512, and
+        // starts uploading part 0 immediately with bounded in-flight memory (<= 32 MiB).
+        total_parts = total_size.div_ceil(part_size) as usize;
+        parts_uploaded = total_parts;
+        tracing::info!(
+            rel_path = req.rel_path,
+            session_id = %session_id,
+            total_size,
+            part_size,
+            total_parts,
+            parts_reused = 0usize,
+            parts_to_upload = parts_uploaded,
+            concurrency = effective_concurrency,
+            resumed_session,
+            single_pass = true,
+            "starting chunked Box upload session"
+        );
+        manifest = upload_parts_single_pass_streaming(
+            client,
+            store,
+            req,
+            &local_os_path,
+            &session_id,
+            total_size,
+            part_size,
+            total_parts,
+            &endpoints,
+            &expires_at,
+            effective_concurrency,
+            &mut part_map,
+        )
+        .await?;
+    } else {
+        manifest = hash_file_parts_streaming_with_options(
+            &local_os_path,
+            part_size,
+            config.hash_buffer_bytes,
+            plan_url.is_some(),
+        )
+        .await?;
+        total_parts = manifest.parts.len();
+
+        // Seed any parts already uploaded in an interrupted session if their size still matches.
+        let part_index: HashMap<u64, &PartHash> =
+            manifest.parts.iter().map(|p| (p.offset, p)).collect();
+        for part in resumed_parts.drain(..) {
+            if let Some(expected) = part_index.get(&part.offset) {
+                if expected.size == part.size {
+                    let hash_matches = part
+                        .sha1
+                        .as_deref()
+                        .map(|s| s.eq_ignore_ascii_case(&expected.sha1_hex))
+                        .unwrap_or(true);
+                    if hash_matches {
+                        part_map.insert(part.offset, part);
+                        parts_reused += 1;
+                    }
                 }
             }
         }
-    }
 
-    // Call /plan to reuse unchanged blocks already stored on Box.
-    let plan_url = endpoints.plan.clone().or_else(|| {
-        req.existing_file_id.map(|_| {
-            format!(
-                "{}/api/2.0/files/upload_sessions/{session_id}/plan",
-                client.config().upload_base_url.trim_end_matches('/')
-            )
-        })
-    });
-
-    let mut misses_to_upload: Vec<PartHash> = Vec::new();
-    let mut planned = false;
-    if config.enable_delta_plan {
+        let mut misses_to_upload: Vec<PartHash> = Vec::new();
+        let mut planned = false;
         if let Some(url) = plan_url {
             let plan_inputs: Vec<PlanPartInput> = manifest
                 .parts
@@ -456,49 +516,48 @@ async fn upload_file_chunked_delta(
                 Err(err) => return Err(TransferError::Api(err)),
             }
         }
-    }
-    if !planned {
-        for p in &manifest.parts {
-            if !part_map.contains_key(&p.offset) {
-                misses_to_upload.push(p.clone());
+        if !planned {
+            for p in &manifest.parts {
+                if !part_map.contains_key(&p.offset) {
+                    misses_to_upload.push(p.clone());
+                }
             }
         }
-    }
 
-    // Upload only missed parts concurrently using seek+read per chunk, bounded by an in-flight
-    // byte budget so large 32/64 MiB parts finish and checkpoint cleanly without uplink starvation.
-    let mut parts_uploaded = misses_to_upload.len();
-    let effective_concurrency =
-        effective_part_upload_concurrency(config.part_upload_concurrency, part_size);
-    tracing::info!(
-        rel_path = req.rel_path,
-        session_id = %session_id,
-        total_size,
-        part_size,
-        total_parts,
-        parts_reused,
-        parts_to_upload = parts_uploaded,
-        concurrency = effective_concurrency,
-        resumed_session,
-        "starting chunked Box upload session"
-    );
-
-    if !misses_to_upload.is_empty() {
-        upload_missing_parts_chunked(
-            client,
-            store,
-            req,
-            &session_id,
+        // Upload only missed parts concurrently using seek+read per chunk, bounded by an in-flight
+        // byte budget so large 32/64 MiB parts finish and checkpoint cleanly without uplink starvation.
+        parts_uploaded = misses_to_upload.len();
+        tracing::info!(
+            rel_path = req.rel_path,
+            session_id = %session_id,
             total_size,
             part_size,
             total_parts,
-            &endpoints,
-            &expires_at,
-            effective_concurrency,
-            misses_to_upload,
-            &mut part_map,
-        )
-        .await?;
+            parts_reused,
+            parts_to_upload = parts_uploaded,
+            concurrency = effective_concurrency,
+            resumed_session,
+            single_pass = false,
+            "starting chunked Box upload session"
+        );
+
+        if !misses_to_upload.is_empty() {
+            upload_missing_parts_chunked(
+                client,
+                store,
+                req,
+                &session_id,
+                total_size,
+                part_size,
+                total_parts,
+                &endpoints,
+                &expires_at,
+                effective_concurrency,
+                misses_to_upload,
+                &mut part_map,
+            )
+            .await?;
+        }
     }
 
     // Assemble ordered parts and validate byte coverage [0..total_size).
@@ -601,6 +660,8 @@ async fn upload_file_chunked_delta(
                 Err(err) => return Err(TransferError::Api(err)),
             };
 
+            let part_index: HashMap<u64, &PartHash> =
+                manifest.parts.iter().map(|p| (p.offset, p)).collect();
             part_map.clear();
             for sp in server_parts {
                 if let Some(expected) = part_index.get(&sp.offset) {
@@ -815,6 +876,127 @@ fn is_commit_parts_mismatch_error(err: &BoxApiError) -> bool {
         }
         _ => false,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_parts_single_pass_streaming(
+    client: &BoxApiClient,
+    store: &StateStore,
+    req: &UploadRequest<'_>,
+    local_os_path: &Path,
+    session_id: &str,
+    total_size: u64,
+    part_size: u64,
+    total_parts: usize,
+    endpoints: &UploadSessionEndpoints,
+    expires_at: &str,
+    effective_concurrency: usize,
+    part_map: &mut BTreeMap<u64, UploadedPart>,
+) -> Result<FileHashManifest, TransferError> {
+    let mut file = tokio::fs::File::open(local_os_path).await?;
+    let mut file_sha1 = Sha1::new();
+    let mut parts = Vec::with_capacity(total_parts);
+    let mut offset = 0u64;
+    let mut in_flight = FuturesUnordered::new();
+    let mut uploaded_so_far = 0usize;
+    let max_in_flight = effective_concurrency.max(1);
+    let log_every = (total_parts / 10).clamp(1, 10);
+
+    while offset < total_size || !in_flight.is_empty() {
+        while offset < total_size && in_flight.len() < max_in_flight {
+            let this_part_len = (total_size - offset).min(part_size);
+            let mut buf = vec![0u8; this_part_len as usize];
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let n = file.read(&mut buf[filled..]).await?;
+                if n == 0 {
+                    return Err(TransferError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "unexpected EOF streaming {} at offset {}",
+                            req.local_path.display(),
+                            offset + filled as u64
+                        ),
+                    )));
+                }
+                filled += n;
+            }
+            file_sha1.update(&buf);
+            let p_sha1 = Sha1::digest(&buf);
+            let p_sha1_b64 = BASE64.encode(p_sha1);
+            let p_sha1_hex = hex::encode(p_sha1);
+            parts.push(PartHash {
+                offset,
+                size: this_part_len,
+                sha1_base64: p_sha1_b64.clone(),
+                sha1_hex: p_sha1_hex,
+                sha512_hex: String::new(),
+            });
+
+            let part_offset = offset;
+            let upload_url = endpoints.upload_part.clone();
+            let chunk = Bytes::from(buf);
+            in_flight.push(async move {
+                client
+                    .upload_session_part(&upload_url, part_offset, total_size, &p_sha1_b64, chunk)
+                    .await
+                    .map_err(TransferError::Api)
+            });
+            offset += this_part_len;
+        }
+
+        if let Some(res) = in_flight.next().await {
+            let uploaded = match res {
+                Ok(u) => u,
+                Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
+                    let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
+                    let _ = store.delete_transfer_session(session_id);
+                    return Err(TransferError::Api(api_err));
+                }
+                Err(TransferError::Api(BoxApiError::NotFound(msg))) => {
+                    let _ = store.delete_transfer_session(session_id);
+                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                }
+                Err(err) => return Err(err),
+            };
+            part_map.insert(uploaded.offset, uploaded);
+            persist_upload_session(
+                store,
+                req,
+                session_id,
+                total_size,
+                part_size,
+                endpoints,
+                part_map,
+                expires_at,
+                Utc::now(),
+            )?;
+            uploaded_so_far += 1;
+            if total_parts >= 4
+                && (uploaded_so_far == 1
+                    || uploaded_so_far == total_parts
+                    || uploaded_so_far.is_multiple_of(log_every))
+            {
+                tracing::info!(
+                    rel_path = req.rel_path,
+                    session_id,
+                    parts_completed = part_map.len(),
+                    total_parts,
+                    uploaded_this_run = uploaded_so_far,
+                    "chunked upload progress"
+                );
+            }
+        }
+    }
+
+    let f_sha1 = file_sha1.finalize();
+    Ok(FileHashManifest {
+        total_size,
+        part_size,
+        file_sha1_base64: BASE64.encode(f_sha1),
+        file_sha1_hex: hex::encode(f_sha1),
+        parts,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -512,12 +512,76 @@ pub struct SystemBackupPublicStatus {
     pub pending_conflicts: usize,
     pub rejected_uploads_count: usize,
     pub warnings_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_done: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_total: Option<usize>,
+    #[serde(default)]
+    pub queued_operations_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_requests_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_rate_limited_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_retries_total: Option<u64>,
     pub last_sync_at: Option<String>,
     pub updated_at: String,
 }
 
+fn classify_sanitized_public_stage(detail: Option<&str>) -> &'static str {
+    let Some(d) = detail.map(str::trim) else {
+        return "syncing";
+    };
+    if d.starts_with("Checking local") || d.starts_with("Scanning") {
+        "scanning_local"
+    } else if d.starts_with("Checking Box") || d.starts_with("Checking existing Box") {
+        "checking_remote_folders"
+    } else if d.starts_with("Creating remote folder") || d.starts_with("Creating local folder") {
+        "creating_remote_folders"
+    } else if d.starts_with("Uploading") {
+        "uploading_files"
+    } else if d.starts_with("Downloading") {
+        "downloading_files"
+    } else if d.starts_with("Moving") || d.starts_with("Renaming") {
+        "moving_items"
+    } else if d.starts_with("Removing") {
+        "removing_items"
+    } else if d.starts_with("Resolving") {
+        "resolving_conflicts"
+    } else {
+        "syncing"
+    }
+}
+
 impl SystemBackupPublicStatus {
     pub fn from_daemon_status(status: &DaemonStatus) -> Self {
+        let (active_root, active_stage, progress_done, progress_total) =
+            match status.active_operation.as_ref() {
+                Some(op) => {
+                    let matched_root = status
+                        .roots
+                        .iter()
+                        .filter(|r| op.label.contains(&format!("'{}'", r.name)))
+                        .max_by_key(|r| r.name.len())
+                        .map(|r| r.name.clone());
+                    let stage = classify_sanitized_public_stage(op.detail.as_deref()).to_string();
+                    (matched_root, Some(stage), op.completed, op.total)
+                }
+                None => (None, None, None, None),
+            };
+        let (api_requests_total, api_rate_limited_total, api_retries_total) =
+            match status.api_telemetry.as_ref() {
+                Some(t) => (
+                    Some(t.requests_total),
+                    Some(t.rate_limited_total),
+                    Some(t.retries_total),
+                ),
+                None => (None, None, None),
+            };
         Self {
             version: status.version.clone(),
             pid: status.pid,
@@ -540,6 +604,14 @@ impl SystemBackupPublicStatus {
             pending_conflicts: status.pending_conflicts,
             rejected_uploads_count: status.rejected_uploads_count,
             warnings_count: status.warnings.len(),
+            active_root,
+            active_stage,
+            progress_done,
+            progress_total,
+            queued_operations_count: status.queued_operations_total,
+            api_requests_total,
+            api_rate_limited_total,
+            api_retries_total,
             last_sync_at: status.last_sync_at.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         }
@@ -675,5 +747,93 @@ mod tests {
             evaluate_daemon_health_check(&status).exit_code,
             HEALTH_EXIT_AUTH_REQUIRED
         );
+    }
+
+    #[test]
+    fn test_public_status_exposes_sanitized_progress_and_telemetry_without_leaking_paths() {
+        use crate::box_api::BoxApiTelemetrySnapshot;
+        use crate::ipc::{DaemonOperationSummary, RootStatusSummary};
+
+        let status = DaemonStatus {
+            version: Some("0.5.9".to_string()),
+            pid: 4242,
+            uptime_secs: 900,
+            state_root: "/var/lib/openboxsync".to_string(),
+            phase: DaemonPhase::Syncing,
+            paused: false,
+            headless_mode: true,
+            system_mode: true,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            auth_configured: true,
+            auth_health: AuthHealth::Healthy,
+            watched_roots_count: 0,
+            roots: vec![RootStatusSummary {
+                id: 1,
+                box_folder_id: "box-123".to_string(),
+                name: "home".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                effective_path: "/home".to_string(),
+                enabled: true,
+                watched_by_inotify: false,
+                tracked_items: 25_000,
+                last_full_scan_at: None,
+                excluded_rel_paths: Vec::new(),
+                excluded_box_ids: Vec::new(),
+            }],
+            queue: QueueMetricsDto {
+                fast_in_flight: 4,
+                heavy_in_flight: 2,
+                ..QueueMetricsDto::default()
+            },
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: Some(DaemonOperationSummary {
+                id: 7,
+                op_kind: "low_freq_scan".to_string(),
+                priority: 3,
+                label: "Scheduled local scan of 'home'".to_string(),
+                status: "running".to_string(),
+                detail: Some("Uploading alice/private/secret_grant.pdf (2500/90000)".to_string()),
+                completed: Some(2500),
+                total: Some(90_000),
+                attempts: 1,
+                last_error: Some("/home/alice/private/secret.txt failed".to_string()),
+            }),
+            queued_operations: Vec::new(),
+            queued_operations_total: 3,
+            pending_conflicts: 0,
+            rejected_uploads_count: 12,
+            warnings: vec!["alice/private/warn.txt".to_string()],
+            recovery_issues: Vec::new(),
+            circuit_breaker: None,
+            move_rejections: Vec::new(),
+            update_status: None,
+            transfer_settings: None,
+            api_telemetry: Some(BoxApiTelemetrySnapshot {
+                requests_total: 12_345,
+                rate_limited_total: 2,
+                retries_total: 4,
+            }),
+            last_sync_at: None,
+            last_error: Some("/home/alice/super_secret".to_string()),
+        };
+
+        let pub_status = SystemBackupPublicStatus::from_daemon_status(&status);
+        assert_eq!(pub_status.active_root.as_deref(), Some("home"));
+        assert_eq!(pub_status.active_stage.as_deref(), Some("uploading_files"));
+        assert_eq!(pub_status.progress_done, Some(2500));
+        assert_eq!(pub_status.progress_total, Some(90_000));
+        assert_eq!(pub_status.queued_operations_count, 3);
+        assert_eq!(pub_status.api_requests_total, Some(12_345));
+        assert_eq!(pub_status.api_rate_limited_total, Some(2));
+        assert_eq!(pub_status.api_retries_total, Some(4));
+
+        let serialized = serde_json::to_string(&pub_status).unwrap();
+        assert!(!serialized.contains("alice"));
+        assert!(!serialized.contains("secret"));
+        assert!(!serialized.contains("box-123"));
+        assert!(!serialized.contains("/home"));
     }
 }

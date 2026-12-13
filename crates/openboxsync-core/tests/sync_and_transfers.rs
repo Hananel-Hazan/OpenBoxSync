@@ -4942,3 +4942,214 @@ async fn test_vanished_or_non_regular_local_files_skip_cleanly_without_aborting_
         .unwrap();
     assert_eq!(skipped_logs.len(), 2);
 }
+
+#[tokio::test]
+async fn test_backup_upload_only_resume_skips_parent_folder_get_items_and_uses_single_pass_chunked()
+{
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("BoxRoot")).unwrap();
+    let (store, root, root_dir) = setup_root(&tmp, SyncMode::BackupUploadOnly);
+
+    // Pre-seed two already-tracked Box folders (simulating a resumed million-file backup).
+    let dir_a = root_dir.join("student_a");
+    let dir_b = root_dir.join("student_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let now = format_utc(Utc::now());
+    store
+        .bulk_upsert_tracked_items(&[
+            TrackedItem {
+                box_id: "box-dir-a".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "student_a".to_string(),
+                name: "student_a".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now.clone()),
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            },
+            TrackedItem {
+                box_id: "box-dir-b".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "student_b".to_string(),
+                name: "student_b".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now.clone()),
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now,
+            },
+        ])
+        .unwrap();
+
+    // Place a brand-new small file in student_a and a brand-new chunked file in student_b.
+    let small_bytes = b"small lab note";
+    let big_bytes: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let big_sha1_hex = hex::encode(Sha1::digest(&big_bytes));
+    let big_sha1_b64 = base64::engine::general_purpose::STANDARD.encode(Sha1::digest(&big_bytes));
+    fs::write(dir_a.join("note.txt"), small_bytes).unwrap();
+    fs::write(dir_b.join("dataset.bin"), &big_bytes).unwrap();
+
+    let server = MockServer::start().await;
+    // STRICT: Resuming `BackupUploadOnly` MUST issue ZERO `GET /folders/*/items` calls!
+    for fid in ["0", "box-dir-a", "box-dir-b"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/2.0/folders/{fid}/items")))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    // Brand-new single-pass chunked upload MUST NOT call `/plan`!
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/upload_sessions/sess-sp/plan"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Small file uploads directly to `box-dir-a`.
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "entries": [{
+                "type": "file",
+                "id": "box-note-1",
+                "name": "note.txt",
+                "size": small_bytes.len(),
+                "etag": "1",
+                "sha1": hex::encode(Sha1::digest(small_bytes)),
+                "parent": { "id": "box-dir-a", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Chunked single-pass session for `dataset.bin` (3 x 64 KiB parts).
+    let srv_uri = server.uri();
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/upload_sessions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "sess-sp",
+            "part_size": 65536,
+            "total_parts": 3,
+            "num_parts_processed": 0,
+            "session_expires_at": "2099-01-01T00:00:00Z",
+            "session_endpoints": {
+                "upload_part": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp"),
+                "commit": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp/commit"),
+                "abort": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp"),
+                "list_parts": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp/parts")
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let uploaded_ranges = Arc::new(std::sync::Mutex::new(Vec::<(u64, usize)>::new()));
+    let uploaded_ranges_srv = Arc::clone(&uploaded_ranges);
+    Mock::given(method("PUT"))
+        .and(path("/api/2.0/files/upload_sessions/sess-sp"))
+        .respond_with(move |req: &wiremock::Request| {
+            let cr = req
+                .headers
+                .get("content-range")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            // format: bytes start-end/total
+            let range_part = cr.trim_start_matches("bytes ").split('/').next().unwrap();
+            let (s_str, _) = range_part.split_once('-').unwrap();
+            let offset: u64 = s_str.parse().unwrap();
+            let size = req.body.len();
+            uploaded_ranges_srv.lock().unwrap().push((offset, size));
+            let sha1 = hex::encode(Sha1::digest(&req.body));
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "part": {
+                    "part_id": format!("p-{offset}"),
+                    "offset": offset,
+                    "size": size,
+                    "sha1": sha1
+                }
+            }))
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let expected_digest_hdr = format!("sha={big_sha1_b64}");
+    let big_len = big_bytes.len();
+    let big_sha1_hex_srv = big_sha1_hex.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/upload_sessions/sess-sp/commit"))
+        .respond_with(move |req: &wiremock::Request| {
+            let digest = req.headers.get("digest").unwrap().to_str().unwrap();
+            assert_eq!(
+                digest, expected_digest_hdr,
+                "single-pass streaming upload must commit exact whole-file SHA-1"
+            );
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [{
+                    "type": "file",
+                    "id": "box-big-1",
+                    "name": "dataset.bin",
+                    "size": big_len,
+                    "etag": "1",
+                    "sha1": big_sha1_hex_srv,
+                    "parent": { "id": "box-dir-b", "type": "folder" }
+                }]
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let transfer_cfg = TransferConfig {
+        chunked_threshold_bytes: 100 * 1024,
+        ..TransferConfig::default()
+    };
+    let engine = SyncEngine::new(
+        make_client(&server),
+        store.clone(),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        transfer_cfg,
+        test_policy(),
+    );
+    let rep = engine
+        .reconcile_local_full_disk_diff(&root)
+        .await
+        .expect("BackupUploadOnly resume should upload directly without parent GET /items crawl");
+    match rep {
+        SyncRunReport::Completed { uploads, .. } => assert_eq!(uploads, 2),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    let mut ranges = uploaded_ranges.lock().unwrap().clone();
+    ranges.sort();
+    assert_eq!(ranges, vec![(0, 65536), (65536, 65536), (131072, 22528)]);
+    assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 4);
+    let tracked_big = store
+        .get_tracked_item_by_box_id("box-big-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(tracked_big.sha1.as_deref(), Some(big_sha1_hex.as_str()));
+}

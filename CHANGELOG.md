@@ -7,6 +7,15 @@
 
 ---
 
+## [0.5.9] — 2026-12-12
+
+### Highlights
+- **Single-Pass Streaming Chunked Uploads for Brand-New Large Files:** Eliminated the full-file pre-hash pass and unused SHA-512 computation on brand-new chunked uploads (`>= 20 MB`) in `transfers.rs`, reading each chunk sequentially once while updating whole-file SHA-1 on the fly and streaming parts immediately within the `<= 32 MiB` in-flight byte budget — halving disk reads across multi-terabyte backups (9.6 TB instead of 19.2 TB) and cutting hashing CPU nearly in half while preserving `/plan` delta reuse for existing-file updates and interrupted session resumes.
+- **Instant `BackupUploadOnly` Resume (Zero Redundant Parent `GET /items` Listings):** Skipped Step 3c parent-folder `GET /2.0/folders/{id}/items` pre-crawls for `BackupUploadOnly` roots (where remote siblings are never downloaded and HTTP `409` adoption/version-upload already reconciles any pre-existing Box item), eliminating 100,000+ API calls, ~1.7-hour stalls, and multi-GB folder-listing cache bloat when resuming million-file server backups.
+- **Privacy-Safe Live Progress Counts & Rate-Limit Telemetry in `public-status.json`:** Added strictly path-free `active_root`, `active_stage`, `progress_done`, `progress_total`, `queued_operations_count`, and Box API request/429/retry counters to `SystemBackupPublicStatus` (and rendered active progress cleanly in the desktop Settings read-only System Backup card) without ever leaking user filenames, paths, or secrets.
+
+---
+
 ## [0.5.8] — 2026-12-12
 
 ### Highlights

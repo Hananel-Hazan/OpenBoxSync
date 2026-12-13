@@ -1315,6 +1315,34 @@ fn render_system_backup_status_card_if_present(ui: &mut egui::Ui, state: &mut Ui
                 );
             }
         });
+        if let Some(ref stage) = sys_status.active_stage {
+            let stage_label = match stage.as_str() {
+                "scanning_local" => "Scanning local files",
+                "checking_remote_folders" => "Checking Box folders",
+                "creating_remote_folders" => "Creating Box folders",
+                "uploading_files" => "Uploading files",
+                "downloading_files" => "Downloading files",
+                "moving_items" => "Moving items",
+                "removing_items" => "Removing items",
+                "resolving_conflicts" => "Resolving conflicts",
+                _ => "Syncing",
+            };
+            let root_prefix = sys_status
+                .active_root
+                .as_deref()
+                .map(|r| format!("'{r}': "))
+                .unwrap_or_default();
+            let count_suffix = match (sys_status.progress_done, sys_status.progress_total) {
+                (Some(done), Some(total)) if total > 0 => format!(" ({done}/{total})"),
+                (Some(done), _) if done > 0 => format!(" ({done})"),
+                _ => String::new(),
+            };
+            muted_text(
+                ui,
+                palette,
+                format!("Active: {root_prefix}{stage_label}{count_suffix}"),
+            );
+        }
     });
 }
 
