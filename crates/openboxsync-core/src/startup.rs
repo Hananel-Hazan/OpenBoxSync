@@ -1820,37 +1820,65 @@ pub enum AutostartAction {
 }
 
 fn format_desktop_exec_value(exec_path: &Path) -> String {
-    let s = exec_path.to_string_lossy();
-    let needs_quotes = s.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\'' | '\\' | '$' | '`' | '>' | '<' | '~' | '|' | '&' | ';' | '(' | ')'
-            )
-    });
-    if !needs_quotes {
-        return s.into_owned();
-    }
-    let mut escaped = String::with_capacity(s.len() + 4);
-    escaped.push('"');
-    for ch in s.chars() {
-        if matches!(ch, '"' | '\\' | '$' | '`') {
-            escaped.push('\\');
+    crate::desktop_args::desktop_format_exec_program(exec_path)
+}
+
+fn desktop_needs_explicit_home_arg(
+    exec_path: &Path,
+    state_root: Option<&Path>,
+    real_home: Option<&RealUserHome>,
+) -> Option<String> {
+    let sr = state_root?;
+    if let Some(rh) = real_home {
+        if sr == rh.default_non_portable_state_root() {
+            return None;
         }
-        escaped.push(ch);
     }
-    escaped.push('"');
-    escaped
+    if sr
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == ".AppImage.home" || name.ends_with(".AppImage.home"))
+    {
+        return None;
+    }
+    let mut portable_home_os = exec_path.as_os_str().to_os_string();
+    portable_home_os.push(".home");
+    if Path::new(&portable_home_os) == sr {
+        return None;
+    }
+    Some(crate::desktop_args::desktop_quote_exec_arg(
+        &sr.to_string_lossy(),
+    ))
+}
+
+fn format_desktop_exec_prefix(
+    exec_path: &Path,
+    state_root: Option<&Path>,
+    real_home: Option<&RealUserHome>,
+) -> String {
+    let exec_val = format_desktop_exec_value(exec_path);
+    match desktop_needs_explicit_home_arg(exec_path, state_root, real_home) {
+        Some(home_q) => format!("{exec_val} --home {home_q}"),
+        None => exec_val,
+    }
 }
 
 pub fn render_autostart_desktop(exec_path: &Path) -> String {
-    let exec_val = format_desktop_exec_value(exec_path);
+    render_autostart_desktop_with_state_root(exec_path, None, None)
+}
+
+pub fn render_autostart_desktop_with_state_root(
+    exec_path: &Path,
+    state_root: Option<&Path>,
+    real_home: Option<&RealUserHome>,
+) -> String {
+    let cli_prefix = format_desktop_exec_prefix(exec_path, state_root, real_home);
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=OpenBoxSync\n\
          Comment=OpenBoxSync Background Sync Daemon & System Tray (Unofficial Box Client)\n\
-         Exec={exec_val}\n\
+         Exec={cli_prefix}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n\
          StartupNotify=false\n"
@@ -1873,16 +1901,25 @@ pub fn render_application_desktop(exec_path: &Path) -> String {
 }
 
 pub fn render_application_desktop_with_icon(exec_path: &Path, icon_path: Option<&Path>) -> String {
-    let exec_val = format_desktop_exec_value(exec_path);
+    render_application_desktop_with_options(exec_path, icon_path, None, None)
+}
+
+pub fn render_application_desktop_with_options(
+    exec_path: &Path,
+    icon_path: Option<&Path>,
+    state_root: Option<&Path>,
+    real_home: Option<&RealUserHome>,
+) -> String {
+    let cli_prefix = format_desktop_exec_prefix(exec_path, state_root, real_home);
     let icon_val = icon_path
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| crate::desktop_args::escape_desktop_keyfile_string(&p.to_string_lossy()))
         .unwrap_or_else(|| "folder-cloud".to_string());
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=OpenBoxSync\n\
          Comment=Unofficial Portable Linux Sync Client for Box\n\
-         Exec={exec_val} --ui --folders\n\
+         Exec={cli_prefix} --ui --folders\n\
          Icon={icon_val}\n\
          StartupWMClass=openboxsync\n\
          Terminal=false\n\
@@ -1892,23 +1929,23 @@ pub fn render_application_desktop_with_icon(exec_path: &Path, icon_path: Option<
          \n\
          [Desktop Action StartDaemon]\n\
          Name=Start Background Sync Daemon\n\
-         Exec={exec_val}\n\
+         Exec={cli_prefix}\n\
          \n\
          [Desktop Action Setup]\n\
          Name=Open Setup Wizard\n\
-         Exec={exec_val} --ui --setup\n\
+         Exec={cli_prefix} --ui --setup\n\
          \n\
          [Desktop Action Conflicts]\n\
          Name=Resolve Conflicts\n\
-         Exec={exec_val} --ui --conflicts\n\
+         Exec={cli_prefix} --ui --conflicts\n\
          \n\
          [Desktop Action Recovery]\n\
          Name=Open Safety Recovery\n\
-         Exec={exec_val} --ui --recovery\n\
+         Exec={cli_prefix} --ui --recovery\n\
          \n\
          [Desktop Action QuitDaemon]\n\
          Name=Quit OpenBoxSync Daemon\n\
-         Exec={exec_val} quit\n"
+         Exec={cli_prefix} quit\n"
     )
 }
 
@@ -1919,17 +1956,10 @@ fn extract_desktop_exec(contents: &str) -> Option<String> {
     })
 }
 
-fn extract_desktop_icon(contents: &str) -> Option<String> {
-    contents.lines().find_map(|line| {
-        let trimmed = line.trim();
-        trimmed.strip_prefix("Icon=").map(|v| v.trim().to_string())
-    })
-}
-
 fn heal_desktop_file(
     desktop_path: PathBuf,
     expected_exec: String,
-    expected_icon: Option<&str>,
+    _expected_icon: Option<&str>,
     rendered: String,
 ) -> io::Result<AutostartAction> {
     if !desktop_path.exists() {
@@ -1938,12 +1968,10 @@ fn heal_desktop_file(
     }
 
     let existing = fs::read_to_string(&desktop_path)?;
-    let old_exec = extract_desktop_exec(&existing);
-    let icon_matches =
-        expected_icon.is_none_or(|exp| extract_desktop_icon(&existing).as_deref() == Some(exp));
-    if old_exec.as_deref() == Some(expected_exec.as_str()) && icon_matches {
+    if existing == rendered {
         return Ok(AutostartAction::UpToDate(desktop_path));
     }
+    let old_exec = extract_desktop_exec(&existing);
 
     write_file_atomic_preserve_dir(&desktop_path, rendered.as_bytes(), 0o644)?;
     Ok(AutostartAction::Updated {
@@ -1961,6 +1989,15 @@ pub fn heal_autostart_entry(
     enabled: bool,
     current_exec: Option<&Path>,
 ) -> io::Result<AutostartAction> {
+    heal_autostart_entry_with_state_root(real_home, enabled, current_exec, None)
+}
+
+pub fn heal_autostart_entry_with_state_root(
+    real_home: &RealUserHome,
+    enabled: bool,
+    current_exec: Option<&Path>,
+    state_root: Option<&Path>,
+) -> io::Result<AutostartAction> {
     if !enabled {
         return Ok(AutostartAction::DisabledNoOp);
     }
@@ -1971,8 +2008,17 @@ pub fn heal_autostart_entry(
 
     #[cfg(windows)]
     {
-        let _ = real_home;
-        let expected_cmd = format!("\"{}\" --no-ui-on-startup", exec_path.display());
+        let home_suffix =
+            match desktop_needs_explicit_home_arg(exec_path, state_root, Some(real_home)) {
+                Some(_) => state_root
+                    .map(|sr| format!(" --home \"{}\"", sr.display()))
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+        let expected_cmd = format!(
+            "\"{}\"{home_suffix} --no-ui-on-startup",
+            exec_path.display()
+        );
         let reg_marker =
             PathBuf::from(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenBoxSync");
         match crate::platform::read_windows_autostart_value() {
@@ -1995,8 +2041,9 @@ pub fn heal_autostart_entry(
     #[cfg(not(windows))]
     {
         let desktop_path = real_home.autostart_desktop_path();
-        let expected_exec = format_desktop_exec_value(exec_path);
-        let rendered = render_autostart_desktop(exec_path);
+        let expected_exec = format_desktop_exec_prefix(exec_path, state_root, Some(real_home));
+        let rendered =
+            render_autostart_desktop_with_state_root(exec_path, state_root, Some(real_home));
         heal_desktop_file(desktop_path, expected_exec, None, rendered)
     }
 }
@@ -2009,8 +2056,14 @@ pub fn set_autostart_enabled(
     enabled: bool,
 ) -> Result<AutostartAction, StartupError> {
     store.set_autostart_enabled_meta(enabled)?;
+    let state_root = store.state_root_dir();
     if enabled {
-        Ok(heal_autostart_entry(real_home, true, Some(exec_path))?)
+        Ok(heal_autostart_entry_with_state_root(
+            real_home,
+            true,
+            Some(exec_path),
+            state_root.as_deref(),
+        )?)
     } else {
         #[cfg(windows)]
         {
@@ -2061,10 +2114,20 @@ pub fn heal_desktop_shortcut_entry_with_state_root(
     };
 
     let icon_path = state_root.and_then(|sr| ensure_state_icon_svg(sr).ok());
-    let expected_icon_str = icon_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let expected_icon_str = icon_path
+        .as_ref()
+        .map(|p| crate::desktop_args::escape_desktop_keyfile_string(&p.to_string_lossy()));
     let desktop_path = real_home.application_desktop_path();
-    let expected_exec = format!("{} --ui --folders", format_desktop_exec_value(exec_path));
-    let rendered = render_application_desktop_with_icon(exec_path, icon_path.as_deref());
+    let expected_exec = format!(
+        "{} --ui --folders",
+        format_desktop_exec_prefix(exec_path, state_root, Some(real_home))
+    );
+    let rendered = render_application_desktop_with_options(
+        exec_path,
+        icon_path.as_deref(),
+        state_root,
+        Some(real_home),
+    );
     heal_desktop_file(
         desktop_path,
         expected_exec,
@@ -2705,10 +2768,11 @@ impl StartupValidator {
 
         // 3. Opt-in autostart & desktop shortcut .desktop path self-heal
         // (strictly touches real_user_home ONLY when enabled == true)
-        let autostart = heal_autostart_entry(
+        let autostart = heal_autostart_entry_with_state_root(
             &env.real_user_home,
             store.autostart_enabled()?,
             env.current_exec.as_deref(),
+            Some(env.app_paths.root()),
         )?;
         let desktop_shortcut = heal_desktop_shortcut_entry_with_state_root(
             &env.real_user_home,

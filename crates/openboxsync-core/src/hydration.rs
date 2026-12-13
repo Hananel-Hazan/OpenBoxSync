@@ -229,10 +229,49 @@ type InFlightBlockTx = Arc<watch::Sender<Option<Result<Bytes, ()>>>>;
 #[derive(Debug, Default)]
 struct BlockPoolState {
     blocks: HashMap<BlockKey, CachedBlockEntry>,
+    file_clean_bytes: HashMap<String, u64>,
     clean_bytes: u64,
     reserved_bytes: u64,
     next_seq: u64,
     in_flight: HashMap<BlockKey, InFlightBlockTx>,
+}
+
+impl BlockPoolState {
+    fn insert_block(&mut self, key: BlockKey, entry: CachedBlockEntry) -> Option<CachedBlockEntry> {
+        let added = entry.size_bytes;
+        let file_id = key.box_file_id.clone();
+        let prev = self.blocks.insert(key, entry);
+        if let Some(ref old) = prev {
+            self.clean_bytes = self.clean_bytes.saturating_sub(old.size_bytes);
+            if let Some(cur) = self.file_clean_bytes.get_mut(&file_id) {
+                *cur = cur.saturating_sub(old.size_bytes);
+            }
+        }
+        self.clean_bytes += added;
+        *self.file_clean_bytes.entry(file_id).or_insert(0) += added;
+        prev
+    }
+
+    fn remove_block(&mut self, key: &BlockKey) -> Option<CachedBlockEntry> {
+        let removed = self.blocks.remove(key)?;
+        self.clean_bytes = self.clean_bytes.saturating_sub(removed.size_bytes);
+        let mut drop_entry = false;
+        if let Some(cur) = self.file_clean_bytes.get_mut(&key.box_file_id) {
+            *cur = cur.saturating_sub(removed.size_bytes);
+            if *cur == 0 {
+                drop_entry = true;
+            }
+        }
+        if drop_entry {
+            self.file_clean_bytes.remove(&key.box_file_id);
+        }
+        Some(removed)
+    }
+
+    #[inline]
+    fn clean_bytes_for_file(&self, box_file_id: &str) -> u64 {
+        self.file_clean_bytes.get(box_file_id).copied().unwrap_or(0)
+    }
 }
 
 /// Returns `true` when `caller_comm` matches a known Linux desktop thumbnailer or file indexer.
@@ -523,9 +562,7 @@ impl HydrationCacheManager {
                 }
             }
             for k in failed_keys {
-                if let Some(removed) = pool.blocks.remove(&k) {
-                    pool.clean_bytes = pool.clean_bytes.saturating_sub(removed.size_bytes);
-                }
+                let _ = pool.remove_block(&k);
             }
         }
 
@@ -745,9 +782,7 @@ impl HydrationCacheManager {
                         entry.active_readers += 1;
                         LookupAction::Hit(existing_path)
                     } else {
-                        if let Some(stale) = pool.blocks.remove(&key) {
-                            pool.clean_bytes = pool.clean_bytes.saturating_sub(stale.size_bytes);
-                        }
+                        let _ = pool.remove_block(&key);
                         if let Some(existing_tx) = pool.in_flight.get(&key) {
                             LookupAction::Wait(existing_tx.subscribe())
                         } else {
@@ -981,7 +1016,7 @@ impl HydrationCacheManager {
                         pool.reserved_bytes = pool.reserved_bytes.saturating_sub(data_len);
                         pool.next_seq = pool.next_seq.wrapping_add(1);
                         let seq = pool.next_seq;
-                        if let Some(prev) = pool.blocks.insert(
+                        if let Some(prev) = pool.insert_block(
                             key.clone(),
                             CachedBlockEntry {
                                 path: blk_path,
@@ -991,10 +1026,8 @@ impl HydrationCacheManager {
                                 active_readers: 0,
                             },
                         ) {
-                            pool.clean_bytes = pool.clean_bytes.saturating_sub(prev.size_bytes);
                             let _ = fs::remove_file(prev.path);
                         }
-                        pool.clean_bytes += data_len;
                     }
                     Err(err) => {
                         drop(res_guard);
@@ -1036,8 +1069,7 @@ impl HydrationCacheManager {
                 // Every resident block currently has an active reader; serve in-memory without exceeding cap.
                 return None;
             };
-            if let Some(removed) = pool.blocks.remove(&vk) {
-                pool.clean_bytes = pool.clean_bytes.saturating_sub(removed.size_bytes);
+            if let Some(removed) = pool.remove_block(&vk) {
                 evicted_paths.push(removed.path);
             }
         }
@@ -1060,8 +1092,7 @@ impl HydrationCacheManager {
                 let Some(vk) = victim_key else {
                     break;
                 };
-                if let Some(removed) = pool.blocks.remove(&vk) {
-                    pool.clean_bytes = pool.clean_bytes.saturating_sub(removed.size_bytes);
+                if let Some(removed) = pool.remove_block(&vk) {
                     evicted.push(removed.path);
                 }
             }
@@ -1092,8 +1123,7 @@ impl HydrationCacheManager {
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in matching_keys {
-                if let Some(entry) = pool.blocks.remove(&k) {
-                    pool.clean_bytes = pool.clean_bytes.saturating_sub(entry.size_bytes);
+                if let Some(entry) = pool.remove_block(&k) {
                     removed_paths.push(entry.path);
                 }
             }
@@ -1266,12 +1296,12 @@ impl HydrationCacheManager {
 
     /// Returns total resident clean read-cache bytes grouped by `box_file_id` for fast badge queries.
     pub fn resident_clean_bytes_by_file_id(&self) -> HashMap<String, u64> {
-        let pool = self.lock_pool();
-        let mut out: HashMap<String, u64> = HashMap::new();
-        for (key, entry) in &pool.blocks {
-            *out.entry(key.box_file_id.clone()).or_insert(0) += entry.size_bytes;
-        }
-        out
+        self.lock_pool().file_clean_bytes.clone()
+    }
+
+    /// O(1) lookup of resident clean read-cache bytes for a single `box_file_id` (zero block scans).
+    pub fn cached_clean_bytes_for_file(&self, box_file_id: &str) -> u64 {
+        self.lock_pool().clean_bytes_for_file(box_file_id)
     }
 
     // --- Copy-on-Write Writable Staging & Dirty Lock ---
@@ -3002,8 +3032,7 @@ impl HydrationCacheManager {
                 .collect();
 
             for k in expired_keys {
-                if let Some(removed) = pool.blocks.remove(&k) {
-                    pool.clean_bytes = pool.clean_bytes.saturating_sub(removed.size_bytes);
+                if let Some(removed) = pool.remove_block(&k) {
                     evicted_bytes += removed.size_bytes;
                     to_unlink.push(removed.path);
                 }
@@ -3095,16 +3124,7 @@ impl HydrationCacheManager {
             }
         }
         if let Some(bid) = box_file_id {
-            let pool = self.lock_pool();
-            if pool.blocks.is_empty() {
-                return 0;
-            }
-            return pool
-                .blocks
-                .iter()
-                .filter(|(k, _)| k.box_file_id == bid)
-                .map(|(_, e)| e.size_bytes)
-                .sum();
+            return self.lock_pool().clean_bytes_for_file(bid);
         }
         0
     }

@@ -3,6 +3,7 @@ pub mod auth;
 pub mod badges;
 pub mod box_api;
 pub mod db;
+pub mod desktop_args;
 pub mod hydration;
 pub mod ignore;
 pub mod ipc;

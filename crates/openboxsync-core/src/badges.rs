@@ -210,54 +210,10 @@ pub fn discover_dolphin_plugin_so(current_exec: Option<&Path>) -> Option<PathBuf
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn shell_quote_arg(raw: &str) -> String {
-    let safe = !raw.is_empty()
-        && raw.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '+' | '@')
-        });
-    if safe {
-        return raw.to_string();
-    }
-    format!("'{}'", raw.replace('\'', "'\\''"))
-}
-
-fn desktop_quote_arg(raw: &str) -> String {
-    let needs_quotes = raw.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\'' | '\\' | '$' | '`' | '>' | '<' | '~' | '|' | '&' | ';' | '(' | ')'
-            )
-    });
-    if !needs_quotes {
-        return raw.to_string();
-    }
-    let mut escaped = String::with_capacity(raw.len() + 4);
-    escaped.push('"');
-    for ch in raw.chars() {
-        if matches!(ch, '"' | '\\' | '$' | '`') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    escaped.push('"');
-    escaped
-}
-
-fn xml_escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+use crate::desktop_args::{
+    desktop_format_exec_program, desktop_quote_exec_arg, escape_desktop_keyfile_string,
+    shell_quote_arg, xml_escape,
+};
 
 fn needs_explicit_home_arg(
     exec_path: &Path,
@@ -278,9 +234,9 @@ fn build_desktop_cli_prefix(
     app_paths: &AppPaths,
     real_home: &RealUserHome,
 ) -> String {
-    let exec_q = desktop_quote_arg(&exec_path.to_string_lossy());
+    let exec_q = desktop_format_exec_program(exec_path);
     if needs_explicit_home_arg(exec_path, app_paths, real_home) {
-        let home_q = desktop_quote_arg(&app_paths.root().to_string_lossy());
+        let home_q = desktop_quote_exec_arg(&app_paths.root().to_string_lossy());
         format!("{exec_q} --home {home_q}")
     } else {
         exec_q
@@ -309,7 +265,7 @@ pub fn render_kde_service_menu(
 ) -> String {
     let cli = build_desktop_cli_prefix(exec_path, app_paths, real_home);
     let icon_val = icon_path
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| escape_desktop_keyfile_string(&p.to_string_lossy()))
         .unwrap_or_else(|| "folder-cloud".to_string());
     format!(
         "[Desktop Entry]\n\

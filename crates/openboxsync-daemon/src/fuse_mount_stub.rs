@@ -114,6 +114,8 @@ impl OnlineOnlyMountManager {
 
     pub async fn invalidate_root(&self, _root_id: i64) {}
 
+    pub async fn refresh_all_overlays(&self) {}
+
     pub async fn invalidate_for_ignore_change(&self, _target_root_id: Option<i64>) {}
 
     pub async fn apply_remote_events(&self, _events: &[BoxEvent], _full_invalidation: bool) {}

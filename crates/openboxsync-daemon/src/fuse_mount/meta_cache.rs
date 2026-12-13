@@ -1,0 +1,638 @@
+//! Bounded (`<= 50,000` entries) in-memory inode metadata table, directory listing cache,
+//! negative lookup cache slots, and recursive folder badge roll-up evaluator.
+
+use super::protocol::{FIRST_DYNAMIC_INO, FUSE_ROOT_ID};
+use openboxsync_core::db::{ItemType, PinnedItem};
+use openboxsync_core::hydration::RemoteFileSpec;
+use openboxsync_core::ignore::IgnoreFilter;
+use openboxsync_core::ipc::PathBadgeStatus;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub(crate) enum NodeBacking {
+    RemoteFolder {
+        box_id: String,
+        etag: Option<String>,
+        modified_ns: i64,
+    },
+    RemoteFile {
+        box_id: String,
+        parent_box_id: String,
+        size: u64,
+        sha1: Option<String>,
+        etag: Option<String>,
+        content_modified_at: Option<String>,
+        modified_ns: i64,
+    },
+    LocalDirtyOnlyFile {
+        parent_box_id: String,
+    },
+    LocalScratchFile {
+        scratch_path: PathBuf,
+        size: u64,
+        modified_ns: i64,
+    },
+    LocalScratchFolder {
+        modified_ns: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InodeRecord {
+    pub ino: u64,
+    pub parent_ino: u64,
+    pub name: String,
+    pub rel_path: String,
+    pub backing: NodeBacking,
+    pub nlookup: u64,
+    pub open_handles: usize,
+    pub last_used_seq: u64,
+}
+
+impl InodeRecord {
+    pub(crate) fn is_dir(&self) -> bool {
+        matches!(
+            self.backing,
+            NodeBacking::RemoteFolder { .. } | NodeBacking::LocalScratchFolder { .. }
+        )
+    }
+
+    pub(crate) fn remote_file_spec(&self, sync_root_id: i64) -> Option<RemoteFileSpec> {
+        match &self.backing {
+            NodeBacking::RemoteFile {
+                box_id,
+                parent_box_id,
+                size,
+                sha1,
+                etag,
+                content_modified_at,
+                ..
+            } => Some(RemoteFileSpec {
+                sync_root_id,
+                box_file_id: box_id.clone(),
+                parent_box_id: parent_box_id.clone(),
+                rel_path: self.rel_path.clone(),
+                size: *size,
+                sha1: sha1.clone(),
+                etag: etag.clone(),
+                content_modified_at: content_modified_at.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedDirListing {
+    pub child_inos: Vec<u64>,
+    pub fetched_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct NegativeCacheEntry {
+    pub expires_at: Instant,
+}
+
+pub(crate) struct MetadataTable {
+    pub max_entries: usize,
+    pub next_ino: u64,
+    pub next_seq: u64,
+    pub inodes: HashMap<u64, InodeRecord>,
+    pub by_rel_path: HashMap<String, u64>,
+    pub by_box_id: HashMap<String, u64>,
+    pub children_by_parent: HashMap<u64, HashSet<u64>>,
+    pub dir_cache: HashMap<u64, CachedDirListing>,
+    #[allow(dead_code)]
+    pub negative_cache: HashMap<(u64, String), NegativeCacheEntry>,
+}
+
+impl MetadataTable {
+    pub(crate) fn new(root_box_folder_id: &str, max_entries: usize) -> Self {
+        let now_ns = current_unix_ns();
+        let mut inodes = HashMap::new();
+        let mut by_rel_path = HashMap::new();
+        let mut by_box_id = HashMap::new();
+
+        inodes.insert(
+            FUSE_ROOT_ID,
+            InodeRecord {
+                ino: FUSE_ROOT_ID,
+                parent_ino: FUSE_ROOT_ID,
+                name: String::new(),
+                rel_path: String::new(),
+                backing: NodeBacking::RemoteFolder {
+                    box_id: root_box_folder_id.to_string(),
+                    etag: None,
+                    modified_ns: now_ns,
+                },
+                nlookup: 1,
+                open_handles: 0,
+                last_used_seq: 1,
+            },
+        );
+        by_rel_path.insert(String::new(), FUSE_ROOT_ID);
+        by_box_id.insert(root_box_folder_id.to_string(), FUSE_ROOT_ID);
+
+        Self {
+            max_entries: max_entries.max(16),
+            next_ino: FIRST_DYNAMIC_INO,
+            next_seq: 1,
+            inodes,
+            by_rel_path,
+            by_box_id,
+            children_by_parent: HashMap::new(),
+            dir_cache: HashMap::new(),
+            negative_cache: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn touch_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    pub(crate) fn get(&self, ino: u64) -> Option<&InodeRecord> {
+        self.inodes.get(&ino)
+    }
+
+    pub(crate) fn get_mut(&mut self, ino: u64) -> Option<&mut InodeRecord> {
+        let seq = self.touch_seq();
+        if let Some(rec) = self.inodes.get_mut(&ino) {
+            rec.last_used_seq = seq;
+            Some(rec)
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn record_negative_lookup(&mut self, parent_ino: u64, name: &str, ttl: Duration) {
+        if self.negative_cache.len() >= 8192 {
+            let now = Instant::now();
+            self.negative_cache.retain(|_, v| v.expires_at > now);
+            if self.negative_cache.len() >= 8192 {
+                self.negative_cache.clear();
+            }
+        }
+        self.negative_cache.insert(
+            (parent_ino, name.to_string()),
+            NegativeCacheEntry {
+                expires_at: Instant::now() + ttl,
+            },
+        );
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_negative_cached(&self, parent_ino: u64, name: &str) -> bool {
+        self.negative_cache
+            .get(&(parent_ino, name.to_string()))
+            .is_some_and(|e| e.expires_at > Instant::now())
+    }
+
+    pub(crate) fn upsert_node(
+        &mut self,
+        parent_ino: u64,
+        name: String,
+        rel_path: String,
+        backing: NodeBacking,
+    ) -> u64 {
+        self.negative_cache.remove(&(parent_ino, name.clone()));
+        let norm_rel = normalize_rel(&rel_path);
+        let new_box_id = match &backing {
+            NodeBacking::RemoteFolder { box_id, .. } | NodeBacking::RemoteFile { box_id, .. } => {
+                Some(box_id.clone())
+            }
+            _ => None,
+        };
+
+        let existing_ino = new_box_id
+            .as_ref()
+            .and_then(|bid| self.by_box_id.get(bid).copied())
+            .or_else(|| self.by_rel_path.get(&norm_rel).copied())
+            .filter(|&ino| ino != FUSE_ROOT_ID && self.inodes.contains_key(&ino));
+
+        let seq = self.touch_seq();
+
+        if let Some(ino) = existing_ino {
+            let old_parent_ino = self.inodes.get(&ino).map(|old| old.parent_ino);
+            if let Some(old) = self.inodes.get(&ino) {
+                if old.rel_path != norm_rel && self.by_rel_path.get(&old.rel_path) == Some(&ino) {
+                    self.by_rel_path.remove(&old.rel_path);
+                }
+                match &old.backing {
+                    NodeBacking::RemoteFolder { box_id, .. }
+                    | NodeBacking::RemoteFile { box_id, .. }
+                        if new_box_id.as_deref() != Some(box_id.as_str())
+                            && self.by_box_id.get(box_id) == Some(&ino) =>
+                    {
+                        self.by_box_id.remove(box_id);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(old_p) = old_parent_ino {
+                if old_p != parent_ino {
+                    if let Some(set) = self.children_by_parent.get_mut(&old_p) {
+                        set.remove(&ino);
+                        if set.is_empty() {
+                            self.children_by_parent.remove(&old_p);
+                        }
+                    }
+                }
+            }
+            if let Some(prev_at_rel) = self.by_rel_path.insert(norm_rel.clone(), ino) {
+                if prev_at_rel != ino {
+                    self.remove_inode_if_safe(prev_at_rel);
+                }
+            }
+            if let Some(ref bid) = new_box_id {
+                self.by_box_id.insert(bid.clone(), ino);
+            }
+            self.children_by_parent
+                .entry(parent_ino)
+                .or_default()
+                .insert(ino);
+            if let Some(rec) = self.inodes.get_mut(&ino) {
+                rec.parent_ino = parent_ino;
+                rec.name = name;
+                rec.rel_path = norm_rel;
+                rec.backing = backing;
+                rec.last_used_seq = seq;
+            }
+            return ino;
+        }
+
+        let ino = self.next_ino;
+        self.next_ino += 1;
+
+        if let Some(ref bid) = new_box_id {
+            self.by_box_id.insert(bid.clone(), ino);
+        }
+        self.by_rel_path.insert(norm_rel.clone(), ino);
+        self.children_by_parent
+            .entry(parent_ino)
+            .or_default()
+            .insert(ino);
+        self.inodes.insert(
+            ino,
+            InodeRecord {
+                ino,
+                parent_ino,
+                name,
+                rel_path: norm_rel,
+                backing,
+                nlookup: 0,
+                open_handles: 0,
+                last_used_seq: seq,
+            },
+        );
+
+        self.evict_excess_if_needed();
+        ino
+    }
+
+    pub(crate) fn remove_inode_completely(&mut self, ino: u64) -> Option<InodeRecord> {
+        if ino == FUSE_ROOT_ID {
+            return None;
+        }
+        let removed = self.inodes.remove(&ino)?;
+        if self.by_rel_path.get(&removed.rel_path) == Some(&ino) {
+            self.by_rel_path.remove(&removed.rel_path);
+        }
+        match &removed.backing {
+            NodeBacking::RemoteFolder { box_id, .. } | NodeBacking::RemoteFile { box_id, .. }
+                if self.by_box_id.get(box_id) == Some(&ino) =>
+            {
+                self.by_box_id.remove(box_id);
+            }
+            _ => {}
+        }
+        if let Some(set) = self.children_by_parent.get_mut(&removed.parent_ino) {
+            set.remove(&ino);
+            if set.is_empty() {
+                self.children_by_parent.remove(&removed.parent_ino);
+            }
+        }
+        self.dir_cache.remove(&ino);
+        if let Some(parent_listing) = self.dir_cache.get_mut(&removed.parent_ino) {
+            parent_listing.child_inos.retain(|&c| c != ino);
+        }
+        Some(removed)
+    }
+
+    pub(crate) fn rewrite_descendant_paths(&mut self, old_prefix: &str, new_prefix: &str) {
+        let old_norm = normalize_rel(old_prefix);
+        let new_norm = normalize_rel(new_prefix);
+        if old_norm.is_empty() || old_norm == new_norm {
+            return;
+        }
+        let old_slash = format!("{old_norm}/");
+        let affected: Vec<(u64, String, String)> = self
+            .inodes
+            .values()
+            .filter_map(|rec| {
+                let tail = rec.rel_path.strip_prefix(&old_slash)?;
+                let updated = if new_norm.is_empty() {
+                    tail.to_string()
+                } else {
+                    format!("{new_norm}/{tail}")
+                };
+                Some((rec.ino, rec.rel_path.clone(), updated))
+            })
+            .collect();
+
+        for (ino, old_rel, _) in &affected {
+            if self.by_rel_path.get(old_rel) == Some(ino) {
+                self.by_rel_path.remove(old_rel);
+            }
+        }
+        for (ino, _, new_rel) in affected {
+            self.by_rel_path.insert(new_rel.clone(), ino);
+            if let Some(rec) = self.inodes.get_mut(&ino) {
+                rec.rel_path = new_rel;
+            }
+        }
+    }
+
+    pub(crate) fn remove_inode_if_safe(&mut self, ino: u64) -> bool {
+        let can_remove = self.inodes.get(&ino).is_some_and(|r| {
+            ino != FUSE_ROOT_ID
+                && r.open_handles == 0
+                && !matches!(
+                    r.backing,
+                    NodeBacking::LocalScratchFile { .. }
+                        | NodeBacking::LocalScratchFolder { .. }
+                        | NodeBacking::LocalDirtyOnlyFile { .. }
+                )
+        });
+        if can_remove {
+            self.remove_inode_completely(ino);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn forget(&mut self, ino: u64, nlookup: u64) {
+        if ino == FUSE_ROOT_ID {
+            return;
+        }
+        if let Some(rec) = self.inodes.get_mut(&ino) {
+            rec.nlookup = rec.nlookup.saturating_sub(nlookup);
+        }
+        if self.inodes.len() > self.max_entries {
+            self.evict_excess_if_needed();
+        }
+    }
+
+    /// Bounds dynamic in-memory metadata entries strictly to `<= self.max_entries` (`50,000` default)
+    /// without ever touching SQLite or evicting active open handles / local scratch / dirty files.
+    pub(crate) fn evict_excess_if_needed(&mut self) {
+        if self.inodes.len() <= self.max_entries {
+            return;
+        }
+
+        let parent_inos_in_use: HashSet<u64> = self.inodes.values().map(|r| r.parent_ino).collect();
+
+        let mut candidates: Vec<(u64, u64, u64)> = self
+            .inodes
+            .values()
+            .filter(|r| {
+                r.ino != FUSE_ROOT_ID
+                    && r.open_handles == 0
+                    && !parent_inos_in_use.contains(&r.ino)
+                    && matches!(
+                        r.backing,
+                        NodeBacking::RemoteFile { .. } | NodeBacking::RemoteFolder { .. }
+                    )
+            })
+            .map(|r| (if r.nlookup == 0 { 0 } else { 1 }, r.last_used_seq, r.ino))
+            .collect();
+
+        candidates.sort_unstable();
+
+        for (_, _, victim_ino) in candidates {
+            if self.inodes.len() <= self.max_entries {
+                break;
+            }
+            if let Some(parent_ino) = self.inodes.get(&victim_ino).map(|r| r.parent_ino) {
+                self.dir_cache.remove(&parent_ino);
+            }
+            self.remove_inode_completely(victim_ino);
+        }
+    }
+
+    pub(crate) fn invalidate_folder_by_ino(&mut self, folder_ino: u64) {
+        self.dir_cache.remove(&folder_ino);
+        self.negative_cache
+            .retain(|(p_ino, _), _| *p_ino != folder_ino);
+    }
+
+    pub(crate) fn invalidate_folder_by_box_id(&mut self, folder_box_id: &str) {
+        if let Some(&ino) = self.by_box_id.get(folder_box_id) {
+            self.invalidate_folder_by_ino(ino);
+        }
+    }
+
+    pub(crate) fn invalidate_all_dirs(&mut self) {
+        self.dir_cache.clear();
+        self.negative_cache.clear();
+    }
+
+    pub(crate) fn invalidate_for_ignore_change(&mut self, ignore: &IgnoreFilter) {
+        self.dir_cache.clear();
+        self.negative_cache.clear();
+        let to_evict: Vec<u64> = self
+            .inodes
+            .values()
+            .filter_map(|r| {
+                if r.ino == FUSE_ROOT_ID || r.open_handles > 0 {
+                    return None;
+                }
+                let (is_dir, box_id) = match &r.backing {
+                    NodeBacking::RemoteFolder { box_id, .. } => (true, box_id.as_str()),
+                    NodeBacking::RemoteFile { box_id, .. } => (false, box_id.as_str()),
+                    _ => return None,
+                };
+                let mut ignored = ignore.should_ignore_local(&r.rel_path, is_dir)
+                    || ignore.is_box_id_excluded(box_id);
+                if !ignored {
+                    let mut scan = r.rel_path.as_str();
+                    while let Some((anc, _)) = scan.rsplit_once('/') {
+                        if !anc.is_empty() && ignore.should_ignore_local(anc, true) {
+                            ignored = true;
+                            break;
+                        }
+                        scan = anc;
+                    }
+                }
+                if ignored {
+                    Some(r.ino)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for ino in to_evict {
+            self.remove_inode_completely(ino);
+        }
+    }
+}
+
+pub(crate) fn normalize_rel(rel: &str) -> String {
+    rel.trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub(crate) fn join_rel(parent_rel: &str, name: &str) -> String {
+    let p = normalize_rel(parent_rel);
+    let n = name.trim_matches('/');
+    if p.is_empty() {
+        n.to_string()
+    } else {
+        format!("{p}/{n}")
+    }
+}
+
+pub(crate) fn split_parent_and_name(rel_path: &str) -> (&str, &str) {
+    let trimmed = rel_path.trim_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((p, n)) => (p, n),
+        None => ("", trimmed),
+    }
+}
+
+pub(crate) fn current_unix_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn split_ns(ns: i64) -> (u64, u32) {
+    if ns <= 0 {
+        return (0, 0);
+    }
+    let u = ns as u64;
+    (u / 1_000_000_000, (u % 1_000_000_000) as u32)
+}
+
+pub(crate) fn is_rel_at_or_under(candidate: &str, prefix: &str) -> bool {
+    let norm_cand = candidate.trim_matches('/');
+    let norm_pfx = prefix.trim_matches('/');
+    if norm_pfx.is_empty() {
+        return true;
+    }
+    norm_cand == norm_pfx
+        || norm_cand
+            .strip_prefix(norm_pfx)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn is_rel_strictly_under(candidate: &str, prefix: &str) -> bool {
+    let norm_cand = candidate.trim_matches('/');
+    let norm_pfx = prefix.trim_matches('/');
+    if norm_cand.is_empty() {
+        return false;
+    }
+    if norm_pfx.is_empty() {
+        return true;
+    }
+    norm_cand
+        .strip_prefix(norm_pfx)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn eval_dir_rollup_in_meta(
+    meta: &MetadataTable,
+    dir_ino: u64,
+    dir_rel: &str,
+    folder_pinned: bool,
+    pinned_rows: &[PinnedItem],
+    resident_map: &HashMap<String, u64>,
+) -> PathBadgeStatus {
+    if folder_pinned {
+        let any_unhydrated_pin = pinned_rows.iter().any(|p| {
+            p.item_type == ItemType::File && is_rel_at_or_under(&p.rel_path, dir_rel) && !p.hydrated
+        });
+        return if any_unhydrated_pin {
+            PathBadgeStatus::PartialOffline
+        } else {
+            PathBadgeStatus::Offline
+        };
+    }
+
+    if let Some(listing) = meta.dir_cache.get(&dir_ino) {
+        let mut child_statuses = Vec::with_capacity(listing.child_inos.len());
+        for &c_ino in &listing.child_inos {
+            let Some(crec) = meta.get(c_ino) else {
+                continue;
+            };
+            let st = match &crec.backing {
+                NodeBacking::LocalScratchFile { .. } | NodeBacking::LocalScratchFolder { .. } => {
+                    PathBadgeStatus::Ignored
+                }
+                NodeBacking::LocalDirtyOnlyFile { .. } => PathBadgeStatus::Syncing,
+                NodeBacking::RemoteFile { box_id, size, .. } => {
+                    let pin_entry = pinned_rows.iter().find(|p| p.box_id == *box_id);
+                    let inherited_folder_pin = pinned_rows.iter().any(|p| {
+                        p.item_type == ItemType::Folder
+                            && is_rel_strictly_under(&crec.rel_path, &p.rel_path)
+                    });
+                    let is_pinned = pin_entry.is_some() || inherited_folder_pin;
+                    let pin_hydrated = pin_entry.is_some_and(|p| p.hydrated);
+                    let resident = resident_map.get(box_id).copied().unwrap_or(0);
+                    if (is_pinned && (pin_hydrated || *size == 0))
+                        || (*size > 0 && resident >= *size)
+                    {
+                        PathBadgeStatus::Offline
+                    } else if resident > 0 && resident < *size {
+                        PathBadgeStatus::PartialOffline
+                    } else {
+                        PathBadgeStatus::OnlineOnly
+                    }
+                }
+                NodeBacking::RemoteFolder { box_id, .. } => {
+                    let child_folder_pinned = pinned_rows.iter().any(|p| {
+                        p.item_type == ItemType::Folder
+                            && (p.box_id == *box_id || p.rel_path == crec.rel_path)
+                    });
+                    eval_dir_rollup_in_meta(
+                        meta,
+                        c_ino,
+                        &crec.rel_path,
+                        child_folder_pinned,
+                        pinned_rows,
+                        resident_map,
+                    )
+                }
+            };
+            child_statuses.push(st);
+        }
+        return PathBadgeStatus::combine_children(child_statuses, false);
+    }
+
+    let has_pinned_descendant = pinned_rows
+        .iter()
+        .any(|p| is_rel_strictly_under(&p.rel_path, dir_rel));
+    let has_cached_descendant = meta.inodes.values().any(|r| {
+        is_rel_strictly_under(&r.rel_path, dir_rel)
+            && match &r.backing {
+                NodeBacking::RemoteFile { box_id, .. } => {
+                    resident_map.get(box_id).copied().unwrap_or(0) > 0
+                }
+                _ => false,
+            }
+    });
+    if has_pinned_descendant || has_cached_descendant {
+        PathBadgeStatus::PartialOffline
+    } else {
+        PathBadgeStatus::OnlineOnly
+    }
+}

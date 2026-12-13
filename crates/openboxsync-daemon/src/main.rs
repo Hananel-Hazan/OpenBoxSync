@@ -1499,7 +1499,7 @@ fn build_cli_notifier(
     headless_mode: bool,
 ) -> (Arc<dyn Notifier>, bool) {
     if notify && !no_notifications && !headless_mode {
-        (Arc::new(DesktopNotifier), true)
+        (Arc::new(DesktopNotifier::new_cli_direct()), true)
     } else {
         (Arc::new(NoopNotifier), false)
     }

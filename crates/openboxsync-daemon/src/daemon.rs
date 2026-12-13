@@ -652,7 +652,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     let notifier: Arc<dyn Notifier> = match config.notifier_override.clone() {
         Some(n) => n,
-        None if config.enable_notifications => Arc::new(DesktopNotifier),
+        None if config.enable_notifications => Arc::new(DesktopNotifier::new()),
         None => Arc::new(NoopNotifier),
     };
 
@@ -4439,6 +4439,7 @@ impl DaemonController {
                         .await
                         .map_err(|e| ("deselect_upload_failed", e.to_string()))?;
                 }
+                self.mount_manager.invalidate_root(root_id).await;
                 let remaining = self
                     .store
                     .list_dirty_staging_by_prefix(root_id, prefix)
@@ -7336,6 +7337,7 @@ impl DaemonController {
             hyd.move_cache_dir(dst)
                 .await
                 .map_err(|e| ("move_cache_failed", e.to_string()))?;
+            self.mount_manager.refresh_all_overlays().await;
         } else {
             let mut next = self
                 .store

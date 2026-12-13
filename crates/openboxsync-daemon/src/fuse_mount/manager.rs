@@ -1,0 +1,714 @@
+//! Mount handle, `fusermount3` `/dev/fuse` descriptor handoff, and multi-root lifecycle manager.
+
+use super::ops::OnlineOnlyFs;
+use super::protocol::{
+    read_one_fuse_packet, read_pod_unaligned, FuseInHeader, FUSE_INIT, FUSE_READ_BUF_BYTES,
+};
+use super::{FuseMountError, OnlineOnlyMountConfig};
+use crate::notifications::Notifier;
+use openboxsync_core::box_api::{BoxApiClient, BoxEvent};
+use openboxsync_core::db::{StateStore, SyncMode, SyncRoot};
+use openboxsync_core::hydration::HydrationCacheManager;
+use openboxsync_core::ignore::BOXIGNORE_FILENAME;
+use openboxsync_core::ipc::PathBadgeStatus;
+use openboxsync_core::paths::{sanitize_host_command_env, AppPaths, RealUserHome};
+use openboxsync_core::startup::{
+    effective_sync_root_path, find_fusermount_binary, probe_fuse_available, read_root_marker,
+    unmount_fuse_mountpoint, RootMarker,
+};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::mem::size_of;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{oneshot, watch, Mutex};
+use tokio::task::JoinHandle;
+
+pub struct OnlineOnlyMountHandle {
+    root_id: i64,
+    mountpoint: PathBuf,
+    pub(crate) fs: Arc<OnlineOnlyFs>,
+    shutdown_tx: watch::Sender<bool>,
+    loop_task: JoinHandle<()>,
+}
+
+impl OnlineOnlyMountHandle {
+    /// Mounts an `OnlineOnly` root onto `effective_sync_root_path(&root)` via `fusermount3`
+    /// without dynamically linking `libfuse`, awaiting `FUSE_INIT` readiness before returning.
+    pub async fn mount(
+        root: SyncRoot,
+        app_paths: AppPaths,
+        store: Arc<StateStore>,
+        client: Arc<BoxApiClient>,
+        hydration: Arc<HydrationCacheManager>,
+        notifier: Arc<dyn Notifier>,
+        config: OnlineOnlyMountConfig,
+    ) -> Result<Self, FuseMountError> {
+        if !probe_fuse_available() {
+            return Err(FuseMountError::FuseUnavailable);
+        }
+
+        let mountpoint = effective_sync_root_path(&root).to_path_buf();
+        fs::create_dir_all(&mountpoint)?;
+
+        let marker = read_root_marker(&mountpoint).unwrap_or(RootMarker {
+            version: 1,
+            uuid: root.root_marker_uuid.clone(),
+            box_folder_id: root.box_folder_id.clone(),
+            created_at: root.created_at.clone(),
+        });
+        let root_marker_bytes = serde_json::to_vec_pretty(&marker).unwrap_or_default();
+        let initial_root_boxignore = fs::read_to_string(mountpoint.join(BOXIGNORE_FILENAME)).ok();
+
+        let fuse_fd = mount_via_fusermount(&mountpoint, &app_paths)?;
+        let fuse_file = fs::File::from(fuse_fd);
+        // SAFETY: `fuse_file` owns the `/dev/fuse` descriptor exclusively for the entire
+        // lifetime of `AsyncFd` and is never closed before `AsyncFd` is dropped.
+        let async_fd = Arc::new(
+            unsafe { AsyncFd::register(fuse_file) }.map_err(|e| FuseMountError::Io(e.into()))?,
+        );
+
+        let root_id = root.id;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let fs = OnlineOnlyFs::new(
+            root,
+            store,
+            client,
+            hydration,
+            notifier,
+            config,
+            root_marker_bytes,
+            initial_root_boxignore,
+            shutdown_rx.clone(),
+        );
+        let (init_tx, init_rx) = oneshot::channel::<()>();
+
+        let fs_for_loop = Arc::clone(&fs);
+        let fd_for_loop = Arc::clone(&async_fd);
+        let loop_task = tokio::spawn(async move {
+            let mut init_tx_opt = Some(init_tx);
+            let mut read_buf = vec![0u8; FUSE_READ_BUF_BYTES];
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ready = fd_for_loop.readable() => {
+                        let Ok(mut guard) = ready else {
+                            break;
+                        };
+                        let raw_fd = guard.get_inner().as_raw_fd();
+                        match guard.try_io(|_| read_one_fuse_packet(raw_fd, &mut read_buf)) {
+                            Ok(Ok(Some(packet))) => {
+                                let is_init = packet.len() >= size_of::<FuseInHeader>() && {
+                                    let hdr: FuseInHeader = unsafe { read_pod_unaligned(&packet, 0) };
+                                    hdr.opcode == FUSE_INIT
+                                };
+                                if is_init {
+                                    fs_for_loop.dispatch_packet(raw_fd, packet).await;
+                                    if let Some(tx) = init_tx_opt.take() {
+                                        let _ = tx.send(());
+                                    }
+                                } else {
+                                    let fs_task = Arc::clone(&fs_for_loop);
+                                    let fd_keepalive = Arc::clone(&fd_for_loop);
+                                    tokio::spawn(async move {
+                                        let fd = fd_keepalive.get_ref().as_raw_fd();
+                                        fs_task.dispatch_packet(fd, packet).await;
+                                    });
+                                }
+                            }
+                            Ok(Ok(None)) => {
+                                break;
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(error = %err, "FUSE device read error; stopping mount loop");
+                                break;
+                            }
+                            Err(_would_block) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), init_rx).await;
+
+        tracing::info!(
+            root_id,
+            mountpoint = %mountpoint.display(),
+            "mounted pure-Rust OnlineOnly FUSE filesystem"
+        );
+
+        Ok(Self {
+            root_id,
+            mountpoint,
+            fs,
+            shutdown_tx,
+            loop_task,
+        })
+    }
+
+    pub fn root_id(&self) -> i64 {
+        self.root_id
+    }
+
+    pub fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
+
+    pub async fn apply_box_events(&self, events: &[BoxEvent], full_invalidation: bool) {
+        self.fs.apply_box_events(events, full_invalidation).await;
+    }
+
+    pub async fn invalidate_all_metadata(&self) {
+        self.fs.apply_box_events(&[], true).await;
+    }
+
+    pub fn refresh_overlay(&self) {
+        self.fs.refresh_overlay();
+    }
+
+    pub async fn invalidate_for_ignore_change(&self) {
+        self.fs.refresh_overlay();
+        let ignore = self
+            .fs
+            .store
+            .load_online_root_ignore_filter(self.root_id, self.fs.initial_root_boxignore.as_deref())
+            .unwrap_or_default();
+        let mut meta = self.fs.meta.lock().await;
+        meta.invalidate_for_ignore_change(&ignore);
+    }
+
+    pub async fn cancel_hydration(&self, box_file_id: &str) -> bool {
+        self.fs.cancel_hydration(box_file_id).await
+    }
+
+    pub async fn cached_inode_count(&self) -> usize {
+        self.fs.meta.lock().await.inodes.len()
+    }
+
+    pub async fn query_rel_path_badge(
+        &self,
+        rel_path: &str,
+    ) -> Result<(PathBadgeStatus, bool, bool, Option<String>), i32> {
+        let ino = self.fs.resolve_ino_for_rel_path(rel_path).await?;
+        self.fs.compute_inode_badge_info(ino).await
+    }
+
+    pub async fn set_rel_path_pinned(
+        &self,
+        rel_path: &str,
+        pinned: bool,
+    ) -> Result<(PathBadgeStatus, bool, bool), i32> {
+        let ino = self.fs.resolve_ino_for_rel_path(rel_path).await?;
+        self.fs.set_inode_pinned(ino, pinned).await
+    }
+
+    /// Cleanly unmounts this `OnlineOnly` mount via `fusermount3 -uz` and waits for the
+    /// `/dev/fuse` loop task to exit (preventing any orphaned `ENOTCONN` mountpoint).
+    pub async fn unmount(self) -> io::Result<()> {
+        let _ = self.shutdown_tx.send(true);
+        {
+            let inflight = self
+                .fs
+                .in_flight_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for tx in inflight.values() {
+                let _ = tx.send(true);
+            }
+        }
+        {
+            let mut active = self.fs.active_hydrations.lock().await;
+            for prog in active.values_mut() {
+                prog.cancelled = true;
+                let _ = prog.cancel_tx.send(true);
+            }
+        }
+        let mp = self.mountpoint.clone();
+        let unmount_res = tokio::task::spawn_blocking(move || unmount_fuse_mountpoint(&mp))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.loop_task).await;
+        let flushes = {
+            let mut guard = self
+                .fs
+                .background_flushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in flushes {
+            handle.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+        }
+        unmount_res
+    }
+}
+
+/// Manages active `OnlineOnly` FUSE mounts across all configured sync roots in the daemon.
+pub struct OnlineOnlyMountManager {
+    app_paths: AppPaths,
+    store: Arc<StateStore>,
+    notifier: Arc<dyn Notifier>,
+    config: OnlineOnlyMountConfig,
+    lifecycle_lock: Mutex<()>,
+    shutting_down: AtomicBool,
+    initial_mounts_ready: AtomicBool,
+    mounts: Mutex<HashMap<i64, OnlineOnlyMountHandle>>,
+}
+
+impl OnlineOnlyMountManager {
+    pub fn new(
+        app_paths: AppPaths,
+        store: Arc<StateStore>,
+        notifier: Arc<dyn Notifier>,
+        config: OnlineOnlyMountConfig,
+    ) -> Self {
+        Self {
+            app_paths,
+            store,
+            notifier,
+            config,
+            lifecycle_lock: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            initial_mounts_ready: AtomicBool::new(false),
+            mounts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn mark_initial_mounts_ready(&self) {
+        self.initial_mounts_ready.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_initial_mounts_ready(&self) -> bool {
+        self.initial_mounts_ready.load(Ordering::SeqCst)
+    }
+
+    pub async fn mounted_root_ids(&self) -> Vec<i64> {
+        let guard = self.mounts.lock().await;
+        let mut ids: Vec<i64> = guard.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub async fn is_mounted(&self, root_id: i64) -> bool {
+        self.mounts.lock().await.contains_key(&root_id)
+    }
+
+    pub async fn cached_inode_count(&self, root_id: i64) -> Option<usize> {
+        let guard = self.mounts.lock().await;
+        match guard.get(&root_id) {
+            Some(m) => Some(m.cached_inode_count().await),
+            None => None,
+        }
+    }
+
+    /// Reconciles active FUSE mounts against `roots`: unmounts removed/disabled/mode-switched/moved
+    /// roots first, then mounts enabled `OnlineOnly` roots when `allow_mounts` is `true`.
+    pub async fn sync_mounts(
+        &self,
+        roots: &[SyncRoot],
+        allow_mounts: bool,
+        client_and_hydration: Option<(Arc<BoxApiClient>, Arc<HydrationCacheManager>)>,
+    ) -> Result<(), FuseMountError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let desired: HashMap<i64, SyncRoot> = if allow_mounts && client_and_hydration.is_some() {
+            roots
+                .iter()
+                .filter(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
+                .map(|r| (r.id, r.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let to_unmount: Vec<OnlineOnlyMountHandle> = {
+            let mut guard = self.mounts.lock().await;
+            let stale_ids: Vec<i64> = guard
+                .iter()
+                .filter(|(rid, handle)| match desired.get(rid) {
+                    None => true,
+                    Some(want) => effective_sync_root_path(want) != handle.mountpoint(),
+                })
+                .map(|(&rid, _)| rid)
+                .collect();
+            stale_ids
+                .into_iter()
+                .filter_map(|rid| guard.remove(&rid))
+                .collect()
+        };
+
+        unmount_handles_parallel_deepest_first(to_unmount).await;
+
+        let Some((client, hydration)) = client_and_hydration else {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        };
+        if !allow_mounts || desired.is_empty() {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        };
+        if !probe_fuse_available() {
+            tracing::warn!("skipping OnlineOnly mount: /dev/fuse or fusermount3 unavailable");
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let already_mounted: HashSet<i64> = {
+            let guard = self.mounts.lock().await;
+            guard.keys().copied().collect()
+        };
+        let mut by_depth: std::collections::BTreeMap<usize, Vec<(i64, SyncRoot)>> =
+            std::collections::BTreeMap::new();
+        for (rid, root) in desired {
+            if already_mounted.contains(&rid) {
+                continue;
+            }
+            let depth = effective_sync_root_path(&root).components().count();
+            by_depth.entry(depth).or_default().push((rid, root));
+        }
+
+        for (_depth, mut tier) in by_depth {
+            tier.sort_by_key(|(rid, _)| *rid);
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (rid, root) in tier {
+                let app_paths = self.app_paths.clone();
+                let store = Arc::clone(&self.store);
+                let client = Arc::clone(&client);
+                let hydration = Arc::clone(&hydration);
+                let notifier = Arc::clone(&self.notifier);
+                let config = self.config.clone();
+                let sem_c = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem_c.acquire_owned().await;
+                    let res = OnlineOnlyMountHandle::mount(
+                        root, app_paths, store, client, hydration, notifier, config,
+                    )
+                    .await;
+                    (rid, res)
+                });
+            }
+
+            let mut first_err: Option<FuseMountError> = None;
+            let mut mounted_batch = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((rid, Ok(handle))) => mounted_batch.push((rid, handle)),
+                    Ok((_rid, Err(err))) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                    Err(join_err) => {
+                        if first_err.is_none() {
+                            first_err =
+                                Some(FuseMountError::Io(io::Error::other(join_err.to_string())));
+                        }
+                    }
+                }
+            }
+            if !mounted_batch.is_empty() {
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    let handles: Vec<OnlineOnlyMountHandle> =
+                        mounted_batch.into_iter().map(|(_, h)| h).collect();
+                    unmount_handles_parallel_deepest_first(handles).await;
+                    self.initial_mounts_ready.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let mut guard = self.mounts.lock().await;
+                for (rid, handle) in mounted_batch {
+                    guard.insert(rid, handle);
+                }
+            }
+            if let Some(err) = first_err {
+                self.initial_mounts_ready.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
+        }
+
+        self.initial_mounts_ready.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub async fn unmount_root(&self, root_id: i64) -> io::Result<bool> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let removed = self.mounts.lock().await.remove(&root_id);
+        if let Some(h) = removed {
+            h.unmount().await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub async fn unmount_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let all: Vec<OnlineOnlyMountHandle> = {
+            let mut guard = self.mounts.lock().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        unmount_handles_parallel_deepest_first(all).await;
+    }
+
+    pub async fn invalidate_root(&self, root_id: i64) {
+        let guard = self.mounts.lock().await;
+        if let Some(h) = guard.get(&root_id) {
+            h.invalidate_all_metadata().await;
+        }
+    }
+
+    pub async fn refresh_all_overlays(&self) {
+        let guard = self.mounts.lock().await;
+        for h in guard.values() {
+            h.refresh_overlay();
+        }
+    }
+
+    pub async fn invalidate_for_ignore_change(&self, target_root_id: Option<i64>) {
+        let guard = self.mounts.lock().await;
+        for (&rid, h) in guard.iter() {
+            if target_root_id.is_none_or(|tid| tid == rid) {
+                h.invalidate_for_ignore_change().await;
+            }
+        }
+    }
+
+    pub async fn apply_remote_events(&self, events: &[BoxEvent], full_invalidation: bool) {
+        let guard = self.mounts.lock().await;
+        for h in guard.values() {
+            h.apply_box_events(events, full_invalidation).await;
+        }
+    }
+
+    pub async fn cancel_hydration(&self, root_id: i64, box_file_id: &str) -> bool {
+        let guard = self.mounts.lock().await;
+        if let Some(h) = guard.get(&root_id) {
+            h.cancel_hydration(box_file_id).await
+        } else {
+            false
+        }
+    }
+
+    pub async fn query_rel_path_badge(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+    ) -> Option<Result<(PathBadgeStatus, bool, bool, Option<String>), i32>> {
+        let fs = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        }?;
+        let res = match fs.resolve_ino_for_rel_path(rel_path).await {
+            Ok(ino) => fs.compute_inode_badge_info(ino).await,
+            Err(errno) => Err(errno),
+        };
+        Some(res)
+    }
+
+    pub async fn set_rel_path_pinned(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+        pinned: bool,
+    ) -> Option<Result<(PathBadgeStatus, bool, bool), i32>> {
+        let fs = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        }?;
+        let res = match fs.resolve_ino_for_rel_path(rel_path).await {
+            Ok(ino) => fs.set_inode_pinned(ino, pinned).await,
+            Err(errno) => Err(errno),
+        };
+        Some(res)
+    }
+}
+
+async fn unmount_handles_parallel_deepest_first(handles: Vec<OnlineOnlyMountHandle>) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut by_depth: std::collections::BTreeMap<usize, Vec<OnlineOnlyMountHandle>> =
+        std::collections::BTreeMap::new();
+    for h in handles {
+        let depth = h.mountpoint().components().count();
+        by_depth.entry(depth).or_default().push(h);
+    }
+    for (_depth, tier) in by_depth.into_iter().rev() {
+        let mut join_set = tokio::task::JoinSet::new();
+        for h in tier {
+            join_set.spawn(async move {
+                let _ = h.unmount().await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+}
+
+fn mount_via_fusermount(
+    mountpoint: &Path,
+    app_paths: &AppPaths,
+) -> Result<OwnedFd, FuseMountError> {
+    let (fusermount_bin, is_fuse3) =
+        find_fusermount_binary().ok_or(FuseMountError::FuseUnavailable)?;
+    let real_home = RealUserHome::resolve()?;
+
+    let mut sv = [-1i32; 2];
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
+        return Err(FuseMountError::Io(io::Error::last_os_error()));
+    }
+    let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+    let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+
+    unsafe {
+        libc::fcntl(parent_sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    let child_raw_fd = child_sock.as_raw_fd();
+    let mount_opts = if is_fuse3 {
+        "rw,nosuid,nodev,fsname=openboxsync,subtype=openboxsync"
+    } else {
+        "rw,nosuid,nodev,nonempty,fsname=openboxsync,subtype=openboxsync"
+    };
+
+    let mut cmd = std::process::Command::new(&fusermount_bin);
+    sanitize_host_command_env(&mut cmd, &real_home, Some(app_paths.root()));
+    cmd.env("_FUSE_COMMFD", child_raw_fd.to_string())
+        .arg("-o")
+        .arg(mount_opts)
+        .arg(mountpoint)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(child_raw_fd, libc::F_SETFD, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn().map_err(|e| FuseMountError::MountFailed {
+        mountpoint: mountpoint.display().to_string(),
+        reason: format!("failed spawning {}: {e}", fusermount_bin.display()),
+    })?;
+    drop(child_sock);
+
+    let recv_res = recv_fd_from_socket(parent_sock.as_raw_fd());
+    let output = child
+        .wait_with_output()
+        .map_err(|e| FuseMountError::MountFailed {
+            mountpoint: mountpoint.display().to_string(),
+            reason: e.to_string(),
+        })?;
+
+    match recv_res {
+        Ok(fuse_fd) if output.status.success() => {
+            unsafe {
+                libc::fcntl(fuse_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+                let cur_fl = libc::fcntl(fuse_fd.as_raw_fd(), libc::F_GETFL);
+                if cur_fl >= 0 {
+                    libc::fcntl(
+                        fuse_fd.as_raw_fd(),
+                        libc::F_SETFL,
+                        cur_fl | libc::O_NONBLOCK,
+                    );
+                }
+            }
+            Ok(fuse_fd)
+        }
+        Ok(_fd) => {
+            let _ = unmount_fuse_mountpoint(mountpoint);
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(FuseMountError::MountFailed {
+                mountpoint: mountpoint.display().to_string(),
+                reason: format!("fusermount exited with {}: {stderr}", output.status),
+            })
+        }
+        Err(recv_err) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                recv_err.to_string()
+            } else {
+                format!("{stderr} ({recv_err})")
+            };
+            Err(FuseMountError::MountFailed {
+                mountpoint: mountpoint.display().to_string(),
+                reason: detail,
+            })
+        }
+    }
+}
+
+fn recv_fd_from_socket(sock_fd: RawFd) -> io::Result<OwnedFd> {
+    let mut data_buf = [0u8; 16];
+    let mut iov = libc::iovec {
+        iov_base: data_buf.as_mut_ptr().cast(),
+        iov_len: data_buf.len(),
+    };
+
+    let cmsg_space = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as _;
+
+    loop {
+        let rc = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "fusermount closed control socket without sending /dev/fuse descriptor",
+            ));
+        }
+        break;
+    }
+
+    let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    if cmsg.is_null() {
+        return Err(io::Error::other("missing SCM_RIGHTS control header"));
+    }
+    let hdr = unsafe { *cmsg };
+    if hdr.cmsg_level != libc::SOL_SOCKET || hdr.cmsg_type != libc::SCM_RIGHTS {
+        return Err(io::Error::other(
+            "unexpected control message on _FUSE_COMMFD",
+        ));
+    }
+
+    let fd_ptr = unsafe { libc::CMSG_DATA(cmsg) }.cast::<RawFd>();
+    let raw_fd = unsafe { std::ptr::read_unaligned(fd_ptr) };
+    if raw_fd < 0 {
+        return Err(io::Error::other("invalid negative /dev/fuse descriptor"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
