@@ -4,6 +4,7 @@ use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::db::{StateStore, SyncMode};
 use openboxsync_core::ipc::{DaemonPhase, IpcClient, IpcPayload, IpcRequest, IpcResponse};
 use openboxsync_core::paths::{AppPaths, RealUserHome};
+use openboxsync_core::platform::strip_windows_extended_prefix_path;
 use openboxsync_core::startup::{
     initialize_sync_root, MountTable, StartupEnvironment, StartupValidator,
     DEFAULT_STALE_BOXPART_AGE,
@@ -61,8 +62,9 @@ fn make_test_env(
 #[tokio::test]
 async fn test_watcher_in_q_overflow_rescan_and_max_settle_wait_anti_starvation() {
     let tmp = TempDir::new().unwrap();
-    let paths = AppPaths::from_root(tmp.path().join("watch.home"));
-    let sync_dir = tmp.path().join("ActiveBox");
+    let base_root = strip_windows_extended_prefix_path(&fs::canonicalize(tmp.path()).unwrap());
+    let paths = AppPaths::from_root(base_root.join("watch.home"));
+    let sync_dir = base_root.join("ActiveBox");
     fs::create_dir_all(&sync_dir).unwrap();
 
     let store = StateStore::open_in_app_paths(&paths).unwrap();
@@ -70,7 +72,7 @@ async fn test_watcher_in_q_overflow_rescan_and_max_settle_wait_anti_starvation()
     store.set_machine_id("m-watch").unwrap();
     let root = initialize_sync_root(
         &store,
-        &MountTable::from_mount_points([tmp.path().to_path_buf()]),
+        &MountTable::from_mount_points([base_root]),
         "0",
         "ActiveBox",
         SyncMode::ActiveTwoWay,
@@ -130,12 +132,12 @@ async fn test_watcher_in_q_overflow_rescan_and_max_settle_wait_anti_starvation()
 #[tokio::test]
 async fn test_veracrypt_dynamic_device_id_remount_refreshes_st_dev_and_resumes_from_waiting() {
     let tmp = TempDir::new().unwrap();
-    let paths = AppPaths::from_root(tmp.path().join("veracrypt.home"));
-    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    let base_mount = strip_windows_extended_prefix_path(&fs::canonicalize(tmp.path()).unwrap());
+    let paths = AppPaths::from_root(base_mount.join("veracrypt.home"));
+    let real_home = RealUserHome::from_path(base_mount.join("real-home"));
     fs::create_dir_all(real_home.path()).unwrap();
 
-    let base_mount = tmp.path().to_path_buf();
-    let mount_point = tmp.path().join("mnt").join("veracrypt1");
+    let mount_point = base_mount.join("mnt").join("veracrypt1");
     let sync_dir = mount_point.join("BoxEncrypted");
     fs::create_dir_all(&sync_dir).unwrap();
 
@@ -286,16 +288,16 @@ async fn test_status_ipc_remains_responsive_during_slow_active_sync() {
         .await;
 
     let tmp = TempDir::new().unwrap();
-    let paths = AppPaths::from_root(tmp.path().join("resp.home"));
-    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    let base_mp = strip_windows_extended_prefix_path(&fs::canonicalize(tmp.path()).unwrap());
+    let paths = AppPaths::from_root(base_mp.join("resp.home"));
+    let real_home = RealUserHome::from_path(base_mp.join("real-home"));
     fs::create_dir_all(real_home.path()).unwrap();
-    let sync_dir = tmp.path().join("Box");
+    let sync_dir = base_mp.join("Box");
     fs::create_dir_all(&sync_dir).unwrap();
 
     let store = StateStore::open_in_app_paths(&paths).unwrap();
     store.set_initialized(true).unwrap();
     store.set_machine_id("m-resp").unwrap();
-    let base_mp = tmp.path().to_path_buf();
     initialize_sync_root(
         &store,
         &MountTable::from_mount_points([base_mp.clone()]),

@@ -461,11 +461,11 @@ pub fn sweep_stale_appimage_update_artifacts(target_appimage_path: &Path) {
 }
 
 fn is_pid_currently_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
     #[cfg(unix)]
     {
+        if pid == 0 {
+            return false;
+        }
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }

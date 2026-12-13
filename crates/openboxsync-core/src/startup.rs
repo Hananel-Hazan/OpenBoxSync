@@ -616,16 +616,14 @@ pub fn probe_fuse_available() -> bool {
 /// Test helper: returns `true` when `/dev/fuse` is available; panics fail-closed on Linux when
 /// `OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS=1` is set and `/dev/fuse` or `fusermount3` is unavailable.
 pub fn require_or_probe_fuse_for_tests() -> bool {
-    if probe_fuse_available() {
-        return true;
-    }
+    let available = probe_fuse_available();
     #[cfg(target_os = "linux")]
-    if real_seam_tests_required() {
+    if !available && real_seam_tests_required() {
         panic!(
             "{REQUIRE_REAL_SEAM_TESTS_ENV_VAR}=1 requires /dev/fuse and fusermount3 (or fusermount) to be available on Linux"
         );
     }
-    false
+    available
 }
 
 /// Unmounts a FUSE mountpoint lazily (`fusermount3 -uz` / `fusermount -uz`, with `umount2(MNT_DETACH)`
