@@ -2467,6 +2467,11 @@ impl StateStore {
             upsert_tracked_item_conn(&tx, item)?;
         }
         tx.commit()?;
+        if items.len() >= 1_000 {
+            // Complete and truncate the multi-megabyte bulk-import WAL immediately so the next
+            // small interactive write transaction never stalls on a deferred `walRestart` sync.
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok(())
     }
 
@@ -2507,6 +2512,9 @@ impl StateStore {
             }
         }
         tx.commit()?;
+        if items.len() >= 1_000 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok(())
     }
 

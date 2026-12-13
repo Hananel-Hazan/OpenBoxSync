@@ -1983,11 +1983,30 @@ async fn test_fuse_readonly_403_preserves_local_copy_and_folder_crud_and_move_ro
     assert_eq!(moved_shared, orig_bytes);
     assert_eq!(moved_ro_copy, user_edit);
 
-    // Unlinking the local preserved copy removes it locally without touching Box.
+    // Unlinking the local preserved copy (even while an open reader handle has not yet released,
+    // matching Linux FUSE's asynchronous `FUSE_RELEASE` after `close(2)`) removes the directory
+    // entry immediately without resurrecting from the dirty overlay or touching Box.
     let relocated_unlink = moved_mount_dir.clone();
+    let expected_ro = user_edit.clone();
     tokio::task::spawn_blocking(move || {
-        fs::remove_file(relocated_unlink.join(&preserved_name)).unwrap();
-        assert!(!relocated_unlink.join(&preserved_name).exists());
+        use std::io::Read;
+        let ro_path = relocated_unlink.join(&preserved_name);
+        let mut open_reader = fs::File::open(&ro_path).unwrap();
+        fs::remove_file(&ro_path).unwrap();
+        assert!(!ro_path.exists());
+        let remaining_names: Vec<String> = fs::read_dir(&relocated_unlink)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !remaining_names.contains(&preserved_name),
+            "unlinked read-only local copy must not reappear in readdir while open: {remaining_names:?}"
+        );
+        let mut buf = Vec::new();
+        open_reader.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, expected_ro);
+        drop(open_reader);
+        assert!(!ro_path.exists());
     })
     .await
     .unwrap();

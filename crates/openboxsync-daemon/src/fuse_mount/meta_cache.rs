@@ -108,6 +108,10 @@ pub(crate) struct MetadataTable {
     pub dir_cache: HashMap<u64, CachedDirListing>,
     #[allow(dead_code)]
     pub negative_cache: HashMap<(u64, String), NegativeCacheEntry>,
+    /// Tracks open-but-unlinked inodes by normalized `rel_path` until `FUSE_RELEASE` completes
+    /// deferred staging cleanup, preventing `op_lookup` or `readdir` from resurrecting a deleted
+    /// `LocalDirtyOnlyFile` during the asynchronous gap between userspace `close(2)` and `op_release`.
+    pub unlinked_inos_by_rel: HashMap<String, HashSet<u64>>,
 }
 
 impl MetadataTable {
@@ -148,6 +152,7 @@ impl MetadataTable {
             children_by_parent: HashMap::new(),
             dir_cache: HashMap::new(),
             negative_cache: HashMap::new(),
+            unlinked_inos_by_rel: HashMap::new(),
         }
     }
 
@@ -424,6 +429,26 @@ impl MetadataTable {
             .unwrap_or(0)
     }
 
+    pub(crate) fn has_pending_unlinked_rel(&self, rel_path: &str) -> bool {
+        let norm = normalize_rel(rel_path);
+        self.unlinked_inos_by_rel
+            .get(&norm)
+            .is_some_and(|set| !set.is_empty())
+    }
+
+    pub(crate) fn clear_unlinked_ino_rel(&mut self, ino: u64, rel_path: &str) {
+        let norm = normalize_rel(rel_path);
+        let remove_key = if let Some(set) = self.unlinked_inos_by_rel.get_mut(&norm) {
+            set.remove(&ino);
+            set.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.unlinked_inos_by_rel.remove(&norm);
+        }
+    }
+
     /// Detaches an open inode from all directory/path/box_id indexes (`st_nlink = 0`) while keeping
     /// its `InodeRecord` alive in `self.inodes` until its last open file handle closes.
     pub(crate) fn mark_inode_unlinked_while_open(&mut self, ino: u64) {
@@ -442,6 +467,10 @@ impl MetadataTable {
             }
             _ => None,
         };
+        self.unlinked_inos_by_rel
+            .entry(normalize_rel(&rel))
+            .or_default()
+            .insert(ino);
         if self.by_rel_path.get(&rel) == Some(&ino) {
             self.by_rel_path.remove(&rel);
         }
@@ -466,6 +495,7 @@ impl MetadataTable {
             return None;
         }
         let removed = self.inodes.remove(&ino)?;
+        self.clear_unlinked_ino_rel(ino, &removed.rel_path);
         if self.by_rel_path.get(&removed.rel_path) == Some(&ino) {
             self.by_rel_path.remove(&removed.rel_path);
         }

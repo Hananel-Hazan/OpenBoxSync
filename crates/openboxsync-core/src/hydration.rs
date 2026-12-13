@@ -3893,6 +3893,15 @@ impl WritableStagingHandle {
         self.closed = true;
         Ok(updated)
     }
+
+    /// Releases the open-writer guard on an unlinked staging handle without writing updated
+    /// metadata back into `dirty_staging_files` (preventing a stale handle closed after `unlink`
+    /// from overwriting a newly recreated file at the same relative path).
+    pub fn close_discarded(mut self) {
+        self.manager
+            .decrement_writer(self.sync_root_id, &self.rel_path);
+        self.closed = true;
+    }
 }
 
 impl Drop for WritableStagingHandle {

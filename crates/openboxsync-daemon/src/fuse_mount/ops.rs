@@ -1113,7 +1113,9 @@ impl OnlineOnlyFs {
             if parent_part != folder_rel_path || base_name.is_empty() {
                 continue;
             }
-            if meta.by_rel_path.contains_key(&d.rel_path) {
+            if meta.by_rel_path.contains_key(&d.rel_path)
+                || meta.has_pending_unlinked_rel(&d.rel_path)
+            {
                 continue;
             }
             let p_box = if d.parent_box_id.is_empty() {
@@ -1233,7 +1235,7 @@ impl OnlineOnlyFs {
                 meta.get(ino)
                     .is_some_and(|r| !r.unlinked && r.parent_ino == parent_ino && r.name == name)
                     .then_some(ino)
-            } else if !is_scratch {
+            } else if !is_scratch && !meta.has_pending_unlinked_rel(&child_rel) {
                 if let Some(d) = self.overlay.get_dirty_by_rel(&child_rel) {
                     if d.box_file_id.is_none() {
                         let p_box = if d.parent_box_id.is_empty() {
@@ -1855,7 +1857,12 @@ impl OnlineOnlyFs {
         } else {
             let w = self
                 .hydration
-                .open_writable_new(self.root.id, &parent_box_id, &child_rel, truncate)
+                .open_writable_new(
+                    self.root.id,
+                    &parent_box_id,
+                    &child_rel,
+                    truncate || existing_rec.is_none(),
+                )
                 .await
                 .map_err(hydration_err_to_errno)?;
             (
@@ -2789,29 +2796,36 @@ impl OnlineOnlyFs {
             }
             let backing = rec.backing.clone();
             let rel = rec.rel_path.clone();
-            if rec.nlookup == 0 {
+            let nlookup = rec.nlookup;
+            meta.clear_unlinked_ino_rel(ino, &rel);
+            let rel_recreated = meta.by_rel_path.get(&rel).is_some_and(|&cur| cur != ino);
+            if nlookup == 0 {
                 meta.remove_inode_completely(ino);
             }
-            Some((backing, rel))
+            Some((backing, rel, rel_recreated))
         };
 
-        if let Some((backing, rel)) = cleanup_action {
+        if let Some((backing, rel, rel_recreated)) = cleanup_action {
             match backing {
                 NodeBacking::LocalScratchFile { scratch_path, .. } => {
                     let _ = fs::remove_file(scratch_path);
                 }
                 NodeBacking::LocalDirtyOnlyFile { .. } => {
-                    let _ = self
-                        .hydration
-                        .discard_dirty_staging(self.root.id, &rel, None)
-                        .await;
-                    self.refresh_overlay();
+                    if !rel_recreated {
+                        let _ = self
+                            .hydration
+                            .discard_dirty_staging(self.root.id, &rel, None)
+                            .await;
+                        self.refresh_overlay();
+                    }
                 }
                 NodeBacking::RemoteFile { box_id, .. } => {
-                    let _ = self
-                        .hydration
-                        .discard_dirty_staging(self.root.id, &rel, Some(&box_id))
-                        .await;
+                    if !rel_recreated {
+                        let _ = self
+                            .hydration
+                            .discard_dirty_staging(self.root.id, &rel, Some(&box_id))
+                            .await;
+                    }
                     self.hydration
                         .invalidate_file_blocks_except_etag(&box_id, None);
                     self.refresh_overlay();
@@ -2859,11 +2873,16 @@ impl OnlineOnlyFs {
                 let closed_rel = {
                     let mut guard = promoted_writer.lock().await;
                     if let Some(w) = guard.take() {
-                        match w.sync_and_close() {
-                            Ok(dirty) => Some(dirty.rel_path),
-                            Err(err) => {
-                                tracing::warn!(error = %err, "failed closing promoted writable staging handle");
-                                None
+                        if is_unlinked {
+                            w.close_discarded();
+                            None
+                        } else {
+                            match w.sync_and_close() {
+                                Ok(dirty) => Some(dirty.rel_path),
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed closing promoted writable staging handle");
+                                    None
+                                }
                             }
                         }
                     } else {
@@ -2896,11 +2915,16 @@ impl OnlineOnlyFs {
                 let closed_rel = {
                     let mut guard = writer.lock().await;
                     if let Some(w) = guard.take() {
-                        match w.sync_and_close() {
-                            Ok(dirty) => Some(dirty.rel_path),
-                            Err(err) => {
-                                tracing::warn!(error = %err, "failed closing writable staging handle");
-                                None
+                        if is_unlinked {
+                            w.close_discarded();
+                            None
+                        } else {
+                            match w.sync_and_close() {
+                                Ok(dirty) => Some(dirty.rel_path),
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed closing writable staging handle");
+                                    None
+                                }
                             }
                         }
                     } else {
@@ -3432,16 +3456,19 @@ impl OnlineOnlyFs {
             self.refresh_overlay();
         }
 
+        let neg_ttl = NEGATIVE_GENERAL_LOOKUP_TTL.min(self.config.dir_cache_ttl);
         let deferred_while_open = {
             let mut meta = self.meta.lock().await;
             let still_open = meta.get(target_rec.ino).is_some_and(|r| r.open_handles > 0);
-            if still_open {
+            let deferred = if still_open {
                 meta.mark_inode_unlinked_while_open(target_rec.ino);
                 true
             } else {
                 meta.remove_inode_completely(target_rec.ino);
                 false
-            }
+            };
+            meta.record_negative_lookup(parent_ino, name, neg_ttl);
+            deferred
         };
 
         if !deferred_while_open {
@@ -3503,11 +3530,12 @@ impl OnlineOnlyFs {
                     )
             });
             has_local_inodes
-                || !self
+                || self
                     .overlay
                     .snapshot_by_prefix(&target_rec.rel_path)
                     .0
-                    .is_empty()
+                    .iter()
+                    .any(|d| !meta.has_pending_unlinked_rel(&d.rel_path))
         };
         if has_local_children {
             return Err(libc::ENOTEMPTY);
@@ -3542,8 +3570,10 @@ impl OnlineOnlyFs {
             _ => return Err(libc::ENOTDIR),
         }
 
+        let neg_ttl = NEGATIVE_GENERAL_LOOKUP_TTL.min(self.config.dir_cache_ttl);
         let mut meta = self.meta.lock().await;
         meta.remove_inode_completely(target_rec.ino);
+        meta.record_negative_lookup(parent_ino, name, neg_ttl);
         Ok(())
     }
 
