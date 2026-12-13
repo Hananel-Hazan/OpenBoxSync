@@ -254,13 +254,7 @@ impl OnlineOnlyMountHandle {
                 let _ = tx.send(true);
             }
         }
-        {
-            let mut active = self.fs.active_hydrations.lock().await;
-            for prog in active.values_mut() {
-                prog.cancelled = true;
-                let _ = prog.cancel_tx.send(true);
-            }
-        }
+        self.fs.hydration_progress.cancel_all();
         let mp = self.mountpoint.clone();
         let unmount_res = tokio::task::spawn_blocking(move || unmount_fuse_mountpoint(&mp))
             .await

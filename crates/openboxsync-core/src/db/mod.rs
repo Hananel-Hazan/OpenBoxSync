@@ -1,0 +1,1751 @@
+pub mod alerts;
+pub mod config_snapshot;
+pub mod hydration;
+pub mod ignore;
+pub mod schema;
+pub mod tracked;
+
+pub use self::alerts::{
+    format_rejection_signature, ActivityEntry, NewActivityEntry, NewRejectedUpload, RejectedUpload,
+};
+pub use self::config_snapshot::{
+    AppConfigSnapshot, HydrationConfigSnapshot, RootConfigSnapshot, RootExclusionRuleSnapshot,
+    APP_CONFIG_SNAPSHOT_VERSION,
+};
+pub use self::hydration::{
+    DirtyStagingFile, DirtyStagingState, HydrationSettings, NewDirtyStagingFile, NewPinnedItem,
+    PinnedItem,
+};
+pub use self::ignore::{
+    ExclusionRule, NoisyFolderCandidate, NoisyFolderKind, NoisyFolderThresholds,
+    TrackedIgnorePreview, UntrackIgnoredReport,
+};
+pub use self::tracked::{
+    DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TransferSession,
+};
+
+use self::schema::{
+    migrate_v1_sync_roots_if_needed, migrate_v2_lean_indexes_if_needed,
+    migrate_v3_rejected_uploads_if_needed, reclaim_space_conn, SCHEMA_SQL,
+};
+use crate::ignore::IgnoreFilter;
+use crate::paths::{ensure_dir_0700, AppPaths};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use thiserror::Error;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+/// Maximum rows retained in `activity_log` by the SQLite ring-buffer trigger.
+pub const ACTIVITY_LOG_MAX_ROWS: usize = 1000;
+
+/// Fixed HTTP `Range` read-block size used by the `OnlineOnly` hydration cache (`4 MiB`).
+pub const DEFAULT_HYDRATION_BLOCK_BYTES: u64 = 4 * 1024 * 1024;
+/// Default maximum disk budget for clean unpinned `OnlineOnly` hydration blocks (`2 GiB`).
+pub const DEFAULT_HYDRATION_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default idle timeout (`300s` = 5 minutes) after which closed clean unpinned blocks are swept to `0 bytes`.
+pub const DEFAULT_HYDRATION_IDLE_EVICT_SECS: u64 = 300;
+/// Default unpinned file size threshold (`2 MiB`) above which background thumbnailers/indexers are blocked.
+pub const DEFAULT_THUMBNAILER_GUARD_BYTES: u64 = 2 * 1024 * 1024;
+/// Default periodic local disk scan interval for `LowFreqClone` roots (`86,400s` = 24 hours).
+pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// Minimum allowed periodic scan interval (`60s`).
+pub const MIN_LOW_FREQ_SCAN_INTERVAL_SECS: u64 = 60;
+
+/// Persisted bandwidth rate limits (`0` = unlimited, in KiB/s) and `LowFreqClone` scan interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferRuntimeSettings {
+    pub max_upload_kbps: u64,
+    pub max_download_kbps: u64,
+    pub low_freq_scan_interval_secs: u64,
+}
+
+impl Default for TransferRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            max_upload_kbps: 0,
+            max_download_kbps: 0,
+            low_freq_scan_interval_secs: DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("SQLite integrity quick_check failed: {}", .0.join("; "))]
+    IntegrityFailed(Vec<String>),
+
+    #[error("invalid database enum value: {0}")]
+    InvalidEnum(String),
+
+    #[error("record not found: {0}")]
+    NotFound(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    ActiveTwoWay,
+    LowFreqClone,
+    OnlineOnly,
+    BackupUploadOnly,
+}
+
+impl SyncMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveTwoWay => "active_two_way",
+            Self::LowFreqClone => "low_freq_clone",
+            Self::OnlineOnly => "online_only",
+            Self::BackupUploadOnly => "backup_upload_only",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "active_two_way" => Ok(Self::ActiveTwoWay),
+            "low_freq_clone" => Ok(Self::LowFreqClone),
+            "online_only" => Ok(Self::OnlineOnly),
+            "backup_upload_only" => Ok(Self::BackupUploadOnly),
+            other => Err(DbError::InvalidEnum(format!("sync_mode `{other}`"))),
+        }
+    }
+
+    /// Parses CLI-friendly snake_case or kebab-case sync mode strings.
+    pub fn parse_cli(s: &str) -> Result<Self, DbError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active_two_way" | "active-two-way" => Ok(Self::ActiveTwoWay),
+            "low_freq_clone" | "low-freq-clone" => Ok(Self::LowFreqClone),
+            "online_only" | "online-only" => Ok(Self::OnlineOnly),
+            "backup_upload_only" | "backup-upload-only" | "backup_only" | "backup-only" => {
+                Ok(Self::BackupUploadOnly)
+            }
+            other => Err(DbError::InvalidEnum(format!("sync_mode `{other}`"))),
+        }
+    }
+
+    /// Returns `true` when this sync mode watches local filesystem mutations via `inotify`.
+    pub fn uses_inotify(self) -> bool {
+        matches!(self, Self::ActiveTwoWay)
+    }
+
+    /// Returns `true` when this sync mode strictly reads local files and never mutates local disk.
+    pub fn is_read_only_local(self) -> bool {
+        matches!(self, Self::BackupUploadOnly)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemType {
+    File,
+    Folder,
+}
+
+impl ItemType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "file" => Ok(Self::File),
+            "folder" => Ok(Self::Folder),
+            other => Err(DbError::InvalidEnum(format!("item_type `{other}`"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    Synced,
+    PendingUpload,
+    PendingDownload,
+    ConflictPendingUser,
+    Error,
+}
+
+impl SyncState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::PendingUpload => "pending_upload",
+            Self::PendingDownload => "pending_download",
+            Self::ConflictPendingUser => "conflict_pending_user",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "synced" => Ok(Self::Synced),
+            "pending_upload" => Ok(Self::PendingUpload),
+            "pending_download" => Ok(Self::PendingDownload),
+            "conflict_pending_user" => Ok(Self::ConflictPendingUser),
+            "error" => Ok(Self::Error),
+            other => Err(DbError::InvalidEnum(format!("sync_state `{other}`"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Upload,
+    Download,
+}
+
+impl TransferDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Download => "download",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "upload" => Ok(Self::Upload),
+            "download" => Ok(Self::Download),
+            other => Err(DbError::InvalidEnum(format!("direction `{other}`"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl ActivityLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "debug" => Ok(Self::Debug),
+            "info" => Ok(Self::Info),
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            other => Err(DbError::InvalidEnum(format!("level `{other}`"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExclusionRuleType {
+    BoxItemId,
+    RelPath,
+    Glob,
+}
+
+impl ExclusionRuleType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BoxItemId => "box_item_id",
+            Self::RelPath => "rel_path",
+            Self::Glob => "glob",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "box_item_id" => Ok(Self::BoxItemId),
+            "rel_path" => Ok(Self::RelPath),
+            "glob" => Ok(Self::Glob),
+            other => Err(DbError::InvalidEnum(format!("rule_type `{other}`"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadRejectionReason {
+    Forbidden,
+    FileSizeLimitExceeded,
+    StorageQuotaExceeded,
+    NameConflict,
+    CaseCollision,
+    InvalidName,
+}
+
+impl UploadRejectionReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbidden => "forbidden",
+            Self::FileSizeLimitExceeded => "file_size_limit_exceeded",
+            Self::StorageQuotaExceeded => "storage_quota_exceeded",
+            Self::NameConflict => "name_conflict",
+            Self::CaseCollision => "case_collision",
+            Self::InvalidName => "invalid_name",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Forbidden => "403 Read-Only",
+            Self::FileSizeLimitExceeded => "413 File Size Limit",
+            Self::StorageQuotaExceeded => "507 Quota Full",
+            Self::NameConflict => "409 Name Conflict",
+            Self::CaseCollision => "Case Collision",
+            Self::InvalidName => "Invalid Box Name",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "forbidden" => Ok(Self::Forbidden),
+            "file_size_limit_exceeded" => Ok(Self::FileSizeLimitExceeded),
+            "storage_quota_exceeded" => Ok(Self::StorageQuotaExceeded),
+            "name_conflict" => Ok(Self::NameConflict),
+            "case_collision" => Ok(Self::CaseCollision),
+            "invalid_name" => Ok(Self::InvalidName),
+            other => Err(DbError::InvalidEnum(format!("rejection_reason `{other}`"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PragmaStatus {
+    pub journal_mode: String,
+    pub synchronous: i64,
+    pub foreign_keys: i64,
+    pub auto_vacuum: i64,
+    pub wal_autocheckpoint: i64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub page_size: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRoot {
+    pub id: i64,
+    pub box_folder_id: String,
+    pub name: String,
+    pub sync_mode: SyncMode,
+    pub local_path: String,
+    pub local_override_path: Option<String>,
+    pub root_marker_uuid: String,
+    pub expected_mount_point: Option<String>,
+    pub expected_device_id: Option<i64>,
+    pub enabled: bool,
+    pub last_full_scan_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewSyncRoot {
+    pub box_folder_id: String,
+    pub name: String,
+    pub sync_mode: SyncMode,
+    pub local_path: String,
+    pub local_override_path: Option<String>,
+    pub root_marker_uuid: String,
+    pub expected_mount_point: Option<String>,
+    pub expected_device_id: Option<i64>,
+    pub enabled: bool,
+}
+
+pub const OP_PRIORITY_INTERACTIVE: i32 = 1;
+/// Priority tier for incremental local/remote/FUSE sync operations.
+pub const OP_PRIORITY_INCREMENTAL_SYNC: i32 = 2;
+/// Priority tier for high-priority or fast small-root heavy background scans.
+pub const OP_PRIORITY_HEAVY_BACKGROUND: i32 = 3;
+/// Priority tier for normal large-root heavy background scans.
+pub const OP_PRIORITY_HEAVY_BACKGROUND_NORMAL: i32 = 4;
+/// Priority tier for explicitly deprioritized low-priority heavy background scans.
+pub const OP_PRIORITY_HEAVY_BACKGROUND_LOW: i32 = 5;
+/// Upper bound of runnable background operation priorities when unpaused.
+pub const OP_PRIORITY_BACKGROUND_MAX: i32 = OP_PRIORITY_HEAVY_BACKGROUND_LOW;
+
+/// User-configurable scan priority for scheduled `LowFreqClone` / `BackupUploadOnly` sync roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RootScanPriority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+impl RootScanPriority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "high" => Some(Self::High),
+            "normal" | "default" => Some(Self::Normal),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+
+    pub fn to_background_op_priority(self) -> i32 {
+        match self {
+            Self::High => OP_PRIORITY_HEAVY_BACKGROUND,
+            Self::Normal => OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            Self::Low => OP_PRIORITY_HEAVY_BACKGROUND_LOW,
+        }
+    }
+}
+
+/// Per-root local deletion handling policy for `BackupUploadOnly` roots (persisted in SQLite `meta`
+/// under `backup_delete_policy:<root_id>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupDeletePolicy {
+    /// Mirror local deletions to Box Trash, protected by the default `>50` mass-delete safety guard.
+    #[default]
+    MirrorWithGuard,
+    /// Append-only archival backup: keep previously uploaded copies safely on Box forever when
+    /// deleted locally (untrack locally from SQLite with zero Box `DELETE` calls and zero pauses).
+    KeepOnBox,
+    /// Mirror local deletions to Box Trash with a custom per-root bulk-delete safety limit.
+    MirrorWithLimit(usize),
+}
+
+impl BackupDeletePolicy {
+    pub fn as_meta_string(self) -> String {
+        match self {
+            Self::MirrorWithGuard => "mirror".to_string(),
+            Self::KeepOnBox => "keep_on_box".to_string(),
+            Self::MirrorWithLimit(limit) => format!("limit:{}", limit.max(1)),
+        }
+    }
+
+    pub fn short_label(self) -> String {
+        match self {
+            Self::MirrorWithGuard => "mirror (50-file guard)".to_string(),
+            Self::KeepOnBox => "keep-on-box (archive)".to_string(),
+            Self::MirrorWithLimit(limit) => format!("mirror (limit {limit})"),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "mirror" | "mirror_with_guard" | "mirror-with-guard" | "default" | "guard" => {
+                Some(Self::MirrorWithGuard)
+            }
+            "keep" | "keep_on_box" | "keep-on-box" | "archive" | "append" | "append-only"
+            | "append_only" => Some(Self::KeepOnBox),
+            _ => {
+                let num_str = norm
+                    .strip_prefix("limit:")
+                    .or_else(|| norm.strip_prefix("limit="))
+                    .or_else(|| norm.strip_prefix("max:"))
+                    .or_else(|| norm.strip_prefix("max="))?;
+                let parsed = num_str.trim().parse::<usize>().ok()?;
+                (parsed >= 1).then_some(Self::MirrorWithLimit(parsed))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingOpStatus {
+    Queued,
+    Running,
+    Preempted,
+}
+
+impl PendingOpStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Preempted => "preempted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "preempted" => Ok(Self::Preempted),
+            other => Err(DbError::InvalidEnum(format!("pending_op_status `{other}`"))),
+        }
+    }
+}
+
+/// Lifecycle snapshot of the previous `openboxsync` daemon run persisted in SQLite `meta`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviousDaemonRun {
+    pub unclean_shutdown: bool,
+    pub previous_pid: Option<u32>,
+    pub started_at: Option<String>,
+    pub last_clean_shutdown_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOperation {
+    pub id: i64,
+    pub priority: i32,
+    pub op_kind: String,
+    pub dedup_key: String,
+    pub sync_root_id: Option<i64>,
+    pub label: String,
+    pub payload_json: String,
+    pub status: PendingOpStatus,
+    pub attempts: i64,
+    pub not_before: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPendingOperation {
+    pub priority: i32,
+    pub op_kind: String,
+    pub dedup_key: String,
+    pub sync_root_id: Option<i64>,
+    pub label: String,
+    pub payload_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeselectReport {
+    pub deleted_items: usize,
+    pub deleted_sessions: usize,
+    pub freed_pages_before_vacuum: i64,
+    pub reclaimed_pages: i64,
+}
+
+/// Self-cleaning SQLite state store backed by `WAL` + `auto_vacuum = INCREMENTAL`.
+/// Never stores unselected remote Box items or unpinned clean `OnlineOnly` items.
+pub struct StateStore {
+    pub(super) conn: Mutex<Connection>,
+    pub(super) may_have_dirty_staging: AtomicBool,
+    pub(super) may_have_pending_operations: AtomicBool,
+}
+
+impl StateStore {
+    /// Opens (or initializes) the SQLite database inside `paths.db_path()`.
+    pub fn open_in_app_paths(paths: &AppPaths) -> Result<Self, DbError> {
+        Self::open_in_app_paths_for_mode(paths, false)
+    }
+
+    /// Opens (or initializes) the SQLite database inside `paths.db_path()`, preserving `0755` on
+    /// `<state_root>` when `system_mode` is `true` while still locking `state.sqlite*` to `0600`.
+    pub fn open_in_app_paths_for_mode(
+        paths: &AppPaths,
+        system_mode: bool,
+    ) -> Result<Self, DbError> {
+        paths.ensure_dirs_for_mode(system_mode)?;
+        Self::open_with_parent_mode(&paths.db_path(), system_mode)
+    }
+
+    /// Opens (or initializes) the SQLite database at `path`, configuring `auto_vacuum = INCREMENTAL`,
+    /// `WAL`, `foreign_keys = ON`, migrating legacy `sync_roots` `CHECK` constraints if needed,
+    /// and creating all schema tables + ring-buffer trigger.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        Self::open_with_parent_mode(path, false)
+    }
+
+    /// Opens an ephemeral in-memory SQLite state store with the full schema (zero disk footprint),
+    /// used by standalone restore operations and unit tests.
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            may_have_dirty_staging: AtomicBool::new(false),
+            may_have_pending_operations: AtomicBool::new(false),
+        };
+        store.set_meta("schema_version", "3")?;
+        Ok(store)
+    }
+
+    fn open_with_parent_mode(path: &Path, preserve_public_parent: bool) -> Result<Self, DbError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if preserve_public_parent {
+                    fs::create_dir_all(parent)?;
+                } else {
+                    ensure_dir_0700(parent)?;
+                }
+            }
+        }
+
+        let mut conn = Connection::open(path)?;
+        #[cfg(unix)]
+        if path.exists() {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+
+        // auto_vacuum must be configured BEFORE creating tables (or followed by VACUUM if tables exist).
+        let current_auto_vacuum: i64 =
+            conn.query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))?;
+        if current_auto_vacuum != 2 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            let existing_tables: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%';",
+                [],
+                |row| row.get(0),
+            )?;
+            if existing_tables > 0 {
+                conn.execute_batch("VACUUM;")?;
+            }
+        }
+
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA foreign_keys = ON;
+            PRAGMA wal_autocheckpoint = 1000;
+            PRAGMA busy_timeout = 5000;
+            ",
+        )?;
+
+        migrate_v1_sync_roots_if_needed(&mut conn)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        migrate_v2_lean_indexes_if_needed(&mut conn)?;
+        migrate_v3_rejected_uploads_if_needed(&mut conn)?;
+        conn.execute_batch(
+            "INSERT INTO tracked_root_counts (sync_root_id, item_count)
+             SELECT s.id, (SELECT COUNT(*) FROM tracked_items t WHERE t.sync_root_id = s.id)
+             FROM sync_roots s
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM tracked_root_counts c WHERE c.sync_root_id = s.id
+             );",
+        )?;
+
+        let store = Self {
+            conn: Mutex::new(conn),
+            may_have_dirty_staging: AtomicBool::new(true),
+            may_have_pending_operations: AtomicBool::new(true),
+        };
+        if store.get_meta("schema_version")?.as_deref() != Some("3") {
+            store.set_meta("schema_version", "3")?;
+        }
+
+        #[cfg(unix)]
+        {
+            if path.exists() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let sidecar_path = PathBuf::from(sidecar);
+                if sidecar_path.exists() {
+                    let _ = fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+
+        Ok(store)
+    }
+
+    /// Lock-free hint returning `false` when `dirty_staging_files` has been verified empty and no
+    /// dirty staging mutations have occurred since.
+    pub fn may_have_dirty_staging(&self) -> bool {
+        self.may_have_dirty_staging.load(Ordering::Acquire)
+    }
+
+    /// Lock-free hint returning `false` when `pending_operations` has been verified empty and no
+    /// operation enqueue/requeue mutations have occurred since.
+    pub fn may_have_pending_operations(&self) -> bool {
+        self.may_have_pending_operations.load(Ordering::Acquire)
+    }
+
+    pub(super) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns the parent directory of the opened SQLite file (`<state_root>`), if file-backed.
+    pub fn state_root_dir(&self) -> Option<PathBuf> {
+        self.lock_conn()
+            .path()
+            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+    }
+
+    /// Reads active SQLite PRAGMA settings and page statistics.
+    pub fn pragma_status(&self) -> Result<PragmaStatus, DbError> {
+        let conn = self.lock_conn();
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        let synchronous: i64 = conn.query_row("PRAGMA synchronous;", [], |r| r.get(0))?;
+        let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+        let wal_autocheckpoint: i64 =
+            conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
+        let freelist_count: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+        let page_size: i64 = conn.query_row("PRAGMA page_size;", [], |r| r.get(0))?;
+
+        Ok(PragmaStatus {
+            journal_mode,
+            synchronous,
+            foreign_keys,
+            auto_vacuum,
+            wal_autocheckpoint,
+            page_count,
+            freelist_count,
+            page_size,
+        })
+    }
+
+    /// Runs `PRAGMA quick_check;` and verifies every returned row is `"ok"`.
+    pub fn quick_check(&self) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("PRAGMA quick_check;")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut failures = Vec::new();
+        for row in rows {
+            let line = row?;
+            if !line.eq_ignore_ascii_case("ok") {
+                failures.push(line);
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(DbError::IntegrityFailed(failures))
+        }
+    }
+
+    /// Returns SQLite `EXPLAIN QUERY PLAN` detail strings for `sql`, enabling regression tests
+    /// to assert that hot-path queries always use B-tree index seeks rather than full-table scans.
+    pub fn explain_query_plan(&self, sql: &str) -> Result<Vec<String>, DbError> {
+        let conn = self.lock_conn();
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&explain_sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(3))?;
+        let mut details = Vec::new();
+        for row in rows {
+            details.push(row?);
+        }
+        Ok(details)
+    }
+
+    /// Runs full `PRAGMA integrity_check;` (validating B-trees, indexes, and constraints)
+    /// and verifies every returned row is `"ok"`. Used automatically when recovering from an
+    /// unclean previous daemon shutdown.
+    pub fn integrity_check(&self) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare("PRAGMA integrity_check;")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut failures = Vec::new();
+        for row in rows {
+            let line = row?;
+            if !line.eq_ignore_ascii_case("ok") {
+                failures.push(line);
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(DbError::IntegrityFailed(failures))
+        }
+    }
+
+    /// Reclaims freelist pages via `PRAGMA incremental_vacuum;` and truncates the WAL file.
+    /// Returns the number of freelist pages reclaimed.
+    pub fn reclaim_space(&self) -> Result<i64, DbError> {
+        let conn = self.lock_conn();
+        reclaim_space_conn(&conn)
+    }
+
+    /// Fast startup variant of [`Self::reclaim_space`]: skips `incremental_vacuum` and full
+    /// `wal_checkpoint(TRUNCATE)` when `freelist_count == 0` and the WAL file is small (`< 4 MiB`).
+    pub fn reclaim_space_for_startup(&self) -> Result<i64, DbError> {
+        const STARTUP_WAL_TRUNCATE_MIN_BYTES: u64 = 4 * 1024 * 1024;
+        let conn = self.lock_conn();
+        let before: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+        if before <= 0 {
+            let wal_large = conn
+                .path()
+                .filter(|p| !p.is_empty())
+                .map(|p| PathBuf::from(format!("{p}-wal")))
+                .and_then(|wal_path| fs::metadata(wal_path).ok())
+                .is_some_and(|m| m.len() >= STARTUP_WAL_TRUNCATE_MIN_BYTES);
+            if !wal_large {
+                return Ok(0);
+            }
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            return Ok(0);
+        }
+        reclaim_space_conn(&conn)
+    }
+
+    // --- meta ---
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.lock_conn();
+        let val = conn
+            .query_row("SELECT value FROM meta WHERE key = ?1;", [key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        conn.execute(
+            "INSERT INTO meta (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+            params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute("DELETE FROM meta WHERE key = ?1;", [key])?;
+        Ok(changed > 0)
+    }
+
+    pub fn is_initialized(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("initialized")?.as_deref() == Some("true"))
+    }
+
+    pub fn set_initialized(&self, initialized: bool) -> Result<(), DbError> {
+        self.set_meta("initialized", if initialized { "true" } else { "false" })
+    }
+
+    pub fn machine_id(&self) -> Result<Option<String>, DbError> {
+        self.get_meta("machine_id")
+    }
+
+    pub fn set_machine_id(&self, machine_id: &str) -> Result<(), DbError> {
+        self.set_meta("machine_id", machine_id)
+    }
+
+    pub fn autostart_enabled(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("autostart_enabled")?.as_deref() == Some("true"))
+    }
+
+    pub fn set_autostart_enabled_meta(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_meta("autostart_enabled", if enabled { "true" } else { "false" })
+    }
+
+    pub fn desktop_shortcut_enabled(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("desktop_shortcut_enabled")?.as_deref() == Some("true"))
+    }
+
+    pub fn set_desktop_shortcut_enabled_meta(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_meta(
+            "desktop_shortcut_enabled",
+            if enabled { "true" } else { "false" },
+        )
+    }
+
+    pub fn file_manager_badges_enabled(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("file_manager_badges_enabled")?.as_deref() == Some("true"))
+    }
+
+    /// Inspects lifecycle metadata left by the previous daemon run to distinguish a clean
+    /// shutdown from an unexpected termination (`SIGKILL`, crash, power loss).
+    pub fn inspect_previous_daemon_run(&self) -> Result<PreviousDaemonRun, DbError> {
+        let run_state = self.get_meta("daemon_run_state")?;
+        let previous_pid = self
+            .get_meta("daemon_last_pid")?
+            .and_then(|s| s.parse::<u32>().ok());
+        let started_at = self.get_meta("daemon_last_started_at")?;
+        let last_clean_shutdown_at = self.get_meta("daemon_last_clean_shutdown_at")?;
+        Ok(PreviousDaemonRun {
+            unclean_shutdown: run_state.as_deref() == Some("running"),
+            previous_pid,
+            started_at,
+            last_clean_shutdown_at,
+        })
+    }
+
+    /// Marks the daemon as actively running in SQLite `meta` so an ungraceful exit is detected
+    /// on the next startup.
+    pub fn mark_daemon_started(&self, pid: u32) -> Result<(), DbError> {
+        let now = format_utc(Utc::now());
+        self.set_meta("daemon_run_state", "running")?;
+        self.set_meta("daemon_last_pid", &pid.to_string())?;
+        self.set_meta("daemon_last_started_at", &now)?;
+        Ok(())
+    }
+
+    /// Marks a clean daemon shutdown in SQLite `meta` so the next launch can fast-path normal
+    /// startup validation.
+    pub fn mark_daemon_clean_shutdown(&self, reason: &str) -> Result<(), DbError> {
+        let now = format_utc(Utc::now());
+        self.set_meta("daemon_run_state", "clean_shutdown")?;
+        self.set_meta("daemon_last_clean_shutdown_at", &now)?;
+        self.set_meta("daemon_last_shutdown_reason", reason)?;
+        Ok(())
+    }
+
+    pub fn set_file_manager_badges_enabled_meta(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_meta(
+            "file_manager_badges_enabled",
+            if enabled { "true" } else { "false" },
+        )
+    }
+
+    pub fn notification_mode(&self) -> Result<crate::ipc::NotificationMode, DbError> {
+        Ok(self
+            .get_meta("notification_mode")?
+            .as_deref()
+            .map(crate::ipc::NotificationMode::parse_lossy)
+            .unwrap_or_default())
+    }
+
+    pub fn set_notification_mode_meta(
+        &self,
+        mode: crate::ipc::NotificationMode,
+    ) -> Result<(), DbError> {
+        self.set_meta("notification_mode", mode.as_str())
+    }
+
+    pub fn pin_tray_icon(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("pin_tray_icon")?.as_deref() == Some("true"))
+    }
+
+    pub fn set_pin_tray_icon_meta(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_meta("pin_tray_icon", if enabled { "true" } else { "false" })
+    }
+
+    pub fn event_stream_position(&self) -> Result<Option<String>, DbError> {
+        self.get_meta("event_stream_position")
+    }
+
+    pub fn set_event_stream_position(&self, pos: &str) -> Result<(), DbError> {
+        self.set_meta("event_stream_position", pos)
+    }
+
+    pub fn systemd_service_enabled(&self) -> Result<bool, DbError> {
+        Ok(self.get_meta("systemd_service_enabled")?.as_deref() == Some("true"))
+    }
+
+    pub fn set_systemd_service_enabled_meta(&self, enabled: bool) -> Result<(), DbError> {
+        self.set_meta(
+            "systemd_service_enabled",
+            if enabled { "true" } else { "false" },
+        )
+    }
+
+    /// Loads persisted bandwidth limits (`0` = unlimited, KiB/s) and `LowFreqClone` scan interval.
+    pub fn transfer_runtime_settings(&self) -> Result<TransferRuntimeSettings, DbError> {
+        let max_upload_kbps = self
+            .get_meta("max_upload_kbps")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let max_download_kbps = self
+            .get_meta("max_download_kbps")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let low_freq_scan_interval_secs = self
+            .get_meta("low_freq_scan_interval_secs")?
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.max(MIN_LOW_FREQ_SCAN_INTERVAL_SECS))
+            .unwrap_or(DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS);
+        Ok(TransferRuntimeSettings {
+            max_upload_kbps,
+            max_download_kbps,
+            low_freq_scan_interval_secs,
+        })
+    }
+
+    /// Persists bandwidth limits (`0` = unlimited, KiB/s) and `LowFreqClone` scan interval.
+    pub fn set_transfer_runtime_settings(
+        &self,
+        settings: &TransferRuntimeSettings,
+    ) -> Result<TransferRuntimeSettings, DbError> {
+        let clamped_interval = settings
+            .low_freq_scan_interval_secs
+            .max(MIN_LOW_FREQ_SCAN_INTERVAL_SECS);
+        self.set_meta("max_upload_kbps", &settings.max_upload_kbps.to_string())?;
+        self.set_meta("max_download_kbps", &settings.max_download_kbps.to_string())?;
+        self.set_meta("low_freq_scan_interval_secs", &clamped_interval.to_string())?;
+        Ok(TransferRuntimeSettings {
+            max_upload_kbps: settings.max_upload_kbps,
+            max_download_kbps: settings.max_download_kbps,
+            low_freq_scan_interval_secs: clamped_interval,
+        })
+    }
+
+    // --- sync_roots ---
+
+    pub fn insert_sync_root(&self, root: &NewSyncRoot) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        conn.execute(
+            "INSERT INTO sync_roots (
+                box_folder_id, name, sync_mode, local_path, local_override_path,
+                root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                last_full_scan_at, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10);",
+            params![
+                root.box_folder_id,
+                root.name,
+                root.sync_mode.as_str(),
+                root.local_path,
+                root.local_override_path,
+                root.root_marker_uuid,
+                root.expected_mount_point,
+                root.expected_device_id,
+                if root.enabled { 1 } else { 0 },
+                now,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        get_sync_root_conn(&conn, id)?
+            .ok_or_else(|| DbError::NotFound(format!("sync_root {id} missing after insert")))
+    }
+
+    pub fn get_sync_root(&self, id: i64) -> Result<Option<SyncRoot>, DbError> {
+        let conn = self.lock_conn();
+        get_sync_root_conn(&conn, id)
+    }
+
+    pub fn get_sync_root_by_box_folder_id(
+        &self,
+        box_folder_id: &str,
+    ) -> Result<Option<SyncRoot>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, box_folder_id, name, sync_mode, local_path, local_override_path,
+                    root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                    last_full_scan_at, created_at, updated_at
+             FROM sync_roots
+             WHERE box_folder_id = ?1;",
+        )?;
+        let mut rows = stmt.query([box_folder_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row_to_sync_root(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn update_sync_root_mode(&self, id: i64, sync_mode: SyncMode) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots SET sync_mode = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![sync_mode.as_str(), now, id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
+    pub fn update_sync_root_name(&self, id: i64, name: &str) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots SET name = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![name, now, id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
+    pub fn update_sync_root_paths(
+        &self,
+        id: i64,
+        local_path: &str,
+        local_override_path: Option<&str>,
+        expected_mount_point: Option<&str>,
+        expected_device_id: Option<i64>,
+    ) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots
+             SET local_path = ?1,
+                 local_override_path = ?2,
+                 expected_mount_point = ?3,
+                 expected_device_id = ?4,
+                 updated_at = ?5
+             WHERE id = ?6;",
+            params![
+                local_path,
+                local_override_path,
+                expected_mount_point,
+                expected_device_id,
+                now,
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
+    pub fn update_sync_root_marker(
+        &self,
+        id: i64,
+        root_marker_uuid: &str,
+        expected_mount_point: Option<&str>,
+        expected_device_id: Option<i64>,
+    ) -> Result<SyncRoot, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots
+             SET root_marker_uuid = ?1,
+                 expected_mount_point = ?2,
+                 expected_device_id = ?3,
+                 updated_at = ?4
+             WHERE id = ?5;",
+            params![
+                root_marker_uuid,
+                expected_mount_point,
+                expected_device_id,
+                now,
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
+    pub fn list_sync_roots(&self) -> Result<Vec<SyncRoot>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, box_folder_id, name, sync_mode, local_path, local_override_path,
+                    root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                    last_full_scan_at, created_at, updated_at
+             FROM sync_roots
+             ORDER BY id ASC;",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_sync_root(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_sync_root_enabled(&self, id: i64, enabled: bool) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE sync_roots SET enabled = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![if enabled { 1 } else { 0 }, now, id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn update_sync_root_last_full_scan(
+        &self,
+        sync_root_id: i64,
+        scanned_at: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let scanned_str = format_utc(scanned_at);
+        let changed = conn.execute(
+            "UPDATE sync_roots SET last_full_scan_at = ?1, updated_at = ?2 WHERE id = ?3;",
+            params![scanned_str, now, sync_root_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("sync_root {sync_root_id}")));
+        }
+        Ok(())
+    }
+
+    /// Resets any `pending_operations` left in `running` or `preempted` state after a restart/crash
+    /// back to `queued` (clearing any retry backoff) so pending work resumes cleanly on startup.
+    pub fn reset_interrupted_pending_operations_on_startup(&self) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let n = conn.execute(
+            "UPDATE pending_operations
+             SET status = 'queued', not_before = NULL, updated_at = ?1
+             WHERE status IN ('running', 'preempted');",
+            [&now],
+        )?;
+        if n > 0 {
+            self.may_have_pending_operations
+                .store(true, Ordering::Release);
+        }
+        Ok(n)
+    }
+
+    /// Persists a new durable operation into `pending_operations` in `queued` state.
+    pub fn enqueue_pending_operation(
+        &self,
+        op: &NewPendingOperation,
+    ) -> Result<PendingOperation, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        conn.execute(
+            "INSERT INTO pending_operations
+                (priority, op_kind, dedup_key, sync_root_id, label, payload_json, status, attempts, not_before, last_error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, NULL, NULL, ?7, ?7);",
+            params![
+                op.priority,
+                op.op_kind,
+                op.dedup_key,
+                op.sync_root_id,
+                op.label,
+                op.payload_json,
+                now,
+            ],
+        )?;
+        self.may_have_pending_operations
+            .store(true, Ordering::Release);
+        let id = conn.last_insert_rowid();
+        conn.query_row(
+            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+             FROM pending_operations WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_pending_operation(row)),
+        )?
+    }
+
+    /// Enqueues a durable operation, atomically coalescing into an existing `queued` or `preempted`
+    /// row with the same `dedup_key` (never mutating a currently `running` row so changes that
+    /// arrive mid-run are guaranteed to trigger a follow-up pass).
+    pub fn enqueue_or_coalesce_pending_operation<F>(
+        &self,
+        op: &NewPendingOperation,
+        merge_payload: F,
+    ) -> Result<PendingOperation, DbError>
+    where
+        F: FnOnce(&str, &str) -> (String, String),
+    {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = format_utc(Utc::now());
+
+        let existing: Option<(i64, i32, String)> = tx
+            .query_row(
+                "SELECT id, priority, payload_json
+                 FROM pending_operations
+                 WHERE dedup_key = ?1 AND status IN ('queued', 'preempted')
+                 ORDER BY id ASC
+                 LIMIT 1;",
+                [&op.dedup_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let target_id = if let Some((existing_id, existing_priority, existing_payload)) = existing {
+            let (merged_payload, merged_label) = merge_payload(&existing_payload, &op.payload_json);
+            let best_priority = existing_priority.min(op.priority);
+            tx.execute(
+                "UPDATE pending_operations
+                 SET priority = ?1,
+                     label = ?2,
+                     payload_json = ?3,
+                     not_before = NULL,
+                     updated_at = ?4
+                 WHERE id = ?5;",
+                params![
+                    best_priority,
+                    merged_label,
+                    merged_payload,
+                    now,
+                    existing_id
+                ],
+            )?;
+            existing_id
+        } else {
+            tx.execute(
+                "INSERT INTO pending_operations
+                    (priority, op_kind, dedup_key, sync_root_id, label, payload_json, status, attempts, not_before, last_error, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, NULL, NULL, ?7, ?7);",
+                params![
+                    op.priority,
+                    op.op_kind,
+                    op.dedup_key,
+                    op.sync_root_id,
+                    op.label,
+                    op.payload_json,
+                    now,
+                ],
+            )?;
+            tx.last_insert_rowid()
+        };
+
+        let row = tx.query_row(
+            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+             FROM pending_operations WHERE id = ?1;",
+            [target_id],
+            |row| Ok(row_to_pending_operation(row)),
+        )??;
+        tx.commit()?;
+        self.may_have_pending_operations
+            .store(true, Ordering::Release);
+        Ok(row)
+    }
+
+    /// Reads the configured [`RootScanPriority`] for `root_id` from `app_meta` (defaults to `Normal`).
+    pub fn get_root_scan_priority(&self, root_id: i64) -> Result<RootScanPriority, DbError> {
+        let key = format!("root_scan_priority:{root_id}");
+        let raw = self.get_meta(&key)?;
+        Ok(raw
+            .as_deref()
+            .and_then(RootScanPriority::parse)
+            .unwrap_or(RootScanPriority::Normal))
+    }
+
+    /// Persists the configured [`RootScanPriority`] for `root_id` in `app_meta` (deleting the key
+    /// when reset to `Normal` so `app_meta` stays compact).
+    pub fn set_root_scan_priority(
+        &self,
+        root_id: i64,
+        priority: RootScanPriority,
+    ) -> Result<(), DbError> {
+        let key = format!("root_scan_priority:{root_id}");
+        match priority {
+            RootScanPriority::Normal => self.delete_meta(&key).map(|_| ()),
+            other => self.set_meta(&key, other.as_str()),
+        }
+    }
+
+    /// Reads the configured [`BackupDeletePolicy`] for `root_id` from `meta`
+    /// (defaults to `BackupDeletePolicy::MirrorWithGuard`).
+    pub fn get_root_backup_delete_policy(
+        &self,
+        root_id: i64,
+    ) -> Result<BackupDeletePolicy, DbError> {
+        let key = format!("backup_delete_policy:{root_id}");
+        let raw = self.get_meta(&key)?;
+        Ok(raw
+            .as_deref()
+            .and_then(BackupDeletePolicy::parse)
+            .unwrap_or(BackupDeletePolicy::MirrorWithGuard))
+    }
+
+    /// Persists the configured [`BackupDeletePolicy`] for `root_id` in `meta` (deleting the key
+    /// when reset to `MirrorWithGuard` so `meta` stays compact).
+    pub fn set_root_backup_delete_policy(
+        &self,
+        root_id: i64,
+        policy: BackupDeletePolicy,
+    ) -> Result<(), DbError> {
+        let key = format!("backup_delete_policy:{root_id}");
+        match policy {
+            BackupDeletePolicy::MirrorWithGuard => self.delete_meta(&key).map(|_| ()),
+            other => self.set_meta(&key, &other.as_meta_string()),
+        }
+    }
+
+    fn collect_ignored_rejected_uploads_for_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: Option<&str>,
+        base_ignore: &IgnoreFilter,
+        sub_ignores_by_dir: &HashMap<String, IgnoreFilter>,
+    ) -> Result<Vec<String>, DbError> {
+        let rejected = match rel_path_prefix {
+            Some(pfx) => self.list_rejected_uploads_by_prefix(sync_root_id, pfx)?,
+            None => self.list_rejected_uploads_for_root(sync_root_id)?,
+        };
+        let mut stale = Vec::new();
+        for rej in rejected {
+            let active_filter = if sub_ignores_by_dir.is_empty() {
+                base_ignore
+            } else {
+                let mut cur = rej.rel_path.as_str();
+                let mut found: Option<&IgnoreFilter> = None;
+                while let Some((anc, _)) = cur.rsplit_once('/') {
+                    if let Some(f) = sub_ignores_by_dir.get(anc) {
+                        found = Some(f);
+                        break;
+                    }
+                    cur = anc;
+                }
+                found.unwrap_or(base_ignore)
+            };
+            if active_filter.should_ignore_local(&rej.rel_path, rej.item_type == ItemType::Folder) {
+                stale.push(rej.rel_path);
+            }
+        }
+        Ok(stale)
+    }
+
+    pub(super) fn delete_ignored_rejected_uploads_for_prefix(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: Option<&str>,
+        base_ignore: &IgnoreFilter,
+        sub_ignores_by_dir: &HashMap<String, IgnoreFilter>,
+    ) -> Result<usize, DbError> {
+        let stale = self.collect_ignored_rejected_uploads_for_prefix(
+            sync_root_id,
+            rel_path_prefix,
+            base_ignore,
+            sub_ignores_by_dir,
+        )?;
+        self.bulk_delete_rejected_uploads(sync_root_id, &stale)
+    }
+
+    /// Updates the priority of any queued/preempted pending operation matching `dedup_key`
+    /// (without touching running operations or resetting backoff timers).
+    pub fn update_queued_pending_operation_priority(
+        &self,
+        dedup_key: &str,
+        priority: i32,
+    ) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let affected = conn.execute(
+            "UPDATE pending_operations
+             SET priority = ?1, updated_at = ?2
+             WHERE dedup_key = ?3 AND status IN ('queued', 'preempted');",
+            params![priority, now, dedup_key],
+        )?;
+        Ok(affected)
+    }
+
+    /// Atomically claims the highest-priority runnable pending operation (`priority <= max_priority`
+    /// and `not_before <= now`), preferring previously preempted work within the same priority tier.
+    pub fn claim_next_pending_operation(
+        &self,
+        max_priority: i32,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PendingOperation>, DbError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now_str = format_utc(now);
+
+        let next_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM pending_operations
+                 WHERE priority <= ?1
+                   AND status IN ('queued', 'preempted')
+                   AND (not_before IS NULL OR not_before <= ?2)
+                 ORDER BY priority ASC,
+                          CASE status WHEN 'preempted' THEN 0 ELSE 1 END ASC,
+                          id ASC
+                 LIMIT 1;",
+                params![max_priority, now_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let Some(id) = next_id else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        tx.execute(
+            "UPDATE pending_operations
+             SET status = 'running',
+                 attempts = attempts + 1,
+                 not_before = NULL,
+                 updated_at = ?1
+             WHERE id = ?2;",
+            params![now_str, id],
+        )?;
+
+        let row = tx.query_row(
+            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+             FROM pending_operations WHERE id = ?1;",
+            [id],
+            |row| Ok(row_to_pending_operation(row)),
+        )??;
+        tx.commit()?;
+        Ok(Some(row))
+    }
+
+    /// Marks an active operation as `preempted` (reverting its attempt counter since cooperative
+    /// preemption is not a failure) so it resumes automatically once higher-priority work finishes.
+    pub fn mark_pending_operation_preempted(&self, id: i64) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        conn.execute(
+            "UPDATE pending_operations
+             SET status = 'preempted',
+                 attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                 not_before = NULL,
+                 updated_at = ?1
+             WHERE id = ?2;",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Re-queues a failed background operation with a retry backoff timestamp (`not_before`).
+    pub fn requeue_pending_operation_with_backoff(
+        &self,
+        id: i64,
+        last_error: &str,
+        not_before: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        self.requeue_pending_operation_with_backoff_options(id, last_error, not_before, false)
+    }
+
+    /// Re-queues a failed background operation, optionally resetting `attempts` to `0` when the
+    /// interrupted run made verified forward progress (preventing long multi-day backups from
+    /// exhausting retry limits across transient hourly/network hiccups).
+    pub fn requeue_pending_operation_with_backoff_options(
+        &self,
+        id: i64,
+        last_error: &str,
+        not_before: DateTime<Utc>,
+        reset_attempts: bool,
+    ) -> Result<(), DbError> {
+        let conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let nb = format_utc(not_before);
+        if reset_attempts {
+            conn.execute(
+                "UPDATE pending_operations
+                 SET status = 'queued',
+                     attempts = 0,
+                     last_error = ?1,
+                     not_before = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4;",
+                params![last_error, nb, now, id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE pending_operations
+                 SET status = 'queued',
+                     last_error = ?1,
+                     not_before = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4;",
+                params![last_error, nb, now, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Removes a completed (or permanently terminated) operation from `pending_operations` so the
+    /// table stays at zero rows whenever the daemon is idle.
+    pub fn complete_pending_operation(&self, id: i64) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let n = conn.execute("DELETE FROM pending_operations WHERE id = ?1;", [id])?;
+        Ok(n > 0)
+    }
+
+    /// Removes non-running queued/preempted background operations targeting a removed sync root.
+    pub fn delete_pending_background_operations_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let n = conn.execute(
+            "DELETE FROM pending_operations
+             WHERE sync_root_id = ?1
+               AND priority > ?2
+               AND status IN ('queued', 'preempted');",
+            params![sync_root_id, OP_PRIORITY_INTERACTIVE],
+        )?;
+        Ok(n)
+    }
+
+    /// Returns up to `limit` pending operations ordered by priority and scheduling order.
+    pub fn list_pending_operations(&self, limit: usize) -> Result<Vec<PendingOperation>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+             FROM pending_operations
+             ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'preempted' THEN 1 ELSE 2 END ASC,
+                      priority ASC,
+                      id ASC
+             LIMIT ?1;",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| Ok(row_to_pending_operation(row)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        if limit > 0 {
+            self.may_have_pending_operations
+                .store(!out.is_empty(), Ordering::Release);
+        }
+        Ok(out)
+    }
+
+    /// Counts all currently queued/preempted operations (excluding any single `running` row).
+    pub fn count_queued_pending_operations(&self) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pending_operations WHERE status IN ('queued', 'preempted');",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Returns `true` if any `queued`/`preempted` operation exists with `priority <= max_priority`.
+    pub fn has_pending_operation_with_priority_lte(
+        &self,
+        max_priority: i32,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pending_operations
+                 WHERE priority <= ?1 AND status IN ('queued', 'preempted')
+                 LIMIT 1;",
+                [max_priority],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
+    /// Returns the earliest `not_before` timestamp among deferred operations (`priority <= max_priority`)
+    /// so the coordinator sleeps precisely until the next retry is due.
+    pub fn next_pending_operation_not_before(
+        &self,
+        max_priority: i32,
+    ) -> Result<Option<String>, DbError> {
+        let conn = self.lock_conn();
+        let next: Option<String> = conn
+            .query_row(
+                "SELECT MIN(not_before) FROM pending_operations
+                 WHERE priority <= ?1
+                   AND status IN ('queued', 'preempted')
+                   AND not_before IS NOT NULL;",
+                [max_priority],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(next)
+    }
+
+    /// Returns `(sync_root_id, pending_rel_paths)` for any enabled disk root that has `tracked_items`
+    /// left in `pending_upload` or `pending_download` state (for crash-safe startup resume).
+    pub fn list_roots_with_pending_tracked_items(
+        &self,
+        max_paths_per_root: usize,
+    ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT t.sync_root_id, t.rel_path
+             FROM tracked_items t
+             JOIN sync_roots r ON r.id = t.sync_root_id
+             WHERE r.enabled = 1
+               AND r.sync_mode != 'online_only'
+               AND t.sync_state IN ('pending_upload', 'pending_download')
+             ORDER BY t.sync_root_id ASC, t.rel_path ASC;",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut grouped: std::collections::BTreeMap<i64, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (rid, rel) = row?;
+            let entry = grouped.entry(rid).or_default();
+            if entry.len() < max_paths_per_root {
+                entry.push(rel);
+            }
+        }
+        Ok(grouped.into_iter().collect())
+    }
+}
+
+fn row_to_pending_operation(row: &rusqlite::Row<'_>) -> Result<PendingOperation, DbError> {
+    let status_raw: String = row.get(7)?;
+    Ok(PendingOperation {
+        id: row.get(0)?,
+        priority: row.get(1)?,
+        op_kind: row.get(2)?,
+        dedup_key: row.get(3)?,
+        sync_root_id: row.get(4)?,
+        label: row.get(5)?,
+        payload_json: row.get(6)?,
+        status: PendingOpStatus::parse(&status_raw)?,
+        attempts: row.get(8)?,
+        not_before: row.get(9)?,
+        last_error: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+pub fn format_utc(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+pub(super) fn get_sync_root_conn(conn: &Connection, id: i64) -> Result<Option<SyncRoot>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, box_folder_id, name, sync_mode, local_path, local_override_path,
+                root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                last_full_scan_at, created_at, updated_at
+         FROM sync_roots
+         WHERE id = ?1;",
+    )?;
+    let mut rows = stmt.query([id])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(row_to_sync_root(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn row_to_sync_root(row: &rusqlite::Row<'_>) -> Result<SyncRoot, DbError> {
+    let sync_mode_str: String = row.get(3)?;
+    let enabled_int: i64 = row.get(9)?;
+    Ok(SyncRoot {
+        id: row.get(0)?,
+        box_folder_id: row.get(1)?,
+        name: row.get(2)?,
+        sync_mode: SyncMode::parse(&sync_mode_str)?,
+        local_path: row.get(4)?,
+        local_override_path: row.get(5)?,
+        root_marker_uuid: row.get(6)?,
+        expected_mount_point: row.get(7)?,
+        expected_device_id: row.get(8)?,
+        enabled: enabled_int != 0,
+        last_full_scan_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+#[cfg(test)]
+mod tests;

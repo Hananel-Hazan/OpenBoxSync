@@ -1,23 +1,13 @@
-//! Lock-free / `RwLock` in-memory overlay index for `OnlineOnly` virtual mounts.
+//! Lock-free / `RwLock` in-memory overlay index for `OnlineOnly` virtual mounts
+//! (shared across Linux `/dev/fuse` and Windows `CfApi`).
 //!
-//! ### Unified Lock Ordering Hierarchy (Zero Deadlocks, Zero Tokio-Worker SQLite Blocking)
-//! 1. `OnlineOnlyMountManager::lifecycle_lock` (`tokio::sync::Mutex`)
-//! 2. `OnlineOnlyMountManager::mounts` (`tokio::sync::Mutex`)
-//! 3. `OnlineOnlyFs::file_handles` / `dir_handles` / `active_hydrations` (`tokio::sync::Mutex`)
-//! 4. `OnlineOnlyFs::meta` (`tokio::sync::Mutex` — never held across Box HTTP calls)
-//! 5. Leaf synchronous locks (never held across `.await`, never nested in reverse order):
-//!    - `OnlineOverlayIndex` (`std::sync::RwLock`)
-//!    - `HydrationCacheManager` block pool / writer maps (`std::sync::Mutex`)
-//!    - `ActiveFolderWatcher` (`std::sync::Mutex`)
-//!    - `StateStore` SQLite connection (`std::sync::Mutex`)
-//!
-//! Because unpinned, clean `OnlineOnly` remote items are **never** stored in SQLite (Invariant #9),
+//! Because unpinned, clean `OnlineOnly` remote items are **never** stored in SQLite,
 //! a root's entire set of explicit `PinnedItem`s, `DirtyStagingFile`s, and `RejectedUpload`s is
 //! small (`0` rows at rest on typical roots). Keeping a live `RwLock` mirror in memory lets every
-//! `FUSE_LOOKUP`, `FUSE_GETATTR`, `FUSE_READDIRPLUS`, and `compute_inode_badge_info` answer with
-//! **zero SQLite mutex acquisitions**.
+//! virtual filesystem lookup, attribute query, directory enumeration, and badge roll-up answer
+//! with **zero SQLite mutex acquisitions**.
 
-use openboxsync_core::db::{DirtyStagingFile, ItemType, PinnedItem, RejectedUpload, StateStore};
+use crate::db::{DirtyStagingFile, ItemType, PinnedItem, RejectedUpload, StateStore};
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -52,7 +42,11 @@ impl OnlineOverlayIndex {
         idx
     }
 
-    /// Refreshes the in-memory overlay snapshot from SQLite. Must be called outside `OnlineOnlyFs::meta`
+    pub fn root_id(&self) -> i64 {
+        self.root_id
+    }
+
+    /// Refreshes the in-memory overlay snapshot from SQLite. Must be called outside metadata locks
     /// whenever SQLite dirty/pinned/rejected rows for `self.root_id` are mutated.
     pub fn refresh_from_store(&self, store: &StateStore) {
         let dirty_rows = store

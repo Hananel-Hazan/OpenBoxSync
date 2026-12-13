@@ -1001,9 +1001,7 @@ pub fn spawn_detached_daemon_with_options(
     let real_home = RealUserHome::resolve().ok();
 
     #[cfg(target_os = "linux")]
-    if !relaunch_ui_on_startup
-        && try_handoff_systemd_user_service_restart(real_home.as_ref(), &launch.state_root)
-    {
+    if try_handoff_systemd_user_service_restart(real_home.as_ref(), &launch.state_root) {
         return Ok(0);
     }
 
@@ -1040,6 +1038,32 @@ pub fn spawn_detached_daemon_with_options(
 }
 
 #[cfg(target_os = "linux")]
+fn parse_openboxsync_systemd_service_from_cgroup(cgroup_text: &str) -> Option<String> {
+    for line in cgroup_text.lines() {
+        let Some(cgroup_path) = line.rsplit(':').next().map(str::trim) else {
+            continue;
+        };
+        let Some(leaf) = cgroup_path.rsplit('/').next().map(str::trim) else {
+            continue;
+        };
+        // Strictly match when THIS process itself is inside an `openboxsync*.service` cgroup
+        // (`openboxsync.service` or `openboxsync-desktop.service`), so isolated `--home` runs,
+        // portable AppImage instances, and integration tests launched from desktop scopes never
+        // hijack or restart an unrelated running user service.
+        if leaf.starts_with("openboxsync") && leaf.ends_with(".service") {
+            return Some(leaf.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn detect_current_systemd_user_service_unit() -> Option<String> {
+    let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
+    parse_openboxsync_systemd_service_from_cgroup(&raw)
+}
+
+#[cfg(target_os = "linux")]
 fn try_handoff_systemd_user_service_restart(
     real_home: Option<&RealUserHome>,
     state_root: &Path,
@@ -1047,6 +1071,9 @@ fn try_handoff_systemd_user_service_restart(
     if env::var_os("INVOCATION_ID").is_none_or(|v| v.is_empty()) {
         return false;
     }
+    let Some(active_unit) = detect_current_systemd_user_service_unit() else {
+        return false;
+    };
     if !is_systemd_user_manager_alive(real_home, state_root) {
         return false;
     }
@@ -1058,14 +1085,14 @@ fn try_handoff_systemd_user_service_restart(
             check.env_remove(key);
         }
     }
-    let active = check
-        .args(["--user", "is-active", "--quiet", "openboxsync.service"])
+    let is_active = check
+        .args(["--user", "is-active", "--quiet", active_unit.as_str()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
-    if !active {
+    if !is_active {
         return false;
     }
 
@@ -1086,7 +1113,7 @@ fn try_handoff_systemd_user_service_restart(
             "systemctl",
             "--user",
             "restart",
-            "openboxsync.service",
+            active_unit.as_str(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1748,5 +1775,36 @@ mod tests {
         assert_eq!(envs.get("APPIMAGE"), Some(&None));
         assert_eq!(envs.get("APPDIR"), Some(&None));
         assert_eq!(envs.get("LD_LIBRARY_PATH"), Some(&None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_parse_openboxsync_systemd_service_from_cgroup_never_matches_unrelated_units() {
+        assert_eq!(
+            parse_openboxsync_systemd_service_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/openboxsync.service\n"
+            )
+            .as_deref(),
+            Some("openboxsync.service")
+        );
+        assert_eq!(
+            parse_openboxsync_systemd_service_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/openboxsync-desktop.service\n"
+            )
+            .as_deref(),
+            Some("openboxsync-desktop.service")
+        );
+        assert_eq!(
+            parse_openboxsync_systemd_service_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-antigravity-123.scope\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_openboxsync_systemd_service_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/konsole.service\n"
+            ),
+            None
+        );
     }
 }

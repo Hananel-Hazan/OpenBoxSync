@@ -1394,6 +1394,22 @@ pub fn friendly_action_error(code: Option<&str>, raw_error: &str, show_technical
                 .and_then(|rest| rest.split_once("] "))
                 .map(|(_, msg)| msg)
                 .unwrap_or(raw_error);
+            if is_daemon_socket_down_error(raw_error) {
+                let msg = "Background sync service is restarting or stopped — wait a moment and try again.";
+                return if show_technical {
+                    format!("{msg} ({raw_error})")
+                } else {
+                    msg.to_string()
+                };
+            }
+            if is_daemon_timeout_error(raw_error) {
+                let msg = "Background sync service is busy finishing another task — wait a moment and try again.";
+                return if show_technical {
+                    format!("{msg} ({raw_error})")
+                } else {
+                    msg.to_string()
+                };
+            }
             if show_technical {
                 return raw_error.to_string();
             }
@@ -4638,5 +4654,18 @@ mod tests {
         form.sync_from_dto(&old_dto, false);
         assert_eq!(form.cache_dir_input, typed_custom);
         assert!(form.cache_dir_dirty);
+
+        let raw_sock_err =
+            "daemon socket not available at /tmp/secret.home/run.sock: No such file or directory";
+        let plain_err = friendly_action_error(None, raw_sock_err, false);
+        assert!(
+            plain_err.contains("restarting or stopped") && !plain_err.contains("run.sock"),
+            "friendly_action_error must hide raw socket paths when show_technical is false: {plain_err}"
+        );
+        let tech_err = friendly_action_error(None, raw_sock_err, true);
+        assert!(
+            tech_err.contains("run.sock"),
+            "friendly_action_error must retain diagnostic socket path when show_technical is true: {tech_err}"
+        );
     }
 }

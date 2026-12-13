@@ -466,8 +466,9 @@ impl HydrationCacheManager {
         self.settings.read().await.clone()
     }
 
-    /// Checks whether a background process (`caller_comm` from `/proc/<pid>/comm`) is permitted
-    /// to trigger hydration of `(sync_root_id, box_file_id, rel_path)` of `file_size` bytes.
+    /// Checks whether a background process (`caller_comm` from `/proc/<pid>/comm` or Windows
+    /// `CF_CALLBACK_INFO.ImagePath`) is permitted to trigger hydration of
+    /// `(sync_root_id, box_file_id, rel_path)` of `file_size` bytes.
     pub async fn check_caller_hydration_allowed(
         &self,
         caller_comm: Option<&str>,
@@ -476,7 +477,9 @@ impl HydrationCacheManager {
         rel_path: &str,
         file_size: u64,
     ) -> Result<(), HydrationError> {
-        let Some(comm) = caller_comm.filter(|c| is_thumbnailer_or_indexer_comm(c)) else {
+        let Some(comm) =
+            caller_comm.filter(|c| crate::virtual_fs::is_background_hydration_blocked_caller(c))
+        else {
             return Ok(());
         };
         let guard_bytes = self.settings.read().await.thumbnailer_guard_bytes;

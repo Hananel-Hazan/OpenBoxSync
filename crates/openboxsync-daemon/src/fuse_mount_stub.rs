@@ -1,5 +1,6 @@
 //! Non-Linux placeholder for `OnlineOnlyMountManager` (Windows native Cloud Files API `CfApi`
-//! will replace this seam in the next milestone; Linux uses pure-Rust `/dev/fuse` in `fuse_mount.rs`).
+//! will layer onto [`openboxsync_core::virtual_fs`] in the next milestone; Linux uses pure-Rust
+//! `/dev/fuse` in `fuse_mount/`).
 
 use crate::notifications::Notifier;
 use openboxsync_core::box_api::{BoxApiClient, BoxEvent};
@@ -7,19 +8,16 @@ use openboxsync_core::db::{StateStore, SyncRoot};
 use openboxsync_core::hydration::HydrationCacheManager;
 use openboxsync_core::ipc::PathBadgeStatus;
 use openboxsync_core::paths::AppPaths;
+pub use openboxsync_core::virtual_fs::{
+    classify_proc_caller_identity, CallerCommResolver, OnlineOnlyMountConfig, OnlineOverlayIndex,
+    DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY, DEFAULT_DIR_CACHE_TTL,
+    DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES, DEFAULT_MAX_METADATA_ENTRIES,
+    DEFAULT_NEW_FILE_FLUSH_COALESCE, VIRTUAL_NOINDEX_FILENAME, XDG_ROBOTS_INDEX_XATTR,
+};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 use thiserror::Error;
-
-pub const DEFAULT_MAX_METADATA_ENTRIES: usize = 50_000;
-pub const DEFAULT_DIR_CACHE_TTL: Duration = Duration::from_secs(600);
-pub const DEFAULT_NEW_FILE_FLUSH_COALESCE: Duration = Duration::from_millis(500);
-pub const DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
-pub const DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY: Duration = Duration::from_millis(1800);
-
-pub type CallerCommResolver = Arc<dyn Fn(u32) -> Option<String> + Send + Sync>;
 
 #[derive(Debug, Error)]
 pub enum FuseMountError {
@@ -36,41 +34,7 @@ pub enum FuseMountError {
     Db(#[from] openboxsync_core::db::DbError),
 }
 
-#[derive(Clone)]
-pub struct OnlineOnlyMountConfig {
-    pub max_metadata_entries: usize,
-    pub dir_cache_ttl: Duration,
-    pub new_file_flush_coalesce: Duration,
-    pub hydration_notify_threshold_bytes: u64,
-    pub hydration_notify_min_elapsed: Duration,
-    pub caller_comm_resolver: Option<CallerCommResolver>,
-}
-
-impl Default for OnlineOnlyMountConfig {
-    fn default() -> Self {
-        Self {
-            max_metadata_entries: DEFAULT_MAX_METADATA_ENTRIES,
-            dir_cache_ttl: DEFAULT_DIR_CACHE_TTL,
-            new_file_flush_coalesce: DEFAULT_NEW_FILE_FLUSH_COALESCE,
-            hydration_notify_threshold_bytes: DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES,
-            hydration_notify_min_elapsed: Duration::ZERO,
-            caller_comm_resolver: None,
-        }
-    }
-}
-
-pub const VIRTUAL_NOINDEX_FILENAME: &str = ".noindex";
-pub const XDG_ROBOTS_INDEX_XATTR: &str = "user.xdg.robots.index";
-
 pub fn read_proc_caller_comm(_pid: u32) -> Option<String> {
-    None
-}
-
-pub fn classify_proc_caller_identity(
-    _thread_comm: Option<&str>,
-    _process_comm: Option<&str>,
-    _cmdline_nul_bytes: Option<&[u8]>,
-) -> Option<String> {
     None
 }
 

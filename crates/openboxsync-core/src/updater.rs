@@ -28,6 +28,7 @@ pub const META_UPDATE_SKIPPED_VERSION: &str = "update_skipped_version";
 pub const META_UPDATE_CACHED_RELEASE_JSON: &str = "update_cached_release_json";
 pub const META_UPDATE_LAST_NOTIFIED_VERSION: &str = "update_last_notified_version";
 pub const META_PENDING_UPGRADE_COMPLETE_NOTICE: &str = "update_pending_complete_notice";
+pub const META_PENDING_UPGRADE_RELAUNCH_UI: &str = "update_pending_relaunch_ui";
 
 const MAX_CHECKSUM_BYTES: usize = 256 * 1024;
 const MAX_APPIMAGE_BYTES: u64 = 512 * 1024 * 1024;

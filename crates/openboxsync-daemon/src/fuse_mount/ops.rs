@@ -1,10 +1,5 @@
 //! Core `OnlineOnlyFs` FUSE request dispatcher and POSIX filesystem operations.
 
-use super::meta_cache::{
-    current_unix_ns, eval_dir_rollup_in_meta, is_rel_at_or_under, join_rel, normalize_rel,
-    split_ns, split_parent_and_name, CachedDirListing, InodeRecord, MetadataTable, NodeBacking,
-};
-use super::overlay_index::OnlineOverlayIndex;
 use super::protocol::{
     append_fuse_dirent, append_fuse_dirent_plus, box_api_err_to_errno, encode_xattr_reply,
     hydration_err_to_errno, io_err_to_errno, parse_cstr, parse_two_cstrs, pod_to_bytes,
@@ -41,6 +36,12 @@ use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAM
 use openboxsync_core::transfers::{
     format_mtime_ns_rfc3339, metadata_mtime_ns, parse_rfc3339_to_system_time,
 };
+use openboxsync_core::virtual_fs::{
+    current_unix_ns, eval_dir_rollup_in_meta, is_freedesktop_trash_probe_name, is_rel_at_or_under,
+    join_rel, normalize_rel, split_ns, split_parent_and_name, CachedDirListing,
+    HydrationNoticeEvent, HydrationProgressTracker, InodeRecord, MetadataTable, NodeBacking,
+    OnlineOverlayIndex,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -62,13 +63,6 @@ const HYDRATION_ACTIVE_BADGE_IDLE_GRACE: Duration = Duration::from_secs(3);
 const FAILED_SAVE_NOTIFY_COOLDOWN: Duration = Duration::from_secs(30);
 const HYDRATION_NOTIFY_PER_FILE_COOLDOWN: Duration = Duration::from_secs(30);
 const HYDRATION_TRANSIENT_TIMEOUT_MS: i32 = 2500;
-
-fn is_freedesktop_trash_probe_name(name: &str) -> bool {
-    name == ".Trash"
-        || name
-            .strip_prefix(".Trash-")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-}
 
 #[derive(Clone)]
 pub(crate) enum OpenFileHandle {
@@ -107,20 +101,6 @@ pub(crate) struct DirEntrySnapshot {
     pub ino: u64,
     pub name: String,
     pub dt_type: u32,
-}
-
-pub(crate) struct ActiveHydrationProgress {
-    pub file_name: String,
-    pub total_bytes: u64,
-    pub hydrated_bytes: u64,
-    pub active_reads: usize,
-    pub started_at: Instant,
-    pub last_activity: Instant,
-    pub notified_start: bool,
-    pub notified_half: bool,
-    pub notified_done: bool,
-    pub cancelled: bool,
-    pub cancel_tx: watch::Sender<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +162,7 @@ pub(crate) struct OnlineOnlyFs {
     pub(crate) file_handles: Mutex<HashMap<u64, OpenFileHandle>>,
     pub(crate) dir_handles: Mutex<HashMap<u64, Arc<Vec<DirEntrySnapshot>>>>,
     pub(crate) in_flight_requests: StdMutex<HashMap<u64, watch::Sender<bool>>>,
-    pub(crate) active_hydrations: Mutex<HashMap<String, ActiveHydrationProgress>>,
+    pub(crate) hydration_progress: HydrationProgressTracker,
     pub(crate) pending_new_flushes: StdMutex<HashMap<String, u64>>,
     pub(crate) flush_seq: AtomicU64,
     pub(crate) shutdown_rx: watch::Receiver<bool>,
@@ -230,7 +210,7 @@ impl OnlineOnlyFs {
             file_handles: Mutex::new(HashMap::new()),
             dir_handles: Mutex::new(HashMap::new()),
             in_flight_requests: StdMutex::new(HashMap::new()),
-            active_hydrations: Mutex::new(HashMap::new()),
+            hydration_progress: HydrationProgressTracker::new(),
             pending_new_flushes: StdMutex::new(HashMap::new()),
             flush_seq: AtomicU64::new(1),
             shutdown_rx,
@@ -456,17 +436,7 @@ impl OnlineOnlyFs {
     }
 
     pub(crate) async fn cancel_hydration(&self, box_file_id: &str) -> bool {
-        let cancelled_name = {
-            let mut guard = self.active_hydrations.lock().await;
-            if let Some(entry) = guard.get_mut(box_file_id) {
-                entry.cancelled = true;
-                let _ = entry.cancel_tx.send(true);
-                Some(entry.file_name.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(name) = cancelled_name {
+        if let Some(name) = self.hydration_progress.cancel_file(box_file_id) {
             self.notifier
                 .notify(
                     "OpenBoxSync Hydration Cancelled",
@@ -1924,12 +1894,9 @@ impl OnlineOnlyFs {
                 .unwrap_or(spec)
         };
 
-        let already_hydrating = {
-            let guard = self.active_hydrations.lock().await;
-            guard
-                .get(&live_spec.box_file_id)
-                .is_some_and(|e| !e.notified_done && !e.cancelled)
-        };
+        let already_hydrating = self
+            .hydration_progress
+            .is_in_progress(&live_spec.box_file_id);
         let is_local_cache_hit = !already_hydrating
             && (self
                 .overlay
@@ -1959,12 +1926,7 @@ impl OnlineOnlyFs {
         impl Drop for ActiveHydrationReadScope<'_> {
             fn drop(&mut self) {
                 if let Some(ref bid) = self.box_file_id {
-                    if let Ok(mut guard) = self.fs.active_hydrations.try_lock() {
-                        if let Some(entry) = guard.get_mut(bid) {
-                            entry.active_reads = entry.active_reads.saturating_sub(1);
-                            entry.last_activity = Instant::now();
-                        }
-                    }
+                    self.fs.hydration_progress.finish_read_scope(bid);
                 }
             }
         }
@@ -2180,57 +2142,22 @@ impl OnlineOnlyFs {
         &self,
         spec: &RemoteFileSpec,
     ) -> Result<watch::Receiver<bool>, i32> {
-        let immediate_legacy = self.config.hydration_notify_min_elapsed.is_zero();
-        let mut notify_start_name = None;
-        let rx = {
-            let mut guard = self.active_hydrations.lock().await;
-            if let Some(existing) = guard.get_mut(&spec.box_file_id) {
-                if existing.cancelled {
-                    return Err(libc::ECANCELED);
-                }
-                existing.active_reads = existing.active_reads.saturating_add(1);
-                existing.last_activity = Instant::now();
-                existing.cancel_tx.subscribe()
-            } else {
-                let (_, base_name) = split_parent_and_name(&spec.rel_path);
-                let display_name = if base_name.is_empty() {
-                    spec.rel_path.clone()
-                } else {
-                    base_name.to_string()
-                };
-                let now = Instant::now();
-                let (tx, rx) = watch::channel(false);
-                if immediate_legacy {
-                    notify_start_name = Some(display_name.clone());
-                }
-                guard.insert(
-                    spec.box_file_id.clone(),
-                    ActiveHydrationProgress {
-                        file_name: display_name,
-                        total_bytes: spec.size,
-                        hydrated_bytes: 0,
-                        active_reads: 1,
-                        started_at: now,
-                        last_activity: now,
-                        notified_start: immediate_legacy,
-                        notified_half: false,
-                        notified_done: false,
-                        cancelled: false,
-                        cancel_tx: tx,
-                    },
-                );
-                rx
-            }
-        };
-
-        if let Some(name) = notify_start_name {
+        let (rx, event) = self
+            .hydration_progress
+            .begin_or_join_read(spec, self.config.hydration_notify_min_elapsed)
+            .map_err(|_| libc::ECANCELED)?;
+        if let Some(HydrationNoticeEvent::StartImmediate {
+            file_name,
+            total_bytes,
+        }) = event
+        {
             self.notifier.notify_spec(
                 NotificationSpec::replaceable(
                     "hydration:active",
                     "Hydrating Online-Only File",
                     format!(
-                        "Downloading '{name}' (0% of {} MiB)...",
-                        (spec.size / (1024 * 1024)).max(1)
+                        "Downloading '{file_name}' (0% of {} MiB)...",
+                        (total_bytes / (1024 * 1024)).max(1)
                     ),
                     NotificationUrgency::Low,
                     true,
@@ -2243,33 +2170,22 @@ impl OnlineOnlyFs {
     }
 
     async fn maybe_emit_delayed_hydration_notice(&self, spec: &RemoteFileSpec) {
-        let payload = {
-            let mut guard = self.active_hydrations.lock().await;
-            let active_total = guard
-                .values()
-                .filter(|e| !e.cancelled && !e.notified_done && e.active_reads > 0)
-                .count();
-            let Some(entry) = guard.get_mut(&spec.box_file_id) else {
-                return;
-            };
-            if entry.cancelled
-                || entry.notified_done
-                || entry.notified_start
-                || entry.active_reads == 0
-                || entry.started_at.elapsed() < self.config.hydration_notify_min_elapsed
-            {
-                return;
-            }
-            entry.notified_start = true;
-            (entry.file_name.clone(), entry.total_bytes, active_total)
+        let Some(HydrationNoticeEvent::StartDelayed {
+            file_name,
+            total_bytes,
+            active_total,
+        }) = self
+            .hydration_progress
+            .poll_delayed_notice(&spec.box_file_id, self.config.hydration_notify_min_elapsed)
+        else {
+            return;
         };
 
-        let (name, total_bytes, active_total) = payload;
         let body = if active_total > 1 {
-            format!("Opening {active_total} Online-Only files (including '{name}')...")
+            format!("Opening {active_total} Online-Only files (including '{file_name}')...")
         } else {
             format!(
-                "Downloading '{name}' ({} MiB)...",
+                "Downloading '{file_name}' ({} MiB)...",
                 (total_bytes / (1024 * 1024)).max(1)
             )
         };
@@ -2291,47 +2207,15 @@ impl OnlineOnlyFs {
     }
 
     async fn advance_hydration_progress(&self, spec: &RemoteFileSpec, delta_bytes: u64) {
-        enum Milestone {
-            None,
-            Half(String),
-            Done(String),
-        }
-
-        let immediate_legacy = self.config.hydration_notify_min_elapsed.is_zero();
-        let milestone = {
-            let mut guard = self.active_hydrations.lock().await;
-            let Some(entry) = guard.get_mut(&spec.box_file_id) else {
-                return;
-            };
-            entry.last_activity = Instant::now();
-            entry.hydrated_bytes = entry
-                .hydrated_bytes
-                .saturating_add(delta_bytes)
-                .min(entry.total_bytes);
-            let name = entry.file_name.clone();
-            // IMPORTANT: Never treat a small trailer seek (`end_offset >= total_bytes` on PDF/MP4/ZIP
-            // while `hydrated_bytes < total_bytes`) as full-file completion or evict `active_hydrations`
-            // while the file handle remains open (prevents multi-popup re-trigger storms).
-            if !entry.notified_done && entry.hydrated_bytes >= entry.total_bytes {
-                entry.notified_done = true;
-                if immediate_legacy {
-                    Milestone::Done(name)
-                } else {
-                    Milestone::None
-                }
-            } else if !entry.notified_half
-                && entry.notified_start
-                && entry.hydrated_bytes * 2 >= entry.total_bytes
-            {
-                entry.notified_half = true;
-                Milestone::Half(name)
-            } else {
-                Milestone::None
-            }
-        };
-
-        match milestone {
-            Milestone::Half(name) => {
+        match self.hydration_progress.advance_bytes(
+            &spec.box_file_id,
+            delta_bytes,
+            self.config.hydration_notify_min_elapsed,
+        ) {
+            Some(HydrationNoticeEvent::Half {
+                file_name,
+                immediate_legacy,
+            }) => {
                 self.notifier.notify_spec(
                     NotificationSpec::replaceable(
                         "hydration:active",
@@ -2340,7 +2224,7 @@ impl OnlineOnlyFs {
                         } else {
                             "Opening Online-Only File"
                         },
-                        format!("Downloading '{name}' (50%)..."),
+                        format!("Downloading '{file_name}' (50%)..."),
                         NotificationUrgency::Low,
                         true,
                         Some(HYDRATION_TRANSIENT_TIMEOUT_MS),
@@ -2348,12 +2232,12 @@ impl OnlineOnlyFs {
                     .with_hydration_progress(true),
                 );
             }
-            Milestone::Done(name) => {
+            Some(HydrationNoticeEvent::Done { file_name }) => {
                 self.notifier.notify_spec(
                     NotificationSpec::replaceable(
                         "hydration:active",
                         "Online-Only File Ready",
-                        format!("Finished streaming '{name}'."),
+                        format!("Finished streaming '{file_name}'."),
                         NotificationUrgency::Low,
                         true,
                         Some(HYDRATION_TRANSIENT_TIMEOUT_MS),
@@ -2361,7 +2245,7 @@ impl OnlineOnlyFs {
                     .with_hydration_progress(true),
                 );
             }
-            Milestone::None => {}
+            _ => {}
         }
     }
 
@@ -2853,10 +2737,7 @@ impl OnlineOnlyFs {
                 };
                 self.finalize_closed_inode_if_unlinked(ino).await;
                 if remaining_open == 0 {
-                    self.active_hydrations
-                        .lock()
-                        .await
-                        .remove(&spec.box_file_id);
+                    self.hydration_progress.remove(&spec.box_file_id);
                 }
             }
             OpenFileHandle::LazyReadWriteCloud {
@@ -4315,20 +4196,9 @@ impl OnlineOnlyFs {
             return Ok((PathBadgeStatus::Ignored, false, false, None));
         }
 
-        let active_hyd_ids: HashSet<String> = {
-            let guard = self.active_hydrations.lock().await;
-            let now = Instant::now();
-            guard
-                .iter()
-                .filter(|(_, p)| {
-                    !p.cancelled
-                        && (p.active_reads > 0
-                            || now.saturating_duration_since(p.last_activity)
-                                < HYDRATION_ACTIVE_BADGE_IDLE_GRACE)
-                })
-                .map(|(k, _)| k.clone())
-                .collect()
-        };
+        let active_hyd_ids: HashSet<String> = self
+            .hydration_progress
+            .active_badge_box_ids(HYDRATION_ACTIVE_BADGE_IDLE_GRACE);
 
         let meta = self.meta.lock().await;
         let rec = meta.get(ino).filter(|r| !r.unlinked).ok_or(libc::ENOENT)?;

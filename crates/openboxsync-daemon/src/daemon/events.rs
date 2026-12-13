@@ -1,0 +1,1070 @@
+use super::ipc_handlers::validate_folder_basename;
+use super::*;
+
+impl DaemonController {
+    pub(super) async fn run_remote_event_loop(
+        &self,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        poll_fallback: Duration,
+    ) {
+        let mut backoff = Duration::from_secs(2);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let has_remote_event_roots = self
+                .store
+                .list_sync_roots()
+                .ok()
+                .is_some_and(|roots| roots.iter().any(root_needs_remote_events));
+            if !has_remote_event_roots {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(poll_fallback.min(Duration::from_secs(15))) => continue,
+                }
+            }
+
+            let engine = match self.ensure_sync_allowed().await {
+                Ok(e) => e,
+                Err(_) => {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
+                }
+            };
+
+            let long_poll_res = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = async {
+                    let server = engine.client.get_long_poll_server().await?;
+                    let poll_timeout = Duration::from_secs(
+                        server
+                            .retry_timeout
+                            .unwrap_or(610)
+                            .clamp(30, 900)
+                            .saturating_add(30),
+                    );
+                    engine
+                        .client
+                        .poll_realtime_server_with_timeout(&server.url, poll_timeout)
+                        .await
+                } => res,
+            };
+
+            match long_poll_res {
+                Ok(msg) => {
+                    backoff = Duration::from_secs(2);
+                    match msg.message.as_str() {
+                        "new_change" => {
+                            self.apply_remote_events_cycle().await;
+                        }
+                        "reconnect" | "max_retries" => {
+                            tracing::debug!(
+                                message = %msg.message,
+                                "Box realtime long-poll channel refreshing; running catch-up check"
+                            );
+                            self.apply_remote_events_cycle().await;
+                        }
+                        other => {
+                            tracing::debug!(
+                                message = %other,
+                                "Box realtime long-poll returned non-change message"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "Box long-poll unavailable; falling back to periodic poll");
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(backoff.min(poll_fallback)) => {}
+                    }
+                    backoff = (backoff * 2).min(poll_fallback);
+                    self.apply_remote_events_cycle().await;
+                }
+            }
+        }
+    }
+
+    pub(super) async fn apply_remote_events_cycle(&self) {
+        if self.ensure_sync_allowed().await.is_err() {
+            return;
+        }
+        let Ok(roots) = self.store.list_sync_roots() else {
+            return;
+        };
+        if !roots.iter().any(root_needs_remote_events) {
+            return;
+        }
+        let _ = self.ops.enqueue_remote_events_sync();
+    }
+
+    pub(super) async fn execute_remote_events_sync(
+        &self,
+        cancel: &CancelSignal,
+        progress: &SyncProgressCallback,
+    ) -> CoordinatedOutcome {
+        let Ok(engine) = self.ensure_sync_allowed().await else {
+            return CoordinatedOutcome::PreemptedOrCancelled;
+        };
+        let Ok(roots) = self.store.list_sync_roots() else {
+            return CoordinatedOutcome::BackgroundCompleted;
+        };
+        let enabled: Vec<SyncRoot> = roots.into_iter().filter(root_needs_remote_events).collect();
+        if enabled.is_empty() {
+            return CoordinatedOutcome::BackgroundCompleted;
+        }
+
+        self.set_syncing_phase(true).await;
+        match self
+            .consume_remote_events_with_fuse_safety(&engine, &enabled, Some(cancel), Some(progress))
+            .await
+        {
+            Ok((outcome, _healed)) => {
+                let has_more_pages = outcome.has_more_pages;
+                for (rid, rep) in outcome.reports {
+                    self.process_sync_report(rid, rep).await;
+                }
+                self.finish_sync_cycle().await;
+                if has_more_pages && self.ensure_sync_allowed().await.is_ok() {
+                    let _ = self.ops.enqueue_remote_events_sync();
+                }
+                CoordinatedOutcome::BackgroundCompleted
+            }
+            Err(ReconcileError::Cancelled) => {
+                self.clear_syncing_phase_without_error().await;
+                CoordinatedOutcome::PreemptedOrCancelled
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "event stream sync failed");
+                CoordinatedOutcome::BackgroundTransientError(err.to_string())
+            }
+        }
+    }
+
+    /// Consumes `/2.0/events` safely in the presence of carved-out nested `OnlineOnly` FUSE
+    /// mounts:
+    /// 1. Fetches the raw `/2.0/events` batch before mutating any disk root.
+    /// 2. If any remote folder rename/move/trash/delete could affect an ancestor of a mounted
+    ///    carved-out `OnlineOnly` child, unmounts affected nested children deepest-first BEFORE
+    ///    disk-root `DeleteLocal` / `LocalMoveRename` runs (deferring disk roots whose nested
+    ///    child currently has open writers so live FUSE mounts are never corrupted or deleted).
+    /// 3. Applies the fetched events to safe roots, heals renamed/moved/trashed `OnlineOnly`
+    ///    roots, invalidates FUSE caches, and remounts any temporarily detached `OnlineOnly` roots.
+    pub(super) async fn consume_remote_events_with_fuse_safety(
+        &self,
+        engine: &SyncEngine,
+        targets: &[SyncRoot],
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<(RemoteEventsCycleOutcome, usize), ReconcileError> {
+        let fetched = engine.fetch_remote_events_batch_cancellable(cancel).await?;
+        let folder_mutation_events: Vec<&BoxEvent> = fetched
+            .events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev.event_type.as_str(),
+                    "ITEM_RENAME"
+                        | "ITEM_MOVE"
+                        | "ITEM_TRASH"
+                        | "ITEM_DELETE"
+                        | "ITEM_UNDELETE_VIA_TRASH"
+                ) && ev
+                    .source
+                    .as_ref()
+                    .is_none_or(|src| src.item_type == "folder")
+            })
+            .collect();
+        let conservative_unmount_all = fetched.initial_pos.is_none()
+            || folder_mutation_events
+                .iter()
+                .any(|ev| ev.source.as_ref().is_none_or(|src| src.id.is_empty()));
+        let mutated_folder_ids: std::collections::HashSet<&str> = folder_mutation_events
+            .iter()
+            .filter_map(|ev| ev.source.as_ref().map(|s| s.id.as_str()))
+            .filter(|id| !id.is_empty())
+            .collect();
+
+        let mut safe_targets = targets.to_vec();
+        let mut deferred_any_disk_root = false;
+        let mut pre_unmounted_any = false;
+
+        if conservative_unmount_all || !mutated_folder_ids.is_empty() {
+            let all_roots = self.store.list_sync_roots().unwrap_or_default();
+            let hyd_opt = self.current_hydration().await;
+            let mut deferred_disk_root_ids = std::collections::HashSet::new();
+
+            for disk_root in targets
+                .iter()
+                .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
+            {
+                let nested = nested_online_only_children(&all_roots, disk_root);
+                if nested.is_empty() {
+                    continue;
+                }
+                let disk_root_dir = effective_sync_root_path(disk_root);
+
+                // Scope pre-unmounts strictly to nested Online-Only mounts whose own
+                // `box_folder_id`, enclosing `disk_root.box_folder_id`, or tracked ancestor folder
+                // was actually targeted by a structural folder event (avoiding unmounting all
+                // healthy FUSE mounts on unrelated or already-deleted folder events).
+                let affected_nested: Vec<&SyncRoot> = if conservative_unmount_all
+                    || mutated_folder_ids.contains(disk_root.box_folder_id.as_str())
+                {
+                    nested.iter().collect()
+                } else {
+                    nested
+                        .iter()
+                        .filter(|child| {
+                            if mutated_folder_ids.contains(child.box_folder_id.as_str()) {
+                                return true;
+                            }
+                            let child_dir = effective_sync_root_path(child);
+                            let Some(rel) = relative_subpath_str(disk_root_dir, child_dir) else {
+                                return false;
+                            };
+                            let mut cur = String::new();
+                            for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                                if !cur.is_empty() {
+                                    cur.push('/');
+                                }
+                                cur.push_str(seg);
+                                if let Ok(Some(anc)) =
+                                    self.store.get_tracked_item_by_rel_path(disk_root.id, &cur)
+                                {
+                                    if mutated_folder_ids.contains(anc.box_id.as_str()) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            false
+                        })
+                        .collect()
+                };
+
+                if affected_nested.is_empty() {
+                    continue;
+                }
+
+                let any_open_writer = hyd_opt.as_ref().is_some_and(|h| {
+                    affected_nested
+                        .iter()
+                        .any(|c| h.has_open_writers_for_root(c.id))
+                });
+                if any_open_writer {
+                    tracing::warn!(
+                        parent_root_id = disk_root.id,
+                        "deferring disk-root remote folder events while nested Online-Only child has open writers"
+                    );
+                    deferred_disk_root_ids.insert(disk_root.id);
+                    deferred_any_disk_root = true;
+                    continue;
+                }
+                for child in &affected_nested {
+                    if self
+                        .ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                        .await
+                        .is_ok()
+                    {
+                        pre_unmounted_any = true;
+                    } else {
+                        deferred_disk_root_ids.insert(disk_root.id);
+                        deferred_any_disk_root = true;
+                        break;
+                    }
+                }
+            }
+
+            if !deferred_disk_root_ids.is_empty() {
+                safe_targets.retain(|r| !deferred_disk_root_ids.contains(&r.id));
+            }
+        }
+
+        let outcome = engine
+            .apply_fetched_remote_events_with_hooks(
+                &safe_targets,
+                fetched,
+                !deferred_any_disk_root,
+                cancel,
+                progress,
+            )
+            .await;
+
+        match outcome {
+            Ok(out) => {
+                let mut healed = 0usize;
+                if !out.events.is_empty() {
+                    healed += self
+                        .heal_remote_renamed_online_only_roots(engine, &out.events)
+                        .await;
+                }
+                if pre_unmounted_any {
+                    let _ = self.sync_online_only_mounts().await;
+                }
+                if !out.events.is_empty() || out.full_invalidation {
+                    self.mount_manager
+                        .apply_remote_events(&out.events, out.full_invalidation)
+                        .await;
+                }
+                Ok((out, healed))
+            }
+            Err(err) => {
+                if pre_unmounted_any {
+                    let _ = self.sync_online_only_mounts().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) async fn relocate_unmounted_online_only_root(
+        &self,
+        root: &SyncRoot,
+        new_name: &str,
+        new_dir: &Path,
+        old_parent_root: Option<&SyncRoot>,
+        new_parent_root: Option<&SyncRoot>,
+        moved_out_of_old_box_subtree: bool,
+    ) -> Result<SyncRoot, (&'static str, String)> {
+        let old_dir = effective_sync_root_path(root).to_path_buf();
+        let old_rel_in_parent = old_parent_root
+            .and_then(|p| relative_subpath_str(effective_sync_root_path(p), &old_dir));
+        let new_rel_in_parent = new_parent_root
+            .and_then(|p| relative_subpath_str(effective_sync_root_path(p), new_dir));
+
+        // 1. Add new parent ExclusionRule BEFORE renaming on disk so parent watcher/reconciler
+        //    immediately ignore the destination path; remember newly added rules for rollback.
+        let mut added_new_parent_box_id = false;
+        let mut added_new_parent_rel = false;
+        if let Some(new_p) = new_parent_root {
+            let existing_new_rules = self
+                .store
+                .list_exclusion_rules(new_p.id)
+                .unwrap_or_default();
+            let had_box_id = existing_new_rules.iter().any(|r| {
+                r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == root.box_folder_id
+            });
+            if !had_box_id
+                && self
+                    .store
+                    .add_exclusion_rule(new_p.id, ExclusionRuleType::BoxItemId, &root.box_folder_id)
+                    .is_ok()
+            {
+                added_new_parent_box_id = true;
+            }
+            if let Some(ref new_rel) = new_rel_in_parent {
+                let norm_new_rel = normalize_rel_path(new_rel);
+                let had_rel = existing_new_rules.iter().any(|r| {
+                    r.rule_type == ExclusionRuleType::RelPath
+                        && normalize_rel_path(&r.pattern) == norm_new_rel
+                });
+                if !had_rel
+                    && self
+                        .store
+                        .add_exclusion_rule(new_p.id, ExclusionRuleType::RelPath, &norm_new_rel)
+                        .is_ok()
+                {
+                    added_new_parent_rel = true;
+                }
+            }
+            self.sync_watcher_root_unwatch_async(new_p.id).await;
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            guard.suppress_root(new_p.id, Duration::from_secs(3));
+        }
+
+        // 2. Rename/move local mountpoint directory (2-step safe on case-only renames).
+        let rename_res: Result<(), (&'static str, String)> = (|| {
+            if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
+                if let Some(parent) = new_dir.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| ("io_error", e.to_string()))?;
+                }
+                let is_case_only_same_parent = old_dir.parent() == new_dir.parent()
+                    && old_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .zip(new_dir.file_name().and_then(|n| n.to_str()))
+                        .is_some_and(|(a, b)| a != b && a.to_lowercase() == b.to_lowercase());
+
+                if old_dir.is_dir() {
+                    if is_case_only_same_parent {
+                        let parent = old_dir.parent().unwrap();
+                        let old_base = old_dir.file_name().and_then(|n| n.to_str()).unwrap();
+                        let new_base = new_dir.file_name().and_then(|n| n.to_str()).unwrap();
+                        rename_case_two_step(parent, old_base, new_base)
+                            .map_err(|e| ("io_error", e.to_string()))?;
+                    } else {
+                        match std::fs::rename(&old_dir, new_dir) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+                                std::fs::create_dir_all(new_dir)
+                                    .map_err(|e| ("io_error", e.to_string()))?;
+                                let _ = unlink_local_path(&old_dir);
+                            }
+                            Err(err) => return Err(("io_error", err.to_string())),
+                        }
+                    }
+                } else {
+                    std::fs::create_dir_all(new_dir).map_err(|e| ("io_error", e.to_string()))?;
+                }
+            } else {
+                std::fs::create_dir_all(new_dir).map_err(|e| ("io_error", e.to_string()))?;
+            }
+
+            // Preserve `.openboxsync-root` UUID marker in `new_dir`.
+            match read_root_marker(new_dir) {
+                Ok(m) if m.uuid == root.root_marker_uuid => {}
+                _ => {
+                    let marker = RootMarker {
+                        version: 1,
+                        uuid: root.root_marker_uuid.clone(),
+                        box_folder_id: root.box_folder_id.clone(),
+                        created_at: format_utc(Utc::now()),
+                    };
+                    write_root_marker(new_dir, &marker).map_err(|e| ("io_error", e.to_string()))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = rename_res {
+            if let Some(new_p) = new_parent_root {
+                if added_new_parent_rel {
+                    if let Some(ref new_rel) = new_rel_in_parent {
+                        let _ = self.store.remove_exclusion_rule_by_key(
+                            new_p.id,
+                            ExclusionRuleType::RelPath,
+                            &normalize_rel_path(new_rel),
+                        );
+                    }
+                }
+                if added_new_parent_box_id {
+                    let _ = self.store.remove_exclusion_rule_by_key(
+                        new_p.id,
+                        ExclusionRuleType::BoxItemId,
+                        &root.box_folder_id,
+                    );
+                }
+                if let Some(ref new_rel) = new_rel_in_parent {
+                    self.sync_watcher_root_watch_subtree_async(new_p.id, new_rel)
+                        .await;
+                } else {
+                    self.sync_watcher_root_unwatch_async(new_p.id).await;
+                }
+            }
+            return Err(err);
+        }
+
+        // 3. Remove stale old `RelPath` (and `BoxItemId` ONLY when moved out of a non-"0" Box parent subtree).
+        if let Some(old_p) = old_parent_root {
+            let stayed_in_same_parent = new_parent_root.is_some_and(|np| np.id == old_p.id);
+            if let Some(ref old_rel) = old_rel_in_parent {
+                let changed_rel = !stayed_in_same_parent
+                    || new_rel_in_parent.as_deref() != Some(old_rel.as_str());
+                if changed_rel {
+                    let _ = self.store.remove_exclusion_rule_by_key(
+                        old_p.id,
+                        ExclusionRuleType::RelPath,
+                        old_rel,
+                    );
+                }
+            }
+            if moved_out_of_old_box_subtree && !stayed_in_same_parent && old_p.box_folder_id != "0"
+            {
+                let _ = self.store.remove_exclusion_rule_by_key(
+                    old_p.id,
+                    ExclusionRuleType::BoxItemId,
+                    &root.box_folder_id,
+                );
+            }
+        }
+
+        // 4. Update SQLite `sync_roots` name, path, mount point, and device ID.
+        let mount_table = self.current_mount_table();
+        let (expected_mount_point, expected_device_id) =
+            capture_mount_and_device(&mount_table, new_dir)
+                .map_err(|e| ("io_error", e.to_string()))?;
+        self.store
+            .update_sync_root_name(root.id, new_name)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let new_dir_str = new_dir.to_string_lossy().into_owned();
+        let updated = if root.local_override_path.is_some() {
+            self.store
+                .update_sync_root_paths(
+                    root.id,
+                    &root.local_path,
+                    Some(&new_dir_str),
+                    expected_mount_point.as_deref(),
+                    expected_device_id,
+                )
+                .map_err(|e| ("db_error", e.to_string()))?
+        } else {
+            self.store
+                .update_sync_root_paths(
+                    root.id,
+                    &new_dir_str,
+                    None,
+                    expected_mount_point.as_deref(),
+                    expected_device_id,
+                )
+                .map_err(|e| ("db_error", e.to_string()))?
+        };
+
+        // 5. Incrementally update enclosing parent watchers & remount FUSE at `new_dir`.
+        if let Some(old_p) = old_parent_root {
+            self.sync_watcher_root_unwatch_async(old_p.id).await;
+        }
+        if let Some(new_p) = new_parent_root {
+            if old_parent_root.is_none_or(|op| op.id != new_p.id) {
+                self.sync_watcher_root_unwatch_async(new_p.id).await;
+            }
+        }
+        self.sync_online_only_mounts()
+            .await
+            .map_err(|e| ("fuse_mount_failed", e.to_string()))?;
+
+        Ok(updated)
+    }
+
+    pub(super) async fn handle_remotely_deleted_online_only_root(
+        &self,
+        online_root: &SyncRoot,
+        old_parent_root: Option<&SyncRoot>,
+    ) -> bool {
+        if let Some(hyd) = self.current_hydration().await {
+            if hyd.has_open_writers_for_root(online_root.id) {
+                tracing::warn!(
+                    root_id = online_root.id,
+                    "deferring unmount of remotely deleted Online-Only root while files are open for writing"
+                );
+                return false;
+            }
+        }
+        let has_dirty = self
+            .store
+            .list_dirty_staging_for_root(online_root.id)
+            .map(|rows| !rows.is_empty())
+            .unwrap_or(false);
+        if has_dirty {
+            tracing::warn!(
+                root_id = online_root.id,
+                "preserving remotely deleted Online-Only root while unsynced staged edits remain"
+            );
+            return false;
+        }
+
+        let old_dir = effective_sync_root_path(online_root).to_path_buf();
+        if let Some(p) = old_parent_root {
+            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+            guard.suppress_root(p.id, Duration::from_secs(3));
+        }
+        if let Err((_, msg)) = self.ensure_unmounted_root(online_root.id, &old_dir).await {
+            tracing::warn!(
+                root_id = online_root.id,
+                error = %msg,
+                "failed unmounting remotely deleted Online-Only root"
+            );
+            return false;
+        }
+
+        self.cleanup_pinned_disk_files_for_root(online_root.id, None);
+        self.cleanup_staging_disk_files_for_root(online_root.id, None);
+
+        if let Some(parent) = old_parent_root {
+            if let Some(old_rel) = relative_subpath_str(effective_sync_root_path(parent), &old_dir)
+            {
+                let _ = self.store.remove_exclusion_rule_by_key(
+                    parent.id,
+                    ExclusionRuleType::RelPath,
+                    &normalize_rel_path(&old_rel),
+                );
+            }
+            let _ = self.store.remove_exclusion_rule_by_key(
+                parent.id,
+                ExclusionRuleType::BoxItemId,
+                &online_root.box_folder_id,
+            );
+            let _ = std::fs::remove_file(old_dir.join(ROOT_MARKER_FILENAME));
+            let _ = std::fs::remove_file(old_dir.join(LEGACY_ROOT_MARKER_FILENAME));
+            let _ = std::fs::remove_dir(&old_dir);
+            let _ = self.store.deselect_sync_root(online_root.id);
+        } else {
+            let _ = self.store.set_sync_root_enabled(online_root.id, false);
+        }
+
+        let _ = self.store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Warn,
+            category: "online_only_remote_deleted".to_string(),
+            sync_root_id: Some(online_root.id),
+            box_id: Some(online_root.box_folder_id.clone()),
+            rel_path: None,
+            message: format!(
+                "Unmounted Online-Only folder '{}' because it was trashed or deleted on Box",
+                online_root.name
+            ),
+            details_json: None,
+        });
+        if let Some(parent) = old_parent_root {
+            self.sync_watcher_root_unwatch_async(parent.id).await;
+        }
+        true
+    }
+
+    /// Inspects incoming `/2.0/events` for remote folder renames/moves/deletes targeting any enabled
+    /// `OnlineOnly` `SyncRoot` (or an ancestor folder of a carved-out `OnlineOnly` root) and
+    /// heals them automatically via atomic unmount -> local rename/move & parent `ExclusionRule`
+    /// update -> remount (or safe unmount on remote trash/delete).
+    pub(super) async fn heal_remote_renamed_online_only_roots(
+        &self,
+        engine: &SyncEngine,
+        events: &[BoxEvent],
+    ) -> usize {
+        let mut healed = 0usize;
+        let mut saw_other_folder_structural_event = false;
+
+        for ev in events {
+            let is_rename_or_move = matches!(ev.event_type.as_str(), "ITEM_RENAME" | "ITEM_MOVE");
+            let is_trash_or_delete = matches!(ev.event_type.as_str(), "ITEM_TRASH" | "ITEM_DELETE");
+            if !is_rename_or_move && !is_trash_or_delete {
+                continue;
+            }
+            let Some(src) = ev.source.as_ref() else {
+                continue;
+            };
+            if src.item_type != "folder" || src.id.is_empty() || src.id == "0" {
+                continue;
+            }
+
+            let Ok(all_roots) = self.store.list_sync_roots() else {
+                continue;
+            };
+            let Some(online_root) = all_roots.iter().find(|r| {
+                r.enabled && r.sync_mode == SyncMode::OnlineOnly && r.box_folder_id == src.id
+            }) else {
+                saw_other_folder_structural_event = true;
+                continue;
+            };
+
+            let old_dir = effective_sync_root_path(online_root).to_path_buf();
+            let old_parent_root = find_enclosing_disk_root(&all_roots, &old_dir);
+
+            if is_trash_or_delete {
+                if self
+                    .handle_remotely_deleted_online_only_root(online_root, old_parent_root.as_ref())
+                    .await
+                {
+                    healed += 1;
+                }
+                continue;
+            }
+
+            let Ok(clean_name) = validate_folder_basename(&src.name) else {
+                continue;
+            };
+
+            let (desired_dir, new_parent_root) = self
+                .compute_remote_online_only_destination(
+                    engine,
+                    &all_roots,
+                    online_root,
+                    old_parent_root.as_ref(),
+                    src,
+                    &ev.event_type,
+                    &clean_name,
+                )
+                .await;
+
+            // Self-echo idempotency: already at the desired name & path -> zero-op!
+            if normalize_lexical_path(&old_dir) == normalize_lexical_path(&desired_dir)
+                && online_root.name == clean_name
+            {
+                continue;
+            }
+
+            if let Some(hyd) = self.current_hydration().await {
+                if hyd.has_open_writers_for_root(online_root.id) {
+                    tracing::warn!(
+                        root_id = online_root.id,
+                        old = %old_dir.display(),
+                        desired = %desired_dir.display(),
+                        "deferring remote Online-Only rename heal while files are open for writing"
+                    );
+                    continue;
+                }
+            }
+
+            if let Err((_, msg)) = self.validate_online_only_rename_destination(
+                &all_roots,
+                online_root,
+                &old_dir,
+                &desired_dir,
+            ) {
+                tracing::warn!(
+                    root_id = online_root.id,
+                    desired = %desired_dir.display(),
+                    reason = %msg,
+                    "skipping remote Online-Only rename heal due to path conflict"
+                );
+                let _ = self.store.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Warn,
+                    category: "online_only_rename_skipped".to_string(),
+                    sync_root_id: Some(online_root.id),
+                    box_id: Some(online_root.box_folder_id.clone()),
+                    rel_path: None,
+                    message: format!(
+                        "Could not auto-rename Online-Only folder '{}' to '{}': {msg}",
+                        online_root.name,
+                        desired_dir.display()
+                    ),
+                    details_json: None,
+                });
+                continue;
+            }
+
+            for p in old_parent_root.iter().chain(new_parent_root.iter()) {
+                let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+                guard.suppress_root(p.id, Duration::from_secs(3));
+            }
+            if let Err((_, msg)) = self.ensure_unmounted_root(online_root.id, &old_dir).await {
+                tracing::warn!(
+                    root_id = online_root.id,
+                    error = %msg,
+                    "skipping remote Online-Only rename heal because unmount failed"
+                );
+                continue;
+            }
+
+            let moved_out_of_old_box_subtree = old_parent_root.as_ref().is_some_and(|op| {
+                op.box_folder_id != "0" && new_parent_root.as_ref().is_none_or(|np| np.id != op.id)
+            });
+
+            match self
+                .relocate_unmounted_online_only_root(
+                    online_root,
+                    &clean_name,
+                    &desired_dir,
+                    old_parent_root.as_ref(),
+                    new_parent_root.as_ref(),
+                    moved_out_of_old_box_subtree,
+                )
+                .await
+            {
+                Ok(updated) => {
+                    healed += 1;
+                    let _ = self.store.log_activity(&NewActivityEntry {
+                        level: ActivityLevel::Info,
+                        category: "online_only_remote_renamed".to_string(),
+                        sync_root_id: Some(updated.id),
+                        box_id: Some(updated.box_folder_id.clone()),
+                        rel_path: None,
+                        message: format!(
+                            "Auto-healed remotely renamed/moved Online-Only folder '{}' -> '{}' ({})",
+                            online_root.name,
+                            updated.name,
+                            desired_dir.display()
+                        ),
+                        details_json: None,
+                    });
+                }
+                Err((_, msg)) => {
+                    tracing::warn!(
+                        root_id = online_root.id,
+                        error = %msg,
+                        "failed healing remotely renamed/moved Online-Only folder; remounting at previous path"
+                    );
+                    let _ = self.sync_online_only_mounts().await;
+                }
+            }
+        }
+
+        // Also heal carved-out OnlineOnly children whose enclosing Box ancestor subfolder was renamed,
+        // moved, or trashed/deleted remotely (BEFORE parent events touch the local tree).
+        if saw_other_folder_structural_event {
+            if let Ok(all_roots) = self.store.list_sync_roots() {
+                for online_root in all_roots.iter().filter(|r| {
+                    r.enabled && r.sync_mode == SyncMode::OnlineOnly && r.box_folder_id != "0"
+                }) {
+                    let old_dir = effective_sync_root_path(online_root).to_path_buf();
+                    let Some(old_parent_root) = find_enclosing_disk_root(&all_roots, &old_dir)
+                    else {
+                        continue;
+                    };
+                    let info = match engine
+                        .client
+                        .get_folder_info(&online_root.box_folder_id)
+                        .await
+                    {
+                        Ok(info) => info,
+                        Err(openboxsync_core::box_api::BoxApiError::NotFound(_)) => {
+                            if self
+                                .handle_remotely_deleted_online_only_root(
+                                    online_root,
+                                    Some(&old_parent_root),
+                                )
+                                .await
+                            {
+                                healed += 1;
+                            }
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
+
+                    if matches!(info.item_status.as_deref(), Some("trashed" | "deleted")) {
+                        if self
+                            .handle_remotely_deleted_online_only_root(
+                                online_root,
+                                Some(&old_parent_root),
+                            )
+                            .await
+                        {
+                            healed += 1;
+                        }
+                        continue;
+                    }
+
+                    let Ok(clean_name) = validate_folder_basename(&info.name) else {
+                        continue;
+                    };
+
+                    let resolved_dest: Option<(PathBuf, Option<SyncRoot>, bool)> =
+                        if let Some(new_rel) =
+                            rel_path_from_box_entry_in_parent(&self.store, &old_parent_root, &info)
+                        {
+                            Some((
+                                effective_sync_root_path(&old_parent_root).join(&new_rel),
+                                Some(old_parent_root.clone()),
+                                false,
+                            ))
+                        } else {
+                            // Check if ancestor move relocated this folder into a DIFFERENT enclosing disk root.
+                            all_roots
+                                .iter()
+                                .filter(|r| {
+                                    r.enabled
+                                        && r.sync_mode != SyncMode::OnlineOnly
+                                        && r.id != old_parent_root.id
+                                })
+                                .find_map(|other_disk| {
+                                    rel_path_from_box_entry_in_parent(
+                                        &self.store,
+                                        other_disk,
+                                        &info,
+                                    )
+                                    .map(|rel| {
+                                        (
+                                            effective_sync_root_path(other_disk).join(&rel),
+                                            Some(other_disk.clone()),
+                                            old_parent_root.box_folder_id != "0",
+                                        )
+                                    })
+                                })
+                        };
+
+                    let Some((desired_dir, new_parent_root, moved_out_of_old_box_subtree)) =
+                        resolved_dest
+                    else {
+                        continue;
+                    };
+
+                    if normalize_lexical_path(&old_dir) == normalize_lexical_path(&desired_dir)
+                        && online_root.name == clean_name
+                    {
+                        continue;
+                    }
+                    if let Some(hyd) = self.current_hydration().await {
+                        if hyd.has_open_writers_for_root(online_root.id) {
+                            continue;
+                        }
+                    }
+                    if let Err((_, msg)) = self.validate_online_only_rename_destination(
+                        &all_roots,
+                        online_root,
+                        &old_dir,
+                        &desired_dir,
+                    ) {
+                        tracing::warn!(
+                            root_id = online_root.id,
+                            desired = %desired_dir.display(),
+                            reason = %msg,
+                            "skipping ancestor-triggered Online-Only heal due to path conflict"
+                        );
+                        continue;
+                    }
+                    if let Err((_, msg)) =
+                        self.ensure_unmounted_root(online_root.id, &old_dir).await
+                    {
+                        tracing::warn!(
+                            root_id = online_root.id,
+                            error = %msg,
+                            "skipping ancestor-triggered Online-Only heal because unmount failed"
+                        );
+                        continue;
+                    }
+                    if MountTable::from_proc_mountinfo()
+                        .is_ok_and(|mt| mt.has_openboxsync_fuse_mount_at(&desired_dir))
+                    {
+                        let _ = openboxsync_core::startup::unmount_fuse_mountpoint(&desired_dir);
+                    }
+                    if self
+                        .relocate_unmounted_online_only_root(
+                            online_root,
+                            &clean_name,
+                            &desired_dir,
+                            Some(&old_parent_root),
+                            new_parent_root.as_ref(),
+                            moved_out_of_old_box_subtree,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        healed += 1;
+                    } else {
+                        let _ = self.sync_online_only_mounts().await;
+                    }
+                }
+            }
+        }
+
+        if healed > 0 {
+            self.refresh_tray().await;
+        }
+        healed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn compute_remote_online_only_destination(
+        &self,
+        engine: &SyncEngine,
+        all_roots: &[SyncRoot],
+        online_root: &SyncRoot,
+        old_parent_root: Option<&SyncRoot>,
+        src: &openboxsync_core::box_api::BoxEntry,
+        event_type: &str,
+        clean_name: &str,
+    ) -> (PathBuf, Option<SyncRoot>) {
+        let old_dir = effective_sync_root_path(online_root).to_path_buf();
+
+        if let Some(parent) = old_parent_root {
+            if let Some(rel) = rel_path_from_box_entry_in_parent(&self.store, parent, src) {
+                return (
+                    effective_sync_root_path(parent).join(&rel),
+                    Some(parent.clone()),
+                );
+            }
+            // If `ITEM_RENAME` carried no `parent` / `path_collection`, rename in place inside same dir.
+            if event_type == "ITEM_RENAME" && src.parent.is_none() && src.path_collection.is_none()
+            {
+                let renamed = old_dir
+                    .parent()
+                    .map(|p| p.join(clean_name))
+                    .unwrap_or_else(|| old_dir.clone());
+                return (renamed, Some(parent.clone()));
+            }
+            // Fetch full folder metadata (including `path_collection`) on `ITEM_MOVE` when event omitted it.
+            if let Ok(full_info) = engine
+                .client
+                .get_folder_info(&online_root.box_folder_id)
+                .await
+            {
+                if let Some(rel) =
+                    rel_path_from_box_entry_in_parent(&self.store, parent, &full_info)
+                {
+                    return (
+                        effective_sync_root_path(parent).join(&rel),
+                        Some(parent.clone()),
+                    );
+                }
+                // Check if moved into a DIFFERENT enclosing disk root on Box.
+                for other_disk in all_roots.iter().filter(|r| {
+                    r.enabled && r.sync_mode != SyncMode::OnlineOnly && r.id != parent.id
+                }) {
+                    if let Some(rel) =
+                        rel_path_from_box_entry_in_parent(&self.store, other_disk, &full_info)
+                    {
+                        return (
+                            effective_sync_root_path(other_disk).join(&rel),
+                            Some(other_disk.clone()),
+                        );
+                    }
+                }
+            }
+            let renamed = old_dir
+                .parent()
+                .map(|p| p.join(clean_name))
+                .unwrap_or_else(|| old_dir.clone());
+            return (renamed, Some(parent.clone()));
+        }
+
+        // Standalone Online-Only root: rename mountpoint directory in place inside its parent dir.
+        let renamed = old_dir
+            .parent()
+            .map(|p| p.join(clean_name))
+            .unwrap_or_else(|| old_dir.clone());
+        (renamed, None)
+    }
+}
+
+pub(super) fn rel_path_from_box_entry_in_parent(
+    store: &StateStore,
+    parent_root: &SyncRoot,
+    entry: &openboxsync_core::box_api::BoxEntry,
+) -> Option<String> {
+    let name = entry.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    if let Some(ref pc) = entry.path_collection {
+        if let Some(idx) = pc
+            .entries
+            .iter()
+            .position(|anc| anc.id == parent_root.box_folder_id)
+        {
+            let mut segments: Vec<String> = Vec::new();
+            let mut complete = true;
+            for anc in &pc.entries[idx + 1..] {
+                match anc.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(seg) => segments.push(seg.to_string()),
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                segments.push(name.to_string());
+                return Some(segments.join("/"));
+            }
+        }
+    }
+
+    if let Some(ref p) = entry.parent {
+        if p.id == parent_root.box_folder_id {
+            return Some(name.to_string());
+        }
+        if !p.id.is_empty() {
+            if let Ok(Some(tracked_parent)) = store.get_tracked_item_by_box_id(&p.id) {
+                if tracked_parent.sync_root_id == parent_root.id
+                    && tracked_parent.item_type == ItemType::Folder
+                {
+                    let p_rel = normalize_rel_path(&tracked_parent.rel_path);
+                    if p_rel.is_empty() {
+                        return Some(name.to_string());
+                    }
+                    return Some(format!("{p_rel}/{name}"));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Returns `true` when `root` consumes Box remote events (strictly `ActiveTwoWay`, `LowFreqClone`,
+/// and `OnlineOnly`). `BackupUploadOnly` roots are strictly one-way (`local -> Box`) and never
+/// poll or reconcile remote Box event notifications.
+pub(super) fn root_needs_remote_events(root: &SyncRoot) -> bool {
+    root.enabled && root.sync_mode != SyncMode::BackupUploadOnly
+}

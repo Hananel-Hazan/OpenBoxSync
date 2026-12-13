@@ -7,8 +7,8 @@ mod views;
 use crate::fonts::{bidi_display, configure_unicode_fonts};
 
 use crate::ipc_bridge::{
-    ActionJobOutcome, IpcBridge, NativeDirPickOutcome, UiActivationSignal, UiEvent,
-    UI_ACTIVATE_FILENAME, UI_INSTANCE_LOCK_FILENAME,
+    send_ui_activation_signal, ActionJobOutcome, IpcBridge, NativeDirPickOutcome,
+    UiActivationSignal, UiEvent, UI_INSTANCE_LOCK_FILENAME,
 };
 use crate::state::{
     friendly_action_error, is_daemon_socket_down_error, is_daemon_timeout_error,
@@ -24,12 +24,61 @@ use clap::Parser;
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use openboxsync_core::db::SyncMode;
 use openboxsync_core::ipc::DaemonPhase;
-use openboxsync_core::paths::{ensure_not_running_as_root, AppPaths};
+use openboxsync_core::paths::{
+    ensure_not_running_as_root, sanitize_host_command_env, AppPaths, RealUserHome,
+};
+use openboxsync_core::updater::{resolve_installed_appimage_path, SemVer};
 use openboxsync_core::UNOFFICIAL_NOTICE;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 const DAEMON_START_GRACE_SECS: u64 = 45;
+const UI_RELAUNCHED_FROM_ENV_VAR: &str = "OPENBOXSYNC_UI_RELAUNCHED_FROM";
+
+type PendingUiUpgradeRelaunch = Arc<StdMutex<Option<(PathBuf, Option<&'static str>)>>>;
+
+fn tab_to_cli_flag(tab: ActiveTab) -> Option<&'static str> {
+    match tab {
+        ActiveTab::Overview | ActiveTab::Settings => None,
+        ActiveTab::Folders => Some("--folders"),
+        ActiveTab::Recovery => Some("--recovery"),
+        ActiveTab::Conflicts => Some("--conflicts"),
+        ActiveTab::Setup => Some("--setup"),
+    }
+}
+
+fn spawn_upgraded_ui_appimage(
+    appimage_path: &std::path::Path,
+    state_root: &std::path::Path,
+    tab_flag: Option<&str>,
+    api_base_url: &str,
+    upload_base_url: &str,
+) {
+    let mut cmd = Command::new(appimage_path);
+    if let Ok(rh) = RealUserHome::resolve() {
+        sanitize_host_command_env(&mut cmd, &rh, Some(state_root));
+    }
+    cmd.arg("--home").arg(state_root).arg("--ui");
+    if let Some(flag) = tab_flag {
+        cmd.arg(flag);
+    }
+    cmd.arg("--api-base-url")
+        .arg(api_base_url)
+        .arg("--upload-base-url")
+        .arg(upload_base_url)
+        .env(UI_RELAUNCHED_FROM_ENV_VAR, openboxsync_core::APP_VERSION)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for token_var in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+        if let Some(val) = std::env::var_os(token_var).filter(|v| !v.is_empty()) {
+            cmd.env(token_var, val);
+        }
+    }
+    let _ = cmd.spawn();
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -131,20 +180,19 @@ fn main() -> Result<()> {
                     open_adopt: open_adopt_on_start,
                     open_cloud_here: open_cloud_here_on_start,
                     target_path: decoded_cli_target,
+                    ..Default::default()
                 };
-                if let Ok(json_bytes) = serde_json::to_vec(&sig) {
-                    let tmp_path = paths
-                        .root()
-                        .join(format!("{UI_ACTIVATE_FILENAME}.tmp.{}", std::process::id()));
-                    let dst_path = paths.root().join(UI_ACTIVATE_FILENAME);
-                    if std::fs::write(&tmp_path, &json_bytes).is_ok() {
-                        let _ = std::fs::rename(&tmp_path, &dst_path);
-                    }
-                }
+                let _ = send_ui_activation_signal(paths.root(), &sig);
                 return Ok(());
             }
             Err(_) => None,
         };
+
+    let state_root_for_relaunch = paths.root().to_path_buf();
+    let api_url_for_relaunch = args.api_base_url.clone();
+    let upload_url_for_relaunch = args.upload_base_url.clone();
+    let relaunch_on_exit: PendingUiUpgradeRelaunch = Arc::new(StdMutex::new(None));
+    let relaunch_slot_for_app = Arc::clone(&relaunch_on_exit);
 
     let bridge = IpcBridge::new_with_urls(
         paths.clone(),
@@ -210,10 +258,27 @@ fn main() -> Result<()> {
                 close_requested: false,
                 pending_window_focus: false,
                 auto_redirect_to_setup: !explicit_special_tab,
+                relaunch_on_exit: relaunch_slot_for_app,
             }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
+
+    // Release the single-instance lock BEFORE spawning any upgraded replacement UI window.
+    drop(_ui_instance_lock);
+    let pending_relaunch = relaunch_on_exit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((appimage_path, tab_flag)) = pending_relaunch {
+        spawn_upgraded_ui_appimage(
+            &appimage_path,
+            &state_root_for_relaunch,
+            tab_flag,
+            &api_url_for_relaunch,
+            &upload_url_for_relaunch,
+        );
+    }
 
     Ok(())
 }
@@ -226,6 +291,7 @@ struct OpenBoxSyncUiApp {
     close_requested: bool,
     pending_window_focus: bool,
     auto_redirect_to_setup: bool,
+    relaunch_on_exit: PendingUiUpgradeRelaunch,
 }
 
 impl OpenBoxSyncUiApp {
@@ -250,6 +316,23 @@ impl OpenBoxSyncUiApp {
         while let Some(ev) = self.bridge.try_recv() {
             match ev {
                 UiEvent::ExternalActivationRequested(sig) => {
+                    if sig.quit_for_upgrade {
+                        if let Some(raw_appimage) = sig
+                            .relaunch_appimage_path
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            *self
+                                .relaunch_on_exit
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some((
+                                PathBuf::from(raw_appimage),
+                                tab_to_cli_flag(self.state.active_tab),
+                            ));
+                        }
+                        self.close_requested = true;
+                        continue;
+                    }
                     self.pending_window_focus = true;
                     if let Some(ref tab) = sig.tab {
                         self.state.active_tab = match tab.as_str() {
@@ -308,11 +391,43 @@ impl OpenBoxSyncUiApp {
                     if status.circuit_breaker.is_none() {
                         self.state.cb_confirm_delete_armed = false;
                     }
+                    let daemon_upgraded_ahead =
+                        status.version.as_deref().is_some_and(|dv| {
+                            match (
+                                SemVer::parse(dv),
+                                SemVer::parse(openboxsync_core::APP_VERSION),
+                            ) {
+                                (Ok(d_ver), Ok(u_ver)) => d_ver > u_ver,
+                                _ => false,
+                            }
+                        });
                     self.state.daemon_status = Some(status);
                     self.state.daemon_starting_until = None;
                     self.state.daemon_stopped_by_user = false;
                     self.state.last_ipc_error = None;
                     self.state.apply_pending_cli_targets(&self.bridge);
+                    if daemon_upgraded_ahead {
+                        let already_relaunched_from_this_ver =
+                            std::env::var(UI_RELAUNCHED_FROM_ENV_VAR).ok().as_deref()
+                                == Some(openboxsync_core::APP_VERSION);
+                        let modal_or_auth_busy = self.state.adoption_modal.is_some()
+                            || self.state.dirty_modal.is_some()
+                            || self.state.subtree_dirty_modal.is_some()
+                            || self.state.confirm_stop_sync_modal.is_some()
+                            || self.state.setup.login_in_flight
+                            || self.state.setup.auth_busy
+                            || self.state.self_update_in_flight;
+                        if !already_relaunched_from_this_ver && !modal_or_auth_busy {
+                            if let Some(appimage_path) = resolve_installed_appimage_path(None) {
+                                *self
+                                    .relaunch_on_exit
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    Some((appimage_path, tab_to_cli_flag(self.state.active_tab)));
+                                self.close_requested = true;
+                            }
+                        }
+                    }
                     if was_disconnected {
                         if self.state.banner.as_ref().is_some_and(|(is_err, msg)| {
                             *is_err && is_daemon_unreachable_error(msg)
@@ -834,7 +949,8 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::UpdateStatusRefreshed(Err(err)) => {
                     self.state.update_check_in_flight = false;
-                    self.state.banner = Some((true, format!("Update check failed: {err}")));
+                    let friendly = friendly_action_error(None, &err, self.state.show_technical());
+                    self.state.banner = Some((true, format!("Update check failed: {friendly}")));
                 }
                 UiEvent::SelfUpdateCompleted(Ok((old_ver, new_ver, _path, restarting))) => {
                     self.state.self_update_in_flight = false;
@@ -848,7 +964,8 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::SelfUpdateCompleted(Err(err)) => {
                     self.state.self_update_in_flight = false;
-                    self.state.banner = Some((true, format!("Upgrade failed: {err}")));
+                    let friendly = friendly_action_error(None, &err, self.state.show_technical());
+                    self.state.banner = Some((true, format!("Upgrade failed: {friendly}")));
                 }
                 UiEvent::IgnoreRulesLoaded(Ok(snap)) => {
                     self.state.ignore_ui.busy = false;
@@ -912,8 +1029,9 @@ impl OpenBoxSyncUiApp {
                     result: Err(err), ..
                 } => {
                     self.state.ignore_ui.busy = false;
+                    let friendly = friendly_action_error(None, &err, self.state.show_technical());
                     self.state.banner =
-                        Some((true, format!("Could not update ignore rules: {err}")));
+                        Some((true, format!("Could not update ignore rules: {friendly}")));
                 }
                 UiEvent::IgnoreDraftPreviewed(Ok(res)) => {
                     self.state.ignore_ui.draft_preview_in_flight = false;
@@ -1676,7 +1794,18 @@ impl eframe::App for OpenBoxSyncUiApp {
                         .daemon_status
                         .as_ref()
                         .and_then(|s| s.version.as_deref());
+                    let daemon_is_newer = daemon_ver.is_some_and(|dv| {
+                        match (SemVer::parse(dv), SemVer::parse(ui_ver)) {
+                            (Ok(d_ver), Ok(u_ver)) => d_ver > u_ver,
+                            _ => false,
+                        }
+                    });
                     let ver_tip = match daemon_ver {
+                        Some(dv) if daemon_is_newer => {
+                            format!(
+                                "Window: v{ui_ver}\nBackground sync: v{dv} (reopen this window to switch to v{dv})"
+                            )
+                        }
                         Some(dv) if dv != ui_ver => {
                             format!("Window: v{ui_ver}\nBackground sync: v{dv} (restart background sync to apply update)")
                         }
@@ -1696,10 +1825,41 @@ impl eframe::App for OpenBoxSyncUiApp {
                     .daemon_status
                     .as_ref()
                     .and_then(|s| s.version.as_deref())
+                    .map(str::to_string)
                 {
                     if dv != openboxsync_core::APP_VERSION {
+                        let daemon_is_newer =
+                            match (SemVer::parse(&dv), SemVer::parse(openboxsync_core::APP_VERSION))
+                            {
+                                (Ok(d_ver), Ok(u_ver)) => d_ver > u_ver,
+                                _ => false,
+                            };
                         ui.add_space(4.0);
-                        status_pill(ui, palette, Tone::Warning, format!("Service v{dv}"));
+                        let installed_appimage = if daemon_is_newer {
+                            resolve_installed_appimage_path(None)
+                        } else {
+                            None
+                        };
+                        if let Some(appimage_path) = installed_appimage {
+                            if ui
+                                .small_button(format!("↻ Reopen on v{dv}"))
+                                .on_hover_text(format!(
+                                    "Background sync upgraded to v{dv}. Click to reopen this window on v{dv}."
+                                ))
+                                .clicked()
+                            {
+                                *self
+                                    .relaunch_on_exit
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some((
+                                    appimage_path,
+                                    tab_to_cli_flag(self.state.active_tab),
+                                ));
+                                self.close_requested = true;
+                            }
+                        } else {
+                            status_pill(ui, palette, Tone::Warning, format!("Service v{dv}"));
+                        }
                     }
                 }
 
@@ -2419,6 +2579,7 @@ mod tests {
             open_adopt: false,
             open_cloud_here: true,
             target_path: Some(tmp.path().join("Box/Docs").display().to_string()),
+            ..Default::default()
         };
         let encoded = serde_json::to_vec(&sig).unwrap();
         let decoded: UiActivationSignal = serde_json::from_slice(&encoded).unwrap();

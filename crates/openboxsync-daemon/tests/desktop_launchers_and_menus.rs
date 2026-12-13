@@ -856,10 +856,22 @@ async fn test_self_updater_smoke_check_gate_symlink_preservation_rollback_and_up
         .mount(&server)
         .await;
 
+    // Simulate an already-open `openboxsync-ui` window holding `<state_root>/ui-instance.lock`
+    // while a CLI/background update runs with `relaunch_ui: false`: the daemon must detect the
+    // live UI lock, write `quit_for_upgrade: true` to `ui-activate.json`, and persist/schedule UI relaunch!
+    let ui_lock_path = paths
+        .root()
+        .join(openboxsync_core::ipc::UI_INSTANCE_LOCK_FILENAME);
+    let held_ui_lock =
+        openboxsync_core::platform::AdvisoryFileLock::try_acquire_exclusive(&ui_lock_path)
+            .unwrap()
+            .expect("must acquire simulated ui-instance.lock");
+    assert!(openboxsync_core::ipc::is_ui_instance_running(paths.root()));
+
     let ok_resp = IpcClient::send(
         &sock,
         &IpcRequest::ApplySelfUpdate {
-            relaunch_ui: true,
+            relaunch_ui: false,
             appimage_path: None,
         },
     )
@@ -869,6 +881,25 @@ async fn test_self_updater_smoke_check_gate_symlink_preservation_rollback_and_up
         ok_resp,
         IpcResponse::Ok(IpcPayload::SelfUpdateApplied { .. })
     ));
+    assert_eq!(
+        daemon.pending_self_update_relaunch(),
+        Some((real_appimage.clone(), true)),
+        "ApplySelfUpdate(relaunch_ui: false) must promote relaunch_ui to true when ui-instance.lock is held"
+    );
+    let activate_bytes = fs::read(
+        paths
+            .root()
+            .join(openboxsync_core::ipc::UI_ACTIVATE_FILENAME),
+    )
+    .unwrap();
+    let activate_sig: openboxsync_core::ipc::UiActivationSignal =
+        serde_json::from_slice(&activate_bytes).unwrap();
+    assert!(
+        activate_sig.quit_for_upgrade,
+        "ApplySelfUpdate must signal any open old UI window to close for upgrade"
+    );
+    drop(held_ui_lock);
+    assert!(!openboxsync_core::ipc::is_ui_instance_running(paths.root()));
     daemon.wait().await;
 
     assert!(

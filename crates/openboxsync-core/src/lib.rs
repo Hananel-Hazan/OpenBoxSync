@@ -17,6 +17,7 @@ pub mod service;
 pub mod startup;
 pub mod transfers;
 pub mod updater;
+pub mod virtual_fs;
 
 pub const APP_NAME: &str = "OpenBoxSync";
 pub const APP_VERSION: &str = env!("OPENBOXSYNC_APP_VERSION");

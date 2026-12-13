@@ -12,10 +12,10 @@ use std::path::Path;
 
 pub(crate) const FUSE_KERNEL_VERSION: u32 = 7;
 pub(crate) const FUSE_SUPPORTED_MINOR_VERSION: u32 = 31;
-pub(crate) const FUSE_ROOT_ID: u64 = 1;
-pub(crate) const VIRTUAL_NOINDEX_INO: u64 = 2;
-pub(crate) const VIRTUAL_ROOT_MARKER_INO: u64 = 3;
-pub(crate) const FIRST_DYNAMIC_INO: u64 = 10;
+pub(crate) const FUSE_ROOT_ID: u64 = openboxsync_core::virtual_fs::VIRTUAL_ROOT_NODE_ID;
+pub(crate) const VIRTUAL_NOINDEX_INO: u64 = openboxsync_core::virtual_fs::VIRTUAL_NOINDEX_NODE_ID;
+pub(crate) const VIRTUAL_ROOT_MARKER_INO: u64 =
+    openboxsync_core::virtual_fs::VIRTUAL_ROOT_MARKER_NODE_ID;
 
 pub(crate) const FUSE_MAX_WRITE_BYTES: u32 = 1024 * 1024; // 1 MiB
 pub(crate) const FUSE_READ_BUF_BYTES: usize = (FUSE_MAX_WRITE_BYTES as usize) + 8192;

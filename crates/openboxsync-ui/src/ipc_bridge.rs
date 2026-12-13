@@ -15,8 +15,9 @@ use openboxsync_core::auth::{
     AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
 };
 use openboxsync_core::box_api::DEFAULT_BOX_UPLOAD_BASE_URL;
-use openboxsync_core::db::{ActivityEntry, SyncMode};
+use openboxsync_core::db::{ActivityEntry, StateStore, SyncMode};
 use openboxsync_core::ipc::{
+    apply_offline_ignore_mutation, build_ignore_rules_snapshot, evaluate_ignore_path_test,
     AdoptionJobState, BadgesStatusDto, BoxFolderListing, ConflictResolutionDto, ConflictSummary,
     DaemonStatus, DeselectDirtyPolicyDto, HydrationStatusDto, IgnorePathTestResultDto,
     IgnoreRuleMutation, IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload,
@@ -24,11 +25,13 @@ use openboxsync_core::ipc::{
     RecoveryAction, RootStatusSummary, SystemCheckInfo, UnsyncedRemoteFolderEntryDto,
     UnsyncedRemoteFoldersDto, UpdateStatusDto,
 };
+pub use openboxsync_core::ipc::{
+    send_ui_activation_signal, UiActivationSignal, UI_ACTIVATE_FILENAME, UI_INSTANCE_LOCK_FILENAME,
+};
 use openboxsync_core::paths::{
     open_url_on_host, sanitize_host_command_env, spawn_detached_daemon, AppPaths,
     DetachedDaemonLaunch, RealUserHome,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -164,17 +167,6 @@ struct QueuedMutationJob {
     spec: StatusActionSpec,
 }
 
-pub const UI_INSTANCE_LOCK_FILENAME: &str = "ui-instance.lock";
-pub const UI_ACTIVATE_FILENAME: &str = "ui-activate.json";
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiActivationSignal {
-    pub tab: Option<String>,
-    pub open_adopt: bool,
-    pub open_cloud_here: bool,
-    pub target_path: Option<String>,
-}
-
 #[derive(Debug)]
 pub enum UiEvent {
     ExternalActivationRequested(UiActivationSignal),
@@ -299,6 +291,7 @@ pub struct IpcBridge {
     ignore_test_gen: Arc<AtomicU64>,
     pending_badge_paths: Arc<StdMutex<Option<Vec<String>>>>,
     activate_stop_tx: watch::Sender<bool>,
+    sync_busy_retry_delay: Duration,
 }
 
 impl Drop for IpcBridge {
@@ -433,6 +426,7 @@ impl IpcBridge {
             ignore_test_gen: Arc::new(AtomicU64::new(0)),
             pending_badge_paths: Arc::new(StdMutex::new(None)),
             activate_stop_tx,
+            sync_busy_retry_delay,
         })
     }
 
@@ -1827,11 +1821,38 @@ impl IpcBridge {
     }
 
     pub fn refresh_ignore_rules(&self) {
-        self.spawn_ipc(IpcRequest::GetIgnoreRules, |res| {
-            UiEvent::IgnoreRulesLoaded(res.and_then(|p| match p {
-                IpcPayload::IgnoreRules(snap) => Ok(snap),
-                other => Err(format!("unexpected ignore_rules payload: {other:?}")),
-            }))
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(&sock, &IpcRequest::GetIgnoreRules).await {
+                Ok(IpcResponse::Ok(IpcPayload::IgnoreRules(snap))) => Ok(snap),
+                Ok(IpcResponse::Ok(other)) => {
+                    Err(format!("unexpected ignore_rules payload: {other:?}"))
+                }
+                Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                Err(err) => {
+                    let err_str = err.to_string();
+                    if crate::state::is_daemon_socket_down_error(&err_str) {
+                        tokio::task::spawn_blocking(move || {
+                            paths.ensure_dirs().map_err(|e| e.to_string())?;
+                            let store =
+                                StateStore::open_in_app_paths(&paths).map_err(|e| e.to_string())?;
+                            build_ignore_rules_snapshot(&store).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .map_err(|e| format!("offline ignore load task failed: {e}"))
+                        .and_then(|r| r)
+                    } else {
+                        Err(err_str)
+                    }
+                }
+            };
+            let _ = tx.send(UiEvent::IgnoreRulesLoaded(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -1840,15 +1861,77 @@ impl IpcBridge {
             mutation,
             IgnoreRuleMutation::AddGlobalRule { .. } | IgnoreRuleMutation::AddRootRule { .. }
         );
-        self.spawn_ipc(IpcRequest::UpdateIgnoreRules { mutation }, move |res| {
-            UiEvent::IgnoreRulesUpdated {
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        let base_retry_delay = (self.sync_busy_retry_delay / 5)
+            .clamp(Duration::from_millis(20), Duration::from_millis(350));
+        self.rt.spawn(async move {
+            let mut result: Option<Result<Box<IgnoreRulesUpdateResultDto>, String>> = None;
+            let mut socket_down_seen = false;
+            for attempt in 0..=MAX_SYNC_BUSY_RETRIES {
+                let req = IpcRequest::UpdateIgnoreRules {
+                    mutation: mutation.clone(),
+                };
+                match IpcClient::send(&sock, &req).await {
+                    Ok(IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(out))) => {
+                        result = Some(Ok(out));
+                        break;
+                    }
+                    Ok(IpcResponse::Ok(other)) => {
+                        result = Some(Err(format!(
+                            "unexpected ignore_rules_updated payload: {other:?}"
+                        )));
+                        break;
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        if code == "sync_busy" && attempt < MAX_SYNC_BUSY_RETRIES {
+                            tokio::time::sleep(base_retry_delay * ((attempt as u32) + 1)).await;
+                            continue;
+                        }
+                        result = Some(Err(format!("[{code}] {message}")));
+                        break;
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        if crate::state::is_daemon_socket_down_error(&err_str) {
+                            socket_down_seen = true;
+                            if attempt < MAX_SYNC_BUSY_RETRIES {
+                                tokio::time::sleep(base_retry_delay * ((attempt as u32) + 1)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                        result = Some(Err(err_str));
+                        break;
+                    }
+                }
+            }
+
+            let final_res = match result {
+                Some(r) => r,
+                None if socket_down_seen => tokio::task::spawn_blocking(move || {
+                    paths.ensure_dirs().map_err(|e| e.to_string())?;
+                    let store = StateStore::open_in_app_paths(&paths).map_err(|e| e.to_string())?;
+                    let mut out = apply_offline_ignore_mutation(&store, mutation)?;
+                    out.message.push_str(
+                        " (saved directly — background sync will pick up changes automatically)",
+                    );
+                    Ok(Box::new(out))
+                })
+                .await
+                .map_err(|e| format!("offline ignore update task failed: {e}"))
+                .and_then(|r| r),
+                None => Err("Could not reach background sync service.".to_string()),
+            };
+
+            let _ = tx.send(UiEvent::IgnoreRulesUpdated {
                 clear_draft,
-                result: res.and_then(|p| match p {
-                    IpcPayload::IgnoreRulesUpdated(out) => Ok(out),
-                    other => Err(format!(
-                        "unexpected ignore_rules_updated payload: {other:?}"
-                    )),
-                }),
+                result: final_res,
+            });
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
             }
         });
     }
@@ -1857,13 +1940,14 @@ impl IpcBridge {
         let seq = self.ignore_draft_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let gen_arc = Arc::clone(&self.ignore_draft_gen);
         let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         let req = IpcRequest::TestIgnorePath {
             root_id: scope_root_id,
             sample_path: String::new(),
             is_dir: false,
-            draft_pattern: Some(draft_pattern),
+            draft_pattern: Some(draft_pattern.clone()),
             draft_root_id: scope_root_id,
         };
         self.rt.spawn(async move {
@@ -1873,7 +1957,30 @@ impl IpcBridge {
                     Err(format!("unexpected ignore_path_tested payload: {other:?}"))
                 }
                 Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
-                Err(err) => Err(err.to_string()),
+                Err(err) => {
+                    let err_str = err.to_string();
+                    if crate::state::is_daemon_socket_down_error(&err_str) {
+                        tokio::task::spawn_blocking(move || {
+                            paths.ensure_dirs().map_err(|e| e.to_string())?;
+                            let store =
+                                StateStore::open_in_app_paths(&paths).map_err(|e| e.to_string())?;
+                            evaluate_ignore_path_test(
+                                &store,
+                                scope_root_id,
+                                "",
+                                false,
+                                Some(&draft_pattern),
+                                scope_root_id,
+                            )
+                            .map(Box::new)
+                        })
+                        .await
+                        .map_err(|e| format!("offline ignore preview task failed: {e}"))
+                        .and_then(|r| r)
+                    } else {
+                        Err(err_str)
+                    }
+                }
             };
             if gen_arc.load(Ordering::SeqCst) == seq {
                 let _ = tx.send(UiEvent::IgnoreDraftPreviewed(res));
@@ -1895,13 +2002,14 @@ impl IpcBridge {
         let seq = self.ignore_test_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let gen_arc = Arc::clone(&self.ignore_test_gen);
         let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         let req = IpcRequest::TestIgnorePath {
             root_id,
-            sample_path,
+            sample_path: sample_path.clone(),
             is_dir,
-            draft_pattern,
+            draft_pattern: draft_pattern.clone(),
             draft_root_id,
         };
         self.rt.spawn(async move {
@@ -1911,7 +2019,30 @@ impl IpcBridge {
                     Err(format!("unexpected ignore_path_tested payload: {other:?}"))
                 }
                 Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
-                Err(err) => Err(err.to_string()),
+                Err(err) => {
+                    let err_str = err.to_string();
+                    if crate::state::is_daemon_socket_down_error(&err_str) {
+                        tokio::task::spawn_blocking(move || {
+                            paths.ensure_dirs().map_err(|e| e.to_string())?;
+                            let store =
+                                StateStore::open_in_app_paths(&paths).map_err(|e| e.to_string())?;
+                            evaluate_ignore_path_test(
+                                &store,
+                                root_id,
+                                &sample_path,
+                                is_dir,
+                                draft_pattern.as_deref(),
+                                draft_root_id,
+                            )
+                            .map(Box::new)
+                        })
+                        .await
+                        .map_err(|e| format!("offline ignore test task failed: {e}"))
+                        .and_then(|r| r)
+                    } else {
+                        Err(err_str)
+                    }
+                }
             };
             if gen_arc.load(Ordering::SeqCst) == seq {
                 let _ = tx.send(UiEvent::IgnorePathTested(res));
@@ -1923,11 +2054,48 @@ impl IpcBridge {
     }
 
     pub fn analyze_noisy_folders(&self, root_id: Option<i64>, limit: usize) {
-        self.spawn_ipc(IpcRequest::AnalyzeNoisyFolders { root_id, limit }, |res| {
-            UiEvent::NoisyFoldersAnalyzed(res.and_then(|p| match p {
-                IpcPayload::NoisyFolders(dto) => Ok(dto),
-                other => Err(format!("unexpected noisy_folders payload: {other:?}")),
-            }))
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res =
+                match IpcClient::send(&sock, &IpcRequest::AnalyzeNoisyFolders { root_id, limit })
+                    .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::NoisyFolders(dto))) => Ok(dto),
+                    Ok(IpcResponse::Ok(other)) => {
+                        Err(format!("unexpected noisy_folders payload: {other:?}"))
+                    }
+                    Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        if crate::state::is_daemon_socket_down_error(&err_str) {
+                            let capped = limit.clamp(1, 100);
+                            tokio::task::spawn_blocking(move || {
+                                paths.ensure_dirs().map_err(|e| e.to_string())?;
+                                let store = StateStore::open_in_app_paths(&paths)
+                                    .map_err(|e| e.to_string())?;
+                                let candidates = store
+                                    .analyze_noisy_folders(root_id, capped)
+                                    .map_err(|e| e.to_string())?;
+                                Ok(NoisyFolderAdvisorDto {
+                                    target_root_id: root_id,
+                                    candidates,
+                                })
+                            })
+                            .await
+                            .map_err(|e| format!("offline noisy folder analysis failed: {e}"))
+                            .and_then(|r| r)
+                        } else {
+                            Err(err_str)
+                        }
+                    }
+                };
+            let _ = tx.send(UiEvent::NoisyFoldersAnalyzed(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
         });
     }
 }
@@ -3055,6 +3223,116 @@ sleep 60
             received,
             vec!["fast-fresh.rs".to_string()],
             "delayed stale IgnorePathTested response must be dropped instead of overwriting newer result"
+        );
+    }
+
+    #[test]
+    fn test_ipc_bridge_ignore_rules_offline_fallback_and_restart_retry() {
+        use openboxsync_core::ignore::IgnorePresetId;
+        use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener};
+        use std::time::Instant;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("ui-offline-ignore.home"));
+        paths.ensure_dirs().unwrap();
+        {
+            let store = StateStore::open_in_app_paths(&paths).unwrap();
+            store.add_global_ignore_rule("*.initial").unwrap();
+        }
+
+        // 1. Daemon completely offline: `refresh_ignore_rules` and `update_ignore_rules` fall back
+        //    to SQLite cleanly with friendly plain-English feedback.
+        let bridge = IpcBridge::new_with_retry_delay(
+            paths.clone(),
+            "http://127.0.0.1:1".to_string(),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        bridge.refresh_ignore_rules();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut loaded_snap = None;
+        while Instant::now() < deadline {
+            if let Some(UiEvent::IgnoreRulesLoaded(res)) = bridge.try_recv() {
+                loaded_snap = Some(res.expect("offline refresh_ignore_rules must succeed"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snap = loaded_snap.expect("timed out waiting for offline IgnoreRulesLoaded");
+        assert!(snap.global_rules.iter().any(|r| r.pattern == "*.initial"));
+
+        bridge.update_ignore_rules(IgnoreRuleMutation::AddGlobalRule {
+            pattern: "*.offline-saved".to_string(),
+        });
+        let mut offline_upd = None;
+        while Instant::now() < deadline {
+            if let Some(UiEvent::IgnoreRulesUpdated { result, .. }) = bridge.try_recv() {
+                offline_upd = Some(result.expect("offline update_ignore_rules must succeed"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let upd = offline_upd.expect("timed out waiting for offline IgnoreRulesUpdated");
+        assert!(
+            upd.message.contains("saved directly") && !upd.message.contains("run.sock"),
+            "unexpected offline update message: {}",
+            upd.message
+        );
+        assert!(upd
+            .snapshot
+            .global_rules
+            .iter()
+            .any(|r| r.pattern == "*.offline-saved"));
+
+        // 2. Daemon mid-restart: socket is down on attempt 0, then binds 25ms later and answers live.
+        let sock_for_srv = paths.socket_path();
+        let paths_for_srv = paths.clone();
+        let srv_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let srv_handle = srv_rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let listener = IpcServerListener::bind(&sock_for_srv).await.unwrap();
+            let stream = listener.accept().await.unwrap();
+            let (r, mut w) = split_ipc_server_stream(stream);
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: IpcRequest = serde_json::from_str(&line).unwrap();
+            if let IpcRequest::UpdateIgnoreRules { mutation } = req {
+                let store = StateStore::open_in_app_paths(&paths_for_srv).unwrap();
+                let mut res = apply_offline_ignore_mutation(&store, mutation).unwrap();
+                res.message = format!("Live daemon applied: {}", res.message);
+                let resp = IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(Box::new(res)));
+                let mut bytes = serde_json::to_vec(&resp).unwrap();
+                bytes.push(b'\n');
+                w.write_all(&bytes).await.unwrap();
+                w.flush().await.unwrap();
+            }
+        });
+
+        bridge.update_ignore_rules(IgnoreRuleMutation::SetPreset {
+            preset: IgnorePresetId::IdeMetadata,
+            enabled: true,
+        });
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut live_upd = None;
+        while Instant::now() < deadline2 {
+            if let Some(UiEvent::IgnoreRulesUpdated { result, .. }) = bridge.try_recv() {
+                live_upd = Some(result.expect("retried live update_ignore_rules must succeed"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = srv_rt.block_on(srv_handle);
+        let live_res = live_upd.expect("timed out waiting for retried IgnoreRulesUpdated");
+        assert!(
+            live_res.message.starts_with("Live daemon applied:"),
+            "update_ignore_rules should retry across brief restart gap and hit live daemon, got: {}",
+            live_res.message
         );
     }
 }

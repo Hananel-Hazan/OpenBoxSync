@@ -1,0 +1,475 @@
+use super::DbError;
+use rusqlite::{Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
+
+pub(super) fn normalize_db_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Drops legacy redundant or unfiltered `tracked_items` indexes from schema v1/v2 databases once
+/// the lean partial v3 indexes are in place, reclaiming B-tree pages via `incremental_vacuum`.
+pub(super) fn migrate_v2_lean_indexes_if_needed(conn: &mut Connection) -> Result<(), DbError> {
+    let legacy_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'index'
+           AND name IN (
+               'idx_tracked_items_root',
+               'idx_tracked_items_parent',
+               'idx_tracked_items_state',
+               'idx_tracked_items_root_type',
+               'idx_tracked_items_dev_ino',
+               'idx_tracked_items_root_size'
+           );",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy_count == 0 {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "
+        DROP INDEX IF EXISTS idx_tracked_items_root;
+        DROP INDEX IF EXISTS idx_tracked_items_parent;
+        DROP INDEX IF EXISTS idx_tracked_items_state;
+        DROP INDEX IF EXISTS idx_tracked_items_root_type;
+        DROP INDEX IF EXISTS idx_tracked_items_dev_ino;
+        DROP INDEX IF EXISTS idx_tracked_items_root_size;
+        PRAGMA incremental_vacuum;
+        ",
+    )?;
+    Ok(())
+}
+
+/// Idempotently expands the `CHECK` constraints on `rejected_uploads` and `dirty_staging_files`
+/// to allow `'invalid_name'` (for Box-forbidden filenames such as POSIX backslashes on Linux)
+/// while preserving 100% of existing rows.
+pub(super) fn migrate_v3_rejected_uploads_if_needed(conn: &mut Connection) -> Result<(), DbError> {
+    let rej_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rejected_uploads';",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let dirty_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dirty_staging_files';",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let need_rej = rej_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("'invalid_name'"));
+    let need_dirty = dirty_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("'invalid_name'"));
+    if !need_rej && !need_dirty {
+        return Ok(());
+    }
+
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let migrate_res = (|| -> Result<(), DbError> {
+        let tx = conn.transaction()?;
+        if need_rej {
+            tx.execute_batch(
+                "
+                CREATE TABLE rejected_uploads_v4 (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sync_root_id INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+                    rel_path     TEXT NOT NULL,
+                    item_type    TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+                    size         INTEGER NOT NULL DEFAULT 0,
+                    mtime_ns     INTEGER NOT NULL DEFAULT 0,
+                    reason       TEXT NOT NULL CHECK (reason IN ('forbidden', 'file_size_limit_exceeded', 'storage_quota_exceeded', 'name_conflict', 'case_collision', 'invalid_name')),
+                    signature    TEXT NOT NULL,
+                    message      TEXT NOT NULL,
+                    created_at   TEXT NOT NULL,
+                    updated_at   TEXT NOT NULL,
+                    UNIQUE(sync_root_id, rel_path)
+                );
+                INSERT INTO rejected_uploads_v4 (
+                    id, sync_root_id, rel_path, item_type, size, mtime_ns,
+                    reason, signature, message, created_at, updated_at
+                )
+                SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns,
+                       reason, signature, message, created_at, updated_at
+                FROM rejected_uploads;
+                DROP TABLE rejected_uploads;
+                ALTER TABLE rejected_uploads_v4 RENAME TO rejected_uploads;
+                CREATE INDEX IF NOT EXISTS idx_rejected_uploads_root ON rejected_uploads(sync_root_id);
+                ",
+            )?;
+        }
+        if need_dirty {
+            tx.execute_batch(
+                "
+                CREATE TABLE dirty_staging_files_v4 (
+                    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sync_root_id        INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+                    rel_path            TEXT NOT NULL,
+                    parent_box_id       TEXT NOT NULL,
+                    box_file_id         TEXT,
+                    base_etag           TEXT,
+                    base_sha1           TEXT,
+                    content_modified_at TEXT,
+                    staging_path        TEXT NOT NULL,
+                    size                INTEGER NOT NULL DEFAULT 0,
+                    local_mtime_ns      INTEGER NOT NULL DEFAULT 0,
+                    dirty_state         TEXT NOT NULL DEFAULT 'pending_upload'
+                                        CHECK (dirty_state IN ('pending_upload', 'uploading', 'rejected', 'conflict')),
+                    rejection_reason    TEXT CHECK (rejection_reason IS NULL OR rejection_reason IN ('forbidden', 'file_size_limit_exceeded', 'storage_quota_exceeded', 'name_conflict', 'case_collision', 'invalid_name')),
+                    last_error          TEXT,
+                    created_at          TEXT NOT NULL,
+                    updated_at          TEXT NOT NULL,
+                    UNIQUE(sync_root_id, rel_path)
+                );
+                INSERT INTO dirty_staging_files_v4 (
+                    id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                    content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                    rejection_reason, last_error, created_at, updated_at
+                )
+                SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
+                       content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
+                       rejection_reason, last_error, created_at, updated_at
+                FROM dirty_staging_files;
+                DROP TABLE dirty_staging_files;
+                ALTER TABLE dirty_staging_files_v4 RENAME TO dirty_staging_files;
+                CREATE INDEX IF NOT EXISTS idx_dirty_staging_root_state ON dirty_staging_files(sync_root_id, dirty_state);
+                CREATE INDEX IF NOT EXISTS idx_dirty_staging_box_file ON dirty_staging_files(sync_root_id, box_file_id);
+                ",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    let fk_res = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    migrate_res?;
+    fk_res?;
+    Ok(())
+}
+
+pub(super) fn migrate_v1_sync_roots_if_needed(conn: &mut Connection) -> Result<(), DbError> {
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sync_roots';",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(sql) = existing_sql else {
+        return Ok(());
+    };
+    if sql.contains("'online_only'") && sql.contains("'backup_upload_only'") {
+        return Ok(());
+    }
+
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let migrate_res = (|| -> Result<(), DbError> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE sync_roots_v2 (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                box_folder_id        TEXT NOT NULL UNIQUE,
+                name                 TEXT NOT NULL,
+                sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only', 'backup_upload_only')),
+                local_path           TEXT NOT NULL UNIQUE,
+                local_override_path  TEXT,
+                root_marker_uuid     TEXT NOT NULL UNIQUE,
+                expected_mount_point TEXT,
+                expected_device_id   INTEGER,
+                enabled              INTEGER NOT NULL DEFAULT 1,
+                last_full_scan_at    TEXT,
+                created_at           TEXT NOT NULL,
+                updated_at           TEXT NOT NULL
+            );
+            INSERT INTO sync_roots_v2 (
+                id, box_folder_id, name, sync_mode, local_path, local_override_path,
+                root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                last_full_scan_at, created_at, updated_at
+            )
+            SELECT
+                id, box_folder_id, name, sync_mode, local_path, local_override_path,
+                root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                last_full_scan_at, created_at, updated_at
+            FROM sync_roots;
+            DROP TABLE sync_roots;
+            ALTER TABLE sync_roots_v2 RENAME TO sync_roots;
+            ",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    migrate_res?;
+
+    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+    let mut fk_rows = fk_stmt.query([])?;
+    if let Some(row) = fk_rows.next()? {
+        let tbl: String = row.get(0)?;
+        return Err(DbError::IntegrityFailed(vec![format!(
+            "foreign_key_check failed on table {tbl} after sync_roots migration"
+        )]));
+    }
+    Ok(())
+}
+
+pub(super) fn reclaim_space_conn(conn: &Connection) -> Result<i64, DbError> {
+    let before: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+    if before > 0 {
+        // PRAGMA incremental_vacuum yields one row per vacuumed page; we must drain
+        // the cursor completely so SQLite frees every freelist page instead of stopping after page 1.
+        let mut stmt = conn.prepare("PRAGMA incremental_vacuum;")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+    }
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let after: i64 = conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
+    Ok((before - after).max(0))
+}
+
+pub(super) const SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS meta (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_roots (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    box_folder_id        TEXT NOT NULL UNIQUE,
+    name                 TEXT NOT NULL,
+    sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only', 'backup_upload_only')),
+    local_path           TEXT NOT NULL UNIQUE,
+    local_override_path  TEXT,
+    root_marker_uuid     TEXT NOT NULL UNIQUE,
+    expected_mount_point TEXT,
+    expected_device_id   INTEGER,
+    enabled              INTEGER NOT NULL DEFAULT 1,
+    last_full_scan_at    TEXT,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS exclusion_rules (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_root_id INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rule_type    TEXT NOT NULL CHECK (rule_type IN ('box_item_id', 'rel_path', 'glob')),
+    pattern      TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    UNIQUE(sync_root_id, rule_type, pattern)
+);
+
+CREATE TABLE IF NOT EXISTS tracked_items (
+    box_id             TEXT PRIMARY KEY NOT NULL,
+    sync_root_id       INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    parent_box_id      TEXT,
+    item_type          TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+    rel_path           TEXT NOT NULL,
+    name               TEXT NOT NULL,
+    size               INTEGER NOT NULL DEFAULT 0,
+    sha1               TEXT,
+    etag               TEXT,
+    remote_modified_at TEXT,
+    local_mtime_ns     INTEGER,
+    local_dev          INTEGER,
+    local_ino          INTEGER,
+    sync_state         TEXT NOT NULL DEFAULT 'synced'
+                       CHECK (sync_state IN ('synced', 'pending_upload', 'pending_download', 'conflict_pending_user', 'error')),
+    last_synced_at     TEXT,
+    updated_at         TEXT NOT NULL,
+    UNIQUE(sync_root_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracked_items_parent_v3 ON tracked_items(parent_box_id, sync_root_id, name);
+CREATE INDEX IF NOT EXISTS idx_tracked_items_dev_ino_v2 ON tracked_items(local_dev, local_ino)
+    WHERE local_dev IS NOT NULL AND local_ino IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tracked_items_non_synced ON tracked_items(sync_state)
+    WHERE sync_state IN ('pending_upload', 'pending_download', 'conflict_pending_user', 'error');
+CREATE INDEX IF NOT EXISTS idx_tracked_items_root_file_size ON tracked_items(sync_root_id, size)
+    WHERE item_type = 'file';
+CREATE INDEX IF NOT EXISTS idx_tracked_items_root_folders ON tracked_items(sync_root_id, rel_path)
+    WHERE item_type = 'folder';
+CREATE INDEX IF NOT EXISTS idx_tracked_items_null_parent ON tracked_items(sync_root_id, rel_path) WHERE parent_box_id IS NULL;
+
+CREATE TABLE IF NOT EXISTS tracked_root_counts (
+    sync_root_id INTEGER PRIMARY KEY REFERENCES sync_roots(id) ON DELETE CASCADE,
+    item_count   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_tracked_counts_ins
+AFTER INSERT ON tracked_items
+BEGIN
+    INSERT INTO tracked_root_counts (sync_root_id, item_count)
+    VALUES (NEW.sync_root_id, 1)
+    ON CONFLICT(sync_root_id) DO UPDATE SET item_count = item_count + 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tracked_counts_del
+AFTER DELETE ON tracked_items
+BEGIN
+    UPDATE tracked_root_counts
+    SET item_count = MAX(0, item_count - 1)
+    WHERE sync_root_id = OLD.sync_root_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tracked_counts_upd_root
+AFTER UPDATE OF sync_root_id ON tracked_items
+WHEN OLD.sync_root_id != NEW.sync_root_id
+BEGIN
+    UPDATE tracked_root_counts
+    SET item_count = MAX(0, item_count - 1)
+    WHERE sync_root_id = OLD.sync_root_id;
+    INSERT INTO tracked_root_counts (sync_root_id, item_count)
+    VALUES (NEW.sync_root_id, 1)
+    ON CONFLICT(sync_root_id) DO UPDATE SET item_count = item_count + 1;
+END;
+
+CREATE TABLE IF NOT EXISTS transfer_sessions (
+    session_id           TEXT PRIMARY KEY NOT NULL,
+    sync_root_id         INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    box_item_id          TEXT,
+    rel_path             TEXT NOT NULL,
+    direction            TEXT NOT NULL CHECK (direction IN ('upload', 'download')),
+    local_temp_path      TEXT,
+    total_size           INTEGER NOT NULL DEFAULT 0,
+    part_size            INTEGER NOT NULL DEFAULT 0,
+    completed_parts_json TEXT NOT NULL DEFAULT '[]',
+    etag                 TEXT,
+    expires_at           TEXT NOT NULL,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root ON transfer_sessions(sync_root_id);
+CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root_rel ON transfer_sessions(sync_root_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_transfer_sessions_expires ON transfer_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS rejected_uploads (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_root_id INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path     TEXT NOT NULL,
+    item_type    TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+    size         INTEGER NOT NULL DEFAULT 0,
+    mtime_ns     INTEGER NOT NULL DEFAULT 0,
+    reason       TEXT NOT NULL CHECK (reason IN ('forbidden', 'file_size_limit_exceeded', 'storage_quota_exceeded', 'name_conflict', 'case_collision', 'invalid_name')),
+    signature    TEXT NOT NULL,
+    message      TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    UNIQUE(sync_root_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rejected_uploads_root ON rejected_uploads(sync_root_id);
+
+CREATE TABLE IF NOT EXISTS pinned_items (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_root_id  INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    box_id        TEXT NOT NULL,
+    item_type     TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+    rel_path      TEXT NOT NULL,
+    pinned_path   TEXT,
+    expected_size INTEGER,
+    expected_sha1 TEXT,
+    expected_etag TEXT,
+    hydrated      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    UNIQUE(sync_root_id, box_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pinned_items_root_rel ON pinned_items(sync_root_id, rel_path);
+
+CREATE TABLE IF NOT EXISTS dirty_staging_files (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_root_id        INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path            TEXT NOT NULL,
+    parent_box_id       TEXT NOT NULL,
+    box_file_id         TEXT,
+    base_etag           TEXT,
+    base_sha1           TEXT,
+    content_modified_at TEXT,
+    staging_path        TEXT NOT NULL,
+    size                INTEGER NOT NULL DEFAULT 0,
+    local_mtime_ns      INTEGER NOT NULL DEFAULT 0,
+    dirty_state         TEXT NOT NULL DEFAULT 'pending_upload'
+                        CHECK (dirty_state IN ('pending_upload', 'uploading', 'rejected', 'conflict')),
+    rejection_reason    TEXT CHECK (rejection_reason IS NULL OR rejection_reason IN ('forbidden', 'file_size_limit_exceeded', 'storage_quota_exceeded', 'name_conflict', 'case_collision', 'invalid_name')),
+    last_error          TEXT,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    UNIQUE(sync_root_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dirty_staging_root_state ON dirty_staging_files(sync_root_id, dirty_state);
+CREATE INDEX IF NOT EXISTS idx_dirty_staging_box_file ON dirty_staging_files(sync_root_id, box_file_id);
+
+CREATE TABLE IF NOT EXISTS activity_log (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at   TEXT NOT NULL,
+    level        TEXT NOT NULL CHECK (level IN ('debug', 'info', 'warn', 'error')),
+    category     TEXT NOT NULL,
+    sync_root_id INTEGER REFERENCES sync_roots(id) ON DELETE SET NULL,
+    box_id       TEXT,
+    rel_path     TEXT,
+    message      TEXT NOT NULL,
+    details_json TEXT
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_activity_log_cap
+AFTER INSERT ON activity_log
+BEGIN
+    DELETE FROM activity_log
+    WHERE id IN (
+        SELECT id FROM activity_log
+        ORDER BY id DESC
+        LIMIT -1 OFFSET 1000
+    );
+END;
+
+CREATE TABLE IF NOT EXISTS pending_operations (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    priority     INTEGER NOT NULL,
+    op_kind      TEXT NOT NULL,
+    dedup_key    TEXT NOT NULL,
+    sync_root_id INTEGER REFERENCES sync_roots(id) ON DELETE CASCADE,
+    label        TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'queued'
+                 CHECK (status IN ('queued', 'running', 'preempted')),
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    not_before   TEXT,
+    last_error   TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_ops_sched ON pending_operations(priority ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_pending_ops_dedup ON pending_operations(dedup_key, status);
+
+CREATE TABLE IF NOT EXISTS global_ignore_rules (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern    TEXT NOT NULL UNIQUE,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS global_ignore_presets (
+    preset_id  TEXT PRIMARY KEY NOT NULL,
+    enabled    INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+";

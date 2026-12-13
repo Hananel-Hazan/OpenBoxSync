@@ -23,15 +23,16 @@ use openboxsync_core::badges::{
     BadgesInstallOptions,
 };
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
-use openboxsync_core::db::{ExclusionRuleType, StateStore, SyncMode, TransferDirection};
+use openboxsync_core::db::{StateStore, SyncMode, TransferDirection};
 use openboxsync_core::desktop_args::decode_cli_path_or_file_uri;
-use openboxsync_core::ignore::{validate_user_ignore_pattern, IgnorePresetId};
+use openboxsync_core::ignore::IgnorePresetId;
 use openboxsync_core::ipc::{
-    build_ignore_rules_snapshot, evaluate_ignore_path_test, is_socket_alive, AdoptionJobState,
+    apply_offline_ignore_mutation, build_ignore_rules_snapshot, evaluate_ignore_path_test,
+    is_socket_alive, is_ui_instance_running, send_ui_activation_signal, AdoptionJobState,
     BadgesStatusDto, DaemonStatus, HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation,
-    IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest,
-    IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, PathBadgeStatus, RecoveryAction,
-    RootStatusSummary, UnsyncedRemoteFoldersDto,
+    IgnoreRulesSnapshotDto, IpcClient, IpcPayload, IpcRequest, IpcResponse, NoisyFolderAdvisorDto,
+    PathBadgeEntry, PathBadgeStatus, RecoveryAction, RootStatusSummary, UiActivationSignal,
+    UnsyncedRemoteFoldersDto,
 };
 use openboxsync_core::logging::{init_daemon_logging_with_format, LogFormat};
 use openboxsync_core::paths::{
@@ -3946,6 +3947,16 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
             &target_appimage,
         )
         .await?;
+        if is_ui_instance_running(paths.root()) {
+            let _ = send_ui_activation_signal(
+                paths.root(),
+                &UiActivationSignal {
+                    quit_for_upgrade: true,
+                    relaunch_appimage_path: Some(outcome.appimage_path.display().to_string()),
+                    ..Default::default()
+                },
+            );
+        }
         if args.json {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         } else {
@@ -4152,7 +4163,7 @@ async fn run_ignore_mutation(
     } else {
         paths.ensure_dirs_for_mode(system_mode)?;
         let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
-        apply_offline_ignore_mutation(&store, mutation)?
+        apply_offline_ignore_mutation(&store, mutation).map_err(|e| anyhow::anyhow!(e))?
     };
 
     if as_json {
@@ -4169,226 +4180,6 @@ async fn run_ignore_mutation(
         }
     }
     Ok(())
-}
-
-fn apply_offline_ignore_mutation(
-    store: &StateStore,
-    mutation: IgnoreRuleMutation,
-) -> Result<IgnoreRulesUpdateResultDto> {
-    use openboxsync_core::db::{
-        NewPendingOperation, OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_INCREMENTAL_SYNC,
-    };
-    use openboxsync_core::ignore::{
-        classify_boxignore_diff, BoxignoreDiffKind, BOXIGNORE_FILENAME,
-    };
-    use openboxsync_core::ipc::clear_stale_circuit_breaker_report;
-    use openboxsync_core::reconciler::{clear_backup_scan_checkpoint, ReconcilePolicy};
-    use openboxsync_core::startup::read_root_marker_for_root;
-    use openboxsync_daemon::ops::DurableOpPayload;
-
-    let mut target_root_id: Option<i64> = None;
-    let mut is_relaxing = false;
-    let mut boxignore_saved_root: Option<(i64, String)> = None;
-    let summary = match mutation {
-        IgnoreRuleMutation::SetPreset { preset, enabled } => {
-            store.set_ignore_preset_enabled(preset, enabled)?;
-            is_relaxing = !enabled;
-            format!(
-                "{} ignore preset '{}'",
-                if enabled { "Enabled" } else { "Disabled" },
-                preset.label()
-            )
-        }
-        IgnoreRuleMutation::AddGlobalRule { pattern } => {
-            let clean = validate_user_ignore_pattern(&pattern)?;
-            store.add_global_ignore_rule(&clean)?;
-            if clean.starts_with('!') {
-                is_relaxing = true;
-            }
-            format!("Added global ignore rule '{clean}'")
-        }
-        IgnoreRuleMutation::RemoveGlobalRule { id_or_pattern } => {
-            let existing = store.list_global_ignore_rules()?;
-            let trimmed = id_or_pattern.trim();
-            let matched = existing
-                .into_iter()
-                .find(|r| trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed)
-                .ok_or_else(|| anyhow::anyhow!("Global ignore rule '{trimmed}' not found"))?;
-            store.remove_global_ignore_rule(matched.id)?;
-            if !matched.pattern.starts_with('!') {
-                is_relaxing = true;
-            }
-            format!("Removed global ignore rule '{}'", matched.pattern)
-        }
-        IgnoreRuleMutation::ReplaceGlobalRules { patterns } => {
-            let mut cleaned = Vec::new();
-            for p in patterns {
-                let t = p.trim();
-                if !t.is_empty() && !t.starts_with('#') {
-                    cleaned.push(validate_user_ignore_pattern(t)?);
-                }
-            }
-            store.replace_global_ignore_rules(&cleaned)?;
-            is_relaxing = true;
-            format!("Updated {} global ignore rule(s)", cleaned.len())
-        }
-        IgnoreRuleMutation::AddRootRule { root_id, pattern } => {
-            if store.get_sync_root(root_id)?.is_none() {
-                bail!("Sync root #{root_id} not found");
-            }
-            let clean = validate_user_ignore_pattern(&pattern)?;
-            store.add_exclusion_rule(root_id, ExclusionRuleType::Glob, &clean)?;
-            if clean.starts_with('!') {
-                is_relaxing = true;
-            }
-            target_root_id = Some(root_id);
-            format!("Added ignore rule '{clean}' to root #{root_id}")
-        }
-        IgnoreRuleMutation::RemoveRootRule {
-            root_id,
-            id_or_pattern,
-        } => {
-            let trimmed = id_or_pattern.trim();
-            let matched = store
-                .list_exclusion_rules(root_id)?
-                .into_iter()
-                .filter(|r| r.rule_type == ExclusionRuleType::Glob)
-                .find(|r| trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Folder ignore rule '{trimmed}' not found on root #{root_id}")
-                })?;
-            store.remove_exclusion_rule(matched.id)?;
-            if !matched.pattern.starts_with('!') {
-                is_relaxing = true;
-            }
-            target_root_id = Some(root_id);
-            format!(
-                "Removed ignore rule '{}' from root #{root_id}",
-                matched.pattern
-            )
-        }
-        IgnoreRuleMutation::SaveRootBoxignore { root_id, content } => {
-            let root = store
-                .get_sync_root(root_id)?
-                .ok_or_else(|| anyhow::anyhow!("Sync root #{root_id} not found"))?;
-            if matches!(
-                root.sync_mode,
-                SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
-            ) {
-                bail!(
-                    "Online-Only and One-Way Backup folders use global or per-folder ignore rules instead of writing a local .boxignore file"
-                );
-            }
-            for raw_line in content.lines() {
-                let trimmed = raw_line.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    validate_user_ignore_pattern(trimmed)?;
-                }
-            }
-            let eff = effective_sync_root_path(&root);
-            let bi_path = eff.join(BOXIGNORE_FILENAME);
-            let old_txt = std::fs::read_to_string(&bi_path).ok();
-            is_relaxing = matches!(
-                classify_boxignore_diff("", old_txt.as_deref(), Some(content.as_str())),
-                BoxignoreDiffKind::RelaxedOrReordered
-            );
-            openboxsync_core::paths::write_file_atomic_preserve_dir(
-                &bi_path,
-                content.as_bytes(),
-                0o644,
-            )?;
-            target_root_id = Some(root_id);
-            boxignore_saved_root = Some((root.id, root.name.clone()));
-            format!("Saved .boxignore in '{}'", root.name)
-        }
-    };
-
-    let mut untracked_files = 0usize;
-    let mut untracked_folders = 0usize;
-    let mut untracked_bytes = 0u64;
-    let mut queued_rescans = 0usize;
-    for r in store.list_sync_roots()? {
-        if r.sync_mode == SyncMode::OnlineOnly || target_root_id.is_some_and(|tid| tid != r.id) {
-            continue;
-        }
-        let eff = effective_sync_root_path(&r);
-        if read_root_marker_for_root(&r, eff, store.state_root_dir().as_deref())
-            .is_ok_and(|m| m.uuid == r.root_marker_uuid)
-        {
-            let rep = store.untrack_ignored_items_for_root(r.id, eff, &[])?;
-            untracked_files += rep.untracked_files;
-            untracked_folders += rep.untracked_folders;
-            untracked_bytes = untracked_bytes.saturating_add(rep.untracked_bytes);
-        }
-        if r.enabled {
-            if let Some((bi_rid, ref bi_name)) = boxignore_saved_root {
-                if bi_rid == r.id {
-                    let payload = DurableOpPayload::LocalWatchSync {
-                        root_id: r.id,
-                        dirty_prefixes: Vec::new(),
-                        shallow_dirs: Vec::new(),
-                        boxignore_dirs: vec![String::new()],
-                        shallow_root_scan: false,
-                        full_root_scan: false,
-                    };
-                    let label = format!("Sync local changes in '{bi_name}'");
-                    let new_op = NewPendingOperation {
-                        priority: OP_PRIORITY_INCREMENTAL_SYNC,
-                        op_kind: payload.op_kind().to_string(),
-                        dedup_key: format!("local_watch:root={}", r.id),
-                        sync_root_id: Some(r.id),
-                        label: label.clone(),
-                        payload_json: payload.to_json(),
-                    };
-                    let _ = store.enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
-                        (incoming.to_string(), label.clone())
-                    });
-                    queued_rescans += 1;
-                }
-            }
-            if is_relaxing {
-                if r.sync_mode == SyncMode::BackupUploadOnly {
-                    clear_backup_scan_checkpoint(store, r.id);
-                }
-                let payload = DurableOpPayload::SyncNow {
-                    root_id: Some(r.id),
-                };
-                let label = format!("Sync relaxed ignore rules in '{}'", r.name);
-                let new_op = NewPendingOperation {
-                    priority: OP_PRIORITY_HEAVY_BACKGROUND,
-                    op_kind: payload.op_kind().to_string(),
-                    dedup_key: format!("bg_sync_now:root={}", r.id),
-                    sync_root_id: Some(r.id),
-                    label: label.clone(),
-                    payload_json: payload.to_json(),
-                };
-                let _ = store.enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
-                    (incoming.to_string(), label.clone())
-                });
-                queued_rescans += 1;
-            }
-        }
-    }
-
-    let mut message = summary;
-    if let Some((_, reason)) = clear_stale_circuit_breaker_report(
-        store,
-        ReconcilePolicy::default().max_local_deletes_per_batch,
-    ) {
-        message.push_str(&format!(" (cleared outdated safety pause: {reason})"));
-    }
-
-    let snapshot = build_ignore_rules_snapshot(store)?;
-    Ok(IgnoreRulesUpdateResultDto {
-        snapshot,
-        untracked_files,
-        untracked_folders,
-        untracked_bytes,
-        unwatched_dirs: 0,
-        queued_rescans,
-        message,
-        status: None,
-    })
 }
 
 async fn run_analyze_root_command(paths: &AppPaths, args: AnalyzeRootArgs) -> Result<()> {

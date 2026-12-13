@@ -1230,6 +1230,28 @@ mod tests {
             TcpListener::bind(("127.0.0.1", 0)).await.unwrap()
         }
 
+        // Helper tolerating brief (<150ms) sibling-test `fork() -> execve()` `CLOEXEC` FD windows
+        // when parallel `box_cli` unit tests spawn child processes while still proving immediate
+        // release (vs the 180s `DEFAULT_OAUTH_LOGIN_TIMEOUT`).
+        async fn assert_port_released_promptly(addr: std::net::SocketAddr, context: &str) {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            loop {
+                match TcpListener::bind(addr).await {
+                    Ok(rebound) => {
+                        drop(rebound);
+                        return;
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::AddrInUse
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(err) => panic!("port must be released promptly after {context}: {err}"),
+                }
+            }
+        }
+
         // 1. Cancel via watch signal releases the TCP port immediately.
         let listener = bind_non_ephemeral_test_loopback().await;
         let addr = listener.local_addr().unwrap();
@@ -1256,11 +1278,8 @@ mod tests {
             .unwrap();
         assert!(matches!(res, Err(AuthError::LoginCancelled)));
 
-        // Re-binding the exact same loopback port must succeed immediately.
-        let rebound = TcpListener::bind(addr)
-            .await
-            .expect("port must be released immediately after cancel");
-        drop(rebound);
+        // Re-binding the exact same loopback port must succeed promptly.
+        assert_port_released_promptly(addr, "cancel").await;
 
         // 2. Timeout aborts cleanly and releases the TCP port.
         let listener2 = bind_non_ephemeral_test_loopback().await;
@@ -1276,10 +1295,7 @@ mod tests {
             .await;
         assert!(matches!(res2, Err(AuthError::LoginTimedOut(_))));
 
-        let rebound2 = TcpListener::bind(addr2)
-            .await
-            .expect("port must be released immediately after timeout");
-        drop(rebound2);
+        assert_port_released_promptly(addr2, "timeout").await;
     }
 
     #[test]

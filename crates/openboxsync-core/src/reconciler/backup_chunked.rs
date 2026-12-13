@@ -1,0 +1,2649 @@
+use super::executor::{
+    FolderMapScope, RejectedScope, UPLOAD_HEARTBEAT_LOG_INTERVAL, UPLOAD_HEARTBEAT_LOG_ITEMS,
+};
+use super::planner::{
+    coalesce_rel_prefixes, is_equal_or_under_any_prefix, parent_rel_of,
+    remote_snapshot_from_tracked,
+};
+use super::scanner::{
+    extract_dev_ino, ignore_for_rel_prefix, probe_or_scan_small_subtree_with_parent_ignore,
+    probe_subtree_exceeds_limit, scan_local_direct_children_checked,
+    scan_local_direct_children_checked_with_lookup, scan_local_direct_children_with_parent_ignore,
+    SubtreeProbeResult,
+};
+use super::*;
+
+pub(super) const BACKUP_CHECKPOINT_ROOT_FILES_UNIT: &str = "__root_files__";
+
+/// Persistent SQLite `meta` key storing incremental top-level subtree completion progress
+/// for large `BackupUploadOnly` roots so restarts skip already-completed subtrees cleanly.
+pub fn backup_checkpoint_meta_key(sync_root_id: i64) -> String {
+    format!("backup_scan_checkpoint:{sync_root_id}")
+}
+
+/// Clears any persisted incremental backup checkpoint for `sync_root_id` (used when a root's
+/// local directory changes, sync mode switches, or a root-wide ignore relaxation occurs).
+pub fn clear_backup_scan_checkpoint(store: &StateStore, sync_root_id: i64) {
+    let _ = store.delete_meta(&backup_checkpoint_meta_key(sync_root_id));
+}
+
+/// Selectively invalidates only the top-level checkpoint units touched by `affected_prefixes`
+/// (e.g. after relaxing an ignore rule), preserving progress on unrelated sibling folders while
+/// guaranteeing newly un-ignored paths are scanned on the next backup pass.
+///
+/// When `affected_prefixes` is empty or contains `""`, clears the entire checkpoint.
+pub fn invalidate_backup_checkpoint_for_prefixes(
+    store: &StateStore,
+    sync_root_id: i64,
+    affected_prefixes: &[String],
+) {
+    let key = backup_checkpoint_meta_key(sync_root_id);
+    if affected_prefixes.is_empty()
+        || affected_prefixes
+            .iter()
+            .any(|p| normalize_rel_path(p).is_empty())
+    {
+        let _ = store.delete_meta(&key);
+        return;
+    }
+    let Ok(Some(raw)) = store.get_meta(&key) else {
+        return;
+    };
+    let Ok(mut ckpt) = serde_json::from_str::<BackupScanCheckpoint>(&raw) else {
+        let _ = store.delete_meta(&key);
+        return;
+    };
+    let mut touched_units: HashSet<String> = HashSet::new();
+    let mut touched_root_files = false;
+    for raw_pfx in affected_prefixes {
+        let norm = normalize_rel_path(raw_pfx);
+        if norm.is_empty() {
+            let _ = store.delete_meta(&key);
+            return;
+        }
+        match norm.split_once('/') {
+            Some((top, _)) => {
+                touched_units.insert(top.to_string());
+            }
+            None => {
+                // Single-segment prefix could be either a top-level folder or a root-level file.
+                touched_units.insert(norm);
+                touched_units.insert(BACKUP_CHECKPOINT_ROOT_FILES_UNIT.to_string());
+                touched_root_files = true;
+            }
+        }
+    }
+    let prev_len = ckpt.completed_units.len();
+    ckpt.completed_units.retain(|u| !touched_units.contains(u));
+    let mut changed = ckpt.completed_units.len() != prev_len;
+    if ckpt
+        .active_unit
+        .as_deref()
+        .is_some_and(|u| touched_units.contains(u))
+    {
+        ckpt.active_unit = None;
+        ckpt.active_unit_dir_cursor = None;
+        ckpt.active_unit_cursor_children_pending = false;
+        ckpt.active_flat_dir = None;
+        ckpt.active_flat_file_cursor = None;
+        changed = true;
+    }
+    if touched_root_files && ckpt.active_flat_dir.as_deref() == Some("") {
+        ckpt.active_flat_dir = None;
+        ckpt.active_flat_file_cursor = None;
+        changed = true;
+    }
+    if changed {
+        if ckpt.completed_units.is_empty()
+            && ckpt.active_unit.is_none()
+            && ckpt.active_flat_dir.is_none()
+        {
+            let _ = store.delete_meta(&key);
+        } else if let Ok(json) = serde_json::to_string(&ckpt) {
+            let _ = store.set_meta(&key, &json);
+        }
+    }
+}
+
+/// Reads path-free `(completed_units, total_units)` progress from a root's persisted
+/// incremental backup scan checkpoint, if one is currently active.
+pub fn read_backup_checkpoint_unit_progress(
+    store: &StateStore,
+    sync_root_id: i64,
+) -> Option<(usize, Option<usize>)> {
+    let raw = store
+        .get_meta(&backup_checkpoint_meta_key(sync_root_id))
+        .ok()??;
+    let ckpt = serde_json::from_str::<BackupScanCheckpoint>(&raw).ok()?;
+    let completed = ckpt.completed_units.len();
+    let total = ckpt.total_units.map(|t| t.max(completed));
+    Some((completed, total))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct BackupScanCheckpoint {
+    pub(super) completed_units: Vec<String>,
+    pub(super) started_at: String,
+    /// Total top-level units (`__root_files__` + top-level folders) known for this pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) total_units: Option<usize>,
+    /// Currently streaming top-level unit (only set while a large top-level folder is split
+    /// across multiple subtrees / rolling windows so restarts resume mid-unit cleanly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) active_unit: Option<String>,
+    /// Last completed directory path (in component-sorted DFS order) inside `active_unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) active_unit_dir_cursor: Option<String>,
+    /// When `true`, `active_unit_dir_cursor`'s own direct files & missing direct subfolders
+    /// have completed, while its child subdirectories still remain to be visited.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) active_unit_cursor_children_pending: bool,
+    /// Directory currently streaming direct files in rolling windows (`""` = root files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) active_flat_dir: Option<String>,
+    /// Last completed direct file `name` (basename) inside `active_flat_dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) active_flat_file_cursor: Option<String>,
+}
+
+pub(super) fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Compares two normalized relative paths segment-by-segment so pre-order DFS with sorted
+/// directory names visits folders in strictly monotonic order (avoiding byte-order inversions
+/// such as `"a-2" < "a/x"` because `'-' < '/'`).
+pub(super) fn cmp_rel_path_components(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.split('/').filter(|s| !s.is_empty());
+    let mut ib = b.split('/').filter(|s| !s.is_empty());
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(sa), Some(sb)) => {
+                let ord = sa.cmp(sb);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+        }
+    }
+}
+
+pub(super) fn is_strict_ancestor_rel(ancestor: &str, descendant: &str) -> bool {
+    if ancestor.is_empty() {
+        return !descendant.is_empty();
+    }
+    descendant
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackupResumeDirAction {
+    SkipAll,
+    DescendChildrenOnly,
+    ProcessNormally,
+}
+
+pub(super) fn classify_backup_resume_dir(
+    dir_rel: &str,
+    cursor: Option<&str>,
+    children_pending: bool,
+) -> BackupResumeDirAction {
+    let Some(cur) = cursor else {
+        return BackupResumeDirAction::ProcessNormally;
+    };
+    if is_strict_ancestor_rel(dir_rel, cur) {
+        return BackupResumeDirAction::DescendChildrenOnly;
+    }
+    if dir_rel == cur {
+        return if children_pending {
+            BackupResumeDirAction::DescendChildrenOnly
+        } else {
+            BackupResumeDirAction::SkipAll
+        };
+    }
+    if cmp_rel_path_components(dir_rel, cur) == std::cmp::Ordering::Less {
+        BackupResumeDirAction::SkipAll
+    } else {
+        BackupResumeDirAction::ProcessNormally
+    }
+}
+
+pub(super) const MAX_COALESCED_SMALL_PREFIXES: usize = 128;
+pub(super) const BACKUP_CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD: usize = 64;
+
+#[derive(Default)]
+pub(super) struct SmallSubtreeCoalesceBatch {
+    pub(super) prefixes: Vec<String>,
+    pub(super) baseline: Vec<TrackedItem>,
+    pub(super) entries: Vec<LocalSnapshotEntry>,
+    pub(super) case_collisions: Vec<CaseCollisionWarning>,
+    pub(super) invalid_names: Vec<InvalidNameWarning>,
+    pub(super) unreadable_prefixes: Vec<String>,
+    pub(super) total_cost: usize,
+    pub(super) pre_untracked: usize,
+    pub(super) last_dir_rel: Option<String>,
+}
+
+pub(super) struct StreamingUnitProgressState {
+    pub(super) totals: SyncRunTotals,
+    pub(super) root_may_have_rejected: bool,
+    pub(super) pending_small: SmallSubtreeCoalesceBatch,
+    pub(super) last_ckpt_save: std::time::Instant,
+    pub(super) last_unit_heartbeat: std::time::Instant,
+    pub(super) uploads_at_last_unit_hb: usize,
+    pub(super) ckpt_dirty: bool,
+    pub(super) actions_since_ckpt: usize,
+}
+
+impl StreamingUnitProgressState {
+    pub(super) fn mark_checkpoint_saved(&mut self) {
+        self.ckpt_dirty = false;
+        self.actions_since_ckpt = 0;
+        self.last_ckpt_save = std::time::Instant::now();
+    }
+
+    pub(super) fn flush_dirty_checkpoint_on_exit(
+        &mut self,
+        engine: &SyncEngine,
+        ckpt_key: Option<&str>,
+        checkpoint: &BackupScanCheckpoint,
+    ) {
+        if self.ckpt_dirty {
+            let _ = engine.save_backup_checkpoint(ckpt_key, checkpoint);
+            self.mark_checkpoint_saved();
+        }
+    }
+}
+
+impl SyncEngine {
+    /// Runs an initial (or checkpoint-resumed) `BackupUploadOnly` pass one top-level subtree at a
+    /// time, persisting completed units in `meta` (`backup_scan_checkpoint:<root_id>`) and
+    /// trimming heap arenas between subtrees so multi-terabyte backups stay bounded in memory and
+    /// skip finished top-level folders immediately after restarts.
+    pub(super) fn save_backup_checkpoint(
+        &self,
+        ckpt_key: Option<&str>,
+        checkpoint: &BackupScanCheckpoint,
+    ) -> Result<(), ReconcileError> {
+        if let Some(key) = ckpt_key {
+            if let Ok(json) = serde_json::to_string(checkpoint) {
+                self.store.set_meta(key, &json)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reconcile_backup_upload_only_chunked_with_hooks(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        pre_untracked_actions: usize,
+        base_ignore: &IgnoreFilter,
+        existing_ckpt: Option<BackupScanCheckpoint>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
+        let ckpt_key = backup_checkpoint_meta_key(root.id);
+        let mut checkpoint = existing_ckpt.unwrap_or_else(|| BackupScanCheckpoint {
+            completed_units: Vec::new(),
+            started_at: format_utc(Utc::now()),
+            ..Default::default()
+        });
+        let mut completed_set: HashSet<String> =
+            checkpoint.completed_units.iter().cloned().collect();
+
+        // Query ONLY direct top-level tracked folders (via `idx_tracked_items_root_folders`) so
+        // roots with 1M+ loose files at root level never preload all root files into RAM.
+        let direct_tracked_folders = self.store.list_direct_tracked_subfolders(root.id, "")?;
+        let store_for_lookup = Arc::clone(&self.store);
+        let root_id_for_lookup = root.id;
+        let (_, direct_scan) = scan_local_direct_children_checked_with_lookup(
+            root_dir,
+            "",
+            base_ignore,
+            &|rel| {
+                store_for_lookup
+                    .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            },
+            trust_inodes,
+        )?;
+        let root_existing_rejected: Vec<RejectedUpload> = self
+            .store
+            .list_rejected_uploads_for_root(root.id)?
+            .into_iter()
+            .filter(|r| parent_rel_of(&r.rel_path).is_empty())
+            .collect();
+        let root_case_collisions = self.sync_scan_warnings(
+            root.id,
+            &root_existing_rejected,
+            &direct_scan.case_collisions,
+            &direct_scan.invalid_names,
+        )?;
+        drop(root_existing_rejected);
+
+        let mut root_files: Vec<LocalSnapshotEntry> = Vec::new();
+        let mut top_dirs: Vec<String> = Vec::new();
+        for entry in direct_scan.entries {
+            match entry.item_type {
+                ItemType::File => root_files.push(entry),
+                ItemType::Folder => top_dirs.push(entry.rel_path),
+            }
+        }
+        let root_file_names: HashSet<String> =
+            root_files.iter().map(|f| f.rel_path.clone()).collect();
+        let mut top_dir_set: HashSet<String> = top_dirs.iter().cloned().collect();
+        let mut ignored_top_dirs: Vec<String> = Vec::new();
+        let mut swapped_root_folder_to_file: Vec<String> = Vec::new();
+        for base in direct_tracked_folders {
+            if base_ignore.is_box_id_excluded(&base.box_id)
+                || base_ignore.should_ignore_local(&base.rel_path, true)
+            {
+                ignored_top_dirs.push(base.rel_path);
+            } else if !top_dir_set.contains(&base.rel_path) {
+                if root_file_names.contains(&base.rel_path) {
+                    // Folder -> File type-swap at root level: remove the old tracked Box folder
+                    // BEFORE uploading the replacement root file so Box never rejects with 409.
+                    swapped_root_folder_to_file.push(base.rel_path);
+                } else {
+                    top_dir_set.insert(base.rel_path.clone());
+                    top_dirs.push(base.rel_path);
+                }
+            }
+        }
+        top_dirs.sort();
+        swapped_root_folder_to_file.sort();
+        drop(top_dir_set);
+        drop(root_file_names);
+
+        let mut totals = SyncRunTotals {
+            actions_executed: pre_untracked_actions,
+            case_collisions_skipped: root_case_collisions,
+            ..Default::default()
+        };
+        let backup_delete_policy = self
+            .store
+            .get_root_backup_delete_policy(root.id)
+            .unwrap_or_default();
+        let mut remaining_delete_budget = if self.policy.max_local_deletes_per_batch == usize::MAX {
+            usize::MAX
+        } else {
+            match backup_delete_policy {
+                BackupDeletePolicy::MirrorWithGuard | BackupDeletePolicy::KeepOnBox => {
+                    self.policy.max_local_deletes_per_batch
+                }
+                BackupDeletePolicy::MirrorWithLimit(limit) => limit.max(1),
+            }
+        };
+
+        for ignored_dir in ignored_top_dirs {
+            check_cancelled(cancel)?;
+            let rep = self
+                .untrack_ignored_async(root.id, root_dir, Some(&ignored_dir), &[])
+                .await?;
+            totals.actions_executed += rep.untracked_files + rep.untracked_folders;
+        }
+
+        let total_units = 1 + top_dirs.len();
+        if checkpoint.total_units != Some(total_units) {
+            checkpoint.total_units = Some(total_units);
+            self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint)?;
+        }
+        tracing::info!(
+            root = %root.name,
+            total_top_folders = top_dirs.len(),
+            already_completed = completed_set.len(),
+            streaming_window = self.backup_streaming_window_size,
+            "running incremental streaming subtree-checkpointed backup pass"
+        );
+
+        // 0. Resolve any root-level Folder -> File type-swaps before uploading root files.
+        for swapped_dir in swapped_root_folder_to_file {
+            check_cancelled(cancel)?;
+            let rep = self
+                .reconcile_missing_backup_folder(
+                    root,
+                    root_dir,
+                    trust_inodes,
+                    base_ignore,
+                    &swapped_dir,
+                    &mut remaining_delete_budget,
+                    cancel,
+                    progress,
+                )
+                .await?;
+            if let Some(breaker) = totals.add_completed(rep) {
+                return Ok(breaker);
+            }
+        }
+
+        // 1. Root-level regular files unit (streamed in rolling windows of `backup_streaming_window_size`
+        //    so even flat roots with hundreds of thousands of loose files stay O(window) in RAM).
+        if !completed_set.contains(BACKUP_CHECKPOINT_ROOT_FILES_UNIT) {
+            check_cancelled(cancel)?;
+            emit_progress(
+                progress,
+                format!("Checking local changes in '{}' (root files)", root.name),
+                None,
+                None,
+            );
+            let rep = self
+                .reconcile_backup_dir_files_windowed(
+                    root,
+                    root_dir,
+                    "",
+                    &root.box_folder_id,
+                    trust_inodes,
+                    base_ignore,
+                    base_ignore,
+                    root_files,
+                    &direct_scan.unreadable_prefixes,
+                    0,
+                    &mut checkpoint,
+                    Some(&ckpt_key),
+                    &mut remaining_delete_budget,
+                    cancel,
+                    progress,
+                )
+                .await?;
+            if let Some(breaker) = totals.add_completed(rep) {
+                return Ok(breaker);
+            }
+            completed_set.insert(BACKUP_CHECKPOINT_ROOT_FILES_UNIT.to_string());
+            checkpoint
+                .completed_units
+                .push(BACKUP_CHECKPOINT_ROOT_FILES_UNIT.to_string());
+            if checkpoint.active_flat_dir.as_deref() == Some("") {
+                checkpoint.active_flat_dir = None;
+                checkpoint.active_flat_file_cursor = None;
+            }
+            self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint)?;
+            trim_allocator_heap();
+        } else {
+            drop(root_files);
+        }
+
+        // 2. Top-level folder subtrees, one by one with persistent checkpointing + adaptive
+        //    recursive splitting for huge subtrees, plus bounded catch-up passes for any new
+        //    top-level folders created while earlier units uploaded.
+        let mut pending_top_dirs = top_dirs;
+        for catchup_round in 0..3usize {
+            let total_top_dirs = pending_top_dirs.len();
+            for (idx, top_dir) in pending_top_dirs.iter().enumerate() {
+                check_cancelled(cancel)?;
+                if completed_set.contains(top_dir) {
+                    continue;
+                }
+
+                let eff_total_units = total_units.max(checkpoint.completed_units.len() + 1);
+                emit_progress(
+                    progress,
+                    format!(
+                        "Checking local changes in '{}' ({}/{}: {})",
+                        root.name,
+                        idx + 1,
+                        total_top_dirs,
+                        top_dir
+                    ),
+                    Some(checkpoint.completed_units.len()),
+                    Some(eff_total_units),
+                );
+
+                let top_exists_as_dir = to_os_fs_path(&root_dir.join(top_dir)).is_dir();
+                let resuming_this_unit =
+                    checkpoint.active_unit.as_deref() == Some(top_dir.as_str());
+                let window_limit = self.backup_streaming_window_size.max(1);
+
+                let unit_report = if !top_exists_as_dir {
+                    self.reconcile_missing_backup_folder(
+                        root,
+                        root_dir,
+                        trust_inodes,
+                        base_ignore,
+                        top_dir,
+                        &mut remaining_delete_budget,
+                        cancel,
+                        progress,
+                    )
+                    .await?
+                } else {
+                    let exceeds_window = if resuming_this_unit {
+                        true
+                    } else {
+                        let db_exceeds = self.store.count_tracked_items_under_prefix_capped(
+                            root.id,
+                            top_dir,
+                            window_limit + 1,
+                        )? > window_limit;
+                        if db_exceeds {
+                            true
+                        } else {
+                            let probe_root = root_dir.to_path_buf();
+                            let probe_dir = top_dir.clone();
+                            let probe_ignore = base_ignore.clone();
+                            let probe_cancel = cancel.cloned();
+                            tokio::task::spawn_blocking(move || {
+                                probe_subtree_exceeds_limit(
+                                    &probe_root,
+                                    &probe_dir,
+                                    &probe_ignore,
+                                    window_limit,
+                                    probe_cancel.as_ref(),
+                                )
+                            })
+                            .await
+                            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??
+                        }
+                    };
+
+                    if exceeds_window {
+                        self.reconcile_backup_large_unit_streaming(
+                            root,
+                            root_dir,
+                            top_dir,
+                            trust_inodes,
+                            base_ignore,
+                            &mut checkpoint,
+                            Some(&ckpt_key),
+                            &mut remaining_delete_budget,
+                            cancel,
+                            progress,
+                        )
+                        .await?
+                    } else {
+                        self.reconcile_backup_small_subtree_oneshot(
+                            root,
+                            root_dir,
+                            top_dir,
+                            trust_inodes,
+                            base_ignore,
+                            &mut remaining_delete_budget,
+                            cancel,
+                            progress,
+                        )
+                        .await?
+                    }
+                };
+
+                if let Some(breaker) = totals.add_completed(unit_report) {
+                    return Ok(breaker);
+                }
+
+                if checkpoint.active_unit.as_deref() == Some(top_dir.as_str()) {
+                    checkpoint.active_unit = None;
+                    checkpoint.active_unit_dir_cursor = None;
+                    checkpoint.active_unit_cursor_children_pending = false;
+                    checkpoint.active_flat_dir = None;
+                    checkpoint.active_flat_file_cursor = None;
+                }
+                completed_set.insert(top_dir.clone());
+                checkpoint.completed_units.push(top_dir.clone());
+                self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint)?;
+                tracing::info!(
+                    root = %root.name,
+                    unit = %top_dir,
+                    completed_units = checkpoint.completed_units.len(),
+                    total_units,
+                    "checkpointed completed backup subtree"
+                );
+                trim_allocator_heap();
+            }
+
+            if catchup_round == 2 {
+                break;
+            }
+            // Fast `< 1 ms` top-level re-check to catch any brand-new top-level folders created
+            // while earlier subtrees were uploading before finalizing the pass.
+            check_cancelled(cancel)?;
+            let refreshed =
+                scan_local_direct_children_checked(root_dir, "", base_ignore, None, trust_inodes)?;
+            let mut newly_appeared: Vec<String> = refreshed
+                .entries
+                .into_iter()
+                .filter(|e| e.item_type == ItemType::Folder && !completed_set.contains(&e.rel_path))
+                .map(|e| e.rel_path)
+                .collect();
+            if newly_appeared.is_empty() {
+                break;
+            }
+            newly_appeared.sort();
+            tracing::info!(
+                root = %root.name,
+                newly_appeared_top_folders = newly_appeared.len(),
+                round = catchup_round + 1,
+                "detected new top-level folder(s) created during checkpointed backup; backing up before finalizing"
+            );
+            pending_top_dirs = newly_appeared;
+        }
+
+        let _ = self.store.delete_meta(&ckpt_key)?;
+        self.store
+            .update_sync_root_last_full_scan(root.id, Utc::now())?;
+        tracing::info!(
+            root = %root.name,
+            total_units = checkpoint.completed_units.len(),
+            "completed all backup subtrees and cleared scan checkpoint"
+        );
+        trim_allocator_heap();
+
+        Ok(totals.into_report())
+    }
+
+    /// Reconciles a small (`<= backup_streaming_window_size`) local subtree in one atomic pass,
+    /// preserving full intra-subtree move/rename detection while keeping RAM bounded to one window.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reconcile_backup_small_subtree_oneshot(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        dir_rel: &str,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        remaining_delete_budget: &mut usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
+        let untrack_rep = self
+            .untrack_ignored_async(root.id, root_dir, Some(dir_rel), &[])
+            .await?;
+        let pre_untracked = untrack_rep.untracked_files + untrack_rep.untracked_folders;
+
+        let unit_baseline = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
+        let unit_tracked_rels: HashSet<String> =
+            unit_baseline.iter().map(|b| b.rel_path.clone()).collect();
+
+        let scan_root_dir = root_dir.to_path_buf();
+        let scan_dir = dir_rel.to_string();
+        let scan_ignore = base_ignore.clone();
+        let scan_cancel = cancel.cloned();
+        let scan_progress = progress.cloned();
+        let scan_root_name = root.name.clone();
+        let scan_out = tokio::task::spawn_blocking(move || {
+            scan_local_subtree_checked_with_progress(
+                &scan_root_dir,
+                &scan_dir,
+                &scan_ignore,
+                Some(&unit_tracked_rels),
+                trust_inodes,
+                scan_cancel.as_ref(),
+                |p| {
+                    if p.dirs_scanned > 0 && p.dirs_scanned % 250 == 0 {
+                        emit_progress(
+                            scan_progress.as_ref(),
+                            format!(
+                                "Checking local changes in '{}/{}' ({} folders)",
+                                scan_root_name, scan_dir, p.dirs_scanned
+                            ),
+                            Some(p.dirs_scanned),
+                            None,
+                        );
+                    }
+                },
+            )
+        })
+        .await
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+        check_cancelled(cancel)?;
+
+        if !scan_out.unreadable_prefixes.is_empty() {
+            log_unreadable_scan_prefixes(&self.store, root.id, &scan_out.unreadable_prefixes);
+        }
+        let unit_existing_rejected = self
+            .store
+            .list_rejected_uploads_by_prefix(root.id, dir_rel)?;
+        let unit_case_collisions = self.sync_scan_warnings(
+            root.id,
+            &unit_existing_rejected,
+            &scan_out.case_collisions,
+            &scan_out.invalid_names,
+        )?;
+        drop(unit_existing_rejected);
+
+        let mut totals = SyncRunTotals {
+            actions_executed: pre_untracked,
+            ..Default::default()
+        };
+        let rep = self
+            .reconcile_backup_unit_slice_with_scope(
+                root,
+                root_dir,
+                trust_inodes,
+                base_ignore,
+                None,
+                unit_baseline,
+                scan_out.entries,
+                &scan_out.unreadable_prefixes,
+                FolderMapScope::PrefixAndAncestors(dir_rel),
+                RejectedScope::Prefix(dir_rel),
+                unit_case_collisions,
+                remaining_delete_budget,
+                cancel,
+                progress,
+            )
+            .await?;
+        if let Some(breaker) = totals.add_completed(rep) {
+            return Ok(breaker);
+        }
+        Ok(totals.into_report())
+    }
+
+    /// Ensures every strict ancestor folder of `rel_path` (e.g. `a`, `a/b` for `a/b/c`) exists on
+    /// Box and in SQLite before reconciling a scoped `BackupUploadOnly` prefix directly.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn ensure_backup_ancestors_tracked(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        rel_path: &str,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        remaining_delete_budget: &mut usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<(bool, SyncRunReport), ReconcileError> {
+        let norm = normalize_rel_path(rel_path);
+        let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 1 {
+            return Ok((true, SyncRunReport::empty_completed()));
+        }
+        let mut totals = SyncRunTotals::default();
+        let mut accum = String::new();
+        for seg in &parts[..parts.len() - 1] {
+            if !accum.is_empty() {
+                accum.push('/');
+            }
+            accum.push_str(seg);
+            let (id_opt, rep) = self
+                .ensure_backup_split_dir_tracked(
+                    root,
+                    root_dir,
+                    &accum,
+                    trust_inodes,
+                    base_ignore,
+                    remaining_delete_budget,
+                    cancel,
+                    progress,
+                )
+                .await?;
+            if let Some(breaker) = totals.add_completed(rep) {
+                return Ok((false, breaker));
+            }
+            if id_opt.is_none() {
+                return Ok((false, totals.into_report()));
+            }
+        }
+        Ok((true, totals.into_report()))
+    }
+
+    /// Scoped, strictly one-way local->Box reconciliation for `BackupUploadOnly` roots (used by
+    /// confirmed bulk-delete approval, relaxed-ignore targeted rescans, and subtree re-inclusion).
+    ///
+    /// Guarantees:
+    /// - Zero remote Box full-tree crawls and zero writes/deletes to local disk.
+    /// - Enforces per-root `BackupDeletePolicy` (`KeepOnBox`, `MirrorWithLimit`, `MirrorWithGuard`)
+    ///   and one-shot confirmed-delete overrides (`max_local_deletes_per_batch == usize::MAX`).
+    /// - Streams huge subtrees in `O(window_size)` RAM without disturbing the root's main
+    ///   `backup_scan_checkpoint:<root_id>`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reconcile_backup_upload_only_scoped_with_hooks(
+        &self,
+        root: &SyncRoot,
+        dirty_prefixes: &[String],
+        shallow_dirs: &[String],
+        shallow_root_scan: bool,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
+        let mut combined: Vec<String> =
+            Vec::with_capacity(dirty_prefixes.len() + shallow_dirs.len());
+        combined.extend(dirty_prefixes.iter().cloned());
+        combined.extend(shallow_dirs.iter().cloned());
+
+        if shallow_root_scan
+            || combined.is_empty()
+            || combined.iter().any(|p| normalize_rel_path(p).is_empty())
+        {
+            return self
+                .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                .await;
+        }
+        let Some(prefixes) = coalesce_rel_prefixes(&combined) else {
+            return Ok(SyncRunReport::empty_completed());
+        };
+
+        let root_dir = effective_sync_root_path(root).to_path_buf();
+        self.verify_sync_root_marker(root, &root_dir)?;
+        let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+        let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
+        let backup_delete_policy = self
+            .store
+            .get_root_backup_delete_policy(root.id)
+            .unwrap_or_default();
+        let keep_deleted_on_box = backup_delete_policy == BackupDeletePolicy::KeepOnBox;
+        let mut remaining_delete_budget = if self.policy.max_local_deletes_per_batch == usize::MAX {
+            usize::MAX
+        } else {
+            match backup_delete_policy {
+                BackupDeletePolicy::MirrorWithGuard | BackupDeletePolicy::KeepOnBox => {
+                    self.policy.max_local_deletes_per_batch
+                }
+                BackupDeletePolicy::MirrorWithLimit(limit) => limit.max(1),
+            }
+        };
+        let window_limit = self.backup_streaming_window_size.max(1);
+        let mut totals = SyncRunTotals::default();
+
+        for pfx in prefixes {
+            check_cancelled(cancel)?;
+            let full_path = root_dir.join(&pfx);
+            let os_path = to_os_fs_path(&full_path);
+
+            match fs::symlink_metadata(&os_path) {
+                Err(_) => {
+                    // Missing on disk: reconcile tracked folder/file/descendants strictly one-way.
+                    if let Some(tracked) = self.store.get_tracked_item_by_rel_path(root.id, &pfx)? {
+                        let rep = match tracked.item_type {
+                            ItemType::Folder => {
+                                self.reconcile_missing_backup_folder(
+                                    root,
+                                    &root_dir,
+                                    trust_inodes,
+                                    &base_ignore,
+                                    &pfx,
+                                    &mut remaining_delete_budget,
+                                    cancel,
+                                    progress,
+                                )
+                                .await?
+                            }
+                            ItemType::File => {
+                                if keep_deleted_on_box {
+                                    let removed =
+                                        self.store.delete_tracked_items_by_prefix(root.id, &pfx)?;
+                                    SyncRunReport::Completed {
+                                        actions_executed: removed,
+                                        uploads: 0,
+                                        downloads: 0,
+                                        remote_moves: 0,
+                                        local_moves: 0,
+                                        remote_deletes: 0,
+                                        local_deletes: 0,
+                                        small_conflicts_resolved: 0,
+                                        large_conflicts_flagged: 0,
+                                        read_only_preserved: 0,
+                                        read_only_restored: 0,
+                                        uploads_rejected: 0,
+                                        case_collisions_skipped: 0,
+                                    }
+                                } else {
+                                    let parent_rel = parent_rel_of(&pfx);
+                                    let folder_scope = if parent_rel.is_empty() {
+                                        FolderMapScope::None
+                                    } else {
+                                        FolderMapScope::AncestorsOnly(parent_rel)
+                                    };
+                                    self.reconcile_backup_unit_slice_with_scope(
+                                        root,
+                                        &root_dir,
+                                        trust_inodes,
+                                        &base_ignore,
+                                        None,
+                                        vec![tracked],
+                                        Vec::new(),
+                                        &[],
+                                        folder_scope,
+                                        RejectedScope::Prefix(&pfx),
+                                        0,
+                                        &mut remaining_delete_budget,
+                                        cancel,
+                                        progress,
+                                    )
+                                    .await?
+                                }
+                            }
+                        };
+                        if let Some(breaker) = totals.add_completed(rep) {
+                            return Ok(breaker);
+                        }
+                    } else if keep_deleted_on_box {
+                        let removed = self.store.delete_tracked_items_by_prefix(root.id, &pfx)?;
+                        totals.actions_executed += removed;
+                    } else {
+                        let tracked_under =
+                            self.store.list_tracked_items_by_prefix(root.id, &pfx)?;
+                        if !tracked_under.is_empty() {
+                            let rep = self
+                                .reconcile_backup_unit_slice_with_scope(
+                                    root,
+                                    &root_dir,
+                                    trust_inodes,
+                                    &base_ignore,
+                                    None,
+                                    tracked_under,
+                                    Vec::new(),
+                                    &[],
+                                    FolderMapScope::PrefixAndAncestors(&pfx),
+                                    RejectedScope::Prefix(&pfx),
+                                    0,
+                                    &mut remaining_delete_budget,
+                                    cancel,
+                                    progress,
+                                )
+                                .await?;
+                            if let Some(breaker) = totals.add_completed(rep) {
+                                return Ok(breaker);
+                            }
+                        }
+                    }
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    continue;
+                }
+                Ok(meta) if meta.is_dir() => {
+                    let (anc_ok, anc_rep) = self
+                        .ensure_backup_ancestors_tracked(
+                            root,
+                            &root_dir,
+                            &pfx,
+                            trust_inodes,
+                            &base_ignore,
+                            &mut remaining_delete_budget,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
+                    if let Some(breaker) = totals.add_completed(anc_rep) {
+                        return Ok(breaker);
+                    }
+                    if !anc_ok {
+                        continue;
+                    }
+
+                    let db_exceeds = self.store.count_tracked_items_under_prefix_capped(
+                        root.id,
+                        &pfx,
+                        window_limit + 1,
+                    )? > window_limit;
+                    let exceeds_window = if db_exceeds {
+                        true
+                    } else {
+                        let probe_root = root_dir.clone();
+                        let probe_dir = pfx.clone();
+                        let probe_ignore = base_ignore.clone();
+                        let probe_cancel = cancel.cloned();
+                        tokio::task::spawn_blocking(move || {
+                            probe_subtree_exceeds_limit(
+                                &probe_root,
+                                &probe_dir,
+                                &probe_ignore,
+                                window_limit,
+                                probe_cancel.as_ref(),
+                            )
+                        })
+                        .await
+                        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??
+                    };
+
+                    let rep = if exceeds_window {
+                        let mut ephemeral_ckpt = BackupScanCheckpoint::default();
+                        self.reconcile_backup_large_unit_streaming(
+                            root,
+                            &root_dir,
+                            &pfx,
+                            trust_inodes,
+                            &base_ignore,
+                            &mut ephemeral_ckpt,
+                            None,
+                            &mut remaining_delete_budget,
+                            cancel,
+                            progress,
+                        )
+                        .await?
+                    } else {
+                        self.reconcile_backup_small_subtree_oneshot(
+                            root,
+                            &root_dir,
+                            &pfx,
+                            trust_inodes,
+                            &base_ignore,
+                            &mut remaining_delete_budget,
+                            cancel,
+                            progress,
+                        )
+                        .await?
+                    };
+                    if let Some(breaker) = totals.add_completed(rep) {
+                        return Ok(breaker);
+                    }
+                }
+                Ok(meta) if meta.is_file() => {
+                    let eff_ignore = ignore_for_rel_prefix(&root_dir, &pfx, &base_ignore);
+                    if eff_ignore.should_ignore_local(&pfx, false) {
+                        let untrack_rep = self
+                            .untrack_ignored_async(root.id, &root_dir, Some(&pfx), &[])
+                            .await?;
+                        totals.actions_executed +=
+                            untrack_rep.untracked_files + untrack_rep.untracked_folders;
+                        continue;
+                    }
+                    let name = pfx.rsplit_once('/').map(|(_, n)| n).unwrap_or(pfx.as_str());
+                    if validate_box_item_name(name).is_err() {
+                        continue;
+                    }
+                    let (anc_ok, anc_rep) = self
+                        .ensure_backup_ancestors_tracked(
+                            root,
+                            &root_dir,
+                            &pfx,
+                            trust_inodes,
+                            &base_ignore,
+                            &mut remaining_delete_budget,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
+                    if let Some(breaker) = totals.add_completed(anc_rep) {
+                        return Ok(breaker);
+                    }
+                    if !anc_ok {
+                        continue;
+                    }
+                    let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
+                    let (dev, ino) = extract_dev_ino(&full_path, &meta, trust_inodes);
+                    let snap = LocalSnapshotEntry {
+                        rel_path: pfx.clone(),
+                        name: name.to_string(),
+                        item_type: ItemType::File,
+                        size: meta.len(),
+                        mtime_ns,
+                        dev,
+                        ino,
+                        sha1: None,
+                    };
+                    let unit_baseline: Vec<TrackedItem> = self
+                        .store
+                        .get_tracked_item_by_rel_path(root.id, &pfx)?
+                        .into_iter()
+                        .collect();
+                    let parent_rel = parent_rel_of(&pfx);
+                    let folder_scope = if parent_rel.is_empty() {
+                        FolderMapScope::None
+                    } else {
+                        FolderMapScope::AncestorsOnly(parent_rel)
+                    };
+                    let rep = self
+                        .reconcile_backup_unit_slice_with_scope(
+                            root,
+                            &root_dir,
+                            trust_inodes,
+                            &base_ignore,
+                            Some(&eff_ignore),
+                            unit_baseline,
+                            vec![snap],
+                            &[],
+                            folder_scope,
+                            RejectedScope::Prefix(&pfx),
+                            0,
+                            &mut remaining_delete_budget,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
+                    if let Some(breaker) = totals.add_completed(rep) {
+                        return Ok(breaker);
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+
+        trim_allocator_heap();
+        Ok(totals.into_report())
+    }
+
+    /// Streams a huge (`> backup_streaming_window_size`) top-level `BackupUploadOnly` directory
+    /// using an iterative component-ordered DFS stack:
+    /// - Small child subdirectories (`<= window_size` on disk AND in SQLite) run in one atomic slice.
+    /// - Huge or flat subdirectories split into direct-file rolling windows (`O(window_size)` RAM)
+    ///   with durable mid-directory and per-directory cursor checkpointing.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reconcile_backup_large_unit_streaming(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        top_dir: &str,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        checkpoint: &mut BackupScanCheckpoint,
+        ckpt_key: Option<&str>,
+        remaining_delete_budget: &mut usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
+        let window_limit = self.backup_streaming_window_size.max(1);
+        if checkpoint.active_unit.as_deref() != Some(top_dir) {
+            checkpoint.active_unit = Some(top_dir.to_string());
+            checkpoint.active_unit_dir_cursor = None;
+            checkpoint.active_unit_cursor_children_pending = false;
+            checkpoint.active_flat_dir = None;
+            checkpoint.active_flat_file_cursor = None;
+            self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+        }
+
+        tracing::info!(
+            root = %root.name,
+            unit = %top_dir,
+            window_size = window_limit,
+            resume_dir_cursor = ?checkpoint.active_unit_dir_cursor,
+            resume_flat_dir = ?checkpoint.active_flat_dir,
+            "streaming large backup unit with recursive subtree splitting & rolling windows"
+        );
+
+        let mut stream_state = StreamingUnitProgressState {
+            totals: SyncRunTotals::default(),
+            root_may_have_rejected: self.store.has_rejected_uploads_for_root(root.id)?,
+            pending_small: SmallSubtreeCoalesceBatch::default(),
+            last_ckpt_save: std::time::Instant::now(),
+            last_unit_heartbeat: std::time::Instant::now(),
+            uploads_at_last_unit_hb: 0,
+            ckpt_dirty: false,
+            actions_since_ckpt: 0,
+        };
+        let top_parent_ignore = Arc::new(ignore_for_rel_prefix(root_dir, top_dir, base_ignore));
+        let mut dir_stack: Vec<(String, Arc<IgnoreFilter>)> =
+            vec![(top_dir.to_string(), top_parent_ignore)];
+
+        while let Some((dir_rel, parent_ignore)) = dir_stack.pop() {
+            if let Err(err) = check_cancelled(cancel) {
+                stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                return Err(err);
+            }
+            let resume_action = classify_backup_resume_dir(
+                &dir_rel,
+                checkpoint.active_unit_dir_cursor.as_deref(),
+                checkpoint.active_unit_cursor_children_pending,
+            );
+            if resume_action == BackupResumeDirAction::SkipAll {
+                continue;
+            }
+
+            if !to_os_fs_path(&root_dir.join(&dir_rel)).is_dir() {
+                if let Some(breaker) = self
+                    .flush_coalesced_small_subtrees(
+                        root,
+                        root_dir,
+                        top_dir,
+                        trust_inodes,
+                        base_ignore,
+                        checkpoint,
+                        ckpt_key,
+                        &mut stream_state,
+                        remaining_delete_budget,
+                        true,
+                        cancel,
+                        progress,
+                    )
+                    .await?
+                {
+                    return Ok(breaker);
+                }
+                // Directory vanished concurrently (or was removed between crash and resume).
+                if resume_action == BackupResumeDirAction::ProcessNormally {
+                    let rep = self
+                        .reconcile_missing_backup_folder(
+                            root,
+                            root_dir,
+                            trust_inodes,
+                            base_ignore,
+                            &dir_rel,
+                            remaining_delete_budget,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
+                    if let Some(breaker) = stream_state.totals.add_completed(rep) {
+                        return Ok(breaker);
+                    }
+                    checkpoint.active_unit_dir_cursor = Some(dir_rel);
+                    checkpoint.active_unit_cursor_children_pending = false;
+                    checkpoint.active_flat_dir = None;
+                    checkpoint.active_flat_file_cursor = None;
+                    self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+                    stream_state.mark_checkpoint_saved();
+                }
+                continue;
+            }
+
+            // When not mid-flat-dir and not descending through an ancestor of a deeper cursor,
+            // single-pass probe+scan nested directories that fit inside `window_limit`, coalescing
+            // consecutive small sibling subtrees into one rolling batch to eliminate double scans,
+            // `O(K^2)` parent sibling scans, and per-tiny-folder worker pipeline drains.
+            let resuming_flat_here =
+                checkpoint.active_flat_dir.as_deref() == Some(dir_rel.as_str());
+            if resume_action == BackupResumeDirAction::ProcessNormally && !resuming_flat_here {
+                let db_count = match self.store.count_tracked_items_under_prefix_capped(
+                    root.id,
+                    &dir_rel,
+                    window_limit + 1,
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                        return Err(err.into());
+                    }
+                };
+                let probe_res = if db_count > window_limit {
+                    SubtreeProbeResult::ExceedsLimit
+                } else {
+                    let store_for_lookup = Arc::clone(&self.store);
+                    let root_id_for_lookup = root.id;
+                    let probe_root = root_dir.to_path_buf();
+                    let probe_dir = dir_rel.clone();
+                    let probe_ignore = Arc::clone(&parent_ignore);
+                    let probe_cancel = cancel.cloned();
+                    match tokio::task::spawn_blocking(move || {
+                        probe_or_scan_small_subtree_with_parent_ignore(
+                            &probe_root,
+                            &probe_dir,
+                            probe_ignore,
+                            &|rel| {
+                                store_for_lookup
+                                    .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                            },
+                            trust_inodes,
+                            window_limit,
+                            probe_cancel.as_ref(),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(err)) => {
+                            stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                            return Err(err);
+                        }
+                        Err(e) => {
+                            stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                            return Err(ReconcileError::Io(io::Error::other(e.to_string())));
+                        }
+                    }
+                };
+
+                if let SubtreeProbeResult::Small(scan_out) = probe_res {
+                    let subtree_cost = scan_out.entries.len().max(db_count);
+                    if !stream_state.pending_small.prefixes.is_empty()
+                        && (stream_state
+                            .pending_small
+                            .total_cost
+                            .saturating_add(subtree_cost)
+                            > window_limit
+                            || stream_state.pending_small.prefixes.len()
+                                >= MAX_COALESCED_SMALL_PREFIXES)
+                    {
+                        if let Some(breaker) = self
+                            .flush_coalesced_small_subtrees(
+                                root,
+                                root_dir,
+                                top_dir,
+                                trust_inodes,
+                                base_ignore,
+                                checkpoint,
+                                ckpt_key,
+                                &mut stream_state,
+                                remaining_delete_budget,
+                                false,
+                                cancel,
+                                progress,
+                            )
+                            .await?
+                        {
+                            return Ok(breaker);
+                        }
+                    }
+                    let pre_untracked = if db_count > 0 || stream_state.root_may_have_rejected {
+                        let untrack_rep = match self
+                            .untrack_ignored_async(root.id, root_dir, Some(&dir_rel), &[])
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                stream_state
+                                    .flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                                return Err(err);
+                            }
+                        };
+                        untrack_rep.untracked_files + untrack_rep.untracked_folders
+                    } else {
+                        0
+                    };
+                    if db_count > 0 {
+                        let baseline =
+                            match self.store.list_tracked_items_by_prefix(root.id, &dir_rel) {
+                                Ok(b) => b,
+                                Err(err) => {
+                                    stream_state
+                                        .flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                                    return Err(err.into());
+                                }
+                            };
+                        stream_state.pending_small.baseline.extend(baseline);
+                    }
+                    stream_state.pending_small.prefixes.push(dir_rel.clone());
+                    stream_state.pending_small.entries.extend(scan_out.entries);
+                    stream_state
+                        .pending_small
+                        .case_collisions
+                        .extend(scan_out.case_collisions);
+                    stream_state
+                        .pending_small
+                        .invalid_names
+                        .extend(scan_out.invalid_names);
+                    stream_state
+                        .pending_small
+                        .unreadable_prefixes
+                        .extend(scan_out.unreadable_prefixes);
+                    stream_state.pending_small.total_cost = stream_state
+                        .pending_small
+                        .total_cost
+                        .saturating_add(subtree_cost);
+                    stream_state.pending_small.pre_untracked += pre_untracked;
+                    stream_state.pending_small.last_dir_rel = Some(dir_rel);
+                    continue;
+                }
+            }
+
+            // Flush any coalesced small subtrees before splitting a large directory or descending.
+            if let Some(breaker) = self
+                .flush_coalesced_small_subtrees(
+                    root,
+                    root_dir,
+                    top_dir,
+                    trust_inodes,
+                    base_ignore,
+                    checkpoint,
+                    ckpt_key,
+                    &mut stream_state,
+                    remaining_delete_budget,
+                    true,
+                    cancel,
+                    progress,
+                )
+                .await?
+            {
+                return Ok(breaker);
+            }
+
+            // Split directory `dir_rel`: scan ONLY its immediate children (zero-extra-syscall
+            // `.boxignore` detection reusing `parent_ignore` + lazy SQLite case-collision lookup).
+            let store_for_lookup = Arc::clone(&self.store);
+            let root_id_for_lookup = root.id;
+            let scan_root_dir = root_dir.to_path_buf();
+            let scan_dir_rel = dir_rel.clone();
+            let scan_parent_ignore = Arc::clone(&parent_ignore);
+            let (dir_ignore, direct_scan) = tokio::task::spawn_blocking(move || {
+                scan_local_direct_children_with_parent_ignore(
+                    &scan_root_dir,
+                    &scan_dir_rel,
+                    scan_parent_ignore,
+                    &|rel| {
+                        store_for_lookup
+                            .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    },
+                    trust_inodes,
+                )
+            })
+            .await
+            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+            check_cancelled(cancel)?;
+
+            if !direct_scan.unreadable_prefixes.is_empty() {
+                log_unreadable_scan_prefixes(
+                    &self.store,
+                    root.id,
+                    &direct_scan.unreadable_prefixes,
+                );
+                if direct_scan
+                    .unreadable_prefixes
+                    .iter()
+                    .any(|p| p == &dir_rel)
+                {
+                    // Directory itself is unreadable: preserve tracked items inside it and move on.
+                    checkpoint.active_unit_dir_cursor = Some(dir_rel);
+                    checkpoint.active_unit_cursor_children_pending = false;
+                    checkpoint.active_flat_dir = None;
+                    checkpoint.active_flat_file_cursor = None;
+                    self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+                    stream_state.mark_checkpoint_saved();
+                    continue;
+                }
+            }
+
+            let mut dir_files: Vec<LocalSnapshotEntry> = Vec::new();
+            let mut local_subdirs: Vec<String> = Vec::new();
+            for entry in direct_scan.entries {
+                match entry.item_type {
+                    ItemType::File => dir_files.push(entry),
+                    ItemType::Folder => local_subdirs.push(entry.rel_path),
+                }
+            }
+            dir_files.sort_by(|a, b| a.name.cmp(&b.name));
+            local_subdirs.sort_by(|a, b| cmp_rel_path_components(a, b));
+
+            if resume_action == BackupResumeDirAction::ProcessNormally {
+                // 1. Ensure `dir_rel` itself exists on Box & in SQLite before uploading children.
+                let (dir_box_id_opt, ensure_rep) = self
+                    .ensure_backup_split_dir_tracked(
+                        root,
+                        root_dir,
+                        &dir_rel,
+                        trust_inodes,
+                        base_ignore,
+                        remaining_delete_budget,
+                        cancel,
+                        progress,
+                    )
+                    .await?;
+                if let Some(breaker) = stream_state.totals.add_completed(ensure_rep) {
+                    return Ok(breaker);
+                }
+                let Some(dir_box_id) = dir_box_id_opt else {
+                    // Folder creation rejected (e.g. 403 read-only parent) or folder vanished:
+                    // do not descend into its files or child subdirectories.
+                    stream_state.root_may_have_rejected = true;
+                    checkpoint.active_unit_dir_cursor = Some(dir_rel);
+                    checkpoint.active_unit_cursor_children_pending = false;
+                    checkpoint.active_flat_dir = None;
+                    checkpoint.active_flat_file_cursor = None;
+                    self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+                    stream_state.mark_checkpoint_saved();
+                    continue;
+                };
+
+                // 2. Sync direct-child scan warnings for `dir_rel` (skipping SQLite range query
+                //    completely when the root has zero rejected rows and zero new scan warnings).
+                let dir_case_collisions = if stream_state.root_may_have_rejected
+                    || !direct_scan.case_collisions.is_empty()
+                    || !direct_scan.invalid_names.is_empty()
+                {
+                    if !direct_scan.case_collisions.is_empty()
+                        || !direct_scan.invalid_names.is_empty()
+                    {
+                        stream_state.root_may_have_rejected = true;
+                    }
+                    let existing_dir_rejected: Vec<RejectedUpload> = self
+                        .store
+                        .list_rejected_uploads_by_prefix(root.id, &dir_rel)?
+                        .into_iter()
+                        .filter(|r| parent_rel_of(&r.rel_path) == dir_rel.as_str())
+                        .collect();
+                    self.sync_scan_warnings(
+                        root.id,
+                        &existing_dir_rejected,
+                        &direct_scan.case_collisions,
+                        &direct_scan.invalid_names,
+                    )?
+                } else {
+                    0
+                };
+
+                // 3. Reconcile ignored or missing direct tracked subfolders BEFORE direct files
+                //    so Folder -> File type-swaps clear the remote Box folder before upload.
+                let local_subdir_set: HashSet<&str> =
+                    local_subdirs.iter().map(String::as_str).collect();
+                let direct_tracked_subfolders = self
+                    .store
+                    .list_direct_tracked_subfolders(root.id, &dir_rel)?;
+                for sub in direct_tracked_subfolders {
+                    check_cancelled(cancel)?;
+                    if dir_ignore.is_box_id_excluded(&sub.box_id)
+                        || dir_ignore.should_ignore_local(&sub.rel_path, true)
+                    {
+                        let rep = self
+                            .untrack_ignored_async(root.id, root_dir, Some(&sub.rel_path), &[])
+                            .await?;
+                        stream_state.totals.actions_executed +=
+                            rep.untracked_files + rep.untracked_folders;
+                    } else if !local_subdir_set.contains(sub.rel_path.as_str()) {
+                        let rep = self
+                            .reconcile_missing_backup_folder(
+                                root,
+                                root_dir,
+                                trust_inodes,
+                                base_ignore,
+                                &sub.rel_path,
+                                remaining_delete_budget,
+                                cancel,
+                                progress,
+                            )
+                            .await?;
+                        if let Some(breaker) = stream_state.totals.add_completed(rep) {
+                            return Ok(breaker);
+                        }
+                    }
+                }
+
+                // 4. Stream direct files of `dir_rel` in rolling `O(window_size)` windows.
+                //    Catches File -> Folder type-swaps BEFORE descending into child subdirs.
+                //    Pass `dir_ignore` directly so rolling windows reuse the already-layered
+                //    filter without re-walking ancestor `.boxignore` files on every window.
+                let files_rep = self
+                    .reconcile_backup_dir_files_windowed(
+                        root,
+                        root_dir,
+                        &dir_rel,
+                        &dir_box_id,
+                        trust_inodes,
+                        base_ignore,
+                        &dir_ignore,
+                        dir_files,
+                        &direct_scan.unreadable_prefixes,
+                        dir_case_collisions,
+                        checkpoint,
+                        ckpt_key,
+                        remaining_delete_budget,
+                        cancel,
+                        progress,
+                    )
+                    .await?;
+                if matches!(
+                    &files_rep,
+                    SyncRunReport::Completed {
+                        uploads_rejected,
+                        ..
+                    } if *uploads_rejected > 0
+                ) {
+                    stream_state.root_may_have_rejected = true;
+                }
+                if let Some(breaker) = stream_state.totals.add_completed(files_rep) {
+                    return Ok(breaker);
+                }
+
+                // 5. Checkpoint `dir_rel`'s own direct files complete before descending into subdirs.
+                checkpoint.active_unit_dir_cursor = Some(dir_rel);
+                checkpoint.active_unit_cursor_children_pending = !local_subdirs.is_empty();
+                checkpoint.active_flat_dir = None;
+                checkpoint.active_flat_file_cursor = None;
+                self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+                stream_state.mark_checkpoint_saved();
+                trim_allocator_heap();
+            } else {
+                drop(dir_files);
+            }
+
+            // Push child subdirectories in reverse sorted order so `pop()` visits them in
+            // strictly ascending component order, sharing `Arc<IgnoreFilter>` at O(1) cost.
+            for sub_rel in local_subdirs.into_iter().rev() {
+                dir_stack.push((sub_rel, Arc::clone(&dir_ignore)));
+            }
+        }
+
+        if let Some(breaker) = self
+            .flush_coalesced_small_subtrees(
+                root,
+                root_dir,
+                top_dir,
+                trust_inodes,
+                base_ignore,
+                checkpoint,
+                ckpt_key,
+                &mut stream_state,
+                remaining_delete_budget,
+                true,
+                cancel,
+                progress,
+            )
+            .await?
+        {
+            return Ok(breaker);
+        }
+        Ok(stream_state.totals.into_report())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn flush_coalesced_small_subtrees(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        top_dir: &str,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        checkpoint: &mut BackupScanCheckpoint,
+        ckpt_key: Option<&str>,
+        stream_state: &mut StreamingUnitProgressState,
+        remaining_delete_budget: &mut usize,
+        force_save: bool,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<Option<SyncRunReport>, ReconcileError> {
+        if stream_state.pending_small.prefixes.is_empty() {
+            if force_save && stream_state.ckpt_dirty {
+                self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+                stream_state.mark_checkpoint_saved();
+            }
+            return Ok(None);
+        }
+
+        let batch = std::mem::take(&mut stream_state.pending_small);
+        if !batch.unreadable_prefixes.is_empty() {
+            log_unreadable_scan_prefixes(&self.store, root.id, &batch.unreadable_prefixes);
+        }
+        let batch_case_collisions = if stream_state.root_may_have_rejected
+            || !batch.case_collisions.is_empty()
+            || !batch.invalid_names.is_empty()
+        {
+            if !batch.case_collisions.is_empty() || !batch.invalid_names.is_empty() {
+                stream_state.root_may_have_rejected = true;
+            }
+            let mut existing_rejected = Vec::new();
+            if stream_state.root_may_have_rejected {
+                for pfx in &batch.prefixes {
+                    match self.store.list_rejected_uploads_by_prefix(root.id, pfx) {
+                        Ok(rows) => existing_rejected.extend(rows),
+                        Err(err) => {
+                            stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                            return Err(err.into());
+                        }
+                    }
+                }
+            }
+            match self.sync_scan_warnings(
+                root.id,
+                &existing_rejected,
+                &batch.case_collisions,
+                &batch.invalid_names,
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                    return Err(err);
+                }
+            }
+        } else {
+            0
+        };
+
+        let rep = match self
+            .reconcile_backup_unit_slice_with_scope(
+                root,
+                root_dir,
+                trust_inodes,
+                base_ignore,
+                None,
+                batch.baseline,
+                batch.entries,
+                &batch.unreadable_prefixes,
+                FolderMapScope::MultiplePrefixes(&batch.prefixes),
+                RejectedScope::MultiplePrefixes(&batch.prefixes),
+                batch_case_collisions,
+                remaining_delete_budget,
+                cancel,
+                progress,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                return Err(err);
+            }
+        };
+
+        let batch_actions = match &rep {
+            SyncRunReport::Completed {
+                actions_executed,
+                uploads_rejected,
+                case_collisions_skipped,
+                ..
+            } => {
+                if *uploads_rejected > 0 || *case_collisions_skipped > 0 {
+                    stream_state.root_may_have_rejected = true;
+                }
+                *actions_executed + batch.pre_untracked
+            }
+            SyncRunReport::CircuitBreakerTripped { .. } => 0,
+        };
+        stream_state.totals.actions_executed += batch.pre_untracked;
+        if let Some(breaker) = stream_state.totals.add_completed(rep) {
+            stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+            return Ok(Some(breaker));
+        }
+
+        checkpoint.active_unit_dir_cursor = batch.last_dir_rel;
+        checkpoint.active_unit_cursor_children_pending = false;
+        checkpoint.active_flat_dir = None;
+        checkpoint.active_flat_file_cursor = None;
+        stream_state.ckpt_dirty = true;
+        stream_state.actions_since_ckpt += batch_actions;
+
+        if force_save
+            || stream_state.actions_since_ckpt >= BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD
+            || stream_state.last_ckpt_save.elapsed() >= BACKUP_CHECKPOINT_SAVE_INTERVAL
+        {
+            self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+            stream_state.mark_checkpoint_saved();
+            if batch_actions > 0 {
+                trim_allocator_heap();
+            }
+        }
+
+        let unit_uploads_since_hb = stream_state
+            .totals
+            .uploads
+            .saturating_sub(stream_state.uploads_at_last_unit_hb);
+        if unit_uploads_since_hb >= UPLOAD_HEARTBEAT_LOG_ITEMS
+            || (unit_uploads_since_hb > 0
+                && stream_state.last_unit_heartbeat.elapsed() >= UPLOAD_HEARTBEAT_LOG_INTERVAL)
+        {
+            let elapsed_secs = stream_state
+                .last_unit_heartbeat
+                .elapsed()
+                .as_secs_f64()
+                .max(0.001);
+            let rate = unit_uploads_since_hb as f64 / elapsed_secs;
+            tracing::info!(
+                root = %root.name,
+                unit = %top_dir,
+                unit_uploads = stream_state.totals.uploads,
+                files_per_sec = format_args!("{rate:.2}"),
+                "streaming backup unit progress heartbeat"
+            );
+            stream_state.last_unit_heartbeat = std::time::Instant::now();
+            stream_state.uploads_at_last_unit_hb = stream_state.totals.uploads;
+        }
+
+        Ok(None)
+    }
+
+    /// Ensures a split directory `dir_rel` exists on Box and in SQLite `tracked_items` before
+    /// its direct files or child subdirectories are streamed. Returns `(Some(box_id), report)`
+    /// when ready, or `(None, report)` when creation was rejected (e.g. `403`) or skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn ensure_backup_split_dir_tracked(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        dir_rel: &str,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        remaining_delete_budget: &mut usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<(Option<String>, SyncRunReport), ReconcileError> {
+        check_cancelled(cancel)?;
+        let existing = self.store.get_tracked_item_by_rel_path(root.id, dir_rel)?;
+        if let Some(ref item) = existing {
+            if item.item_type == ItemType::Folder {
+                return Ok((Some(item.box_id.clone()), SyncRunReport::empty_completed()));
+            }
+        }
+
+        let full_path = root_dir.join(dir_rel);
+        let os_path = to_os_fs_path(&full_path);
+        let meta = match fs::symlink_metadata(&os_path) {
+            Ok(m) if m.is_dir() => m,
+            _ => return Ok((None, SyncRunReport::empty_completed())),
+        };
+        let name = dir_rel
+            .rsplit_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(dir_rel)
+            .to_string();
+        let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
+        let (dev, ino) = extract_dev_ino(&full_path, &meta, trust_inodes);
+        let dir_snap = LocalSnapshotEntry {
+            rel_path: dir_rel.to_string(),
+            name,
+            item_type: ItemType::Folder,
+            size: 0,
+            mtime_ns,
+            dev,
+            ino,
+            sha1: None,
+        };
+
+        // Defensive File -> Folder type-swap: delete old tracked File before creating Folder.
+        if let Some(old_file) = existing {
+            let parent_rel = parent_rel_of(dir_rel);
+            let folder_scope = if parent_rel.is_empty() {
+                FolderMapScope::None
+            } else {
+                FolderMapScope::AncestorsOnly(parent_rel)
+            };
+            let rep = self
+                .reconcile_backup_unit_slice_with_scope(
+                    root,
+                    root_dir,
+                    trust_inodes,
+                    base_ignore,
+                    None,
+                    vec![old_file],
+                    vec![dir_snap],
+                    &[],
+                    folder_scope,
+                    RejectedScope::DirectChildrenOf(parent_rel),
+                    0,
+                    remaining_delete_budget,
+                    cancel,
+                    progress,
+                )
+                .await?;
+            if matches!(rep, SyncRunReport::CircuitBreakerTripped { .. }) {
+                return Ok((None, rep));
+            }
+            let after = self.store.get_tracked_item_by_rel_path(root.id, dir_rel)?;
+            let id = after.and_then(|i| (i.item_type == ItemType::Folder).then_some(i.box_id));
+            return Ok((id, rep));
+        }
+
+        // Skip unchanged previously rejected folder creations (e.g. 403 read-only parent).
+        let existing_rej: Vec<RejectedUpload> = self
+            .store
+            .get_rejected_upload(root.id, dir_rel)?
+            .into_iter()
+            .collect();
+        let actions = self.filter_unchanged_rejected_actions(
+            root.id,
+            std::slice::from_ref(&dir_snap),
+            &existing_rej,
+            vec![SyncAction::CreateRemoteFolder {
+                local: Box::new(dir_snap.clone()),
+            }],
+        )?;
+        if actions.is_empty() {
+            return Ok((None, SyncRunReport::empty_completed()));
+        }
+
+        let parent_rel = parent_rel_of(dir_rel);
+        let folder_scope = if parent_rel.is_empty() {
+            FolderMapScope::None
+        } else {
+            FolderMapScope::AncestorsOnly(parent_rel)
+        };
+        let rep = self
+            .execute_plan_with_hooks_scoped(
+                root,
+                root_dir,
+                trust_inodes,
+                0,
+                actions,
+                folder_scope,
+                cancel,
+                progress,
+            )
+            .await?;
+        let after = self.store.get_tracked_item_by_rel_path(root.id, dir_rel)?;
+        let id = after.and_then(|i| (i.item_type == ItemType::Folder).then_some(i.box_id));
+        Ok((id, rep))
+    }
+
+    /// Reconciles a locally missing tracked folder `dir_rel` in `BackupUploadOnly` mode.
+    /// For small subtrees (`<= window_size`) reuses `reconcile_backup_unit_slice_with_scope`;
+    /// for huge missing subtrees (`> window_size`) checks Box with a single `get_folder_info`
+    /// call and indexed SQLite summary so mass-delete circuit breakers trip in milliseconds
+    /// without loading 100K+ rows or crawling remote Box trees.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reconcile_missing_backup_folder(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        dir_rel: &str,
+        remaining_delete_budget: &mut usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
+        let Some(tracked_folder) = self.store.get_tracked_item_by_rel_path(root.id, dir_rel)?
+        else {
+            return Ok(SyncRunReport::empty_completed());
+        };
+        let backup_delete_policy = self
+            .store
+            .get_root_backup_delete_policy(root.id)
+            .unwrap_or_default();
+        if root.sync_mode == SyncMode::BackupUploadOnly
+            && backup_delete_policy == BackupDeletePolicy::KeepOnBox
+        {
+            // Append-only archival backup: keep backed-up folder & files safely on Box forever
+            // and untrack locally in SQLite with zero Box DELETE calls and zero circuit-breaker pauses.
+            let removed = self
+                .store
+                .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+            return Ok(SyncRunReport::Completed {
+                actions_executed: removed,
+                uploads: 0,
+                downloads: 0,
+                remote_moves: 0,
+                local_moves: 0,
+                remote_deletes: 0,
+                local_deletes: 0,
+                small_conflicts_resolved: 0,
+                large_conflicts_flagged: 0,
+                read_only_preserved: 0,
+                read_only_restored: 0,
+                uploads_rejected: 0,
+                case_collisions_skipped: 0,
+            });
+        }
+        let window_limit = self.backup_streaming_window_size.max(1);
+        let tracked_count = self.store.count_tracked_items_under_prefix_capped(
+            root.id,
+            dir_rel,
+            window_limit + 1,
+        )?;
+        if tracked_count <= window_limit {
+            let unit_baseline = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
+            if unit_baseline.is_empty() {
+                return Ok(SyncRunReport::empty_completed());
+            }
+            return self
+                .reconcile_backup_unit_slice_with_scope(
+                    root,
+                    root_dir,
+                    trust_inodes,
+                    base_ignore,
+                    None,
+                    unit_baseline,
+                    Vec::new(),
+                    &[],
+                    FolderMapScope::PrefixAndAncestors(dir_rel),
+                    RejectedScope::Prefix(dir_rel),
+                    0,
+                    remaining_delete_budget,
+                    cancel,
+                    progress,
+                )
+                .await;
+        }
+
+        // Large locally missing tracked folder (> window_limit rows): probe single Box folder first.
+        match await_cancellable_api(cancel, self.client.get_folder_info(&tracked_folder.box_id))
+            .await
+        {
+            Ok(entry) => {
+                let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                if !is_active {
+                    let removed = self
+                        .store
+                        .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                    return Ok(SyncRunReport::Completed {
+                        actions_executed: removed,
+                        uploads: 0,
+                        downloads: 0,
+                        remote_moves: 0,
+                        local_moves: 0,
+                        remote_deletes: 0,
+                        local_deletes: 0,
+                        small_conflicts_resolved: 0,
+                        large_conflicts_flagged: 0,
+                        read_only_preserved: 0,
+                        read_only_restored: 0,
+                        uploads_rejected: 0,
+                        case_collisions_skipped: 0,
+                    });
+                }
+                let (file_count, total_bytes, sample_paths) = self
+                    .store
+                    .summarize_tracked_files_under_prefix(root.id, dir_rel, 25)?;
+                if *remaining_delete_budget != usize::MAX && file_count > *remaining_delete_budget {
+                    let configured_limit = match backup_delete_policy {
+                        BackupDeletePolicy::MirrorWithLimit(limit) => limit.max(1),
+                        _ => self.policy.max_local_deletes_per_batch,
+                    };
+                    let cumulative_so_far =
+                        configured_limit.saturating_sub(*remaining_delete_budget);
+                    let folder_summaries = vec![CircuitBreakerFolderSummary {
+                        folder_path: dir_rel.to_string(),
+                        file_count,
+                        total_bytes,
+                    }];
+                    return Ok(self.record_circuit_breaker(
+                        root,
+                        cumulative_so_far + file_count,
+                        total_bytes,
+                        configured_limit,
+                        vec![dir_rel.to_string()],
+                        folder_summaries,
+                        sample_paths,
+                    ));
+                }
+                // Within delete budget (or user explicitly confirmed bulk delete): recursively
+                // trash the single Box folder and clean SQLite in one indexed transaction.
+                match await_cancellable_api(
+                    cancel,
+                    self.client
+                        .delete_folder(&tracked_folder.box_id, true, None),
+                )
+                .await
+                {
+                    Ok(()) | Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                        let _ = self
+                            .store
+                            .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                        if *remaining_delete_budget != usize::MAX {
+                            *remaining_delete_budget =
+                                remaining_delete_budget.saturating_sub(file_count);
+                        }
+                        let _ = self.store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Info,
+                            category: "delete".to_string(),
+                            sync_root_id: Some(root.id),
+                            box_id: Some(tracked_folder.box_id),
+                            rel_path: Some(dir_rel.to_string()),
+                            message: format!(
+                                "Moved remotely deleted folder '{dir_rel}' to Box Trash"
+                            ),
+                            details_json: None,
+                        });
+                        Ok(SyncRunReport::Completed {
+                            actions_executed: 1,
+                            uploads: 0,
+                            downloads: 0,
+                            remote_moves: 0,
+                            local_moves: 0,
+                            remote_deletes: 1,
+                            local_deletes: 0,
+                            small_conflicts_resolved: 0,
+                            large_conflicts_flagged: 0,
+                            read_only_preserved: 0,
+                            read_only_restored: 0,
+                            uploads_rejected: 0,
+                            case_collisions_skipped: 0,
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                let removed = self
+                    .store
+                    .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                Ok(SyncRunReport::Completed {
+                    actions_executed: removed,
+                    uploads: 0,
+                    downloads: 0,
+                    remote_moves: 0,
+                    local_moves: 0,
+                    remote_deletes: 0,
+                    local_deletes: 0,
+                    small_conflicts_resolved: 0,
+                    large_conflicts_flagged: 0,
+                    read_only_preserved: 0,
+                    read_only_restored: 0,
+                    uploads_rejected: 0,
+                    case_collisions_skipped: 0,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Streams direct files of a single directory (`dir_rel == ""` for root files, or a nested
+    /// split directory) in rolling windows of at most `backup_streaming_window_size` items,
+    /// querying SQLite ONLY for each window's keyset `(prev_name, upper_name]` slice and
+    /// checkpointing mid-directory cursor progress after every multi-window slice.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reconcile_backup_dir_files_windowed(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        dir_rel: &str,
+        dir_box_id: &str,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        dir_ignore: &IgnoreFilter,
+        mut dir_files: Vec<LocalSnapshotEntry>,
+        unreadable_prefixes: &[String],
+        initial_case_collisions: usize,
+        checkpoint: &mut BackupScanCheckpoint,
+        ckpt_key: Option<&str>,
+        remaining_delete_budget: &mut usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        check_cancelled(cancel)?;
+        let window_size = self.backup_streaming_window_size.max(1);
+        dir_files.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let resuming_here = checkpoint.active_flat_dir.as_deref() == Some(dir_rel);
+        let mut prev_name_bound: Option<String> = if resuming_here {
+            checkpoint.active_flat_file_cursor.clone()
+        } else {
+            None
+        };
+
+        let mut local_idx = if let Some(ref cur) = prev_name_bound {
+            dir_files.partition_point(|e| e.name.as_str() <= cur.as_str())
+        } else {
+            0
+        };
+
+        let folder_scope = if dir_rel.is_empty() {
+            FolderMapScope::None
+        } else {
+            FolderMapScope::AncestorsOnly(dir_rel)
+        };
+        let rejected_scope = RejectedScope::DirectChildrenOf(dir_rel);
+
+        let mut totals = SyncRunTotals::default();
+        let mut first_window = true;
+        loop {
+            check_cancelled(cancel)?;
+            let local_end = (local_idx + window_size).min(dir_files.len());
+            let has_more_local = local_end < dir_files.len();
+            let tentative_upper: Option<&str> = if has_more_local {
+                Some(dir_files[local_end - 1].name.as_str())
+            } else {
+                None
+            };
+
+            let mut window_baseline = self.store.list_direct_tracked_files_in_name_range(
+                root.id,
+                dir_box_id,
+                dir_rel,
+                prev_name_bound.as_deref(),
+                tentative_upper,
+                Some(window_size + 1),
+            )?;
+            let baseline_truncated = window_baseline.len() > window_size;
+            if baseline_truncated {
+                window_baseline.truncate(window_size);
+            }
+
+            let (actual_upper, actual_local_end, is_final_window) = if baseline_truncated {
+                let cap_name = window_baseline.last().unwrap().name.clone();
+                let mut end = local_idx;
+                while end < local_end && dir_files[end].name.as_str() <= cap_name.as_str() {
+                    end += 1;
+                }
+                (Some(cap_name), end, false)
+            } else {
+                (
+                    tentative_upper.map(str::to_string),
+                    local_end,
+                    !has_more_local,
+                )
+            };
+
+            let window_local: Vec<LocalSnapshotEntry> =
+                dir_files[local_idx..actual_local_end].to_vec();
+            local_idx = actual_local_end;
+
+            let window_case_collisions = if first_window {
+                initial_case_collisions
+            } else {
+                0
+            };
+
+            if !window_local.is_empty() || !window_baseline.is_empty() || window_case_collisions > 0
+            {
+                let rep = self
+                    .reconcile_backup_unit_slice_with_scope(
+                        root,
+                        root_dir,
+                        trust_inodes,
+                        base_ignore,
+                        Some(dir_ignore),
+                        window_baseline,
+                        window_local,
+                        unreadable_prefixes,
+                        folder_scope,
+                        rejected_scope,
+                        window_case_collisions,
+                        remaining_delete_budget,
+                        cancel,
+                        progress,
+                    )
+                    .await?;
+                if let Some(breaker) = totals.add_completed(rep) {
+                    return Ok(breaker);
+                }
+            }
+
+            if is_final_window {
+                break;
+            }
+
+            prev_name_bound = actual_upper;
+            checkpoint.active_flat_dir = Some(dir_rel.to_string());
+            checkpoint.active_flat_file_cursor = prev_name_bound.clone();
+            self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+            trim_allocator_heap();
+            first_window = false;
+        }
+
+        if checkpoint.active_flat_dir.as_deref() == Some(dir_rel) {
+            checkpoint.active_flat_dir = None;
+            checkpoint.active_flat_file_cursor = None;
+        }
+        Ok(totals.into_report())
+    }
+
+    /// Reconciles and executes a single bounded unit or rolling-window slice for a
+    /// `BackupUploadOnly` root without loading sibling subtrees into memory, enforcing a
+    /// cumulative `remaining_delete_budget` across slices.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reconcile_backup_unit_slice_with_scope(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        known_dir_ignore: Option<&IgnoreFilter>,
+        unit_baseline: Vec<TrackedItem>,
+        unit_local: Vec<LocalSnapshotEntry>,
+        unreadable_prefixes: &[String],
+        folder_scope: FolderMapScope<'_>,
+        rejected_scope: RejectedScope<'_>,
+        case_collisions_skipped: usize,
+        remaining_delete_budget: &mut usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        let backup_delete_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+            self.store
+                .get_root_backup_delete_policy(root.id)
+                .unwrap_or_default()
+        } else {
+            BackupDeletePolicy::MirrorWithGuard
+        };
+        let keep_deleted_on_box = root.sync_mode == SyncMode::BackupUploadOnly
+            && backup_delete_policy == BackupDeletePolicy::KeepOnBox;
+
+        let local_by_rel: HashMap<&str, &LocalSnapshotEntry> = unit_local
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e))
+            .collect();
+        let baseline_by_rel: HashMap<&str, &TrackedItem> = unit_baseline
+            .iter()
+            .map(|b| (b.rel_path.as_str(), b))
+            .collect();
+
+        let mut scoped_baseline_by_id: HashMap<String, TrackedItem> = HashMap::new();
+        let mut scoped_local_by_rel: HashMap<String, LocalSnapshotEntry> = HashMap::new();
+        let mut missing_folders: Vec<&TrackedItem> = Vec::new();
+        let mut missing_or_modified_files: Vec<&TrackedItem> = Vec::new();
+
+        let mut sub_ignore_cache: HashMap<String, IgnoreFilter> = HashMap::new();
+        for base in &unit_baseline {
+            if !unreadable_prefixes.is_empty()
+                && is_equal_or_under_any_prefix(&base.rel_path, unreadable_prefixes)
+            {
+                continue;
+            }
+            let eff_ignore = if let Some(known) = known_dir_ignore {
+                known
+            } else {
+                let parent_rel = base.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                if parent_rel.is_empty() {
+                    base_ignore
+                } else {
+                    sub_ignore_cache
+                        .entry(parent_rel.to_string())
+                        .or_insert_with(|| {
+                            ignore_for_rel_prefix(root_dir, &base.rel_path, base_ignore)
+                        })
+                }
+            };
+            if eff_ignore.is_box_id_excluded(&base.box_id)
+                || eff_ignore
+                    .should_ignore_local(&base.rel_path, base.item_type == ItemType::Folder)
+            {
+                scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                continue;
+            }
+            if let Some(loc) = local_by_rel.get(base.rel_path.as_str()) {
+                let unchanged_locally = base.item_type == loc.item_type
+                    && matches!(
+                        base.sync_state,
+                        SyncState::Synced | SyncState::ConflictPendingUser
+                    )
+                    && (base.item_type == ItemType::Folder
+                        || (base.size == loc.size as i64
+                            && base.local_mtime_ns == Some(loc.mtime_ns)));
+                if !unchanged_locally {
+                    scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                    scoped_local_by_rel.insert(loc.rel_path.clone(), (*loc).clone());
+                    if base.item_type == ItemType::File {
+                        missing_or_modified_files.push(base);
+                    } else {
+                        missing_folders.push(base);
+                    }
+                }
+            } else {
+                scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                if !keep_deleted_on_box {
+                    match base.item_type {
+                        ItemType::Folder => missing_folders.push(base),
+                        ItemType::File => missing_or_modified_files.push(base),
+                    }
+                }
+            }
+        }
+        drop(local_by_rel);
+        drop(sub_ignore_cache);
+
+        for loc in unit_local {
+            if !baseline_by_rel.contains_key(loc.rel_path.as_str()) {
+                scoped_local_by_rel.insert(loc.rel_path.clone(), loc);
+            }
+        }
+
+        if scoped_baseline_by_id.is_empty() && scoped_local_by_rel.is_empty() {
+            return Ok(SyncRunReport::Completed {
+                actions_executed: 0,
+                uploads: 0,
+                downloads: 0,
+                remote_moves: 0,
+                local_moves: 0,
+                remote_deletes: 0,
+                local_deletes: 0,
+                small_conflicts_resolved: 0,
+                large_conflicts_flagged: 0,
+                read_only_preserved: 0,
+                read_only_restored: 0,
+                uploads_rejected: 0,
+                case_collisions_skipped,
+            });
+        }
+
+        let shared_sha1_cache: HashMap<String, Option<String>> = HashMap::new();
+        let mut scoped_baseline: Vec<TrackedItem> = scoped_baseline_by_id.into_values().collect();
+        scoped_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let mut scoped_local: Vec<LocalSnapshotEntry> = scoped_local_by_rel.into_values().collect();
+        scoped_local.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let (pre_folder_moves, scoped_baseline, scoped_local, shared_sha1_cache) = self
+            .detect_folder_moves_blocking(
+                root_dir,
+                base_ignore,
+                trust_inodes,
+                scoped_baseline,
+                scoped_local,
+                shared_sha1_cache,
+                cancel,
+            )
+            .await?;
+        let mut pre_moved_box_ids: HashSet<String> = HashSet::new();
+        for mv in &pre_folder_moves {
+            pre_moved_box_ids.insert(mv.folder_box_id.clone());
+            for (child_box_id, _) in &mv.matched_descendants {
+                pre_moved_box_ids.insert(child_box_id.clone());
+            }
+        }
+
+        let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
+        let mut parent_listing_cache: HashMap<String, Vec<BoxEntry>> = HashMap::new();
+
+        if !pre_moved_box_ids.is_empty() {
+            for b in &scoped_baseline {
+                if pre_moved_box_ids.contains(&b.box_id) {
+                    remote_by_id.insert(b.box_id.clone(), remote_snapshot_from_tracked(b));
+                }
+            }
+        }
+
+        let unmatched_missing_folder_rels: Vec<String> = missing_folders
+            .iter()
+            .filter(|f| !pre_moved_box_ids.contains(&f.box_id))
+            .map(|f| f.rel_path.clone())
+            .collect();
+        let topmost_missing_folder_rels: Vec<String> =
+            coalesce_rel_prefixes(&unmatched_missing_folder_rels).unwrap_or_default();
+        let mut covered_folder_prefixes: Vec<String> = Vec::new();
+
+        for (idx, rel) in topmost_missing_folder_rels.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let Some(tracked) = baseline_by_rel.get(rel.as_str()).copied() else {
+                continue;
+            };
+            emit_progress(
+                progress,
+                format!(
+                    "Checking removed folder ({}/{}): {rel}",
+                    idx + 1,
+                    topmost_missing_folder_rels.len()
+                ),
+                Some(idx + 1),
+                Some(topmost_missing_folder_rels.len()),
+            );
+            match await_cancellable_api(cancel, self.client.get_folder_info(&tracked.box_id)).await
+            {
+                Ok(entry) => {
+                    let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                    if is_active {
+                        let pfx_ignore = ignore_for_rel_prefix(root_dir, rel, base_ignore);
+                        remote_by_id.insert(
+                            entry.id.clone(),
+                            RemoteSnapshotEntry {
+                                box_id: entry.id.clone(),
+                                parent_box_id: entry
+                                    .parent
+                                    .as_ref()
+                                    .map(|p| p.id.clone())
+                                    .or_else(|| tracked.parent_box_id.clone()),
+                                rel_path: rel.clone(),
+                                name: entry.name.clone(),
+                                item_type: ItemType::Folder,
+                                size: 0,
+                                sha1: None,
+                                etag: entry.etag.clone(),
+                                modified_at: entry.modified_at.clone(),
+                                content_modified_at: entry.content_modified_at.clone(),
+                            },
+                        );
+                        let sub_entries = fetch_remote_subtrees_concurrent(
+                            &self.client,
+                            vec![(tracked.box_id.clone(), rel.clone())],
+                            &pfx_ignore,
+                            DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                            cancel,
+                            |_| {},
+                        )
+                        .await?;
+                        for sub in sub_entries {
+                            remote_by_id.insert(sub.box_id.clone(), sub);
+                        }
+                    }
+                    covered_folder_prefixes.push(rel.clone());
+                }
+                Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                    covered_folder_prefixes.push(rel.clone());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let remaining_files: Vec<&TrackedItem> = missing_or_modified_files
+            .into_iter()
+            .filter(|f| {
+                !pre_moved_box_ids.contains(&f.box_id)
+                    && !is_equal_or_under_any_prefix(&f.rel_path, &covered_folder_prefixes)
+            })
+            .collect();
+        let _ = self
+            .verify_changed_tracked_files_step3b(
+                root,
+                remaining_files,
+                &baseline_by_rel,
+                &scoped_local,
+                &mut parent_listing_cache,
+                &mut remote_by_id,
+                false,
+                cancel,
+                progress,
+            )
+            .await?;
+
+        check_cancelled(cancel)?;
+        drop(missing_folders);
+        drop(baseline_by_rel);
+        drop(unit_baseline);
+        drop(parent_listing_cache);
+        drop(pre_folder_moves);
+        drop(pre_moved_box_ids);
+
+        let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
+        remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let mut effective_policy = self.policy.clone();
+        effective_policy.max_local_deletes_per_batch = *remaining_delete_budget;
+
+        let (outcome, scoped_baseline, scoped_local_opt, remote_entries) = self
+            .reconcile_three_way_blocking_with_policy(
+                root.id,
+                root_dir,
+                trust_inodes,
+                scoped_baseline,
+                Some(scoped_local),
+                remote_entries,
+                shared_sha1_cache,
+                effective_policy,
+                cancel,
+            )
+            .await?;
+        let scoped_local = scoped_local_opt.unwrap_or_default();
+        drop(scoped_baseline);
+        drop(remote_entries);
+
+        match outcome {
+            ReconcileOutcome::CircuitBreakerTripped {
+                sync_root_id: _,
+                detected_file_deletes,
+                total_bytes,
+                limit: _,
+                topmost_missing_prefixes,
+                folder_summaries,
+                sample_paths,
+            } => {
+                let configured_limit = match backup_delete_policy {
+                    BackupDeletePolicy::MirrorWithLimit(limit) => limit.max(1),
+                    _ => self.policy.max_local_deletes_per_batch,
+                };
+                let cumulative_so_far = if configured_limit == usize::MAX {
+                    0
+                } else {
+                    configured_limit.saturating_sub(*remaining_delete_budget)
+                };
+                Ok(self.record_circuit_breaker(
+                    root,
+                    cumulative_so_far + detected_file_deletes,
+                    total_bytes,
+                    configured_limit,
+                    topmost_missing_prefixes,
+                    folder_summaries,
+                    sample_paths,
+                ))
+            }
+            ReconcileOutcome::Planned { actions } => {
+                let rejected = if self.store.has_rejected_uploads_for_root(root.id)? {
+                    match rejected_scope {
+                        RejectedScope::Prefix(prefix) => self
+                            .store
+                            .list_rejected_uploads_by_prefix(root.id, prefix)?,
+                        RejectedScope::MultiplePrefixes(prefixes) => {
+                            let mut out = Vec::new();
+                            for prefix in prefixes {
+                                out.extend(
+                                    self.store
+                                        .list_rejected_uploads_by_prefix(root.id, prefix)?,
+                                );
+                            }
+                            out
+                        }
+                        RejectedScope::DirectChildrenOf("") => self
+                            .store
+                            .list_rejected_uploads_for_root(root.id)?
+                            .into_iter()
+                            .filter(|r| parent_rel_of(&r.rel_path).is_empty())
+                            .collect(),
+                        RejectedScope::DirectChildrenOf(dir_rel) => self
+                            .store
+                            .list_rejected_uploads_by_prefix(root.id, dir_rel)?
+                            .into_iter()
+                            .filter(|r| parent_rel_of(&r.rel_path) == dir_rel)
+                            .collect(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let filtered_actions = self.filter_unchanged_rejected_actions(
+                    root.id,
+                    &scoped_local,
+                    &rejected,
+                    actions,
+                )?;
+                drop(scoped_local);
+                drop(rejected);
+                if filtered_actions.is_empty() {
+                    return Ok(SyncRunReport::Completed {
+                        actions_executed: 0,
+                        uploads: 0,
+                        downloads: 0,
+                        remote_moves: 0,
+                        local_moves: 0,
+                        remote_deletes: 0,
+                        local_deletes: 0,
+                        small_conflicts_resolved: 0,
+                        large_conflicts_flagged: 0,
+                        read_only_preserved: 0,
+                        read_only_restored: 0,
+                        uploads_rejected: 0,
+                        case_collisions_skipped,
+                    });
+                }
+                let planned_remote_file_deletes = filtered_actions
+                    .iter()
+                    .filter(|a| {
+                        matches!(
+                            a,
+                            SyncAction::DeleteRemote {
+                                item_type: ItemType::File,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                trim_allocator_heap();
+                let report = self
+                    .execute_plan_with_hooks_scoped(
+                        root,
+                        root_dir,
+                        trust_inodes,
+                        case_collisions_skipped,
+                        filtered_actions,
+                        folder_scope,
+                        cancel,
+                        progress,
+                    )
+                    .await?;
+                if *remaining_delete_budget != usize::MAX {
+                    *remaining_delete_budget =
+                        remaining_delete_budget.saturating_sub(planned_remote_file_deletes);
+                }
+                trim_allocator_heap();
+                Ok(report)
+            }
+        }
+    }
+}

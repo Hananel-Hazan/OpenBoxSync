@@ -3,16 +3,23 @@ use crate::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOp
 pub use crate::box_api::BoxApiTelemetrySnapshot;
 use crate::db::{
     ActivityEntry, BackupDeletePolicy, DbError, ExclusionRule, ExclusionRuleType,
-    NoisyFolderCandidate, RootScanPriority, StateStore, SyncMode, SyncRoot, TrackedIgnorePreview,
-    TransferDirection,
+    NewPendingOperation, NoisyFolderCandidate, RootScanPriority, StateStore, SyncMode, SyncRoot,
+    TrackedIgnorePreview, TransferDirection, OP_PRIORITY_HEAVY_BACKGROUND,
+    OP_PRIORITY_INCREMENTAL_SYNC,
 };
 use crate::ignore::{
-    normalize_rel_path, validate_user_ignore_pattern, GlobalIgnoreRule, IgnoreFilter,
-    IgnorePathEvaluation, IgnorePresetId, BOXIGNORE_FILENAME, PROTECTED_BUILTIN_PATTERNS,
+    classify_boxignore_diff, normalize_rel_path, validate_user_ignore_pattern, BoxignoreDiffKind,
+    GlobalIgnoreRule, IgnoreFilter, IgnorePathEvaluation, IgnorePresetId, BOXIGNORE_FILENAME,
+    PROTECTED_BUILTIN_PATTERNS,
 };
-use crate::platform::{connect_ipc_stream, probe_ipc_endpoint_alive, split_ipc_client_stream};
+use crate::paths::write_file_atomic_preserve_dir;
+use crate::platform::{
+    connect_ipc_stream, probe_ipc_endpoint_alive, split_ipc_client_stream, AdvisoryFileLock,
+};
 use crate::queue::QueueMetricsSnapshot;
-use crate::reconciler::{ConflictResolutionChoice, DeselectDirtyPolicy};
+use crate::reconciler::{
+    clear_backup_scan_checkpoint, ConflictResolutionChoice, DeselectDirtyPolicy, ReconcilePolicy,
+};
 use crate::startup::{
     effective_sync_root_path, read_root_marker_for_root, AuthHealth, RecoveryIssue,
 };
@@ -34,8 +41,49 @@ pub const MAX_IPC_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BADGE_QUERY_PATHS: usize = 2048;
 pub const XATTR_OPENBOXSYNC_STATUS: &str = "user.openboxsync.status";
 pub const XATTR_OPENBOXSYNC_PIN: &str = "user.openboxsync.pin";
+pub const UI_INSTANCE_LOCK_FILENAME: &str = "ui-instance.lock";
+pub const UI_ACTIVATE_FILENAME: &str = "ui-activate.json";
 const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKET_PING_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Cross-process window focus and lifecycle handoff payload written to `<state_root>/ui-activate.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiActivationSignal {
+    pub tab: Option<String>,
+    pub open_adopt: bool,
+    pub open_cloud_here: bool,
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub quit_for_upgrade: bool,
+    #[serde(default)]
+    pub relaunch_appimage_path: Option<String>,
+}
+
+/// Returns `true` when an active `openboxsync-ui` process holds `<state_root>/ui-instance.lock`.
+pub fn is_ui_instance_running(state_root: &Path) -> bool {
+    let lock_path = state_root.join(UI_INSTANCE_LOCK_FILENAME);
+    if !lock_path.exists() {
+        return false;
+    }
+    matches!(
+        AdvisoryFileLock::try_acquire_exclusive(&lock_path),
+        Ok(None)
+    )
+}
+
+/// Atomically delivers a [`UiActivationSignal`] to any running `openboxsync-ui` instance in `state_root`.
+pub fn send_ui_activation_signal(state_root: &Path, sig: &UiActivationSignal) -> io::Result<()> {
+    let json_bytes =
+        serde_json::to_vec(sig).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let tmp_path = state_root.join(format!("{UI_ACTIVATE_FILENAME}.tmp.{}", std::process::id()));
+    let dst_path = state_root.join(UI_ACTIVATE_FILENAME);
+    std::fs::write(&tmp_path, &json_bytes)?;
+    if let Err(err) = std::fs::rename(&tmp_path, &dst_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -1496,6 +1544,243 @@ pub fn evaluate_ignore_path_test(
         draft_pattern: validated_draft,
         draft_evaluation,
         draft_tracked_preview,
+    })
+}
+
+/// Applies an [`IgnoreRuleMutation`] directly against SQLite (`StateStore`) and root `.boxignore`
+/// files when the background daemon is stopped or mid-restart, non-destructively untracking newly
+/// ignored rows, clearing stale circuit-breaker pauses, and enqueueing durable pending operations
+/// for any relaxed rules so the daemon picks them up immediately upon startup.
+pub fn apply_offline_ignore_mutation(
+    store: &StateStore,
+    mutation: IgnoreRuleMutation,
+) -> Result<IgnoreRulesUpdateResultDto, String> {
+    let mut target_root_id: Option<i64> = None;
+    let mut is_relaxing = false;
+    let mut boxignore_saved_root: Option<(i64, String)> = None;
+    let summary = match mutation {
+        IgnoreRuleMutation::SetPreset { preset, enabled } => {
+            store
+                .set_ignore_preset_enabled(preset, enabled)
+                .map_err(|e| e.to_string())?;
+            is_relaxing = !enabled;
+            format!(
+                "{} ignore preset '{}'",
+                if enabled { "Enabled" } else { "Disabled" },
+                preset.label()
+            )
+        }
+        IgnoreRuleMutation::AddGlobalRule { pattern } => {
+            let clean = validate_user_ignore_pattern(&pattern).map_err(|e| e.to_string())?;
+            store
+                .add_global_ignore_rule(&clean)
+                .map_err(|e| e.to_string())?;
+            if clean.starts_with('!') {
+                is_relaxing = true;
+            }
+            format!("Added global ignore rule '{clean}'")
+        }
+        IgnoreRuleMutation::RemoveGlobalRule { id_or_pattern } => {
+            let existing = store
+                .list_global_ignore_rules()
+                .map_err(|e| e.to_string())?;
+            let trimmed = id_or_pattern.trim();
+            let matched = existing
+                .into_iter()
+                .find(|r| trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed)
+                .ok_or_else(|| format!("Global ignore rule '{trimmed}' not found"))?;
+            store
+                .remove_global_ignore_rule(matched.id)
+                .map_err(|e| e.to_string())?;
+            if !matched.pattern.starts_with('!') {
+                is_relaxing = true;
+            }
+            format!("Removed global ignore rule '{}'", matched.pattern)
+        }
+        IgnoreRuleMutation::ReplaceGlobalRules { patterns } => {
+            let mut cleaned = Vec::new();
+            for p in patterns {
+                let t = p.trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    cleaned.push(validate_user_ignore_pattern(t).map_err(|e| e.to_string())?);
+                }
+            }
+            store
+                .replace_global_ignore_rules(&cleaned)
+                .map_err(|e| e.to_string())?;
+            is_relaxing = true;
+            format!("Updated {} global ignore rule(s)", cleaned.len())
+        }
+        IgnoreRuleMutation::AddRootRule { root_id, pattern } => {
+            if store
+                .get_sync_root(root_id)
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err(format!("Sync root #{root_id} not found"));
+            }
+            let clean = validate_user_ignore_pattern(&pattern).map_err(|e| e.to_string())?;
+            store
+                .add_exclusion_rule(root_id, ExclusionRuleType::Glob, &clean)
+                .map_err(|e| e.to_string())?;
+            if clean.starts_with('!') {
+                is_relaxing = true;
+            }
+            target_root_id = Some(root_id);
+            format!("Added ignore rule '{clean}' to root #{root_id}")
+        }
+        IgnoreRuleMutation::RemoveRootRule {
+            root_id,
+            id_or_pattern,
+        } => {
+            let trimmed = id_or_pattern.trim();
+            let matched = store
+                .list_exclusion_rules(root_id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|r| r.rule_type == ExclusionRuleType::Glob)
+                .find(|r| trimmed.parse::<i64>().ok() == Some(r.id) || r.pattern == trimmed)
+                .ok_or_else(|| {
+                    format!("Folder ignore rule '{trimmed}' not found on root #{root_id}")
+                })?;
+            store
+                .remove_exclusion_rule(matched.id)
+                .map_err(|e| e.to_string())?;
+            if !matched.pattern.starts_with('!') {
+                is_relaxing = true;
+            }
+            target_root_id = Some(root_id);
+            format!(
+                "Removed ignore rule '{}' from root #{root_id}",
+                matched.pattern
+            )
+        }
+        IgnoreRuleMutation::SaveRootBoxignore { root_id, content } => {
+            let root = store
+                .get_sync_root(root_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Sync root #{root_id} not found"))?;
+            if matches!(
+                root.sync_mode,
+                SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+            ) {
+                return Err(
+                    "Online-Only and One-Way Backup folders use global or per-folder ignore rules instead of writing a local .boxignore file"
+                        .to_string(),
+                );
+            }
+            for raw_line in content.lines() {
+                let trimmed = raw_line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    validate_user_ignore_pattern(trimmed).map_err(|e| e.to_string())?;
+                }
+            }
+            let eff = effective_sync_root_path(&root);
+            let bi_path = eff.join(BOXIGNORE_FILENAME);
+            let old_txt = std::fs::read_to_string(&bi_path).ok();
+            is_relaxing = matches!(
+                classify_boxignore_diff("", old_txt.as_deref(), Some(content.as_str())),
+                BoxignoreDiffKind::RelaxedOrReordered
+            );
+            write_file_atomic_preserve_dir(&bi_path, content.as_bytes(), 0o644)
+                .map_err(|e| e.to_string())?;
+            target_root_id = Some(root_id);
+            boxignore_saved_root = Some((root.id, root.name.clone()));
+            format!("Saved .boxignore in '{}'", root.name)
+        }
+    };
+
+    let mut untracked_files = 0usize;
+    let mut untracked_folders = 0usize;
+    let mut untracked_bytes = 0u64;
+    let mut queued_rescans = 0usize;
+    for r in store.list_sync_roots().map_err(|e| e.to_string())? {
+        if r.sync_mode == SyncMode::OnlineOnly || target_root_id.is_some_and(|tid| tid != r.id) {
+            continue;
+        }
+        let eff = effective_sync_root_path(&r);
+        if read_root_marker_for_root(&r, eff, store.state_root_dir().as_deref())
+            .is_ok_and(|m| m.uuid == r.root_marker_uuid)
+        {
+            let rep = store
+                .untrack_ignored_items_for_root(r.id, eff, &[])
+                .map_err(|e| e.to_string())?;
+            untracked_files += rep.untracked_files;
+            untracked_folders += rep.untracked_folders;
+            untracked_bytes = untracked_bytes.saturating_add(rep.untracked_bytes);
+        }
+        if r.enabled {
+            if let Some((bi_rid, ref bi_name)) = boxignore_saved_root {
+                if bi_rid == r.id {
+                    let payload_json = serde_json::json!({
+                        "op": "local_watch_sync",
+                        "root_id": r.id,
+                        "dirty_prefixes": [],
+                        "shallow_dirs": [],
+                        "boxignore_dirs": [""],
+                        "shallow_root_scan": false,
+                        "full_root_scan": false,
+                    })
+                    .to_string();
+                    let label = format!("Sync local changes in '{bi_name}'");
+                    let new_op = NewPendingOperation {
+                        priority: OP_PRIORITY_INCREMENTAL_SYNC,
+                        op_kind: "local_watch_sync".to_string(),
+                        dedup_key: format!("local_watch:root={}", r.id),
+                        sync_root_id: Some(r.id),
+                        label: label.clone(),
+                        payload_json,
+                    };
+                    let _ = store.enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
+                        (incoming.to_string(), label.clone())
+                    });
+                    queued_rescans += 1;
+                }
+            }
+            if is_relaxing {
+                if r.sync_mode == SyncMode::BackupUploadOnly {
+                    clear_backup_scan_checkpoint(store, r.id);
+                }
+                let payload_json = serde_json::json!({
+                    "op": "sync_now",
+                    "root_id": r.id,
+                })
+                .to_string();
+                let label = format!("Sync relaxed ignore rules in '{}'", r.name);
+                let new_op = NewPendingOperation {
+                    priority: OP_PRIORITY_HEAVY_BACKGROUND,
+                    op_kind: "sync_now".to_string(),
+                    dedup_key: format!("bg_sync_now:root={}", r.id),
+                    sync_root_id: Some(r.id),
+                    label: label.clone(),
+                    payload_json,
+                };
+                let _ = store.enqueue_or_coalesce_pending_operation(&new_op, |_, incoming| {
+                    (incoming.to_string(), label.clone())
+                });
+                queued_rescans += 1;
+            }
+        }
+    }
+
+    let mut message = summary;
+    if let Some((_, reason)) = clear_stale_circuit_breaker_report(
+        store,
+        ReconcilePolicy::default().max_local_deletes_per_batch,
+    ) {
+        message.push_str(&format!(" (cleared outdated safety pause: {reason})"));
+    }
+
+    let snapshot = build_ignore_rules_snapshot(store).map_err(|e| e.to_string())?;
+    Ok(IgnoreRulesUpdateResultDto {
+        snapshot,
+        untracked_files,
+        untracked_folders,
+        untracked_bytes,
+        unwatched_dirs: 0,
+        queued_rescans,
+        message,
+        status: None,
     })
 }
 

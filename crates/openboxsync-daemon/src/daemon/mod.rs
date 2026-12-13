@@ -1,0 +1,381 @@
+pub mod alerts;
+pub mod badges;
+pub mod events;
+pub mod ipc_handlers;
+pub mod lifecycle;
+pub mod scheduler;
+
+pub use self::lifecycle::{resolve_auth_provider, resolve_ui_binary_path, start_daemon};
+
+use crate::fuse_mount::{
+    FuseMountError, OnlineOnlyMountConfig, OnlineOnlyMountManager,
+    DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY,
+};
+use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server, IpcServerError};
+use crate::mount_watch::MountTableMonitor;
+use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier};
+use crate::ops::{
+    DurableOpPayload, OperationCoordinator, PreemptReason, MAX_BACKGROUND_OP_ATTEMPTS,
+};
+use crate::tray::{spawn_tray, TrayCommand, TrayHandle, TraySnapshot};
+use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
+use chrono::Utc;
+use openboxsync_core::adopt::{
+    rename_case_two_step, AdoptionError, AdoptionExecuteRequest, AdoptionExecutor, AdoptionJobKind,
+    AdoptionJobPhase, AdoptionJobProgress, AdoptionPlan, AdoptionPreview, AdoptionReport,
+    AdoptionScanOptions, AdoptionScanner, CancelSignal,
+};
+use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
+use openboxsync_core::auth::oauth2::{
+    resolve_compile_time_default_credentials, NativeOAuth2Provider, OAuth2ClientConfig,
+};
+use openboxsync_core::auth::probe::probe_box_api_with_as_user;
+use openboxsync_core::auth::server_auth::{
+    CcgAuthProvider, CcgConfig, JwtAuthProvider, JwtServerConfig,
+};
+use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthProvider};
+use openboxsync_core::badges::{
+    bump_file_manager_badge_epoch, heal_file_manager_badges_with_cache_refresh,
+    install_file_manager_badges, query_file_manager_badges_status, uninstall_file_manager_badges,
+    BadgesInstallOptions,
+};
+use openboxsync_core::box_api::{
+    BandwidthLimiter, BoxApiClient, BoxApiConfig, BoxEvent, DEFAULT_BOX_API_BASE_URL,
+    DEFAULT_BOX_UPLOAD_BASE_URL,
+};
+use openboxsync_core::db::{
+    format_utc, ActivityLevel, BackupDeletePolicy, DirtyStagingState, ExclusionRule,
+    ExclusionRuleType, ItemType, NewActivityEntry, PendingOperation, RootScanPriority, StateStore,
+    SyncMode, SyncRoot, SyncState, OP_PRIORITY_BACKGROUND_MAX, OP_PRIORITY_HEAVY_BACKGROUND,
+    OP_PRIORITY_HEAVY_BACKGROUND_LOW, OP_PRIORITY_HEAVY_BACKGROUND_NORMAL, OP_PRIORITY_INTERACTIVE,
+};
+use openboxsync_core::hydration::{
+    validate_cache_path_not_in_sync_roots, HydrationCacheManager, HydrationConfig, HydrationError,
+    RemoteFileSpec,
+};
+use openboxsync_core::ignore::{
+    classify_boxignore_diff, extract_concrete_pattern_prefix, is_builtin_local_ignored_name,
+    normalize_rel_path, validate_user_ignore_pattern, BoxignoreDiffKind, IgnoreFilter,
+    BOXIGNORE_FILENAME,
+};
+use openboxsync_core::ipc::{
+    build_ignore_rules_snapshot, clear_circuit_breaker_report, collect_active_and_recent_transfers,
+    collect_undismissed_move_rejections, dismiss_move_rejection, evaluate_ignore_path_test,
+    evaluate_persisted_circuit_breaker, find_move_rejection_by_activity_id,
+    is_move_rejection_activity_entry, is_ui_instance_running, load_circuit_breaker_report,
+    send_ui_activation_signal, AdoptionJobState, BadgesStatusDto, BoxFolderItemDto,
+    BoxFolderListing, CircuitBreakerValidity, ConflictSummary, DaemonPhase, DaemonStatus,
+    HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation, IgnoreRulesSnapshotDto,
+    IgnoreRulesUpdateResultDto, IpcPayload, IpcRequest, IpcResponse, NoisyFolderAdvisorDto,
+    PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary,
+    SystemCheckInfo, TransferSettingsDto, UiActivationSignal, UnsyncPathResultDto,
+    UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto, MAX_BADGE_QUERY_PATHS,
+    MAX_IPC_MESSAGE_BYTES,
+};
+use openboxsync_core::paths::{
+    open_url_on_host, spawn_detached_daemon_with_options, write_file_atomic_preserve_dir, AppPaths,
+    DaemonLaunchExecutable, DetachedDaemonLaunch,
+};
+use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
+use openboxsync_core::reconciler::{
+    clear_backup_scan_checkpoint, find_newly_unignored_local_prefixes_with_old_boxignores,
+    invalidate_backup_checkpoint_for_prefixes, is_low_freq_scan_due, unlink_local_path,
+    DeselectDirtyPolicy, ReconcileError, ReconcilePolicy, RemoteEventsCycleOutcome, SyncEngine,
+    SyncProgressCallback, SyncRunReport,
+};
+use openboxsync_core::service::SystemBackupPublicStatus;
+use openboxsync_core::startup::{
+    capture_mount_and_device, detect_unmounted_roots, effective_sync_root_path,
+    find_enclosing_disk_root, format_waiting_mount_points, is_path_inside,
+    is_waiting_for_drive_only, move_sync_root_local_dir, nested_online_only_children,
+    normalize_lexical_path, probe_fuse_available, read_root_marker, read_root_marker_for_root,
+    refresh_healthy_roots_for_new_machine, relative_subpath_str, relink_or_recreate_root_marker,
+    set_autostart_enabled, set_desktop_shortcut_enabled, sweep_orphaned_fuse_mounts,
+    sync_root_paths_conflict, unmount_fuse_mountpoint, write_detached_backup_marker,
+    write_root_marker, AuthHealth, AutostartAction, MountTable, RecoveryIssue, RootMarker,
+    StartupEnvironment, StartupMode, StartupValidator, LEGACY_ROOT_MARKER_FILENAME,
+    ROOT_MARKER_FILENAME,
+};
+use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
+use openboxsync_core::updater::{
+    check_for_updates, download_verify_and_swap_appimage, is_periodic_update_check_due,
+    load_cached_update_status, resolve_installed_appimage_path, rollback_from_prev_appimage,
+    set_auto_update_check_enabled, set_skipped_update_version, skipped_update_version,
+    sweep_stale_appimage_update_artifacts, SemVer, UpdaterConfig,
+    META_PENDING_UPGRADE_COMPLETE_NOTICE, META_PENDING_UPGRADE_RELAUNCH_UI,
+    META_UPDATE_LAST_NOTIFIED_VERSION,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
+use tokio::task::JoinHandle;
+
+pub(super) const MAX_CONCURRENT_BADGE_QUERIES: usize = 4;
+pub(super) const BADGE_QUERY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Error)]
+pub enum DaemonError {
+    #[error("IPC server error: {0}")]
+    IpcServer(#[from] IpcServerError),
+
+    #[error("database error: {0}")]
+    Db(#[from] openboxsync_core::db::DbError),
+
+    #[error("startup validation error: {0}")]
+    Startup(#[from] openboxsync_core::startup::StartupError),
+
+    #[error("Box API client error: {0}")]
+    BoxApi(#[from] openboxsync_core::box_api::BoxApiError),
+
+    #[error("filesystem watcher error: {0}")]
+    Watcher(#[from] notify::Error),
+
+    #[error("hydration cache error: {0}")]
+    Hydration(#[from] HydrationError),
+
+    #[error("FUSE mount error: {0}")]
+    FuseMount(#[from] FuseMountError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Clone)]
+pub struct DaemonConfig {
+    pub paths: AppPaths,
+    pub startup_env: StartupEnvironment,
+    pub enable_tray: bool,
+    pub enable_notifications: bool,
+    pub headless_mode: bool,
+    pub system_mode: bool,
+    pub initial_max_upload_kbps: Option<u64>,
+    pub initial_max_download_kbps: Option<u64>,
+    pub initial_low_freq_scan_interval_secs: Option<u64>,
+    pub spawn_ui_on_startup: bool,
+    pub force_spawn_ui_on_startup: bool,
+    pub relaunch_extra_cli_args: Vec<String>,
+    pub settle_debounce: Duration,
+    pub low_freq_check_interval: Duration,
+    pub event_poll_fallback_interval: Duration,
+    pub hydration_sweep_interval: Duration,
+    pub api_base_url: String,
+    pub upload_base_url: String,
+    pub auth_override: Option<Arc<dyn AuthProvider>>,
+    pub notifier_override: Option<Arc<dyn Notifier>>,
+    pub reconcile_policy: ReconcilePolicy,
+    pub hydration_config: HydrationConfig,
+    pub mount_config: OnlineOnlyMountConfig,
+    pub use_live_mount_table: bool,
+    pub updater_config: UpdaterConfig,
+    pub enable_background_update_checks: bool,
+    pub initial_update_check_delay: Duration,
+    pub current_version_override: Option<String>,
+    pub appimage_path_override: Option<PathBuf>,
+    pub spawn_relaunch_after_shutdown: bool,
+    pub external_shutdown_rx: Option<watch::Receiver<bool>>,
+}
+
+impl DaemonConfig {
+    pub fn new(paths: AppPaths, startup_env: StartupEnvironment) -> Self {
+        Self {
+            paths,
+            startup_env,
+            enable_tray: true,
+            enable_notifications: true,
+            headless_mode: false,
+            system_mode: false,
+            initial_max_upload_kbps: None,
+            initial_max_download_kbps: None,
+            initial_low_freq_scan_interval_secs: None,
+            spawn_ui_on_startup: false,
+            force_spawn_ui_on_startup: false,
+            relaunch_extra_cli_args: Vec::new(),
+            settle_debounce: DEFAULT_SETTLE_DEBOUNCE,
+            low_freq_check_interval: Duration::from_secs(60),
+            event_poll_fallback_interval: Duration::from_secs(30),
+            hydration_sweep_interval: Duration::from_secs(5),
+            api_base_url: DEFAULT_BOX_API_BASE_URL.to_string(),
+            upload_base_url: DEFAULT_BOX_UPLOAD_BASE_URL.to_string(),
+            auth_override: None,
+            notifier_override: None,
+            reconcile_policy: ReconcilePolicy::default(),
+            hydration_config: HydrationConfig::default(),
+            mount_config: OnlineOnlyMountConfig::default(),
+            use_live_mount_table: false,
+            updater_config: UpdaterConfig::default(),
+            enable_background_update_checks: false,
+            initial_update_check_delay: Duration::from_secs(45),
+            current_version_override: None,
+            appimage_path_override: None,
+            spawn_relaunch_after_shutdown: true,
+            external_shutdown_rx: None,
+        }
+    }
+}
+
+pub(super) struct RuntimeState {
+    pub(super) phase: DaemonPhase,
+    pub(super) paused: bool,
+    /// Tracks whether the user explicitly paused syncing, so automatic drive reconnect
+    /// returns to `Paused` instead of overriding a manual pause.
+    pub(super) user_paused: bool,
+    pub(super) auth_configured: bool,
+    pub(super) auth_health: AuthHealth,
+    pub(super) recovery_issues: Vec<RecoveryIssue>,
+    pub(super) last_sync_at: Option<String>,
+    pub(super) last_error: Option<String>,
+}
+
+pub(super) enum AdoptionJobOutcome {
+    Running,
+    ScanCompleted(Box<AdoptionPreview>),
+    ExecuteCompleted(Box<AdoptionReport>, Box<DaemonStatus>),
+    Failed { code: String, message: String },
+    Cancelled,
+}
+
+pub(super) struct ActiveAdoptionJob {
+    pub(super) job_id: String,
+    pub(super) kind: AdoptionJobKind,
+    pub(super) started_at: Instant,
+    pub(super) cancel: CancelSignal,
+    pub(super) mutations_started: Arc<AtomicBool>,
+    pub(super) progress: Arc<StdMutex<AdoptionJobProgress>>,
+    pub(super) outcome: AdoptionJobOutcome,
+    pub(super) finished_at: Option<Instant>,
+}
+
+impl ActiveAdoptionJob {
+    pub(super) fn to_state(&self) -> AdoptionJobState {
+        match &self.outcome {
+            AdoptionJobOutcome::Running => {
+                let mut prog = self
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                prog.elapsed_secs = self.started_at.elapsed().as_secs();
+                AdoptionJobState::Running {
+                    job_id: self.job_id.clone(),
+                    kind: self.kind,
+                    progress: prog,
+                }
+            }
+            AdoptionJobOutcome::ScanCompleted(preview) => AdoptionJobState::ScanCompleted {
+                job_id: self.job_id.clone(),
+                preview: preview.clone(),
+            },
+            AdoptionJobOutcome::ExecuteCompleted(report, status) => {
+                AdoptionJobState::ExecuteCompleted {
+                    job_id: self.job_id.clone(),
+                    report: report.clone(),
+                    status: (**status).clone(),
+                }
+            }
+            AdoptionJobOutcome::Failed { code, message } => AdoptionJobState::Failed {
+                job_id: self.job_id.clone(),
+                kind: self.kind,
+                code: code.clone(),
+                message: message.clone(),
+            },
+            AdoptionJobOutcome::Cancelled => AdoptionJobState::Cancelled {
+                job_id: self.job_id.clone(),
+                kind: self.kind,
+            },
+        }
+    }
+}
+
+pub(super) enum SyncOpError {
+    Cancelled,
+    User(&'static str, String),
+}
+
+pub(super) enum CoordinatedOutcome {
+    InteractiveAck(String),
+    InteractiveRootUpdated(RootStatusSummary),
+    InteractiveDirtyBlocked {
+        rel_path_prefix: String,
+        dirty_paths: Vec<String>,
+    },
+    InteractivePathPinUpdated {
+        entry: PathBadgeEntry,
+        message: String,
+    },
+    InteractiveIgnoreRulesUpdated(Box<IgnoreRulesUpdateResultDto>),
+    InteractiveError {
+        code: String,
+        message: String,
+    },
+    BackgroundCompleted,
+    PreemptedOrCancelled,
+    BackgroundTransientError(String),
+    /// Transient background failure after verified forward progress (e.g. files uploaded or
+    /// checkpoint advanced), which resets the op's consecutive failure counter on requeue.
+    BackgroundTransientErrorWithProgress(String),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingSelfUpdateRelaunch {
+    pub(super) appimage_path: PathBuf,
+    pub(super) relaunch_ui: bool,
+}
+
+pub struct DaemonController {
+    pub(super) paths: AppPaths,
+    pub(super) env: StartupEnvironment,
+    pub(super) store: Arc<StateStore>,
+    pub(super) auth: Arc<Mutex<Option<Arc<dyn AuthProvider>>>>,
+    pub(super) engine: Arc<Mutex<Option<Arc<SyncEngine>>>>,
+    pub(super) hydration: Arc<Mutex<Option<Arc<HydrationCacheManager>>>>,
+    pub(super) mount_manager: Arc<OnlineOnlyMountManager>,
+    pub(super) auth_override: Option<Arc<dyn AuthProvider>>,
+    pub(super) api_base_url: String,
+    pub(super) upload_base_url: String,
+    pub(super) use_live_mount_table: bool,
+    pub(super) mount_table_override: Arc<StdMutex<Option<MountTable>>>,
+    pub(super) executor: TwoLaneExecutor,
+    pub(super) watcher: Arc<StdMutex<ActiveFolderWatcher>>,
+    pub(super) notifier: Arc<dyn Notifier>,
+    pub(super) tray_handle: Arc<Mutex<Option<TrayHandle>>>,
+    pub(super) state: Arc<Mutex<RuntimeState>>,
+    pub(super) sync_lock: Arc<Mutex<()>>,
+    pub(super) ops: Arc<OperationCoordinator>,
+    pub(super) shutdown_tx: watch::Sender<bool>,
+    pub(super) shutdown_cancel: CancelSignal,
+    pub(super) started_at: Instant,
+    pub(super) reconcile_policy: ReconcilePolicy,
+    pub(super) hydration_config: HydrationConfig,
+    pub(super) updater_config: UpdaterConfig,
+    pub(super) current_version: String,
+    pub(super) appimage_path_override: Option<PathBuf>,
+    pub(super) enable_tray: bool,
+    pub(super) enable_notifications: bool,
+    pub(super) headless_mode: bool,
+    pub(super) system_mode: bool,
+    pub(super) bandwidth_limiter: Arc<BandwidthLimiter>,
+    pub(super) low_freq_scan_interval_ms: AtomicU64,
+    pub(super) spawn_relaunch_after_shutdown: bool,
+    pub(super) relaunch_extra_cli_args: Vec<String>,
+    pub(super) self_update_in_progress: Arc<AtomicBool>,
+    pub(super) last_notified_move_rejection_id: AtomicI64,
+    pub(super) pending_self_update_relaunch: StdMutex<Option<PendingSelfUpdateRelaunch>>,
+    pub(super) last_adoption_preview: Arc<Mutex<Option<(Instant, AdoptionPreview)>>>,
+    pub(super) adoption_job: Arc<Mutex<Option<ActiveAdoptionJob>>>,
+    pub(super) adoption_job_seq: AtomicU64,
+    pub(super) badge_query_sem: Arc<Semaphore>,
+}
+
+pub struct DaemonHandle {
+    pub controller: Arc<DaemonController>,
+    pub socket_path: PathBuf,
+    pub(super) shutdown_tx: watch::Sender<bool>,
+    pub(super) mount_event_tx: mpsc::UnboundedSender<MountTable>,
+    pub(super) mount_monitor: Option<MountTableMonitor>,
+    pub(super) tasks: Vec<JoinHandle<()>>,
+}

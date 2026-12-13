@@ -1,17 +1,26 @@
-//! Bounded (`<= 50,000` entries) in-memory inode metadata table, directory listing cache,
-//! negative lookup cache slots, and recursive folder badge roll-up evaluator.
+//! Cross-platform bounded (`<= 50,000` entries) in-memory virtual node metadata table,
+//! directory listing cache, negative lookup cache slots, and recursive folder badge roll-up
+//! shared across Linux `/dev/fuse` and Windows `CfApi`.
 
-use super::protocol::{FIRST_DYNAMIC_INO, FUSE_ROOT_ID};
-use openboxsync_core::db::{ItemType, PinnedItem};
-use openboxsync_core::hydration::RemoteFileSpec;
-use openboxsync_core::ignore::IgnoreFilter;
-use openboxsync_core::ipc::PathBadgeStatus;
+use crate::db::{ItemType, PinnedItem};
+use crate::hydration::RemoteFileSpec;
+use crate::ignore::IgnoreFilter;
+use crate::ipc::PathBadgeStatus;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Canonical virtual root node ID (`1`, matching Linux `FUSE_ROOT_ID`).
+pub const VIRTUAL_ROOT_NODE_ID: u64 = 1;
+/// Reserved virtual `.noindex` node ID (`2`).
+pub const VIRTUAL_NOINDEX_NODE_ID: u64 = 2;
+/// Reserved virtual `.openboxsync-root` marker node ID (`3`).
+pub const VIRTUAL_ROOT_MARKER_NODE_ID: u64 = 3;
+/// First dynamically allocated virtual node ID (`10`).
+pub const FIRST_DYNAMIC_NODE_ID: u64 = 10;
+
 #[derive(Debug, Clone)]
-pub(crate) enum NodeBacking {
+pub enum NodeBacking {
     RemoteFolder {
         box_id: String,
         etag: Option<String>,
@@ -40,7 +49,7 @@ pub(crate) enum NodeBacking {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct InodeRecord {
+pub struct InodeRecord {
     pub ino: u64,
     pub parent_ino: u64,
     pub name: String,
@@ -53,14 +62,14 @@ pub(crate) struct InodeRecord {
 }
 
 impl InodeRecord {
-    pub(crate) fn is_dir(&self) -> bool {
+    pub fn is_dir(&self) -> bool {
         matches!(
             self.backing,
             NodeBacking::RemoteFolder { .. } | NodeBacking::LocalScratchFolder { .. }
         )
     }
 
-    pub(crate) fn remote_file_spec(&self, sync_root_id: i64) -> Option<RemoteFileSpec> {
+    pub fn remote_file_spec(&self, sync_root_id: i64) -> Option<RemoteFileSpec> {
         match &self.backing {
             NodeBacking::RemoteFile {
                 box_id,
@@ -86,18 +95,17 @@ impl InodeRecord {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CachedDirListing {
+pub struct CachedDirListing {
     pub child_inos: Vec<u64>,
     pub fetched_at: Instant,
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub(crate) struct NegativeCacheEntry {
+pub struct NegativeCacheEntry {
     pub expires_at: Instant,
 }
 
-pub(crate) struct MetadataTable {
+pub struct MetadataTable {
     pub max_entries: usize,
     pub next_ino: u64,
     pub next_seq: u64,
@@ -106,26 +114,25 @@ pub(crate) struct MetadataTable {
     pub by_box_id: HashMap<String, u64>,
     pub children_by_parent: HashMap<u64, HashSet<u64>>,
     pub dir_cache: HashMap<u64, CachedDirListing>,
-    #[allow(dead_code)]
     pub negative_cache: HashMap<(u64, String), NegativeCacheEntry>,
-    /// Tracks open-but-unlinked inodes by normalized `rel_path` until `FUSE_RELEASE` completes
-    /// deferred staging cleanup, preventing `op_lookup` or `readdir` from resurrecting a deleted
-    /// `LocalDirtyOnlyFile` during the asynchronous gap between userspace `close(2)` and `op_release`.
+    /// Tracks open-but-unlinked nodes by normalized `rel_path` until final handle release completes
+    /// deferred staging cleanup, preventing lookups or directory listings from resurrecting an
+    /// unlinked `LocalDirtyOnlyFile` while a reader handle is still draining.
     pub unlinked_inos_by_rel: HashMap<String, HashSet<u64>>,
 }
 
 impl MetadataTable {
-    pub(crate) fn new(root_box_folder_id: &str, max_entries: usize) -> Self {
+    pub fn new(root_box_folder_id: &str, max_entries: usize) -> Self {
         let now_ns = current_unix_ns();
         let mut inodes = HashMap::new();
         let mut by_rel_path = HashMap::new();
         let mut by_box_id = HashMap::new();
 
         inodes.insert(
-            FUSE_ROOT_ID,
+            VIRTUAL_ROOT_NODE_ID,
             InodeRecord {
-                ino: FUSE_ROOT_ID,
-                parent_ino: FUSE_ROOT_ID,
+                ino: VIRTUAL_ROOT_NODE_ID,
+                parent_ino: VIRTUAL_ROOT_NODE_ID,
                 name: String::new(),
                 rel_path: String::new(),
                 backing: NodeBacking::RemoteFolder {
@@ -139,12 +146,12 @@ impl MetadataTable {
                 last_used_seq: 1,
             },
         );
-        by_rel_path.insert(String::new(), FUSE_ROOT_ID);
-        by_box_id.insert(root_box_folder_id.to_string(), FUSE_ROOT_ID);
+        by_rel_path.insert(String::new(), VIRTUAL_ROOT_NODE_ID);
+        by_box_id.insert(root_box_folder_id.to_string(), VIRTUAL_ROOT_NODE_ID);
 
         Self {
             max_entries: max_entries.max(16),
-            next_ino: FIRST_DYNAMIC_INO,
+            next_ino: FIRST_DYNAMIC_NODE_ID,
             next_seq: 1,
             inodes,
             by_rel_path,
@@ -156,16 +163,16 @@ impl MetadataTable {
         }
     }
 
-    pub(crate) fn touch_seq(&mut self) -> u64 {
+    pub fn touch_seq(&mut self) -> u64 {
         self.next_seq = self.next_seq.wrapping_add(1);
         self.next_seq
     }
 
-    pub(crate) fn get(&self, ino: u64) -> Option<&InodeRecord> {
+    pub fn get(&self, ino: u64) -> Option<&InodeRecord> {
         self.inodes.get(&ino)
     }
 
-    pub(crate) fn get_mut(&mut self, ino: u64) -> Option<&mut InodeRecord> {
+    pub fn get_mut(&mut self, ino: u64) -> Option<&mut InodeRecord> {
         let seq = self.touch_seq();
         if let Some(rec) = self.inodes.get_mut(&ino) {
             rec.last_used_seq = seq;
@@ -175,8 +182,7 @@ impl MetadataTable {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn record_negative_lookup(&mut self, parent_ino: u64, name: &str, ttl: Duration) {
+    pub fn record_negative_lookup(&mut self, parent_ino: u64, name: &str, ttl: Duration) {
         if self.negative_cache.len() >= 8192 {
             let now = Instant::now();
             self.negative_cache.retain(|_, v| v.expires_at > now);
@@ -192,14 +198,13 @@ impl MetadataTable {
         );
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn is_negative_cached(&self, parent_ino: u64, name: &str) -> bool {
+    pub fn is_negative_cached(&self, parent_ino: u64, name: &str) -> bool {
         self.negative_cache
             .get(&(parent_ino, name.to_string()))
             .is_some_and(|e| e.expires_at > Instant::now())
     }
 
-    pub(crate) fn upsert_node(
+    pub fn upsert_node(
         &mut self,
         parent_ino: u64,
         name: String,
@@ -219,7 +224,7 @@ impl MetadataTable {
             .as_ref()
             .and_then(|bid| self.by_box_id.get(bid).copied())
             .or_else(|| self.by_rel_path.get(&norm_rel).copied())
-            .filter(|&ino| ino != FUSE_ROOT_ID && self.inodes.contains_key(&ino));
+            .filter(|&ino| ino != VIRTUAL_ROOT_NODE_ID && self.inodes.contains_key(&ino));
 
         let seq = self.touch_seq();
 
@@ -303,9 +308,9 @@ impl MetadataTable {
     }
 
     /// Rebinds `src_ino` in-place to `(new_parent_ino, new_name, dst_rel, new_backing)` so
-    /// Linux VFS `d_move(old_dentry, new_dentry)` continues resolving `src_ino` at the target
-    /// name while any overwritten target inode (`other_ino != src_ino`) is retired cleanly.
-    pub(crate) fn rebind_inode_on_rename(
+    /// atomic editor saves (`rename(tmp, target)`) preserve target identity while retiring any
+    /// overwritten target node cleanly.
+    pub fn rebind_inode_on_rename(
         &mut self,
         src_ino: u64,
         new_parent_ino: u64,
@@ -323,20 +328,22 @@ impl MetadataTable {
             _ => None,
         };
 
-        if src_ino == FUSE_ROOT_ID || !self.inodes.contains_key(&src_ino) {
+        if src_ino == VIRTUAL_ROOT_NODE_ID || !self.inodes.contains_key(&src_ino) {
             return self.upsert_node(new_parent_ino, new_name, norm_dst, new_backing);
         }
 
-        // Retire any displaced target inode (`other_ino != src_ino`) occupying `norm_dst` or `new_box_id`.
         let mut displaced: Vec<u64> = Vec::new();
         if let Some(&rel_ino) = self.by_rel_path.get(&norm_dst) {
-            if rel_ino != src_ino && rel_ino != FUSE_ROOT_ID {
+            if rel_ino != src_ino && rel_ino != VIRTUAL_ROOT_NODE_ID {
                 displaced.push(rel_ino);
             }
         }
         if let Some(ref bid) = new_box_id {
             if let Some(&bid_ino) = self.by_box_id.get(bid) {
-                if bid_ino != src_ino && bid_ino != FUSE_ROOT_ID && !displaced.contains(&bid_ino) {
+                if bid_ino != src_ino
+                    && bid_ino != VIRTUAL_ROOT_NODE_ID
+                    && !displaced.contains(&bid_ino)
+                {
                     displaced.push(bid_ino);
                 }
             }
@@ -412,7 +419,7 @@ impl MetadataTable {
         src_ino
     }
 
-    pub(crate) fn count_direct_subdirs(&self, dir_ino: u64) -> u32 {
+    pub fn count_direct_subdirs(&self, dir_ino: u64) -> u32 {
         self.children_by_parent
             .get(&dir_ino)
             .map(|set| {
@@ -429,14 +436,14 @@ impl MetadataTable {
             .unwrap_or(0)
     }
 
-    pub(crate) fn has_pending_unlinked_rel(&self, rel_path: &str) -> bool {
+    pub fn has_pending_unlinked_rel(&self, rel_path: &str) -> bool {
         let norm = normalize_rel(rel_path);
         self.unlinked_inos_by_rel
             .get(&norm)
             .is_some_and(|set| !set.is_empty())
     }
 
-    pub(crate) fn clear_unlinked_ino_rel(&mut self, ino: u64, rel_path: &str) {
+    pub fn clear_unlinked_ino_rel(&mut self, ino: u64, rel_path: &str) {
         let norm = normalize_rel(rel_path);
         let remove_key = if let Some(set) = self.unlinked_inos_by_rel.get_mut(&norm) {
             set.remove(&ino);
@@ -449,10 +456,8 @@ impl MetadataTable {
         }
     }
 
-    /// Detaches an open inode from all directory/path/box_id indexes (`st_nlink = 0`) while keeping
-    /// its `InodeRecord` alive in `self.inodes` until its last open file handle closes.
-    pub(crate) fn mark_inode_unlinked_while_open(&mut self, ino: u64) {
-        if ino == FUSE_ROOT_ID {
+    pub fn mark_inode_unlinked_while_open(&mut self, ino: u64) {
+        if ino == VIRTUAL_ROOT_NODE_ID {
             return;
         }
         let Some(rec) = self.inodes.get_mut(&ino) else {
@@ -490,8 +495,8 @@ impl MetadataTable {
         }
     }
 
-    pub(crate) fn remove_inode_completely(&mut self, ino: u64) -> Option<InodeRecord> {
-        if ino == FUSE_ROOT_ID {
+    pub fn remove_inode_completely(&mut self, ino: u64) -> Option<InodeRecord> {
+        if ino == VIRTUAL_ROOT_NODE_ID {
             return None;
         }
         let removed = self.inodes.remove(&ino)?;
@@ -520,7 +525,7 @@ impl MetadataTable {
         Some(removed)
     }
 
-    pub(crate) fn rewrite_descendant_paths(&mut self, old_prefix: &str, new_prefix: &str) {
+    pub fn rewrite_descendant_paths(&mut self, old_prefix: &str, new_prefix: &str) {
         let old_norm = normalize_rel(old_prefix);
         let new_norm = normalize_rel(new_prefix);
         if old_norm.is_empty() || old_norm == new_norm {
@@ -554,9 +559,9 @@ impl MetadataTable {
         }
     }
 
-    pub(crate) fn remove_inode_if_safe(&mut self, ino: u64) -> bool {
+    pub fn remove_inode_if_safe(&mut self, ino: u64) -> bool {
         let can_remove = self.inodes.get(&ino).is_some_and(|r| {
-            ino != FUSE_ROOT_ID
+            ino != VIRTUAL_ROOT_NODE_ID
                 && r.open_handles == 0
                 && !matches!(
                     r.backing,
@@ -573,8 +578,8 @@ impl MetadataTable {
         }
     }
 
-    pub(crate) fn forget(&mut self, ino: u64, nlookup: u64) -> Vec<(u64, String)> {
-        if ino == FUSE_ROOT_ID {
+    pub fn forget(&mut self, ino: u64, nlookup: u64) -> Vec<(u64, String)> {
+        if ino == VIRTUAL_ROOT_NODE_ID {
             return Vec::new();
         }
         let mut drop_unlinked = false;
@@ -593,11 +598,7 @@ impl MetadataTable {
         Vec::new()
     }
 
-    /// Bounds dynamic in-memory metadata entries strictly to `<= self.max_entries` (`50,000` default)
-    /// without ever touching SQLite or evicting active open handles / local scratch / dirty files.
-    /// Returns any `(parent_ino, name)` entries whose `nlookup > 0` had to be evicted under extreme
-    /// capacity pressure so the caller can push `FUSE_NOTIFY_INVAL_ENTRY`.
-    pub(crate) fn evict_excess_if_needed(&mut self) -> Vec<(u64, String)> {
+    pub fn evict_excess_if_needed(&mut self) -> Vec<(u64, String)> {
         if self.inodes.len() <= self.max_entries {
             return Vec::new();
         }
@@ -608,7 +609,7 @@ impl MetadataTable {
             .inodes
             .values()
             .filter(|r| {
-                r.ino != FUSE_ROOT_ID
+                r.ino != VIRTUAL_ROOT_NODE_ID
                     && r.open_handles == 0
                     && !parent_inos_in_use.contains(&r.ino)
                     && matches!(
@@ -638,7 +639,7 @@ impl MetadataTable {
         kernel_invals
     }
 
-    pub(crate) fn invalidate_folder_by_ino(&mut self, folder_ino: u64) -> Vec<(u64, String)> {
+    pub fn invalidate_folder_by_ino(&mut self, folder_ino: u64) -> Vec<(u64, String)> {
         self.dir_cache.remove(&folder_ino);
         let mut evicted_neg = Vec::new();
         self.negative_cache.retain(|(p_ino, name), _| {
@@ -652,10 +653,7 @@ impl MetadataTable {
         evicted_neg
     }
 
-    pub(crate) fn invalidate_folder_by_box_id(
-        &mut self,
-        folder_box_id: &str,
-    ) -> Vec<(u64, String)> {
+    pub fn invalidate_folder_by_box_id(&mut self, folder_box_id: &str) -> Vec<(u64, String)> {
         if let Some(&ino) = self.by_box_id.get(folder_box_id) {
             self.invalidate_folder_by_ino(ino)
         } else {
@@ -663,15 +661,12 @@ impl MetadataTable {
         }
     }
 
-    pub(crate) fn invalidate_all_dirs(&mut self) -> Vec<(u64, String)> {
+    pub fn invalidate_all_dirs(&mut self) -> Vec<(u64, String)> {
         self.dir_cache.clear();
         self.negative_cache.drain().map(|(k, _)| k).collect()
     }
 
-    pub(crate) fn invalidate_for_ignore_change(
-        &mut self,
-        ignore: &IgnoreFilter,
-    ) -> Vec<(u64, String)> {
+    pub fn invalidate_for_ignore_change(&mut self, ignore: &IgnoreFilter) -> Vec<(u64, String)> {
         self.dir_cache.clear();
         let mut kernel_invals: Vec<(u64, String)> =
             self.negative_cache.drain().map(|(k, _)| k).collect();
@@ -679,7 +674,7 @@ impl MetadataTable {
             .inodes
             .values()
             .filter_map(|r| {
-                if r.ino == FUSE_ROOT_ID || r.open_handles > 0 {
+                if r.ino == VIRTUAL_ROOT_NODE_ID || r.open_handles > 0 {
                     return None;
                 }
                 let (is_dir, box_id) = match &r.backing {
@@ -717,7 +712,7 @@ impl MetadataTable {
     }
 }
 
-pub(crate) fn normalize_rel(rel: &str) -> String {
+pub fn normalize_rel(rel: &str) -> String {
     rel.trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
@@ -725,7 +720,7 @@ pub(crate) fn normalize_rel(rel: &str) -> String {
         .join("/")
 }
 
-pub(crate) fn join_rel(parent_rel: &str, name: &str) -> String {
+pub fn join_rel(parent_rel: &str, name: &str) -> String {
     let p = normalize_rel(parent_rel);
     let n = name.trim_matches('/');
     if p.is_empty() {
@@ -735,7 +730,7 @@ pub(crate) fn join_rel(parent_rel: &str, name: &str) -> String {
     }
 }
 
-pub(crate) fn split_parent_and_name(rel_path: &str) -> (&str, &str) {
+pub fn split_parent_and_name(rel_path: &str) -> (&str, &str) {
     let trimmed = rel_path.trim_matches('/');
     match trimmed.rsplit_once('/') {
         Some((p, n)) => (p, n),
@@ -743,14 +738,14 @@ pub(crate) fn split_parent_and_name(rel_path: &str) -> (&str, &str) {
     }
 }
 
-pub(crate) fn current_unix_ns() -> i64 {
+pub fn current_unix_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
 }
 
-pub(crate) fn split_ns(ns: i64) -> (u64, u32) {
+pub fn split_ns(ns: i64) -> (u64, u32) {
     if ns <= 0 {
         return (0, 0);
     }
@@ -758,7 +753,7 @@ pub(crate) fn split_ns(ns: i64) -> (u64, u32) {
     (u / 1_000_000_000, (u % 1_000_000_000) as u32)
 }
 
-pub(crate) fn is_rel_at_or_under(candidate: &str, prefix: &str) -> bool {
+pub fn is_rel_at_or_under(candidate: &str, prefix: &str) -> bool {
     let norm_cand = candidate.trim_matches('/');
     let norm_pfx = prefix.trim_matches('/');
     if norm_pfx.is_empty() {
@@ -770,7 +765,7 @@ pub(crate) fn is_rel_at_or_under(candidate: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub(crate) fn is_rel_strictly_under(candidate: &str, prefix: &str) -> bool {
+pub fn is_rel_strictly_under(candidate: &str, prefix: &str) -> bool {
     let norm_cand = candidate.trim_matches('/');
     let norm_pfx = prefix.trim_matches('/');
     if norm_cand.is_empty() {
@@ -784,7 +779,7 @@ pub(crate) fn is_rel_strictly_under(candidate: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub(crate) fn eval_dir_rollup_in_meta(
+pub fn eval_dir_rollup_in_meta(
     meta: &MetadataTable,
     dir_ino: u64,
     dir_rel: &str,
