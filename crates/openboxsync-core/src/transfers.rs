@@ -301,7 +301,16 @@ pub async fn upload_file_smart(
         })?;
 
     let local_os_path = to_os_fs_path(req.local_path);
-    let meta = tokio::fs::metadata(&local_os_path).await?;
+    let meta = tokio::fs::symlink_metadata(&local_os_path).await?;
+    if !meta.file_type().is_file() {
+        return Err(TransferError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "local path is not a regular file: {}",
+                req.local_path.display()
+            ),
+        )));
+    }
     let total_size = meta.len();
 
     if total_size < config.chunked_threshold_bytes {

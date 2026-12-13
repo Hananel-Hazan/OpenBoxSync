@@ -7183,14 +7183,15 @@ impl SyncEngine {
                     Ok(TransferOutcomeKind::AdoptedExisting) => {
                         actions_executed += 1;
                     }
+                    Ok(TransferOutcomeKind::SkippedTransientLocal) => {}
                 },
             )
             .await;
-        if let Some(err) = first_fatal_err {
-            return Err(err);
-        }
         if saw_cancelled || cancel.is_some_and(CancelSignal::is_cancelled) {
             return Err(ReconcileError::Cancelled);
+        }
+        if let Some(err) = first_fatal_err {
+            return Err(err);
         }
 
         // Deletions: deepest paths first so child deletions precede parent folder deletions.
@@ -8762,6 +8763,56 @@ enum TransferOutcomeKind {
     ReadOnlyPreserved,
     UploadRejected,
     AdoptedExisting,
+    SkippedTransientLocal,
+}
+
+fn is_skippable_local_source_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::IsADirectory
+    )
+}
+
+fn log_skipped_transient_upload_source(
+    store: &StateStore,
+    root_id: i64,
+    rel_path: &str,
+    io_err: &io::Error,
+) {
+    let (level, reason_desc) = match io_err.kind() {
+        io::ErrorKind::NotFound => (
+            ActivityLevel::Info,
+            "removed or moved before upload started",
+        ),
+        io::ErrorKind::PermissionDenied => (
+            ActivityLevel::Warn,
+            "unreadable due to local file permissions",
+        ),
+        io::ErrorKind::UnexpectedEof => (
+            ActivityLevel::Warn,
+            "modified or truncated while reading; will retry on next scan",
+        ),
+        _ => (ActivityLevel::Warn, "no longer a regular readable file"),
+    };
+    let msg = format!("Skipped uploading '{rel_path}': {reason_desc} ({io_err})");
+    if level == ActivityLevel::Warn {
+        tracing::warn!(root_id, rel_path, error = %io_err, "{msg}");
+    } else {
+        tracing::info!(root_id, rel_path, error = %io_err, "{msg}");
+    }
+    let _ = store.log_activity(&NewActivityEntry {
+        level,
+        category: "upload_skipped_local".to_string(),
+        sync_root_id: Some(root_id),
+        box_id: None,
+        rel_path: Some(rel_path.to_string()),
+        message: msg,
+        details_json: None,
+    });
 }
 
 fn notify_local_write_hook(hook: Option<&LocalWriteHook>, root_id: i64) {
@@ -9064,6 +9115,14 @@ async fn execute_single_transfer_action(
                                         )?;
                                         Ok(TransferOutcomeKind::UploadRejected)
                                     }
+                                    Err(TransferError::Io(ref io_err))
+                                        if is_skippable_local_source_io_error(io_err) =>
+                                    {
+                                        log_skipped_transient_upload_source(
+                                            store, root_id, &rel_path, io_err,
+                                        );
+                                        Ok(TransferOutcomeKind::SkippedTransientLocal)
+                                    }
                                     Err(err) => Err(ReconcileError::Transfer(err)),
                                 };
                             }
@@ -9174,6 +9233,12 @@ async fn execute_single_transfer_action(
                         &warn_msg,
                     )?;
                     Ok(TransferOutcomeKind::UploadRejected)
+                }
+                Err(TransferError::Io(ref io_err))
+                    if is_skippable_local_source_io_error(io_err) =>
+                {
+                    log_skipped_transient_upload_source(store, root_id, &rel_path, io_err);
+                    Ok(TransferOutcomeKind::SkippedTransientLocal)
                 }
                 Err(err) => Err(ReconcileError::Transfer(err)),
             }
@@ -9457,6 +9522,14 @@ async fn execute_single_transfer_action(
                                 )?;
                                 Ok(TransferOutcomeKind::UploadRejected)
                             }
+                            Err(TransferError::Io(ref io_err))
+                                if is_skippable_local_source_io_error(io_err) =>
+                            {
+                                log_skipped_transient_upload_source(
+                                    store, root_id, &rel_path, io_err,
+                                );
+                                Ok(TransferOutcomeKind::SkippedTransientLocal)
+                            }
                             Err(err) => Err(ReconcileError::Transfer(err)),
                         };
                     }
@@ -9515,6 +9588,12 @@ async fn execute_single_transfer_action(
                         .await?;
                         Ok(TransferOutcomeKind::SmallConflictResolved { uploaded_copy })
                     }
+                }
+                Err(TransferError::Io(ref io_err))
+                    if is_skippable_local_source_io_error(io_err) =>
+                {
+                    log_skipped_transient_upload_source(store, root_id, &rel_path, io_err);
+                    Ok(TransferOutcomeKind::SkippedTransientLocal)
                 }
                 Err(err) => Err(ReconcileError::Transfer(err)),
             }

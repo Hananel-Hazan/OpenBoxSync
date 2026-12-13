@@ -4833,3 +4833,112 @@ async fn test_parallel_level_by_level_remote_folder_creation_and_403_descendant_
     let rejected = store.list_rejected_uploads_for_root(root.id).unwrap();
     assert_eq!(rejected.len(), 3); // ro_parent + child_a + child_b
 }
+
+#[tokio::test]
+async fn test_vanished_or_non_regular_local_files_skip_cleanly_without_aborting_sync() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("BoxRoot")).unwrap();
+    let (store, root, root_dir) = setup_root(&tmp, SyncMode::BackupUploadOnly);
+
+    fs::create_dir_all(root_dir.join("work")).unwrap();
+    let vanished_path = root_dir.join("work/ephemeral.tmp");
+    let became_dir_path = root_dir.join("work/replaced_with_dir");
+    let keeper_path = root_dir.join("work/keeper.txt");
+    fs::write(&vanished_path, b"short-lived temp file").unwrap();
+    fs::write(&became_dir_path, b"will become a directory").unwrap();
+    fs::write(&keeper_path, b"important lab result").unwrap();
+
+    let server = MockServer::start().await;
+    // Empty remote root listing so `work/` must be created first before file uploads start.
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 0,
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+
+    // Simulate a live multi-user server mutating files between scan and upload while folder
+    // creation runs: `ephemeral.tmp` vanishes (ENOENT) and `replaced_with_dir` becomes a folder.
+    let vanished_c = vanished_path.clone();
+    let became_dir_c = became_dir_path.clone();
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let _ = fs::remove_file(&vanished_c);
+            let _ = fs::remove_file(&became_dir_c);
+            let _ = fs::create_dir_all(&became_dir_c);
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "type": "folder",
+                "id": "box-work",
+                "name": "work",
+                "etag": "1",
+                "parent": { "id": "0", "type": "folder" }
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Only `keeper.txt` should be uploaded to Box!
+    let uploaded_names = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let uploaded_names_srv = Arc::clone(&uploaded_names);
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            assert!(
+                body.contains("keeper.txt"),
+                "only keeper.txt should upload after vanished/replaced siblings skip, got: {body}"
+            );
+            uploaded_names_srv
+                .lock()
+                .unwrap()
+                .push("keeper.txt".to_string());
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [{
+                    "type": "file",
+                    "id": "box-keeper",
+                    "name": "keeper.txt",
+                    "size": 20,
+                    "etag": "1",
+                    "sha1": hex::encode(Sha1::digest(b"important lab result")),
+                    "parent": { "id": "box-work", "type": "folder" }
+                }]
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep = engine
+        .reconcile_local_full_disk_diff(&root)
+        .await
+        .expect("vanished or replaced local files must not abort the root sync");
+    match rep {
+        SyncRunReport::Completed {
+            uploads,
+            uploads_rejected,
+            ..
+        } => {
+            assert_eq!(uploads, 1);
+            assert_eq!(uploads_rejected, 0);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    assert_eq!(uploaded_names.lock().unwrap().as_slice(), &["keeper.txt"]);
+    // Ephemeral/raced local skips must NOT create permanent rejected_uploads rows.
+    assert!(store
+        .list_rejected_uploads_for_root(root.id)
+        .unwrap()
+        .is_empty());
+    // Both skipped files must be recorded clearly in activity_log.
+    let skipped_logs = store
+        .recent_activity_by_categories(&["upload_skipped_local"], 10)
+        .unwrap();
+    assert_eq!(skipped_logs.len(), 2);
+}

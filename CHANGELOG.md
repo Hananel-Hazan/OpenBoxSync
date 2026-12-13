@@ -7,6 +7,13 @@
 
 ---
 
+## [0.5.8] — 2026-12-12
+
+### Highlights
+- **Graceful Handling of Vanished, Replaced, or Actively Changing Local Files During Multi-Hour Backups:** Fixed a live multi-user backup failure where a single ephemeral file disappearing (`ENOENT`), becoming unreadable (`EACCES`), shrinking mid-read (`UnexpectedEof`), or being replaced by a directory/symlink/FIFO between scan and upload aborted the entire sync root at the finish line. `upload_file_smart` now validates regular files via `symlink_metadata` without following symlinks or blocking on pipes, `execute_single_transfer_action` skips transient local source errors cleanly with an `upload_skipped_local` activity entry (without polluting `rejected_uploads`), and `execute_plan_with_hooks` prioritizes cooperative cancellation over deferred non-cancel transfer errors so shutdown/preemption always re-queues cleanly.
+
+---
+
 ## [0.5.7] — 2026-12-12
 
 ### Highlights

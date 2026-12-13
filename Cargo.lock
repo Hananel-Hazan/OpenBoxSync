@@ -2554,7 +2554,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openboxsync-core"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "openboxsync-daemon"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2612,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "openboxsync-ui"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "ab_glyph",
  "anyhow",
