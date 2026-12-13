@@ -9126,6 +9126,9 @@ impl SyncEngine {
 
         const MAX_EVENT_PAGES: usize = 50;
         const MAX_BATCH_EVENTS: usize = 2_000;
+        const LIVE_TRICKLE_TAIL_MAX_ENTRIES: usize = 5;
+        const LIVE_TRICKLE_TAIL_BUDGET: Duration = Duration::from_millis(1500);
+        let fetch_start = std::time::Instant::now();
         let mut cursor = initial_pos.clone();
         let mut all_events: Vec<BoxEvent> = Vec::new();
         let mut hit_page_cap = false;
@@ -9134,12 +9137,23 @@ impl SyncEngine {
             check_cancelled(cancel)?;
             let events =
                 await_cancellable_api(cancel, self.client.get_events(&cursor, 500)).await?;
-            let has_entries = !events.entries.is_empty();
+            let page_len = events.entries.len();
+            let has_entries = page_len > 0;
             all_events.extend(events.entries);
             let next_pos = events.next_stream_position;
             let unchanged = next_pos == cursor;
             cursor = next_pos;
             if !has_entries || unchanged {
+                break;
+            }
+            // When another host on the same Box account (e.g. a continuous server backup) is
+            // uploading a few files per second, live pages return 1..5 trickle events per ~165ms
+            // HTTP round-trip. Once we have spent >= 1.5s and the latest page carries only trickle
+            // entries, we have caught up to the live stream tip — stop with `hit_page_cap = false`
+            // so the daemon returns to `Idle` instead of tail-chasing 50 pages forever.
+            if page_len <= LIVE_TRICKLE_TAIL_MAX_ENTRIES
+                && fetch_start.elapsed() >= LIVE_TRICKLE_TAIL_BUDGET
+            {
                 break;
             }
             if page_idx + 1 == MAX_EVENT_PAGES || all_events.len() >= MAX_BATCH_EVENTS {

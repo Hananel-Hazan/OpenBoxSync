@@ -1102,6 +1102,67 @@ impl OpenBoxSyncUiApp {
         }
     }
 
+    /// Formats inline pill text, standalone strip text, and full hover tooltip for queued daemon
+    /// operations so non-Overview tabs (`My Folders`, `Settings`, `Safety & Log`) clearly show
+    /// *what* is waiting in the queue instead of only a bare `+N queued` count.
+    fn format_queued_operations_summary(
+        queued: &[openboxsync_core::ipc::DaemonOperationSummary],
+        queued_total: usize,
+    ) -> (String, String, String) {
+        if queued_total == 0 {
+            return (String::new(), String::new(), String::new());
+        }
+        let preview_labels: Vec<String> = queued
+            .iter()
+            .take(2)
+            .map(|q| bidi_display(&q.label).into_owned())
+            .collect();
+        let extra = queued_total.saturating_sub(preview_labels.len());
+        let inline_names = if preview_labels.is_empty() {
+            String::new()
+        } else if extra > 0 {
+            format!("{} (+{extra} more)", preview_labels.join(", "))
+        } else {
+            preview_labels.join(", ")
+        };
+
+        let pill_text = if inline_names.is_empty() {
+            format!("+{queued_total} queued")
+        } else {
+            format!("+{queued_total} queued: {inline_names}")
+        };
+
+        let standalone_text = if inline_names.is_empty() {
+            format!(
+                "{queued_total} sync operation{} queued",
+                if queued_total == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("Queued ({queued_total}): {inline_names}")
+        };
+
+        let mut tooltip =
+            format!("Queued operations ({queued_total}) — click to view full queue on Overview:");
+        for (idx, q) in queued.iter().enumerate() {
+            let state_tag = if q.status == "preempted" {
+                " [resuming next]"
+            } else {
+                ""
+            };
+            tooltip.push_str(&format!(
+                "\n  {}. {}{state_tag}",
+                idx + 1,
+                bidi_display(&q.label)
+            ));
+        }
+        let unlisted = queued_total.saturating_sub(queued.len());
+        if unlisted > 0 {
+            tooltip.push_str(&format!("\n  …and {unlisted} more"));
+        }
+
+        (pill_text, standalone_text, tooltip)
+    }
+
     /// Compact 1-line strip shown outside Overview whenever the daemon coordinator is running or
     /// holding queued background operations (local file deletes/edits, Online-Only uploads, etc.).
     fn render_daemon_activity_strip(&mut self, ui: &mut egui::Ui) {
@@ -1138,6 +1199,9 @@ impl OpenBoxSyncUiApp {
             }
         });
         let queued_total = status.queued_operations_total;
+        let (pill_text, standalone_text, tooltip_text) =
+            Self::format_queued_operations_summary(&status.queued_operations, queued_total);
+        let mut go_to_overview = false;
 
         callout_frame(palette, density, Tone::Info).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -1148,21 +1212,30 @@ impl OpenBoxSyncUiApp {
                 if let Some(ref line) = active_summary {
                     ui.label(egui::RichText::new(line).color(palette.text_primary));
                 } else {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{queued_total} sync operation{} queued",
-                            if queued_total == 1 { "" } else { "s" }
-                        ))
-                        .color(palette.text_primary),
+                    let resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&standalone_text).color(palette.text_primary),
+                        )
+                        .sense(egui::Sense::click()),
                     );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(&tooltip_text)
+                        .clicked()
+                    {
+                        go_to_overview = true;
+                    }
                 }
                 if active_summary.is_some() && queued_total > 0 {
-                    status_pill(
-                        ui,
-                        palette,
-                        Tone::Neutral,
-                        format!("+{queued_total} queued"),
-                    );
+                    let pill_resp = status_pill(ui, palette, Tone::Neutral, pill_text)
+                        .interact(egui::Sense::click());
+                    if pill_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(&tooltip_text)
+                        .clicked()
+                    {
+                        go_to_overview = true;
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
@@ -1173,6 +1246,9 @@ impl OpenBoxSyncUiApp {
                 });
             });
         });
+        if go_to_overview {
+            self.state.active_tab = ActiveTab::Overview;
+        }
         ui.add_space(density.row_gap());
     }
 
@@ -2355,5 +2431,63 @@ mod tests {
             third.is_some(),
             "closing first UI window must release single-instance lock immediately"
         );
+    }
+
+    #[test]
+    fn test_format_queued_operations_summary_shows_inline_names_and_full_tooltip() {
+        use openboxsync_core::ipc::DaemonOperationSummary;
+        let ops = vec![
+            DaemonOperationSummary {
+                id: 1,
+                op_kind: "remote_events".to_string(),
+                priority: 2,
+                label: "Sync remote Box updates".to_string(),
+                status: "preempted".to_string(),
+                detail: None,
+                completed: None,
+                total: None,
+                attempts: 0,
+                last_error: None,
+            },
+            DaemonOperationSummary {
+                id: 2,
+                op_kind: "sync_now".to_string(),
+                priority: 1,
+                label: "Sync now".to_string(),
+                status: "queued".to_string(),
+                detail: None,
+                completed: None,
+                total: None,
+                attempts: 0,
+                last_error: None,
+            },
+            DaemonOperationSummary {
+                id: 3,
+                op_kind: "low_freq_scan".to_string(),
+                priority: 3,
+                label: "Scheduled folder scan".to_string(),
+                status: "queued".to_string(),
+                detail: None,
+                completed: None,
+                total: None,
+                attempts: 0,
+                last_error: None,
+            },
+        ];
+
+        let (pill2, standalone2, tip2) =
+            OpenBoxSyncUiApp::format_queued_operations_summary(&ops[..2], 2);
+        assert_eq!(pill2, "+2 queued: Sync remote Box updates, Sync now");
+        assert_eq!(standalone2, "Queued (2): Sync remote Box updates, Sync now");
+        assert!(tip2.contains("1. Sync remote Box updates [resuming next]"));
+        assert!(tip2.contains("2. Sync now"));
+
+        let (pill4, _, tip4) = OpenBoxSyncUiApp::format_queued_operations_summary(&ops, 4);
+        assert_eq!(
+            pill4,
+            "+4 queued: Sync remote Box updates, Sync now (+2 more)"
+        );
+        assert!(tip4.contains("3. Scheduled folder scan"));
+        assert!(tip4.contains("…and 1 more"));
     }
 }
