@@ -7,6 +7,13 @@
 
 ---
 
+## [0.5.4] — 2026-12-11
+
+### Highlights
+- **Eliminate `O(N²)` Resume Stall on Million-File Backups & Parallelize Parent Folder Checks:** Replaced linear `O(N × M)` prefix deduplication in `coalesce_rel_prefixes` with an `O(N · depth)` `HashSet` ancestor lookup (cutting multi-minute 100% CPU stalls on resumed million-file backups to milliseconds), pre-indexed POSIX `(dev, ino)` local move matching in `reconcile_three_way_with_inode_policy` for `O(1)` lookup, and parallelized Box parent-folder lookups in `reconcile_local_full_disk_diff_with_hooks` with adaptive concurrency (`8`) and `O(1)` case-insensitive name indexing.
+
+---
+
 ## [0.5.3] — 2026-12-11
 
 ### Highlights

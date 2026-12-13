@@ -1591,8 +1591,21 @@ where
     }
 
     // Pass 2a: Exact (local_dev, local_ino) match (strictly skipped on non-POSIX-inode mounts
-    // such as exFAT/NTFS/FUSE and for invalid `ino <= 0`).
-    if trust_posix_inodes {
+    // such as exFAT/NTFS/FUSE and for invalid `ino <= 0`). Pre-indexed by `(dev, ino)` so large
+    // scans with hundreds of thousands of new local entries remain O(1) per missing baseline item.
+    if trust_posix_inodes && !missing_baseline.is_empty() {
+        let mut new_local_by_dev_ino: HashMap<(i64, i64), Vec<&LocalSnapshotEntry>> =
+            HashMap::new();
+        for &cand in &new_local_candidates {
+            if let (Some(c_dev), Some(c_ino)) = (cand.dev, cand.ino) {
+                if c_ino > 0 {
+                    new_local_by_dev_ino
+                        .entry((c_dev, c_ino))
+                        .or_default()
+                        .push(cand);
+                }
+            }
+        }
         for b in &missing_baseline {
             if handled_box_ids.contains(&b.box_id) {
                 continue;
@@ -1603,11 +1616,11 @@ where
             if b_ino <= 0 {
                 continue;
             }
-            if let Some(l) = new_local_candidates.iter().find(|cand| {
-                !used_new_local.contains(&cand.rel_path)
-                    && cand.item_type == b.item_type
-                    && cand.dev == Some(b_dev)
-                    && cand.ino == Some(b_ino)
+            let Some(bucket) = new_local_by_dev_ino.get(&(b_dev, b_ino)) else {
+                continue;
+            };
+            if let Some(&l) = bucket.iter().find(|cand| {
+                !used_new_local.contains(&cand.rel_path) && cand.item_type == b.item_type
             }) {
                 emit_local_move_actions(
                     b,
@@ -3072,14 +3085,18 @@ impl SyncEngine {
         }
 
         // 3c. Topmost newly added local items (excluding pre-matched moved folder subtrees):
-        //     check their tracked Box parent folder once.
+        //     check their tracked Box parent folder once (fetched concurrently in adaptive waves
+        //     and indexed by lowercase name so large resumes stay O(N)).
         added_local_rels.retain(|rel| !pre_moved_local_rels.contains(rel));
         added_local_rels.sort();
         let topmost_added_rels: Vec<String> =
             coalesce_rel_prefixes(&added_local_rels).unwrap_or_default();
         drop(added_local_rels);
-        for rel in &topmost_added_rels {
-            check_cancelled(cancel)?;
+
+        let mut added_with_tracked_parent: Vec<(String, String, String, String)> = Vec::new();
+        let mut missing_parent_ids_set: HashSet<String> = HashSet::new();
+        let mut missing_parent_ids: Vec<String> = Vec::new();
+        for rel in topmost_added_rels {
             let (parent_rel, base_name) = match rel.rsplit_once('/') {
                 Some((p, n)) => (p, n),
                 None => ("", rel.as_str()),
@@ -3091,24 +3108,99 @@ impl SyncEngine {
             } else {
                 continue;
             };
-
-            if !parent_listing_cache.contains_key(&parent_box_id) {
-                let entries = await_cancellable_api(
-                    cancel,
-                    self.client.list_all_folder_items(&parent_box_id),
-                )
-                .await?;
-                parent_listing_cache.insert(parent_box_id.clone(), entries);
+            if !parent_listing_cache.contains_key(&parent_box_id)
+                && missing_parent_ids_set.insert(parent_box_id.clone())
+            {
+                missing_parent_ids.push(parent_box_id.clone());
             }
+            added_with_tracked_parent.push((
+                parent_rel.to_string(),
+                base_name.to_string(),
+                parent_box_id,
+                rel,
+            ));
+        }
+        drop(missing_parent_ids_set);
 
-            if let Some(matched) = parent_listing_cache
-                .get(&parent_box_id)
-                .and_then(|list| {
-                    list.iter().find(|e| {
-                        e.name.eq_ignore_ascii_case(base_name)
-                            && e.item_status.as_deref().is_none_or(|s| s == "active")
-                    })
-                })
+        if !missing_parent_ids.is_empty() {
+            let total_parents = missing_parent_ids.len();
+            let mut fetched_parents = 0usize;
+            let mut parent_iter = missing_parent_ids.into_iter();
+            let mut in_flight = FuturesUnordered::new();
+
+            loop {
+                let target_conc = self
+                    .client
+                    .effective_crawl_concurrency(DEFAULT_REMOTE_CRAWL_CONCURRENCY);
+                while in_flight.len() < target_conc {
+                    if cancel.is_some_and(CancelSignal::is_cancelled) {
+                        break;
+                    }
+                    let Some(pid) = parent_iter.next() else {
+                        break;
+                    };
+                    let client = self.client.clone();
+                    in_flight.push(async move {
+                        let res = client.list_all_folder_items(&pid).await;
+                        (pid, res)
+                    });
+                }
+                if in_flight.is_empty() {
+                    break;
+                }
+                let next_parent = if let Some(sig) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return Err(ReconcileError::Cancelled),
+                        item = in_flight.next() => item,
+                    }
+                } else {
+                    in_flight.next().await
+                };
+                let Some((pid, res)) = next_parent else {
+                    break;
+                };
+                let entries = res?;
+                parent_listing_cache.insert(pid, entries);
+                fetched_parents += 1;
+                if total_parents > 1
+                    && (total_parents <= 25
+                        || fetched_parents == 1
+                        || fetched_parents.is_multiple_of(25)
+                        || fetched_parents == total_parents)
+                {
+                    emit_progress(
+                        progress,
+                        format!(
+                            "Checking Box parent folders in '{}' ({fetched_parents}/{total_parents})",
+                            root.name
+                        ),
+                        Some(fetched_parents),
+                        Some(total_parents),
+                    );
+                }
+            }
+        }
+
+        // Index active entries per cached parent folder by lowercase name for O(1) lookup.
+        let mut parent_active_by_lower: HashMap<&str, HashMap<String, &BoxEntry>> =
+            HashMap::with_capacity(parent_listing_cache.len());
+        for (pid, entries) in &parent_listing_cache {
+            let mut by_name = HashMap::with_capacity(entries.len());
+            for e in entries {
+                if e.item_status.as_deref().is_none_or(|s| s == "active") {
+                    by_name.entry(e.name.to_ascii_lowercase()).or_insert(e);
+                }
+            }
+            parent_active_by_lower.insert(pid.as_str(), by_name);
+        }
+
+        for (parent_rel, base_name, parent_box_id, rel) in &added_with_tracked_parent {
+            check_cancelled(cancel)?;
+            if let Some(matched) = parent_active_by_lower
+                .get(parent_box_id.as_str())
+                .and_then(|by_name| by_name.get(&base_name.to_ascii_lowercase()))
+                .copied()
                 .cloned()
             {
                 let pfx_ignore = ignore_for_rel_prefix(&root_dir, rel, &base_ignore);
@@ -3146,7 +3238,7 @@ impl SyncEngine {
                                         .parent
                                         .as_ref()
                                         .map(|p| p.id.clone())
-                                        .or(Some(parent_box_id)),
+                                        .or_else(|| Some(parent_box_id.clone())),
                                     rel_path: matched_rel.clone(),
                                     name: matched.name,
                                     item_type: ItemType::Folder,
@@ -3176,7 +3268,8 @@ impl SyncEngine {
             }
         }
         check_cancelled(cancel)?;
-        drop(topmost_added_rels);
+        drop(parent_active_by_lower);
+        drop(added_with_tracked_parent);
         drop(missing_folders);
         drop(baseline_by_rel);
         drop(all_baseline);
@@ -10592,15 +10685,26 @@ fn coalesce_rel_prefixes(prefixes: &[String]) -> Option<Vec<String>> {
     }
     cleaned.sort();
     cleaned.dedup();
-    let mut out: Vec<String> = Vec::with_capacity(cleaned.len());
+    // Because `cleaned` is lexicographically sorted, every `/`-delimited ancestor prefix `p` of
+    // `cand` strictly precedes `cand` (`p < cand`). Checking ancestor prefixes in a `HashSet`
+    // runs in O(N * depth) instead of O(N * M), avoiding multi-minute stalls when resuming
+    // million-file trees with tens of thousands of topmost untracked children.
+    let mut out_set: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
     for cand in cleaned {
-        let covered = out.iter().any(|existing| {
-            cand == *existing
-                || cand
-                    .strip_prefix(existing.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        });
+        let mut covered = out_set.contains(cand.as_str());
         if !covered {
+            let mut end = cand.len();
+            while let Some(slash_idx) = cand[..end].rfind('/') {
+                if out_set.contains(&cand[..slash_idx]) {
+                    covered = true;
+                    break;
+                }
+                end = slash_idx;
+            }
+        }
+        if !covered {
+            out_set.insert(cand.clone());
             out.push(cand);
         }
     }
@@ -11123,5 +11227,41 @@ mod tests {
                 ..
             } if box_id == "f-gamma" && from_rel_path == "gamma.txt" && to_rel_path == "archive/gamma.txt"
         )));
+    }
+
+    #[test]
+    fn test_coalesce_rel_prefixes_handles_dash_slash_ordering_and_scales_linearly() {
+        // '-' (0x2D) sorts before '/' (0x2F), so `"a-b"` sits between `"a"` and `"a/c"`.
+        let tricky = vec![
+            "a/c/d.txt".to_string(),
+            "a-b/x.txt".to_string(),
+            "a".to_string(),
+            "a-b".to_string(),
+            "a.bak".to_string(),
+        ];
+        assert_eq!(
+            coalesce_rel_prefixes(&tricky),
+            Some(vec![
+                "a".to_string(),
+                "a-b".to_string(),
+                "a.bak".to_string()
+            ])
+        );
+
+        // 50,000 distinct topmost prefixes + 50,000 descendants: old O(N*M) took minutes;
+        // HashSet ancestor lookup finishes in well under 2 seconds even in debug builds.
+        let mut big = Vec::with_capacity(100_000);
+        for i in 0..50_000usize {
+            big.push(format!("user/dir_{i:05}"));
+            big.push(format!("user/dir_{i:05}/nested/file.dat"));
+        }
+        let started = std::time::Instant::now();
+        let out = coalesce_rel_prefixes(&big).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(out.len(), 50_000);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "coalesce_rel_prefixes regressed to O(N^2): took {elapsed:?} for 100k paths"
+        );
     }
 }
