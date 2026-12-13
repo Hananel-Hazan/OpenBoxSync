@@ -508,9 +508,30 @@ struct RequestRetryPolicy<'a> {
     ambiguous_write_tracker: Option<&'a AtomicBool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateLimitBucket {
+    /// General Box API (`api.box.com` metadata, folder creation, downloads, chunked upload sessions).
+    General,
+    /// Single-shot small-file uploads (`POST /api/2.0/files/content` and `/files/{id}/content`),
+    /// which Box enforces under a separate ~240 uploads/min limit so bursts never stall chunked
+    /// heavy-lane uploads or metadata requests.
+    SmallUpload,
+}
+
+fn rate_limit_bucket_for_request(method: &reqwest::Method, url: &reqwest::Url) -> RateLimitBucket {
+    if *method == reqwest::Method::POST {
+        let p = url.path();
+        if p.ends_with("/files/content") || (p.contains("/files/") && p.ends_with("/content")) {
+            return RateLimitBucket::SmallUpload;
+        }
+    }
+    RateLimitBucket::General
+}
+
 #[derive(Debug, Default)]
 struct RateLimitThrottleState {
     cooldown_until: Option<tokio::time::Instant>,
+    small_upload_cooldown_until: Option<tokio::time::Instant>,
     recent_429_count: u32,
     last_429_at: Option<tokio::time::Instant>,
 }
@@ -761,6 +782,15 @@ impl BoxApiClient {
         &self,
         cancel: Option<&CancelSignal>,
     ) -> bool {
+        self.wait_for_rate_limit_cooldown_in_bucket(RateLimitBucket::General, cancel)
+            .await
+    }
+
+    async fn wait_for_rate_limit_cooldown_in_bucket(
+        &self,
+        bucket: RateLimitBucket,
+        cancel: Option<&CancelSignal>,
+    ) -> bool {
         loop {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return false;
@@ -769,7 +799,10 @@ impl BoxApiClient {
                 self.rate_limit_state
                     .lock()
                     .ok()
-                    .and_then(|guard| guard.cooldown_until)
+                    .and_then(|guard| match bucket {
+                        RateLimitBucket::General => guard.cooldown_until,
+                        RateLimitBucket::SmallUpload => guard.small_upload_cooldown_until,
+                    })
             };
             let Some(until) = deadline else {
                 return true;
@@ -800,22 +833,38 @@ impl BoxApiClient {
     }
 
     fn record_rate_limit_cooldown(&self, delay: Duration) {
+        self.record_rate_limit_cooldown_in_bucket(RateLimitBucket::General, delay);
+    }
+
+    fn record_rate_limit_cooldown_in_bucket(&self, bucket: RateLimitBucket, delay: Duration) {
         let capped = delay.min(MAX_RATE_LIMIT_COOLDOWN);
         let now = tokio::time::Instant::now();
         let until = now + capped;
         if let Ok(mut guard) = self.rate_limit_state.lock() {
-            let should_extend = guard.cooldown_until.is_none_or(|existing| until > existing);
-            if should_extend {
-                guard.cooldown_until = Some(until);
+            match bucket {
+                RateLimitBucket::General => {
+                    let should_extend =
+                        guard.cooldown_until.is_none_or(|existing| until > existing);
+                    if should_extend {
+                        guard.cooldown_until = Some(until);
+                    }
+                    if guard.last_429_at.is_some_and(|prev| {
+                        now.saturating_duration_since(prev) >= Duration::from_secs(60)
+                    }) {
+                        guard.recent_429_count = 0;
+                    }
+                    guard.recent_429_count = guard.recent_429_count.saturating_add(1).min(10);
+                    guard.last_429_at = Some(now);
+                }
+                RateLimitBucket::SmallUpload => {
+                    let should_extend = guard
+                        .small_upload_cooldown_until
+                        .is_none_or(|existing| until > existing);
+                    if should_extend {
+                        guard.small_upload_cooldown_until = Some(until);
+                    }
+                }
             }
-            if guard
-                .last_429_at
-                .is_some_and(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(60))
-            {
-                guard.recent_429_count = 0;
-            }
-            guard.recent_429_count = guard.recent_429_count.saturating_add(1).min(10);
-            guard.last_429_at = Some(now);
         }
     }
 
@@ -1939,7 +1988,6 @@ impl BoxApiClient {
         let mut token = self.auth.access_token().await?;
 
         for attempt in 0..=self.config.max_retries {
-            self.wait_for_rate_limit_cooldown().await;
             let mut req_builder = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
             if let Some(as_user) = self
                 .auth
@@ -1955,6 +2003,10 @@ impl BoxApiClient {
             let built_req = req_builder
                 .build()
                 .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, &token)))?;
+            let bucket = rate_limit_bucket_for_request(built_req.method(), built_req.url());
+            let _ = self
+                .wait_for_rate_limit_cooldown_in_bucket(bucket, None)
+                .await;
             let diag_method = built_req.method().as_str().to_string();
             let diag_endpoint = sanitize_url_for_diagnostics(built_req.url());
 
@@ -2033,7 +2085,7 @@ impl BoxApiClient {
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt))
                     .min(MAX_RATE_LIMIT_COOLDOWN);
-                self.record_rate_limit_cooldown(cooldown);
+                self.record_rate_limit_cooldown_in_bucket(bucket, cooldown);
             }
 
             if mapped.is_transient_http_error(status) && attempt < self.config.max_retries {
@@ -3272,5 +3324,60 @@ mod tests {
             guard.last_429_at = Some(tokio::time::Instant::now() - Duration::from_secs(61));
         }
         assert_eq!(client.effective_crawl_concurrency(8), 8);
+    }
+
+    #[tokio::test]
+    async fn test_small_upload_429_cooldown_does_not_stall_general_or_chunked_requests() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/files/content"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "10")
+                    .set_body_json(serde_json::json!({
+                        "type": "error",
+                        "status": 429,
+                        "code": "rate_limit_exceeded",
+                        "message": "upload burst limit"
+                    })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "folder",
+                "id": "0",
+                "name": "All Files"
+            })))
+            .mount(&server)
+            .await;
+
+        let cfg = BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            ..BoxApiConfig::default()
+        };
+        let client =
+            BoxApiClient::new(Arc::new(StaticTestAuth::new("tok", "tok2")), cfg).expect("client");
+
+        // Trigger a 10s 429 cooldown strictly on `POST /api/2.0/files/content`.
+        let err = client
+            .upload_new_file("0", "small.txt", Bytes::from_static(b"hi"), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BoxApiError::RateLimited { .. }));
+
+        // General/chunked requests (such as `GET /2.0/folders/0`) MUST NOT wait 10s!
+        assert!(client.active_rate_limit_cooldown_remaining().is_none());
+        let started = std::time::Instant::now();
+        let info = client.get_folder_info("0").await.expect("folder info");
+        assert_eq!(info.id, "0");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "small-upload 429 must not stall general/chunked requests, took {:?}",
+            started.elapsed()
+        );
     }
 }

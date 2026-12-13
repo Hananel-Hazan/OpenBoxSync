@@ -7,6 +7,13 @@
 
 ---
 
+## [0.5.6] — 2026-12-12
+
+### Highlights
+- **Isolate Small-File Upload `429` Cooldowns From Chunked Large-File Streams:** Split `BoxApiClient`'s `429 Retry-After` cooldown into separate `SmallUpload` (`POST .../files/content`) and `General` (metadata, folder creation, downloads, and chunked `upload_sessions`) buckets so hitting Box's ~240 uploads/min small-file burst limit never pauses concurrent multi-GB heavy-lane chunked uploads or FUSE hydration reads for 15–19 seconds, and tuned `DEFAULT_FAST_LANE_WORKERS` back to `4` (matching Box's 4 uploads/sec small-file ceiling while keeping `DEFAULT_REMOTE_FOLDER_CREATE_CONCURRENCY = 8` for fast ~950 folders/min folder creation).
+
+---
+
 ## [0.5.5] — 2026-12-11
 
 ### Highlights
