@@ -5056,7 +5056,8 @@ async fn test_backup_upload_only_resume_skips_parent_folder_get_items_and_uses_s
                 "upload_part": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp"),
                 "commit": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp/commit"),
                 "abort": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp"),
-                "list_parts": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp/parts")
+                "list_parts": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp/parts"),
+                "plan": format!("{srv_uri}/api/2.0/files/upload_sessions/sess-sp/plan")
             }
         })))
         .expect(1)
@@ -5463,4 +5464,206 @@ async fn test_remote_deleted_and_locally_modified_file_untracks_old_box_id_befor
         .unwrap()
         .expect("new Box ID should now be tracked");
     assert_eq!(fresh.rel_path, "notes.txt");
+}
+
+#[tokio::test]
+async fn test_post_initial_large_backup_rescan_stays_subtree_checkpointed_and_resumable() {
+    use openboxsync_core::reconciler::{backup_checkpoint_meta_key, CancelSignal};
+
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("BoxRoot")).unwrap();
+    let (store, root, root_dir) = setup_root(&tmp, SyncMode::BackupUploadOnly);
+
+    fs::create_dir_all(root_dir.join("alpha")).unwrap();
+    fs::write(root_dir.join("alpha/a1.txt"), b"alpha initial").unwrap();
+    fs::create_dir_all(root_dir.join("beta")).unwrap();
+    fs::write(root_dir.join("beta/b1.txt"), b"beta initial").unwrap();
+    fs::create_dir_all(root_dir.join("gamma")).unwrap();
+    fs::write(root_dir.join("gamma/g1.txt"), b"gamma initial").unwrap();
+
+    let server = MockServer::start().await;
+    let next_id = Arc::new(AtomicUsize::new(500));
+    let next_id_f = Arc::clone(&next_id);
+    let cancel_on_b2 = Arc::new(std::sync::Mutex::new(None::<CancelSignal>));
+    let cancel_on_b2_srv = Arc::clone(&cancel_on_b2);
+    let uploaded_names = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let uploaded_names_srv = Arc::clone(&uploaded_names);
+
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let name = body["name"].as_str().unwrap().to_string();
+            let parent_id = body["parent"]["id"].as_str().unwrap().to_string();
+            let id = format!("box-dir-{}", next_id_f.fetch_add(1, Ordering::SeqCst));
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "type": "folder",
+                "id": id,
+                "name": name,
+                "etag": "0",
+                "parent": { "id": parent_id, "type": "folder" }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let next_id_u = Arc::clone(&next_id);
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let attrs_line = body_str
+                .lines()
+                .find(|l| l.trim_start().starts_with('{') && l.contains("\"name\":"))
+                .expect("multipart attributes JSON");
+            let attrs: serde_json::Value = serde_json::from_str(attrs_line.trim()).unwrap();
+            let name = attrs["name"].as_str().unwrap().to_string();
+            let parent_id = attrs["parent"]["id"].as_str().unwrap().to_string();
+            uploaded_names_srv.lock().unwrap().push(name.clone());
+            if name == "b2.txt" {
+                if let Some(sig) = cancel_on_b2_srv.lock().unwrap().take() {
+                    sig.cancel();
+                }
+            }
+            let size = match name.as_str() {
+                "a1.txt" => b"alpha initial".len(),
+                "b1.txt" => b"beta initial".len(),
+                "g1.txt" => b"gamma initial".len(),
+                _ => 16,
+            };
+            let id = format!("box-file-{}", next_id_u.fetch_add(1, Ordering::SeqCst));
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [{
+                    "type": "file",
+                    "id": id,
+                    "name": name,
+                    "size": size,
+                    "etag": "1",
+                    "sha1": "0000000000000000000000000000000000000000",
+                    "parent": { "id": parent_id, "type": "folder" }
+                }]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let engine = SyncEngine::new(
+        make_client(&server),
+        store.clone(),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        test_policy(),
+    )
+    .with_backup_subtree_checkpoint_threshold(3);
+
+    // Initial full backup completes and sets `last_full_scan_at`.
+    let rep1 = engine.reconcile_local_full_disk_diff(&root).await.unwrap();
+    assert!(matches!(rep1, SyncRunReport::Completed { uploads: 3, .. }));
+    let completed_root = store.get_sync_root(root.id).unwrap().unwrap();
+    assert!(completed_root.last_full_scan_at.is_some());
+
+    // Subsequent scheduled rescan adds new files in alpha, beta, gamma and cancels after beta/b2.
+    fs::write(root_dir.join("alpha/a2.txt"), b"alpha rescan 222").unwrap();
+    fs::write(root_dir.join("beta/b2.txt"), b"beta rescan 2222").unwrap();
+    fs::write(root_dir.join("gamma/g2.txt"), b"gamma rescan 222").unwrap();
+    let rescan_cancel = CancelSignal::new();
+    *cancel_on_b2.lock().unwrap() = Some(rescan_cancel.clone());
+    uploaded_names.lock().unwrap().clear();
+
+    let err = engine
+        .reconcile_local_full_disk_diff_with_hooks(&completed_root, Some(&rescan_cancel), None)
+        .await
+        .expect_err("post-initial rescan should stop cleanly when cancelled after beta");
+    assert!(matches!(err, ReconcileError::Cancelled));
+
+    // Must have persisted a subtree checkpoint even though `last_full_scan_at` was already set!
+    let ckpt_key = backup_checkpoint_meta_key(root.id);
+    let ckpt_raw = store
+        .get_meta(&ckpt_key)
+        .unwrap()
+        .expect("post-initial large backup rescan must remain subtree-checkpointed");
+    assert!(ckpt_raw.contains("\"alpha\""));
+    assert!(
+        !uploaded_names
+            .lock()
+            .unwrap()
+            .contains(&"g2.txt".to_string()),
+        "gamma should not have uploaded before cancellation"
+    );
+
+    // Resuming finishes gamma and clears the checkpoint cleanly.
+    let rep_resume = engine
+        .reconcile_local_full_disk_diff(&completed_root)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_resume,
+        SyncRunReport::Completed { uploads: 1, .. }
+    ));
+    assert!(store.get_meta(&ckpt_key).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_transfer_batch_aborts_early_on_consecutive_outage_errors() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("BoxRoot")).unwrap();
+    let (store, root, root_dir) = setup_root(&tmp, SyncMode::BackupUploadOnly);
+
+    for idx in 0..40usize {
+        fs::write(root_dir.join(format!("file_{idx:02}.txt")), b"payload").unwrap();
+    }
+
+    let server = MockServer::start().await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(move |_req: &wiremock::Request| {
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 503,
+                "message": "upstream outage"
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let client = BoxApiClient::new(
+        Arc::new(DummyAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            base_retry_delay: Duration::from_millis(1),
+            ..BoxApiConfig::default()
+        },
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client,
+        store.clone(),
+        TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 4,
+            heavy_lane_workers: 1,
+            heavy_threshold_bytes: 20 * 1024 * 1024,
+        }),
+        TransferConfig::default(),
+        test_policy(),
+    );
+
+    let err = engine
+        .reconcile_local_full_disk_diff(&root)
+        .await
+        .expect_err("persistent 503 outage must fail the batch");
+    assert!(
+        !matches!(err, ReconcileError::Cancelled),
+        "outage abort must return the real API error, not Cancelled: {err:?}"
+    );
+    let total_attempts = attempts.load(Ordering::SeqCst);
+    assert!(
+        (5..20).contains(&total_attempts),
+        "expected batch to abort early after ~5 consecutive 503 failures instead of hammering all 40 files; got {total_attempts}"
+    );
 }

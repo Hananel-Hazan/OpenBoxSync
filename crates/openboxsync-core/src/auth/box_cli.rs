@@ -985,6 +985,24 @@ impl AuthProvider for BoxCliBridgeProvider {
         Ok(token)
     }
 
+    async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
+        {
+            let guard = self.cached.lock().await;
+            let now = Utc::now().timestamp();
+            if let Some(ref entry) = *guard {
+                if entry.token != failed_token
+                    && now
+                        < entry
+                            .obtained_at
+                            .saturating_add(self.config.refresh_interval_secs)
+                {
+                    return Ok(entry.token.clone());
+                }
+            }
+        }
+        self.force_refresh().await
+    }
+
     async fn is_authenticated(&self) -> bool {
         {
             let guard = self.cached.lock().await;

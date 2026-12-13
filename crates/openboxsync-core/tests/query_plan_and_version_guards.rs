@@ -86,6 +86,36 @@ fn test_critical_sqlite_queries_never_degrade_to_full_table_scan() {
              WHERE parent_box_id = 'dir_001' AND sync_root_id = 1;",
         ),
         (
+            "direct_files_in_name_range_keyset_window",
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE parent_box_id = 'dir_001' AND sync_root_id = 1
+               AND name > 'a.txt' AND name <= 'm.txt'
+             ORDER BY name ASC;",
+        ),
+        (
+            "direct_tracked_subfolders_by_prefix",
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at
+             FROM tracked_items
+             WHERE sync_root_id = 1
+               AND item_type = 'folder'
+               AND rel_path >= 'Dept/'
+               AND rel_path < 'Dept0'
+             ORDER BY rel_path ASC;",
+        ),
+        (
+            "tracked_prefix_count_capped",
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM tracked_items
+                 WHERE sync_root_id = 1 AND rel_path >= 'Dept/' AND rel_path < 'Dept0'
+                 LIMIT 4097
+             );",
+        ),
+        (
             "direct_children_legacy_null_parent_partial_index",
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,

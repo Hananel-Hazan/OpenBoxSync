@@ -15,12 +15,11 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
+use ring::digest::{self as ring_digest, Context as RingDigestContext};
 use serde::{Deserialize, Serialize};
-use sha1::{Digest as Sha1Digest, Sha1};
-use sha2::Sha512;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{self, SeekFrom};
+use std::io::{self, Read as StdRead, Seek as StdSeek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -104,6 +103,30 @@ pub enum TransferError {
 
     #[error("invalid upload session assembly for {rel_path}: {detail}")]
     InvalidAssembly { rel_path: String, detail: String },
+
+    #[error("local source file changed while uploading {rel_path}: {detail}")]
+    LocalFileChangedDuringTransfer { rel_path: String, detail: String },
+}
+
+impl TransferError {
+    /// Returns `true` when this error reflects a transient local source-file race (vanished,
+    /// unreadable, replaced by a non-regular entry, or actively modified during read) that should
+    /// skip this file cleanly and retry on the next scan without aborting the enclosing root sync.
+    pub fn is_skippable_local_source_error(&self) -> bool {
+        match self {
+            Self::LocalFileChangedDuringTransfer { .. } => true,
+            Self::Io(err) => matches!(
+                err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::IsADirectory
+                    | io::ErrorKind::NotADirectory
+            ),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +186,171 @@ pub struct UploadOutcome {
     pub parts_reused: usize,
     pub parts_uploaded: usize,
     pub file_sha1_hex: String,
+    /// Byte length captured from the opened local source file descriptor before uploading.
+    pub source_size: u64,
+    /// Nanosecond mtime captured from the opened local source file descriptor before uploading.
+    pub source_mtime_ns: Option<i64>,
+    /// Device ID captured from the local source file before uploading (when available).
+    pub source_dev: Option<i64>,
+    /// Inode / Windows file index captured from the local source file before uploading (when available).
+    pub source_ino: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceFileSnapshot {
+    size: u64,
+    mtime_ns: Option<i64>,
+    dev: Option<i64>,
+    ino: Option<i64>,
+}
+
+/// Minimum file size (`256 MiB`) above which coarse 25% chunk-progress lines are emitted at `INFO`
+/// (smaller chunked files still log session start/completion at `INFO` and per-part progress at `DEBUG`).
+const CHUNK_PROGRESS_INFO_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+/// Persist chunked upload progress to SQLite at least on the first part, every 4 parts, every 5s,
+/// and unconditionally before returning any retryable error so interrupted uploads lose zero parts.
+const CHUNK_SESSION_PERSIST_PART_INTERVAL: usize = 4;
+const CHUNK_SESSION_PERSIST_TIME_INTERVAL: Duration = Duration::from_secs(5);
+
+struct StdFileDontNeedGuard(std::fs::File);
+
+impl Drop for StdFileDontNeedGuard {
+    fn drop(&mut self) {
+        advise_std_file_dontneed(&self.0, 0, 0);
+    }
+}
+
+/// Advises Linux that a read-only descriptor will be streamed sequentially so kernel readahead
+/// stays optimal on spinning disks and NVMe drives.
+#[inline]
+pub(crate) fn advise_std_file_sequential(file: &std::fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `posix_fadvise` is a thread-safe advisory kernel hint on an open descriptor.
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+/// Advises Linux to release clean page-cache pages for `[offset, offset + len)` (or the whole file
+/// when `len == 0`) after reading backup/hash data so multi-terabyte backups never bloat kernel
+/// file cache or push other workloads into swap.
+#[inline]
+pub(crate) fn advise_std_file_dontneed(file: &std::fs::File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if let (Ok(off), Ok(l)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
+            // SAFETY: `posix_fadvise(POSIX_FADV_DONTNEED)` only advises the kernel to drop clean
+            // cached pages for this open descriptor; it never alters file contents or dirty pages.
+            let _ =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), off, l, libc::POSIX_FADV_DONTNEED) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
+#[inline]
+fn advise_tokio_file_sequential(file: &tokio::fs::File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+#[inline]
+fn advise_tokio_file_dontneed(file: &tokio::fs::File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if let (Ok(off), Ok(l)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
+            let _ =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), off, l, libc::POSIX_FADV_DONTNEED) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, offset, len);
+}
+
+/// Opens a regular local file for reading without following symlinks (`O_NOFOLLOW` on Unix)
+/// and verifies the opened descriptor refers to a regular file.
+async fn open_regular_file_nofollow(path: &Path) -> io::Result<tokio::fs::File> {
+    let lmeta = tokio::fs::symlink_metadata(path).await?;
+    if !lmeta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("local path is not a regular file: {}", path.display()),
+        ));
+    }
+    let file = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(path).await {
+            Ok(f) => f,
+            Err(err) => {
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("local path is a symbolic link: {}", path.display()),
+                    ));
+                }
+                return Err(err);
+            }
+        }
+    };
+    let meta = file.metadata().await?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("opened path is not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+async fn snapshot_open_file(file: &tokio::fs::File, path: &Path) -> io::Result<SourceFileSnapshot> {
+    let meta = file.metadata().await?;
+    let mtime_ns = metadata_mtime_ns(&meta);
+    let (dev, ino) = file_identity_for_path(path, Some(&meta))
+        .map(|id| (Some(id.dev), Some(id.ino)))
+        .unwrap_or((None, None));
+    Ok(SourceFileSnapshot {
+        size: meta.len(),
+        mtime_ns,
+        dev,
+        ino,
+    })
+}
+
+async fn check_open_file_unchanged(
+    file: &tokio::fs::File,
+    rel_path: &str,
+    expected: SourceFileSnapshot,
+) -> Result<(), TransferError> {
+    let post = file.metadata().await?;
+    let post_size = post.len();
+    let post_mtime_ns = metadata_mtime_ns(&post);
+    if post_size != expected.size || post_mtime_ns != expected.mtime_ns {
+        return Err(TransferError::LocalFileChangedDuringTransfer {
+            rel_path: rel_path.to_string(),
+            detail: format!(
+                "size/mtime changed during read (before={}B/{:?}, after={}B/{:?})",
+                expected.size, expected.mtime_ns, post_size, post_mtime_ns
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -194,14 +382,89 @@ struct PersistedUploadState {
     parts: Vec<UploadedPart>,
 }
 
+/// Hardware-accelerated streaming SHA-1 hasher backed by BoringSSL (`ring::digest`: SHA-NI /
+/// AVX2 on x86_64, ARMv8 Crypto on AArch64) with zero extra crate dependencies.
+pub(crate) struct FastSha1(RingDigestContext);
+
+impl FastSha1 {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self(RingDigestContext::new(
+            &ring_digest::SHA1_FOR_LEGACY_USE_ONLY,
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    #[inline]
+    pub(crate) fn finalize(self) -> ring_digest::Digest {
+        self.0.finish()
+    }
+
+    #[inline]
+    pub(crate) fn digest(data: &[u8]) -> ring_digest::Digest {
+        ring_digest::digest(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY, data)
+    }
+}
+
+/// Hardware-accelerated streaming SHA-512 hasher backed by `ring::digest`.
+struct FastSha512(RingDigestContext);
+
+impl FastSha512 {
+    #[inline]
+    fn new() -> Self {
+        Self(RingDigestContext::new(&ring_digest::SHA512))
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    #[inline]
+    fn finalize(self) -> ring_digest::Digest {
+        self.0.finish()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn digest(data: &[u8]) -> ring_digest::Digest {
+        ring_digest::digest(&ring_digest::SHA512, data)
+    }
+}
+
+fn check_std_file_unchanged(
+    file: &std::fs::File,
+    rel_path: &str,
+    expected: SourceFileSnapshot,
+) -> Result<(), TransferError> {
+    let post = file.metadata()?;
+    let post_size = post.len();
+    let post_mtime_ns = metadata_mtime_ns(&post);
+    if post_size != expected.size || post_mtime_ns != expected.mtime_ns {
+        return Err(TransferError::LocalFileChangedDuringTransfer {
+            rel_path: rel_path.to_string(),
+            detail: format!(
+                "size/mtime changed during read (before={}B/{:?}, after={}B/{:?})",
+                expected.size, expected.mtime_ns, post_size, post_mtime_ns
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Computes whole-file SHA-1 (`hex`, `base64`) and size using bounded streaming reads.
 pub async fn compute_file_sha1(
     path: &Path,
     buf_size: usize,
 ) -> Result<(String, String, u64), TransferError> {
     let mut file = tokio::fs::File::open(path).await?;
+    advise_tokio_file_sequential(&file);
     let mut buf = vec![0u8; buf_size.max(4096)];
-    let mut hasher = Sha1::new();
+    let mut hasher = FastSha1::new();
     let mut total = 0u64;
 
     loop {
@@ -212,9 +475,14 @@ pub async fn compute_file_sha1(
         hasher.update(&buf[..n]);
         total += n as u64;
     }
+    advise_tokio_file_dontneed(&file, 0, 0);
 
     let digest = hasher.finalize();
-    Ok((hex::encode(digest), BASE64.encode(digest), total))
+    Ok((
+        hex::encode(digest.as_ref()),
+        BASE64.encode(digest.as_ref()),
+        total,
+    ))
 }
 
 /// Hashes a file into fixed `part_size` blocks in a single streaming pass with O(1) RAM.
@@ -232,6 +500,27 @@ async fn hash_file_parts_streaming_with_options(
     buf_size: usize,
     compute_sha512: bool,
 ) -> Result<FileHashManifest, TransferError> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let snap = snapshot_open_file(&file, path).await?;
+    hash_open_file_parts_streaming_with_options(
+        &mut file,
+        &path.to_string_lossy(),
+        snap,
+        part_size,
+        buf_size,
+        compute_sha512,
+    )
+    .await
+}
+
+async fn hash_open_file_parts_streaming_with_options(
+    file: &mut tokio::fs::File,
+    rel_path: &str,
+    expected: SourceFileSnapshot,
+    part_size: u64,
+    buf_size: usize,
+    compute_sha512: bool,
+) -> Result<FileHashManifest, TransferError> {
     if part_size == 0 {
         return Err(TransferError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -239,30 +528,42 @@ async fn hash_file_parts_streaming_with_options(
         )));
     }
 
-    let mut file = tokio::fs::File::open(path).await?;
-    let meta = file.metadata().await?;
-    let total_size = meta.len();
+    file.seek(SeekFrom::Start(0)).await?;
+    check_open_file_unchanged(file, rel_path, expected).await?;
+    advise_tokio_file_sequential(file);
+    let total_size = expected.size;
     let chunk_buf_len = buf_size.max(4096);
     let mut buf = vec![0u8; chunk_buf_len];
 
-    let mut file_sha1 = Sha1::new();
+    let mut file_sha1 = FastSha1::new();
     let mut parts = Vec::new();
     let mut offset = 0u64;
 
     while offset < total_size {
         let this_part_len = (total_size - offset).min(part_size);
-        let mut part_sha1 = Sha1::new();
-        let mut part_sha512 = compute_sha512.then(Sha512::new);
+        let mut part_sha1 = FastSha1::new();
+        let mut part_sha512 = compute_sha512.then(FastSha512::new);
         let mut remaining = this_part_len;
 
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
-            let n = file.read(&mut buf[..to_read]).await?;
+            let n = match file.read(&mut buf[..to_read]).await {
+                Ok(n) => n,
+                Err(err) => {
+                    advise_tokio_file_dontneed(file, 0, 0);
+                    return Err(TransferError::Io(err));
+                }
+            };
             if n == 0 {
-                return Err(TransferError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("unexpected EOF hashing {}", path.display()),
-                )));
+                advise_tokio_file_dontneed(file, 0, 0);
+                return Err(TransferError::LocalFileChangedDuringTransfer {
+                    rel_path: rel_path.to_string(),
+                    detail: format!(
+                        "file truncated while hashing at offset {} (expected {} bytes)",
+                        offset + (this_part_len - remaining),
+                        total_size
+                    ),
+                });
             }
             file_sha1.update(&buf[..n]);
             part_sha1.update(&buf[..n]);
@@ -271,27 +572,32 @@ async fn hash_file_parts_streaming_with_options(
             }
             remaining -= n as u64;
         }
+        advise_tokio_file_dontneed(file, offset, this_part_len);
 
         let p_sha1 = part_sha1.finalize();
         let sha512_hex = part_sha512
-            .map(|h| hex::encode(h.finalize()))
+            .map(|h| hex::encode(h.finalize().as_ref()))
             .unwrap_or_default();
         parts.push(PartHash {
             offset,
             size: this_part_len,
-            sha1_base64: BASE64.encode(p_sha1),
-            sha1_hex: hex::encode(p_sha1),
+            sha1_base64: BASE64.encode(p_sha1.as_ref()),
+            sha1_hex: hex::encode(p_sha1.as_ref()),
             sha512_hex,
         });
         offset += this_part_len;
     }
 
+    // Drop any trailing unaligned or kernel-readahead pages before returning.
+    advise_tokio_file_dontneed(file, 0, 0);
+    check_open_file_unchanged(file, rel_path, expected).await?;
+
     let f_sha1 = file_sha1.finalize();
     Ok(FileHashManifest {
         total_size,
         part_size,
-        file_sha1_base64: BASE64.encode(f_sha1),
-        file_sha1_hex: hex::encode(f_sha1),
+        file_sha1_base64: BASE64.encode(f_sha1.as_ref()),
+        file_sha1_hex: hex::encode(f_sha1.as_ref()),
         parts,
     })
 }
@@ -303,6 +609,20 @@ pub async fn upload_file_smart(
     req: &UploadRequest<'_>,
     config: &TransferConfig,
 ) -> Result<UploadOutcome, TransferError> {
+    let (outcome, _) =
+        upload_file_smart_with_activity_mode(client, store, req, config, true).await?;
+    Ok(outcome)
+}
+
+/// Uploads a local file and optionally returns its `NewActivityEntry` for callers that batch
+/// `TrackedItem` + `activity_log` writes into a single SQLite WAL transaction.
+pub(crate) async fn upload_file_smart_with_activity_mode(
+    client: &BoxApiClient,
+    store: &StateStore,
+    req: &UploadRequest<'_>,
+    config: &TransferConfig,
+    log_activity_inline: bool,
+) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
     let file_name = Path::new(req.rel_path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -314,22 +634,33 @@ pub async fn upload_file_smart(
         })?;
 
     let local_os_path = to_os_fs_path(req.local_path);
-    let meta = tokio::fs::symlink_metadata(&local_os_path).await?;
-    if !meta.file_type().is_file() {
-        return Err(TransferError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "local path is not a regular file: {}",
-                req.local_path.display()
-            ),
-        )));
-    }
-    let total_size = meta.len();
+    let mut file = open_regular_file_nofollow(&local_os_path).await?;
+    let pre_snap = snapshot_open_file(&file, &local_os_path).await?;
+    let total_size = pre_snap.size;
 
     if total_size < config.chunked_threshold_bytes {
-        let raw = tokio::fs::read(&local_os_path).await?;
+        // Bound read memory so a small file actively growing past the chunked threshold mid-read
+        // never triggers unbounded RAM allocation or sends a torn half-written payload.
+        let max_read = config.chunked_threshold_bytes.saturating_add(1);
+        let mut raw = Vec::with_capacity(total_size.min(4 * 1024 * 1024) as usize);
+        (&mut file).take(max_read).read_to_end(&mut raw).await?;
+        if raw.len() as u64 != total_size {
+            return Err(TransferError::LocalFileChangedDuringTransfer {
+                rel_path: req.rel_path.to_string(),
+                detail: format!(
+                    "file size changed during read (expected {total_size} bytes, read {} bytes)",
+                    raw.len()
+                ),
+            });
+        }
+        check_open_file_unchanged(&file, req.rel_path, pre_snap).await?;
+        if total_size > 0 {
+            advise_tokio_file_dontneed(&file, 0, 0);
+        }
+        drop(file);
+
         let actual_size = raw.len() as u64;
-        let file_sha1_hex = hex::encode(Sha1::digest(&raw));
+        let file_sha1_hex = hex::encode(FastSha1::digest(&raw).as_ref());
         let bytes = Bytes::from(raw);
         let entry = match req.existing_file_id {
             Some(file_id) => {
@@ -354,7 +685,7 @@ pub async fn upload_file_smart(
                     .await?
             }
         };
-        let _ = store.log_activity(&NewActivityEntry {
+        let activity = NewActivityEntry {
             level: ActivityLevel::Info,
             category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
             sync_root_id: Some(req.sync_root_id),
@@ -373,44 +704,78 @@ pub async fn upload_file_smart(
                 })
                 .to_string(),
             ),
-        });
-        return Ok(UploadOutcome {
-            entry,
-            used_chunked: false,
-            resumed_session: false,
-            total_parts: 1,
-            parts_reused: 0,
-            parts_uploaded: 1,
-            file_sha1_hex,
-        });
+        };
+        if log_activity_inline {
+            let _ = store.log_activity(&activity);
+        }
+        return Ok((
+            UploadOutcome {
+                entry,
+                used_chunked: false,
+                resumed_session: false,
+                total_parts: 1,
+                parts_reused: 0,
+                parts_uploaded: 1,
+                file_sha1_hex,
+                source_size: pre_snap.size,
+                source_mtime_ns: pre_snap.mtime_ns,
+                source_dev: pre_snap.dev,
+                source_ino: pre_snap.ino,
+            },
+            activity,
+        ));
     }
 
-    upload_file_chunked_delta(client, store, req, file_name, total_size, config).await
+    upload_file_chunked_delta(
+        client,
+        store,
+        req,
+        file_name,
+        file,
+        pre_snap,
+        config,
+        log_activity_inline,
+    )
+    .await
 }
 
+async fn abort_and_cleanup_session(
+    client: &BoxApiClient,
+    store: &StateStore,
+    abort_url: &str,
+    session_id: &str,
+) {
+    let _ = client.abort_upload_session_by_url(abort_url).await;
+    let _ = store.delete_transfer_session(session_id);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn upload_file_chunked_delta(
     client: &BoxApiClient,
     store: &StateStore,
     req: &UploadRequest<'_>,
     file_name: &str,
-    total_size: u64,
+    mut file: tokio::fs::File,
+    pre_snap: SourceFileSnapshot,
     config: &TransferConfig,
-) -> Result<UploadOutcome, TransferError> {
+    log_activity_inline: bool,
+) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
+    let total_size = pre_snap.size;
     let now = Utc::now();
     let (session_id, part_size, endpoints, expires_at, mut resumed_parts, resumed_session) =
         resolve_or_create_upload_session(client, store, req, file_name, total_size, now).await?;
 
-    let local_os_path = to_os_fs_path(req.local_path);
     let effective_concurrency =
         effective_part_upload_concurrency(config.part_upload_concurrency, part_size);
-    let plan_url = if config.enable_delta_plan {
+    // Box returns `session_endpoints.plan` even on brand-new file upload sessions where no
+    // prior Box file version exists to delta-reuse. Restrict `/plan` strictly to existing-file
+    // version updates so brand-new large files always stream in a single sequential pass.
+    let plan_url = if config.enable_delta_plan && req.existing_file_id.is_some() {
         endpoints.plan.clone().or_else(|| {
-            req.existing_file_id.map(|_| {
-                format!(
-                    "{}/api/2.0/files/upload_sessions/{session_id}/plan",
-                    client.config().upload_base_url.trim_end_matches('/')
-                )
-            })
+            Some(format!(
+                "{}/api/2.0/files/upload_sessions/{session_id}/plan",
+                client.config().upload_base_url.trim_end_matches('/')
+            ))
         })
     } else {
         None
@@ -424,8 +789,9 @@ async fn upload_file_chunked_delta(
 
     if plan_url.is_none() && resumed_parts.is_empty() && total_size > 0 && part_size > 0 {
         // Single-pass streaming upload for brand-new large files: reads each chunk sequentially
-        // once, updates the whole-file SHA-1 incrementally without computing unused SHA-512, and
-        // starts uploading part 0 immediately with bounded in-flight memory (<= 32 MiB).
+        // once from the already-opened FD, updates whole-file SHA-1 incrementally without unused
+        // SHA-512, verifies the source file did not mutate in-place between chunks, and starts
+        // uploading part 0 immediately with bounded in-flight memory (<= 32 MiB).
         total_parts = total_size.div_ceil(part_size) as usize;
         parts_uploaded = total_parts;
         tracing::info!(
@@ -445,9 +811,9 @@ async fn upload_file_chunked_delta(
             client,
             store,
             req,
-            &local_os_path,
+            file,
+            pre_snap,
             &session_id,
-            total_size,
             part_size,
             total_parts,
             &endpoints,
@@ -457,13 +823,25 @@ async fn upload_file_chunked_delta(
         )
         .await?;
     } else {
-        manifest = hash_file_parts_streaming_with_options(
-            &local_os_path,
+        manifest = match hash_open_file_parts_streaming_with_options(
+            &mut file,
+            req.rel_path,
+            pre_snap,
             part_size,
             config.hash_buffer_bytes,
             plan_url.is_some(),
         )
-        .await?;
+        .await
+        {
+            Ok(m) => m,
+            Err(err) if err.is_skippable_local_source_error() => {
+                abort_and_cleanup_session(client, store, &endpoints.abort, &session_id).await;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        #[cfg(not(target_os = "linux"))]
+        drop(file);
         total_parts = manifest.parts.len();
 
         // Seed any parts already uploaded in an interrupted session if their size still matches.
@@ -542,7 +920,7 @@ async fn upload_file_chunked_delta(
         );
 
         if !misses_to_upload.is_empty() {
-            upload_missing_parts_chunked(
+            let res = upload_missing_parts_chunked(
                 client,
                 store,
                 req,
@@ -556,7 +934,22 @@ async fn upload_file_chunked_delta(
                 misses_to_upload,
                 &mut part_map,
             )
-            .await?;
+            .await;
+            #[cfg(target_os = "linux")]
+            {
+                // All concurrent part readers have finished; evict any kernel readahead or
+                // previously locked pages across the full inode so multi-part uploads leave 0 B
+                // pinned in `inactive_file`.
+                advise_tokio_file_dontneed(&file, 0, 0);
+                drop(file);
+            }
+            res?;
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                advise_tokio_file_dontneed(&file, 0, 0);
+                drop(file);
+            }
         }
     }
 
@@ -777,7 +1170,7 @@ async fn upload_file_chunked_delta(
     };
 
     let _ = store.delete_transfer_session(&session_id);
-    let _ = store.log_activity(&NewActivityEntry {
+    let activity = NewActivityEntry {
         level: ActivityLevel::Info,
         category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
         sync_root_id: Some(req.sync_root_id),
@@ -796,7 +1189,10 @@ async fn upload_file_chunked_delta(
             })
             .to_string(),
         ),
-    });
+    };
+    if log_activity_inline {
+        let _ = store.log_activity(&activity);
+    }
     tracing::info!(
         rel_path = req.rel_path,
         box_id = %entry.id,
@@ -807,15 +1203,22 @@ async fn upload_file_chunked_delta(
         "completed chunked Box upload"
     );
 
-    Ok(UploadOutcome {
-        entry,
-        used_chunked: true,
-        resumed_session,
-        total_parts,
-        parts_reused,
-        parts_uploaded,
-        file_sha1_hex: manifest.file_sha1_hex,
-    })
+    Ok((
+        UploadOutcome {
+            entry,
+            used_chunked: true,
+            resumed_session,
+            total_parts,
+            parts_reused,
+            parts_uploaded,
+            file_sha1_hex: manifest.file_sha1_hex,
+            source_size: pre_snap.size,
+            source_mtime_ns: pre_snap.mtime_ns,
+            source_dev: pre_snap.dev,
+            source_ino: pre_snap.ino,
+        },
+        activity,
+    ))
 }
 
 async fn reconcile_committed_session_entry(
@@ -878,14 +1281,25 @@ fn is_commit_parts_mismatch_error(err: &BoxApiError) -> bool {
     }
 }
 
+enum StreamChunkMsg {
+    Chunk {
+        part: PartHash,
+        bytes: Bytes,
+    },
+    Finished {
+        file_sha1_base64: String,
+        file_sha1_hex: String,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_parts_single_pass_streaming(
     client: &BoxApiClient,
     store: &StateStore,
     req: &UploadRequest<'_>,
-    local_os_path: &Path,
+    file: tokio::fs::File,
+    pre_snap: SourceFileSnapshot,
     session_id: &str,
-    total_size: u64,
     part_size: u64,
     total_parts: usize,
     endpoints: &UploadSessionEndpoints,
@@ -893,91 +1307,229 @@ async fn upload_parts_single_pass_streaming(
     effective_concurrency: usize,
     part_map: &mut BTreeMap<u64, UploadedPart>,
 ) -> Result<FileHashManifest, TransferError> {
-    let mut file = tokio::fs::File::open(local_os_path).await?;
-    let mut file_sha1 = Sha1::new();
-    let mut parts = Vec::with_capacity(total_parts);
-    let mut offset = 0u64;
-    let mut in_flight = FuturesUnordered::new();
-    let mut uploaded_so_far = 0usize;
-    let max_in_flight = effective_concurrency.max(1);
-    let log_every = (total_parts / 10).clamp(1, 10);
+    let total_size = pre_snap.size;
+    let std_file = file.into_std().await;
+    let rel_path_owned = req.rel_path.to_string();
 
-    while offset < total_size || !in_flight.is_empty() {
-        while offset < total_size && in_flight.len() < max_in_flight {
+    // Bounded 1-slot lookahead channel overlaps sequential disk read + hardware SHA-1 hashing of
+    // chunk `N+1` on a blocking thread with concurrent HTTPS uploads of chunks `<= N` on Tokio,
+    // without blocking async runtime workers and within strict bounded memory.
+    let (chunk_tx, mut chunk_rx) =
+        tokio::sync::mpsc::channel::<Result<StreamChunkMsg, TransferError>>(1);
+    let producer = tokio::task::spawn_blocking(move || {
+        let mut std_file_guard = StdFileDontNeedGuard(std_file);
+        let std_file = &mut std_file_guard.0;
+        if let Err(err) = std_file.seek(SeekFrom::Start(0)) {
+            let _ = chunk_tx.blocking_send(Err(TransferError::Io(err)));
+            return;
+        }
+        if let Err(err) = check_std_file_unchanged(std_file, &rel_path_owned, pre_snap) {
+            let _ = chunk_tx.blocking_send(Err(err));
+            return;
+        }
+        advise_std_file_sequential(std_file);
+
+        let mut file_sha1 = FastSha1::new();
+        let mut offset = 0u64;
+        while offset < total_size {
             let this_part_len = (total_size - offset).min(part_size);
             let mut buf = vec![0u8; this_part_len as usize];
             let mut filled = 0usize;
             while filled < buf.len() {
-                let n = file.read(&mut buf[filled..]).await?;
-                if n == 0 {
-                    return Err(TransferError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "unexpected EOF streaming {} at offset {}",
-                            req.local_path.display(),
-                            offset + filled as u64
-                        ),
-                    )));
+                match std_file.read(&mut buf[filled..]) {
+                    Ok(0) => {
+                        let _ = chunk_tx.blocking_send(Err(
+                            TransferError::LocalFileChangedDuringTransfer {
+                                rel_path: rel_path_owned,
+                                detail: format!(
+                                    "file truncated while streaming at offset {} (expected {} bytes)",
+                                    offset + filled as u64,
+                                    total_size
+                                ),
+                            },
+                        ));
+                        return;
+                    }
+                    Ok(n) => filled += n,
+                    Err(io_err) => {
+                        let _ = chunk_tx.blocking_send(Err(TransferError::Io(io_err)));
+                        return;
+                    }
                 }
-                filled += n;
             }
+            if let Err(err) = check_std_file_unchanged(std_file, &rel_path_owned, pre_snap) {
+                let _ = chunk_tx.blocking_send(Err(err));
+                return;
+            }
+            advise_std_file_dontneed(std_file, offset, this_part_len);
+
             file_sha1.update(&buf);
-            let p_sha1 = Sha1::digest(&buf);
-            let p_sha1_b64 = BASE64.encode(p_sha1);
-            let p_sha1_hex = hex::encode(p_sha1);
-            parts.push(PartHash {
+            let p_sha1 = FastSha1::digest(&buf);
+            let part = PartHash {
                 offset,
                 size: this_part_len,
-                sha1_base64: p_sha1_b64.clone(),
-                sha1_hex: p_sha1_hex,
+                sha1_base64: BASE64.encode(p_sha1.as_ref()),
+                sha1_hex: hex::encode(p_sha1.as_ref()),
                 sha512_hex: String::new(),
-            });
-
-            let part_offset = offset;
-            let upload_url = endpoints.upload_part.clone();
-            let chunk = Bytes::from(buf);
-            in_flight.push(async move {
-                client
-                    .upload_session_part(&upload_url, part_offset, total_size, &p_sha1_b64, chunk)
-                    .await
-                    .map_err(TransferError::Api)
-            });
+            };
+            if chunk_tx
+                .blocking_send(Ok(StreamChunkMsg::Chunk {
+                    part,
+                    bytes: Bytes::from(buf),
+                }))
+                .is_err()
+            {
+                return;
+            }
             offset += this_part_len;
+        }
+        let f_sha1 = file_sha1.finalize();
+        let _ = chunk_tx.blocking_send(Ok(StreamChunkMsg::Finished {
+            file_sha1_base64: BASE64.encode(f_sha1.as_ref()),
+            file_sha1_hex: hex::encode(f_sha1.as_ref()),
+        }));
+    });
+
+    let mut parts = Vec::with_capacity(total_parts);
+    let mut in_flight = FuturesUnordered::new();
+    let mut uploaded_so_far = 0usize;
+    let max_in_flight = effective_concurrency.max(1);
+    let info_log_every = (total_parts / 4).max(1);
+    let log_info_milestones = total_size >= CHUNK_PROGRESS_INFO_THRESHOLD_BYTES && total_parts >= 4;
+    let mut last_session_persist: Option<tokio::time::Instant> = None;
+    let mut parts_since_persist = 0usize;
+    let mut producer_done = false;
+    let mut final_file_sha1: Option<(String, String)> = None;
+
+    while !producer_done || !in_flight.is_empty() {
+        while !producer_done && in_flight.len() < max_in_flight {
+            match chunk_rx.recv().await {
+                Some(Ok(StreamChunkMsg::Chunk { part, bytes })) => {
+                    let part_offset = part.offset;
+                    let p_sha1_b64 = part.sha1_base64.clone();
+                    parts.push(part);
+                    let upload_url = endpoints.upload_part.clone();
+                    in_flight.push(async move {
+                        client
+                            .upload_session_part(
+                                &upload_url,
+                                part_offset,
+                                total_size,
+                                &p_sha1_b64,
+                                bytes,
+                            )
+                            .await
+                            .map_err(TransferError::Api)
+                    });
+                }
+                Some(Ok(StreamChunkMsg::Finished {
+                    file_sha1_base64,
+                    file_sha1_hex,
+                })) => {
+                    final_file_sha1 = Some((file_sha1_base64, file_sha1_hex));
+                    producer_done = true;
+                }
+                Some(Err(err)) => {
+                    drop(in_flight);
+                    drop(chunk_rx);
+                    let _ = producer.await;
+                    if err.is_skippable_local_source_error() {
+                        abort_and_cleanup_session(client, store, &endpoints.abort, session_id)
+                            .await;
+                    } else if parts_since_persist > 0 {
+                        let _ = persist_upload_session(
+                            store,
+                            req,
+                            session_id,
+                            total_size,
+                            part_size,
+                            endpoints,
+                            part_map,
+                            expires_at,
+                            Utc::now(),
+                        );
+                    }
+                    return Err(err);
+                }
+                None => {
+                    producer_done = true;
+                }
+            }
         }
 
         if let Some(res) = in_flight.next().await {
             let uploaded = match res {
                 Ok(u) => u,
                 Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
-                    let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-                    let _ = store.delete_transfer_session(session_id);
+                    drop(in_flight);
+                    drop(chunk_rx);
+                    let _ = producer.await;
+                    abort_and_cleanup_session(client, store, &endpoints.abort, session_id).await;
                     return Err(TransferError::Api(api_err));
                 }
                 Err(TransferError::Api(BoxApiError::NotFound(msg))) => {
+                    drop(in_flight);
+                    drop(chunk_rx);
+                    let _ = producer.await;
                     let _ = store.delete_transfer_session(session_id);
                     return Err(TransferError::Api(BoxApiError::NotFound(msg)));
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    drop(in_flight);
+                    drop(chunk_rx);
+                    let _ = producer.await;
+                    if parts_since_persist > 0 {
+                        let _ = persist_upload_session(
+                            store,
+                            req,
+                            session_id,
+                            total_size,
+                            part_size,
+                            endpoints,
+                            part_map,
+                            expires_at,
+                            Utc::now(),
+                        );
+                    }
+                    return Err(err);
+                }
             };
             part_map.insert(uploaded.offset, uploaded);
-            persist_upload_session(
-                store,
-                req,
-                session_id,
-                total_size,
-                part_size,
-                endpoints,
-                part_map,
-                expires_at,
-                Utc::now(),
-            )?;
             uploaded_so_far += 1;
-            if total_parts >= 4
-                && (uploaded_so_far == 1
-                    || uploaded_so_far == total_parts
-                    || uploaded_so_far.is_multiple_of(log_every))
+            parts_since_persist += 1;
+            let should_persist = last_session_persist.is_none()
+                || parts_since_persist >= CHUNK_SESSION_PERSIST_PART_INTERVAL
+                || last_session_persist
+                    .is_some_and(|t| t.elapsed() >= CHUNK_SESSION_PERSIST_TIME_INTERVAL);
+            if should_persist {
+                persist_upload_session(
+                    store,
+                    req,
+                    session_id,
+                    total_size,
+                    part_size,
+                    endpoints,
+                    part_map,
+                    expires_at,
+                    Utc::now(),
+                )?;
+                last_session_persist = Some(tokio::time::Instant::now());
+                parts_since_persist = 0;
+            }
+            if log_info_milestones
+                && (uploaded_so_far == total_parts
+                    || uploaded_so_far.is_multiple_of(info_log_every))
             {
                 tracing::info!(
+                    rel_path = req.rel_path,
+                    session_id,
+                    parts_completed = part_map.len(),
+                    total_parts,
+                    uploaded_this_run = uploaded_so_far,
+                    "chunked upload progress"
+                );
+            } else {
+                tracing::debug!(
                     rel_path = req.rel_path,
                     session_id,
                     parts_completed = part_map.len(),
@@ -989,12 +1541,18 @@ async fn upload_parts_single_pass_streaming(
         }
     }
 
-    let f_sha1 = file_sha1.finalize();
+    drop(chunk_rx);
+    let _ = producer.await;
+    let (file_sha1_base64, file_sha1_hex) = final_file_sha1.ok_or_else(|| {
+        TransferError::Io(io::Error::other(
+            "chunked upload reader exited before producing whole-file SHA-1",
+        ))
+    })?;
     Ok(FileHashManifest {
         total_size,
         part_size,
-        file_sha1_base64: BASE64.encode(f_sha1),
-        file_sha1_hex: hex::encode(f_sha1),
+        file_sha1_base64,
+        file_sha1_hex,
         parts,
     })
 }
@@ -1022,13 +1580,38 @@ async fn upload_missing_parts_chunked(
         let permit_sem = Arc::clone(&sem);
         let upload_url = endpoints.upload_part.clone();
         let local_path = to_os_fs_path(req.local_path);
+        let rel_path_owned = req.rel_path.to_string();
 
         futs.push(async move {
             let _permit = permit_sem
                 .acquire_owned()
                 .await
                 .map_err(|_| TransferError::Io(io::Error::other("semaphore closed")))?;
-            let chunk = read_file_range(&local_path, part.offset, part.size as usize).await?;
+            let chunk = match read_file_range(&local_path, part.offset, part.size as usize).await {
+                Ok(c) => c,
+                Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(TransferError::LocalFileChangedDuringTransfer {
+                        rel_path: rel_path_owned,
+                        detail: format!(
+                            "file truncated before reading part at offset {} ({} bytes)",
+                            part.offset, part.size
+                        ),
+                    });
+                }
+                Err(io_err) => return Err(TransferError::Io(io_err)),
+            };
+            // Verify the part still matches the Pass-1 hash BEFORE uploading so in-place edits
+            // never send mismatched bytes to Box or produce torn multi-part commits.
+            let actual_b64 = BASE64.encode(FastSha1::digest(&chunk).as_ref());
+            if actual_b64 != part.sha1_base64 {
+                return Err(TransferError::LocalFileChangedDuringTransfer {
+                    rel_path: rel_path_owned,
+                    detail: format!(
+                        "part bytes at offset {} changed between hashing and upload",
+                        part.offset
+                    ),
+                });
+            }
             let uploaded = client
                 .upload_session_part(
                     &upload_url,
@@ -1043,42 +1626,84 @@ async fn upload_missing_parts_chunked(
     }
 
     let mut uploaded_so_far = 0usize;
-    let log_every = (parts_to_upload / 10).clamp(1, 10);
+    let info_log_every = (parts_to_upload / 4).max(1);
+    let log_info_milestones =
+        total_size >= CHUNK_PROGRESS_INFO_THRESHOLD_BYTES && parts_to_upload >= 4;
+    let mut last_session_persist: Option<tokio::time::Instant> = None;
+    let mut parts_since_persist = 0usize;
     while let Some(res) = futs.next().await {
         let uploaded = match res {
             Ok(u) => u,
+            Err(err) if err.is_skippable_local_source_error() => {
+                drop(futs);
+                abort_and_cleanup_session(client, store, &endpoints.abort, session_id).await;
+                return Err(err);
+            }
             Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
-                let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-                let _ = store.delete_transfer_session(session_id);
+                drop(futs);
+                abort_and_cleanup_session(client, store, &endpoints.abort, session_id).await;
                 return Err(TransferError::Api(api_err));
             }
             Err(TransferError::Api(BoxApiError::NotFound(msg))) => {
                 // Server-side upload session disappeared/expired; drop stale SQLite row so
                 // the next retry creates a fresh session cleanly.
+                drop(futs);
                 let _ = store.delete_transfer_session(session_id);
                 return Err(TransferError::Api(BoxApiError::NotFound(msg)));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if parts_since_persist > 0 {
+                    let _ = persist_upload_session(
+                        store,
+                        req,
+                        session_id,
+                        total_size,
+                        part_size,
+                        endpoints,
+                        part_map,
+                        expires_at,
+                        Utc::now(),
+                    );
+                }
+                return Err(err);
+            }
         };
         part_map.insert(uploaded.offset, uploaded);
-        persist_upload_session(
-            store,
-            req,
-            session_id,
-            total_size,
-            part_size,
-            endpoints,
-            part_map,
-            expires_at,
-            Utc::now(),
-        )?;
         uploaded_so_far += 1;
-        if parts_to_upload >= 4
-            && (uploaded_so_far == 1
-                || uploaded_so_far == parts_to_upload
-                || uploaded_so_far.is_multiple_of(log_every))
+        parts_since_persist += 1;
+        let should_persist = last_session_persist.is_none()
+            || parts_since_persist >= CHUNK_SESSION_PERSIST_PART_INTERVAL
+            || last_session_persist
+                .is_some_and(|t| t.elapsed() >= CHUNK_SESSION_PERSIST_TIME_INTERVAL);
+        if should_persist {
+            persist_upload_session(
+                store,
+                req,
+                session_id,
+                total_size,
+                part_size,
+                endpoints,
+                part_map,
+                expires_at,
+                Utc::now(),
+            )?;
+            last_session_persist = Some(tokio::time::Instant::now());
+            parts_since_persist = 0;
+        }
+        if log_info_milestones
+            && (uploaded_so_far == parts_to_upload
+                || uploaded_so_far.is_multiple_of(info_log_every))
         {
             tracing::info!(
+                rel_path = req.rel_path,
+                session_id,
+                parts_completed = part_map.len(),
+                total_parts,
+                uploaded_this_run = uploaded_so_far,
+                "chunked upload progress"
+            );
+        } else {
+            tracing::debug!(
                 rel_path = req.rel_path,
                 session_id,
                 parts_completed = part_map.len(),
@@ -1342,10 +1967,13 @@ fn validate_part_coverage(
 }
 
 async fn read_file_range(path: &Path, offset: u64, len: usize) -> io::Result<Bytes> {
-    let mut file = tokio::fs::File::open(path).await?;
+    let mut file = open_regular_file_nofollow(path).await?;
     file.seek(SeekFrom::Start(offset)).await?;
     let mut buf = vec![0u8; len];
     file.read_exact(&mut buf).await?;
+    if len > 0 {
+        advise_tokio_file_dontneed(&file, offset, len as u64);
+    }
     Ok(Bytes::from(buf))
 }
 
@@ -1362,7 +1990,7 @@ pub fn boxpart_path_for(target_path: &Path) -> PathBuf {
     let part_name = if candidate.len() <= 250 {
         candidate
     } else {
-        let digest = hex::encode(Sha1::digest(file_name.as_bytes()));
+        let digest = hex::encode(FastSha1::digest(file_name.as_bytes()).as_ref());
         format!(".obs-part-{}.boxpart", &digest[..16])
     };
     match target_path.parent() {
@@ -1630,7 +2258,7 @@ async fn stream_response_to_file(
             .await?
     };
 
-    let mut hasher = (!append).then(Sha1::new);
+    let mut hasher = (!append).then(FastSha1::new);
     let mut written: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
@@ -1654,7 +2282,7 @@ async fn stream_response_to_file(
     }
     file.flush().await?;
     file.sync_all().await?;
-    Ok(hasher.map(|h| (hex::encode(h.finalize()), written)))
+    Ok(hasher.map(|h| (hex::encode(h.finalize().as_ref()), written)))
 }
 
 pub fn metadata_mtime_ns(meta: &fs::Metadata) -> Option<i64> {
@@ -1694,10 +2322,11 @@ mod tests {
         assert_eq!(manifest.parts[4].offset, 4 * part_size);
         assert_eq!(manifest.parts[4].size, 12345);
 
-        let expected_full = hex::encode(Sha1::digest(&payload));
+        let expected_full = hex::encode(FastSha1::digest(&payload).as_ref());
         assert_eq!(manifest.file_sha1_hex, expected_full);
 
-        let expected_p4_sha512 = hex::encode(Sha512::digest(&payload[(4 * part_size as usize)..]));
+        let expected_p4_sha512 =
+            hex::encode(FastSha512::digest(&payload[(4 * part_size as usize)..]).as_ref());
         assert_eq!(manifest.parts[4].sha512_hex, expected_p4_sha512);
     }
 
@@ -1770,7 +2399,7 @@ mod tests {
         .unwrap();
 
         let payload = b"complete-416-payload";
-        let sha1 = hex::encode(Sha1::digest(payload));
+        let sha1 = hex::encode(FastSha1::digest(payload).as_ref());
         let target_ok = sync_dir.join("ok.bin");
         fs::write(boxpart_path_for(&target_ok), payload).unwrap();
 
@@ -1910,7 +2539,7 @@ mod tests {
         .unwrap();
 
         let payload = b"timestamp-preserved-content";
-        let sha1 = hex::encode(Sha1::digest(payload));
+        let sha1 = hex::encode(FastSha1::digest(payload).as_ref());
         let remote_ts = "2023-03-14T15:09:26-04:00"; // 2023-03-14T19:09:26Z = 1678820966
         let expected_secs = 1_678_820_966u64;
 

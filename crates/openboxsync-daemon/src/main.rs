@@ -2,6 +2,10 @@ mod cli_headless;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 use cli_headless::{
     run_auth_test_command, run_bandwidth_command, run_conflicts_command,
     run_deselect_subtree_command, run_ls_command, run_recovery_command, run_restore_command,
@@ -230,7 +234,7 @@ enum IgnoreSubcommand {
     Add(IgnoreAddArgs),
     /// Remove a global or per-folder ignore rule by ID or pattern
     Remove(IgnoreRemoveArgs),
-    /// List or toggle curated ignore preset packs (`python_ml_caches`, `build_outputs`, `ide_metadata`, `logs_and_temp`, `git_repositories`)
+    /// List or toggle curated ignore preset packs (`python_ml_caches`, `build_outputs`, `ide_metadata`, `logs_and_temp`, `git_repositories`, `env_and_system_caches`)
     Preset(IgnorePresetArgs),
     /// Test whether a sample path is ignored (and optionally preview a draft pattern before saving)
     Test(IgnoreTestArgs),
@@ -701,9 +705,28 @@ fn raise_open_file_limit() {
 #[cfg(not(unix))]
 fn raise_open_file_limit() {}
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Caps Tokio async worker threads for the background sync daemon so high-core servers (32-128+
+/// threads) do not spawn dozens of idle runtime threads and glibc malloc arenas for a 4-8 stream
+/// network I/O workload.
+fn daemon_tokio_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 4)
+}
+
+fn main() -> Result<()> {
     raise_open_file_limit();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(daemon_tokio_worker_threads())
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     let system_mode = is_system_mode_enabled(cli.system);
     let headless_mode = system_mode || is_headless_environment(cli.headless);
@@ -3444,7 +3467,7 @@ async fn run_ignore_command(
 
             let preset = IgnorePresetId::parse(raw_preset).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Unknown ignore preset '{raw_preset}'. Valid presets: python_ml_caches, build_outputs, ide_metadata, logs_and_temp, git_repositories"
+                    "Unknown ignore preset '{raw_preset}'. Valid presets: python_ml_caches, build_outputs, ide_metadata, logs_and_temp, git_repositories, env_and_system_caches"
                 )
             })?;
             if !p_args.enable && !p_args.disable {
@@ -3556,7 +3579,9 @@ fn apply_offline_ignore_mutation(
     use openboxsync_core::ignore::{
         classify_boxignore_diff, BoxignoreDiffKind, BOXIGNORE_FILENAME,
     };
-    use openboxsync_core::startup::read_root_marker;
+    use openboxsync_core::ipc::clear_stale_circuit_breaker_report;
+    use openboxsync_core::reconciler::{clear_backup_scan_checkpoint, ReconcilePolicy};
+    use openboxsync_core::startup::read_root_marker_for_root;
     use openboxsync_daemon::ops::DurableOpPayload;
 
     let mut target_root_id: Option<i64> = None;
@@ -3644,9 +3669,12 @@ fn apply_offline_ignore_mutation(
             let root = store
                 .get_sync_root(root_id)?
                 .ok_or_else(|| anyhow::anyhow!("Sync root #{root_id} not found"))?;
-            if root.sync_mode == SyncMode::OnlineOnly {
+            if matches!(
+                root.sync_mode,
+                SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+            ) {
                 bail!(
-                    "Online-Only mounts use global or per-folder ignore rules in Settings instead of a local .boxignore file"
+                    "Online-Only and One-Way Backup folders use global or per-folder ignore rules instead of writing a local .boxignore file"
                 );
             }
             for raw_line in content.lines() {
@@ -3682,7 +3710,9 @@ fn apply_offline_ignore_mutation(
             continue;
         }
         let eff = effective_sync_root_path(&r);
-        if read_root_marker(eff).is_ok_and(|m| m.uuid == r.root_marker_uuid) {
+        if read_root_marker_for_root(&r, eff, store.state_root_dir().as_deref())
+            .is_ok_and(|m| m.uuid == r.root_marker_uuid)
+        {
             let rep = store.untrack_ignored_items_for_root(r.id, eff, &[])?;
             untracked_files += rep.untracked_files;
             untracked_folders += rep.untracked_folders;
@@ -3715,6 +3745,9 @@ fn apply_offline_ignore_mutation(
                 }
             }
             if is_relaxing {
+                if r.sync_mode == SyncMode::BackupUploadOnly {
+                    clear_backup_scan_checkpoint(store, r.id);
+                }
                 let payload = DurableOpPayload::SyncNow {
                     root_id: Some(r.id),
                 };
@@ -3735,6 +3768,14 @@ fn apply_offline_ignore_mutation(
         }
     }
 
+    let mut message = summary;
+    if let Some((_, reason)) = clear_stale_circuit_breaker_report(
+        store,
+        ReconcilePolicy::default().max_local_deletes_per_batch,
+    ) {
+        message.push_str(&format!(" (cleared outdated safety pause: {reason})"));
+    }
+
     let snapshot = build_ignore_rules_snapshot(store)?;
     Ok(IgnoreRulesUpdateResultDto {
         snapshot,
@@ -3743,7 +3784,7 @@ fn apply_offline_ignore_mutation(
         untracked_bytes,
         unwatched_dirs: 0,
         queued_rescans,
-        message: summary,
+        message,
         status: None,
     })
 }

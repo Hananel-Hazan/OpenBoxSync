@@ -2737,6 +2737,13 @@ impl StartupValidator {
             None => AuthHealth::NotChecked,
             Some(provider) => match provider.access_token().await {
                 Ok(_) => AuthHealth::Healthy,
+                Err(err) if err.is_transient() => {
+                    tracing::warn!(
+                        error = %err,
+                        "startup Box token check hit transient server/network error; deferring auth check instead of marking credentials revoked"
+                    );
+                    AuthHealth::NotChecked
+                }
                 Err(err) => AuthHealth::NeedsReauth(err.to_string()),
             },
         };

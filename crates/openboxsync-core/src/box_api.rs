@@ -22,9 +22,9 @@ use reqwest::header::{
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, Response, StatusCode};
+use ring::digest as ring_digest;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
-use sha1::{Digest as _, Sha1};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -193,6 +193,9 @@ pub enum BoxApiError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("Box API request cancelled")]
+    Cancelled,
 }
 
 impl BoxApiError {
@@ -527,9 +530,11 @@ enum RateLimitBucket {
 /// and local tests at full speed.
 const INITIAL_UPLOAD_WRITE_MIN_INTERVAL: Duration = Duration::from_millis(255);
 const MAX_UPLOAD_WRITE_MIN_INTERVAL: Duration = Duration::from_millis(1000);
+const UPLOAD_WRITE_LEARNED_FLOOR_CAP: Duration = Duration::from_millis(320);
 const UPLOAD_WRITE_STEP_UP_COOLDOWN: Duration = Duration::from_secs(15);
 const UPLOAD_WRITE_RELAX_AFTER_QUIET: Duration = Duration::from_secs(300);
-const UPLOAD_WRITE_RELAX_STEP_INTERVAL: Duration = Duration::from_secs(60);
+const UPLOAD_WRITE_RELAX_STEP_INTERVAL: Duration = Duration::from_secs(120);
+const UPLOAD_WRITE_IDLE_RESET_AFTER: Duration = Duration::from_secs(1800);
 const UPLOAD_WRITE_MIN_RELAX_FLOOR: Duration = Duration::from_millis(50);
 
 fn rate_limit_bucket_for_request(method: &reqwest::Method, url: &reqwest::Url) -> RateLimitBucket {
@@ -552,7 +557,11 @@ struct RateLimitThrottleState {
     cooldown_until: Option<tokio::time::Instant>,
     upload_write_cooldown_until: Option<tokio::time::Instant>,
     upload_write_min_interval: Duration,
+    /// Learned steady-state spacing floor derived from real quota-window `429` responses so
+    /// continuous bulk uploads do not sawtooth back past Box's ~240/min ceiling every 5 minutes.
+    upload_write_learned_floor: Duration,
     next_upload_write_slot: Option<tokio::time::Instant>,
+    last_upload_write_request_at: Option<tokio::time::Instant>,
     last_upload_write_429_at: Option<tokio::time::Instant>,
     last_upload_write_step_up_at: Option<tokio::time::Instant>,
     last_upload_write_relax_at: Option<tokio::time::Instant>,
@@ -732,6 +741,8 @@ pub struct BoxApiClient {
     telemetry: Arc<BoxApiTelemetry>,
     /// Shared optional upload/download bandwidth limiter (`0` = unlimited).
     bandwidth: Arc<BandwidthLimiter>,
+    /// Client-wide shutdown cancellation signal so active `429`/retry sleeps abort immediately on stop.
+    shutdown_cancel: CancelSignal,
 }
 
 impl BoxApiClient {
@@ -743,7 +754,9 @@ impl BoxApiClient {
             .read_timeout(config.request_timeout)
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(60))
+            .tcp_nodelay(true)
             .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_adaptive_window(true)
             .http2_keep_alive_interval(Some(Duration::from_secs(30)))
             .http2_keep_alive_timeout(Duration::from_secs(20))
             .build()
@@ -766,12 +779,25 @@ impl BoxApiClient {
             rate_limit_state: Arc::new(Mutex::new(RateLimitThrottleState::default())),
             telemetry: Arc::new(BoxApiTelemetry::default()),
             bandwidth: Arc::new(BandwidthLimiter::default()),
+            shutdown_cancel: CancelSignal::new(),
         })
     }
 
     pub fn with_bandwidth_limiter(mut self, limiter: Arc<BandwidthLimiter>) -> Self {
         self.bandwidth = limiter;
         self
+    }
+
+    /// Attaches a shared daemon shutdown [`CancelSignal`] so in-flight HTTP retries, `429`
+    /// cooldown sleeps, and upload pacing waits unwind immediately during graceful shutdown.
+    pub fn with_shutdown_cancel(mut self, cancel: CancelSignal) -> Self {
+        self.shutdown_cancel = cancel;
+        self
+    }
+
+    /// Triggers this client's shutdown cancellation signal immediately.
+    pub fn cancel_shutdown(&self) {
+        self.shutdown_cancel.cancel();
     }
 
     pub fn bandwidth_limiter(&self) -> &Arc<BandwidthLimiter> {
@@ -816,7 +842,8 @@ impl BoxApiClient {
         cancel: Option<&CancelSignal>,
     ) -> bool {
         loop {
-            if cancel.is_some_and(CancelSignal::is_cancelled) {
+            if self.shutdown_cancel.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled)
+            {
                 return false;
             }
             let deadline = {
@@ -841,42 +868,64 @@ impl BoxApiClient {
                 Some(sig) => {
                     tokio::select! {
                         biased;
+                        _ = self.shutdown_cancel.cancelled() => return false,
                         _ = sig.cancelled() => return false,
                         _ = tokio::time::sleep(remaining + jitter) => {}
                     }
                 }
                 None => {
-                    tokio::time::sleep(remaining + jitter).await;
+                    tokio::select! {
+                        biased;
+                        _ = self.shutdown_cancel.cancelled() => return false,
+                        _ = tokio::time::sleep(remaining + jitter) => {}
+                    }
                 }
             }
         }
     }
 
-    async fn wait_for_upload_write_pacing_slot(&self) {
+    async fn wait_for_upload_write_pacing_slot(&self) -> bool {
+        if self.shutdown_cancel.is_cancelled() {
+            return false;
+        }
         let sleep_until = {
             let Ok(mut guard) = self.rate_limit_state.lock() else {
-                return;
+                return true;
             };
-            if guard.upload_write_min_interval.is_zero() {
-                return;
-            }
             let now = tokio::time::Instant::now();
+            // After a genuine idle period with zero upload-write traffic, clear learned pacing so
+            // future sporadic bursts run unthrottled again.
+            if guard.last_upload_write_request_at.is_some_and(|prev| {
+                now.saturating_duration_since(prev) >= UPLOAD_WRITE_IDLE_RESET_AFTER
+            }) {
+                guard.upload_write_min_interval = Duration::ZERO;
+                guard.upload_write_learned_floor = Duration::ZERO;
+                guard.next_upload_write_slot = None;
+                guard.last_upload_write_relax_at = None;
+            }
+            guard.last_upload_write_request_at = Some(now);
+            if guard.upload_write_min_interval.is_zero() {
+                return true;
+            }
             if guard.last_upload_write_429_at.is_some_and(|last| {
                 now.saturating_duration_since(last) >= UPLOAD_WRITE_RELAX_AFTER_QUIET
             }) && guard.last_upload_write_relax_at.is_none_or(|prev| {
                 now.saturating_duration_since(prev) >= UPLOAD_WRITE_RELAX_STEP_INTERVAL
             }) {
-                let relaxed_ms = (guard.upload_write_min_interval.as_millis() as u64) * 9 / 10;
-                guard.upload_write_min_interval =
-                    if relaxed_ms < UPLOAD_WRITE_MIN_RELAX_FLOOR.as_millis() as u64 {
-                        Duration::ZERO
-                    } else {
-                        Duration::from_millis(relaxed_ms)
-                    };
+                let floor = guard.upload_write_learned_floor;
+                let relaxed_ms = (guard.upload_write_min_interval.as_millis() as u64) * 19 / 20;
+                let candidate = if floor.is_zero()
+                    && relaxed_ms < UPLOAD_WRITE_MIN_RELAX_FLOOR.as_millis() as u64
+                {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(relaxed_ms).max(floor)
+                };
+                guard.upload_write_min_interval = candidate;
                 guard.last_upload_write_relax_at = Some(now);
                 if guard.upload_write_min_interval.is_zero() {
                     guard.next_upload_write_slot = None;
-                    return;
+                    return true;
                 }
             }
             let interval = guard.upload_write_min_interval;
@@ -890,11 +939,16 @@ impl BoxApiClient {
             (slot > now).then_some(slot)
         };
         if let Some(target) = sleep_until {
-            tokio::time::sleep_until(target).await;
-            let _ = self
+            tokio::select! {
+                biased;
+                _ = self.shutdown_cancel.cancelled() => return false,
+                _ = tokio::time::sleep_until(target) => {}
+            }
+            return self
                 .wait_for_rate_limit_cooldown_in_bucket(RateLimitBucket::UploadWrite, None)
                 .await;
         }
+        true
     }
 
     async fn wait_for_rate_limit_cooldown(&self) {
@@ -947,11 +1001,18 @@ impl BoxApiClient {
                     if retry_after_secs.is_some_and(|s| s >= 2) {
                         if guard.upload_write_min_interval.is_zero() {
                             guard.upload_write_min_interval = INITIAL_UPLOAD_WRITE_MIN_INTERVAL;
+                            guard.upload_write_learned_floor = guard
+                                .upload_write_learned_floor
+                                .max(INITIAL_UPLOAD_WRITE_MIN_INTERVAL);
                             guard.last_upload_write_step_up_at = Some(now);
                         } else if guard.last_upload_write_step_up_at.is_none_or(|prev| {
                             now.saturating_duration_since(prev) >= UPLOAD_WRITE_STEP_UP_COOLDOWN
                         }) {
                             let cur_ms = guard.upload_write_min_interval.as_millis() as u64;
+                            let next_floor = Duration::from_millis(cur_ms.saturating_add(5))
+                                .min(UPLOAD_WRITE_LEARNED_FLOOR_CAP);
+                            guard.upload_write_learned_floor =
+                                guard.upload_write_learned_floor.max(next_floor);
                             let next_ms = (cur_ms * 115 / 100).max(cur_ms + 10);
                             guard.upload_write_min_interval =
                                 Duration::from_millis(next_ms).min(MAX_UPLOAD_WRITE_MIN_INTERVAL);
@@ -1365,7 +1426,7 @@ impl BoxApiClient {
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
                 refreshed_after_401 = true;
                 self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
-                token = self.auth.force_refresh().await?;
+                token = self.auth.force_refresh_if_matches(&token).await?;
                 continue;
             }
 
@@ -2083,6 +2144,9 @@ impl BoxApiClient {
         let mut token = self.auth.access_token().await?;
 
         for attempt in 0..=self.config.max_retries {
+            if self.shutdown_cancel.is_cancelled() {
+                return Err(BoxApiError::Cancelled);
+            }
             let mut req_builder = build_req()?.header(AUTHORIZATION, format!("Bearer {token}"));
             if let Some(as_user) = self
                 .auth
@@ -2099,11 +2163,16 @@ impl BoxApiClient {
                 .build()
                 .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, &token)))?;
             let bucket = rate_limit_bucket_for_request(built_req.method(), built_req.url());
-            let _ = self
+            if !self
                 .wait_for_rate_limit_cooldown_in_bucket(bucket, None)
-                .await;
-            if bucket == RateLimitBucket::UploadWrite {
-                self.wait_for_upload_write_pacing_slot().await;
+                .await
+            {
+                return Err(BoxApiError::Cancelled);
+            }
+            if bucket == RateLimitBucket::UploadWrite
+                && !self.wait_for_upload_write_pacing_slot().await
+            {
+                return Err(BoxApiError::Cancelled);
             }
             let diag_method = built_req.method().as_str().to_string();
             let diag_endpoint = sanitize_url_for_diagnostics(built_req.url());
@@ -2111,7 +2180,12 @@ impl BoxApiClient {
             self.telemetry
                 .requests_total
                 .fetch_add(1, Ordering::Relaxed);
-            let resp = match self.http.execute(built_req).await {
+            let exec_res = tokio::select! {
+                biased;
+                _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+                res = self.http.execute(built_req) => res,
+            };
+            let resp = match exec_res {
                 Ok(r) => r,
                 Err(err) => {
                     if !err.is_connect() {
@@ -2136,7 +2210,11 @@ impl BoxApiClient {
                             error = %msg,
                             "transient Box API transport error; retrying"
                         );
-                        tokio::time::sleep(sleep_for).await;
+                        tokio::select! {
+                            biased;
+                            _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+                            _ = tokio::time::sleep(sleep_for) => {}
+                        }
                         continue;
                     }
                     return Err(BoxApiError::Http(msg));
@@ -2159,7 +2237,7 @@ impl BoxApiClient {
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
                 refreshed_after_401 = true;
                 self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
-                token = self.auth.force_refresh().await?;
+                token = self.auth.force_refresh_if_matches(&token).await?;
                 continue;
             }
 
@@ -2210,7 +2288,11 @@ impl BoxApiClient {
                     delay_ms = sleep_for.as_millis() as u64,
                     "transient Box API HTTP error; retrying"
                 );
-                tokio::time::sleep(sleep_for).await;
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
                 continue;
             }
 
@@ -2291,9 +2373,7 @@ pub fn sanitize_multipart_filename(file_name: &str) -> String {
 }
 
 fn sha1_hex_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    hex::encode(ring_digest::digest(&ring_digest::SHA1_FOR_LEGACY_USE_ONLY, bytes).as_ref())
 }
 
 fn decode_sha1_base64_to_hex(raw_b64: &str) -> Option<String> {
@@ -3586,6 +3666,97 @@ mod tests {
             elapsed >= Duration::from_millis(450),
             "expected 3 concurrent upload-write slots to stagger over >= 2 intervals, got {:?}",
             elapsed
+        );
+
+        // Learned pacing floor must prevent 5-minute quiet relaxation from dropping below the
+        // discovered safe rate ceiling and causing sawtooth 429 oscillations.
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            guard.last_upload_write_step_up_at = Some(
+                tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(30))
+                    .unwrap_or_else(tokio::time::Instant::now),
+            );
+        }
+        client.record_rate_limit_cooldown_in_bucket(
+            RateLimitBucket::UploadWrite,
+            Duration::from_millis(20),
+            Some(12),
+        );
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            assert_eq!(
+                guard.upload_write_learned_floor,
+                Duration::from_millis(260),
+                "a second 429 at 255ms must raise the learned floor to 260ms"
+            );
+            assert!(guard.upload_write_min_interval >= Duration::from_millis(290));
+            // Simulate 10 quiet minutes with ongoing uploads: interval relaxes gently down to the
+            // learned floor (260ms) and stops there instead of oscillating back below 250ms.
+            guard.upload_write_cooldown_until = None;
+            guard.next_upload_write_slot = None;
+            guard.last_upload_write_429_at = Some(
+                tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(600))
+                    .unwrap_or_else(tokio::time::Instant::now),
+            );
+            guard.last_upload_write_request_at = Some(tokio::time::Instant::now());
+        }
+        for _ in 0..8 {
+            {
+                let mut guard = client.rate_limit_state.lock().unwrap();
+                guard.last_upload_write_relax_at = None;
+                guard.next_upload_write_slot = None;
+            }
+            assert!(client.wait_for_upload_write_pacing_slot().await);
+        }
+        {
+            let guard = client.rate_limit_state.lock().unwrap();
+            assert_eq!(
+                guard.upload_write_min_interval,
+                Duration::from_millis(260),
+                "continuous bulk relaxation must settle at the learned floor instead of sawtoothing"
+            );
+        }
+
+        // Shutdown cancellation must interrupt long 429 retry sleeps immediately instead of
+        // risking a systemd SIGKILL on stop.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "45"))
+            .mount(&server)
+            .await;
+        let shutdown_sig = CancelSignal::new();
+        let cancel_client = BoxApiClient::new(
+            Arc::new(StaticTestAuth::new("tok", "tok2")),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 3,
+                ..BoxApiConfig::default()
+            },
+        )
+        .expect("cancel client")
+        .with_shutdown_cancel(shutdown_sig.clone());
+        let trigger = shutdown_sig.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+        let cancel_started = std::time::Instant::now();
+        let err = cancel_client
+            .get_folder_info("0")
+            .await
+            .expect_err("shutdown cancel must abort 429 retry sleep");
+        assert!(
+            matches!(err, BoxApiError::Cancelled),
+            "expected BoxApiError::Cancelled, got {err:?}"
+        );
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "expected prompt shutdown unwind during 45s Retry-After sleep, took {:?}",
+            cancel_started.elapsed()
         );
     }
 }

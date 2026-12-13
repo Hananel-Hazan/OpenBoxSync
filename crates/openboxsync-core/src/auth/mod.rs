@@ -16,8 +16,126 @@ use std::fs;
 use std::io::ErrorKind;
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use thiserror::Error;
 use url::Url;
+
+pub(crate) const TOKEN_HTTP_MAX_RETRIES: usize = 4;
+pub(crate) const DEFAULT_TOKEN_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+pub(crate) const STILL_VALID_FALLBACK_MIN_SECS: i64 = 15;
+const MAX_TOKEN_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+#[inline]
+pub(crate) fn is_transient_token_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+fn parse_token_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let secs: u64 = raw.trim().parse().ok()?;
+    Some(Duration::from_secs(secs.max(1)).min(MAX_TOKEN_RETRY_DELAY))
+}
+
+fn compute_token_retry_delay(
+    base_delay: Duration,
+    attempt: usize,
+    retry_after: Option<Duration>,
+) -> Duration {
+    let base = retry_after.unwrap_or_else(|| {
+        let shift = (attempt as u32).min(5);
+        let scaled = base_delay.saturating_mul(1u32 << shift);
+        scaled.min(Duration::from_secs(15))
+    });
+    let max_jitter_ms = (base.as_millis() as u64 / 4).clamp(1, 500);
+    let jitter_ms = rand::Rng::gen_range(&mut rand::thread_rng(), 0..=max_jitter_ms);
+    (base + Duration::from_millis(jitter_ms)).min(MAX_TOKEN_RETRY_DELAY)
+}
+
+pub(crate) fn proactive_refresh_cooldown(base_delay: Duration) -> Duration {
+    base_delay
+        .saturating_mul(30)
+        .clamp(Duration::from_millis(50), Duration::from_secs(15))
+}
+
+pub(crate) fn expired_refresh_cooldown(base_delay: Duration) -> Duration {
+    base_delay
+        .saturating_mul(4)
+        .clamp(Duration::from_millis(20), Duration::from_secs(3))
+}
+
+/// Posts a form-encoded Box OAuth/CCG/JWT token request with bounded exponential backoff,
+/// `Retry-After` awareness, and zero secret logging on transient `408`/`429`/`5xx`/transport
+/// failures. Permanent client/credential errors (`400`, `401`, `403`) fail fast without retry.
+pub(crate) async fn post_token_form_with_retry<F>(
+    http: &reqwest::Client,
+    token_url: &str,
+    provider_label: &'static str,
+    base_retry_delay: Duration,
+    mut build_form: F,
+    format_error: fn(&str) -> String,
+) -> Result<String, AuthError>
+where
+    F: FnMut() -> Result<Vec<(&'static str, String)>, AuthError>,
+{
+    for attempt in 0..=TOKEN_HTTP_MAX_RETRIES {
+        let form = build_form()?;
+        let resp = match http.post(token_url).form(&form).send().await {
+            Ok(r) => r,
+            Err(err) => {
+                let transient_net =
+                    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body();
+                if transient_net && attempt < TOKEN_HTTP_MAX_RETRIES {
+                    let delay = compute_token_retry_delay(base_retry_delay, attempt, None);
+                    tracing::warn!(
+                        provider = provider_label,
+                        attempt = attempt + 1,
+                        max_retries = TOKEN_HTTP_MAX_RETRIES,
+                        delay_ms = delay.as_millis() as u64,
+                        "transient Box token transport error; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(AuthError::Http(err.to_string()));
+            }
+        };
+
+        let status = resp.status();
+        let retry_after = parse_token_retry_after(resp.headers());
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| AuthError::Http(e.to_string()))?;
+
+        if status.is_success() {
+            return Ok(body);
+        }
+
+        let code = status.as_u16();
+        if is_transient_token_http_status(code) && attempt < TOKEN_HTTP_MAX_RETRIES {
+            let delay = compute_token_retry_delay(base_retry_delay, attempt, retry_after);
+            tracing::warn!(
+                provider = provider_label,
+                status = code,
+                attempt = attempt + 1,
+                max_retries = TOKEN_HTTP_MAX_RETRIES,
+                delay_ms = delay.as_millis() as u64,
+                "transient Box token HTTP error; retrying"
+            );
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+
+        return Err(AuthError::TokenRefreshFailed {
+            status: code,
+            message: format_error(&body),
+        });
+    }
+
+    Err(AuthError::Http(
+        "token request exhausted retries".to_string(),
+    ))
+}
 
 pub const GOVCLOUD_BOX_API_BASE_URL: &str = "https://api.box-gov.com";
 pub const GOVCLOUD_BOX_UPLOAD_BASE_URL: &str = "https://upload.box-gov.com";
@@ -553,6 +671,16 @@ impl AuthError {
     pub fn user_hint(&self, redirect_uri: &str) -> Option<OAuthErrorHint> {
         explain_auth_error(&self.to_string(), redirect_uri)
     }
+
+    /// Returns `true` when the failure is a transient Box server overload (`408`/`429`/`5xx`)
+    /// or transport error rather than revoked/invalid credentials (`400`/`401`/`403`).
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::TokenRefreshFailed { status, .. } => is_transient_token_http_status(*status),
+            Self::Http(_) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Unified async authentication provider for Box REST v2.0 clients.
@@ -566,6 +694,13 @@ pub trait AuthProvider: Send + Sync {
 
     /// Forces an immediate token refresh/rotation and returns the new access token.
     async fn force_refresh(&self) -> Result<String, AuthError>;
+
+    /// Single-flight deduplicated refresh after a `401 Unauthorized` response: if another
+    /// concurrent caller already rotated the cached token away from `failed_token`, returns the
+    /// newer token immediately without issuing another `/oauth2/token` request.
+    async fn force_refresh_if_matches(&self, _failed_token: &str) -> Result<String, AuthError> {
+        self.force_refresh().await
+    }
 
     /// Returns true if persisted or cached credentials appear available.
     async fn is_authenticated(&self) -> bool;

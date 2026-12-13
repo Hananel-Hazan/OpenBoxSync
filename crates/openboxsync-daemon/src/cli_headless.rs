@@ -21,15 +21,17 @@ use openboxsync_core::box_api::{
 use openboxsync_core::db::{ExclusionRuleType, StateStore, SyncMode, SyncRoot, SyncState};
 use openboxsync_core::ignore::normalize_rel_path;
 use openboxsync_core::ipc::{
-    clear_circuit_breaker_report, is_socket_alive, load_circuit_breaker_report, BoxFolderItemDto,
-    BoxFolderListing, ConflictResolutionDto, ConflictSummary, DeselectDirtyPolicyDto, IpcClient,
-    IpcPayload, IpcRequest, IpcResponse, RecoveryAction, RootStatusSummary, TransferSettingsDto,
+    clear_circuit_breaker_report, clear_stale_circuit_breaker_report, is_socket_alive,
+    load_circuit_breaker_report, BoxFolderItemDto, BoxFolderListing, ConflictResolutionDto,
+    ConflictSummary, DeselectDirtyPolicyDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
+    RecoveryAction, RootStatusSummary, TransferSettingsDto,
 };
 use openboxsync_core::logging::LogFormat;
 use openboxsync_core::paths::{write_file_atomic_preserve_dir, AppPaths, RealUserHome};
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
-    ConflictResolutionChoice, DeselectDirtyPolicy, ReconcilePolicy, SyncEngine,
+    clear_backup_scan_checkpoint, ConflictResolutionChoice, DeselectDirtyPolicy, ReconcilePolicy,
+    SyncEngine,
 };
 use openboxsync_core::restore::{
     execute_verified_restore, RestoreConflictPolicy, RestoreOptions, DEFAULT_RESTORE_CONCURRENCY,
@@ -1186,6 +1188,8 @@ pub enum RootsSubcommand {
     SetMode(RootsSetModeArgs),
     /// Set scheduled backup/scan priority (`high`, `normal`, or `low`) for a sync root
     SetPriority(RootsSetPriorityArgs),
+    /// Set local deletion policy for a `backup-upload-only` root (`mirror`, `keep-on-box`, or `limit:<N>`)
+    SetDeletePolicy(RootsSetDeletePolicyArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1219,6 +1223,10 @@ pub struct RootsAddArgs {
     /// Optional scheduled scan priority (`high`, `normal`, `low`) for backup/low-freq roots
     #[arg(long, value_enum, default_value_t = RootPriorityCliArg::Normal)]
     pub priority: RootPriorityCliArg,
+
+    /// Optional deletion policy for `backup-upload-only` roots (`mirror`, `keep-on-box`, or `limit:<N>`)
+    #[arg(long)]
+    pub delete_policy: Option<String>,
 
     #[arg(long)]
     pub json: bool,
@@ -1282,6 +1290,18 @@ pub struct RootsSetPriorityArgs {
     /// Scheduled scan priority (`high`, `normal`, or `low`)
     #[arg(value_enum)]
     pub priority: RootPriorityCliArg,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RootsSetDeletePolicyArgs {
+    /// Sync root ID (e.g. `1`) or local path
+    pub root: String,
+
+    /// Backup deletion policy: `mirror` (default 50-file guard), `keep-on-box` (append-only archive), or `limit:<N>` (custom delete limit)
+    pub policy: String,
 
     #[arg(long)]
     pub json: bool,
@@ -1353,11 +1373,31 @@ pub async fn run_roots_command(
                 .await?;
                 if let IpcResponse::Ok(IpcPayload::RootUpdated { ref root, .. }) = resp {
                     let prio: openboxsync_core::db::RootScanPriority = add_args.priority.into();
-                    if prio != openboxsync_core::db::RootScanPriority::Normal {
+                    let del_policy = if let Some(ref raw_pol) = add_args.delete_policy {
+                        Some(
+                            openboxsync_core::db::BackupDeletePolicy::parse(raw_pol).ok_or_else(
+                                || {
+                                    anyhow::anyhow!(
+                                        "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `keep-on-box`, or `limit:<N>`."
+                                    )
+                                },
+                            )?,
+                        )
+                    } else {
+                        None
+                    };
+                    if prio != openboxsync_core::db::RootScanPriority::Normal
+                        || del_policy.is_some()
+                    {
                         if let Ok(store) =
                             StateStore::open_in_app_paths_for_mode(paths, system_mode)
                         {
-                            let _ = store.set_root_scan_priority(root.id, prio);
+                            if prio != openboxsync_core::db::RootScanPriority::Normal {
+                                let _ = store.set_root_scan_priority(root.id, prio);
+                            }
+                            if let Some(pol) = del_policy {
+                                let _ = store.set_root_backup_delete_policy(root.id, pol);
+                            }
                         }
                     }
                     if mode == SyncMode::BackupUploadOnly {
@@ -1404,6 +1444,16 @@ pub async fn run_roots_command(
             if prio != openboxsync_core::db::RootScanPriority::Normal {
                 store.set_root_scan_priority(root.id, prio)?;
             }
+            if let Some(ref raw_pol) = add_args.delete_policy {
+                let pol = openboxsync_core::db::BackupDeletePolicy::parse(raw_pol).ok_or_else(
+                    || {
+                        anyhow::anyhow!(
+                            "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `keep-on-box`, or `limit:<N>`."
+                        )
+                    },
+                )?;
+                store.set_root_backup_delete_policy(root.id, pol)?;
+            }
             let summary = offline_root_summary(&store, &root);
             if add_args.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -1449,6 +1499,11 @@ pub async fn run_roots_command(
                 mv_args.as_override,
                 move_files,
             )?;
+            clear_backup_scan_checkpoint(&store, moved.id);
+            let _ = clear_stale_circuit_breaker_report(
+                &store,
+                ReconcilePolicy::default().max_local_deletes_per_batch,
+            );
             let summary = offline_root_summary(&store, &moved);
             if mv_args.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -1535,6 +1590,13 @@ pub async fn run_roots_command(
             }
             let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
             let updated = store.update_sync_root_mode(root.id, mode)?;
+            if root.sync_mode != mode {
+                clear_backup_scan_checkpoint(&store, updated.id);
+            }
+            let _ = clear_stale_circuit_breaker_report(
+                &store,
+                ReconcilePolicy::default().max_local_deletes_per_batch,
+            );
             if mode == SyncMode::BackupUploadOnly {
                 let marker = openboxsync_core::startup::RootMarker {
                     version: 1,
@@ -1564,6 +1626,17 @@ pub async fn run_roots_command(
         RootsSubcommand::SetPriority(sp_args) => {
             let root = resolve_root_by_id_or_path(paths, system_mode, &sp_args.root)?;
             let prio: openboxsync_core::db::RootScanPriority = sp_args.priority.into();
+            if is_socket_alive(&sock).await {
+                let resp = IpcClient::send(
+                    &sock,
+                    &IpcRequest::SetRootScanPriority {
+                        root_id: root.id,
+                        priority: prio,
+                    },
+                )
+                .await?;
+                return handle_root_ipc_response(resp, sp_args.json);
+            }
             let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
             store.set_root_scan_priority(root.id, prio)?;
             let dedup_key = format!("low_freq_scan:root={}", root.id);
@@ -1586,6 +1659,65 @@ pub async fn run_roots_command(
                     root.id,
                     root.name,
                     prio.as_str()
+                );
+            }
+            Ok(())
+        }
+        RootsSubcommand::SetDeletePolicy(dp_args) => {
+            let root = resolve_root_by_id_or_path(paths, system_mode, &dp_args.root)?;
+            let policy = openboxsync_core::db::BackupDeletePolicy::parse(&dp_args.policy)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Invalid backup delete policy '{}'. Use `mirror` (default 50-file guard), `keep-on-box` (append-only archive), or `limit:<N>` (e.g. `limit:500`).",
+                        dp_args.policy
+                    )
+                })?;
+            if root.sync_mode != SyncMode::BackupUploadOnly {
+                bail!(
+                    "Root #{} '{}' is in {} mode; `roots set-delete-policy` applies only to `backup-upload-only` roots.",
+                    root.id,
+                    root.name,
+                    root.sync_mode.as_str()
+                );
+            }
+            if is_socket_alive(&sock).await {
+                let resp = IpcClient::send(
+                    &sock,
+                    &IpcRequest::SetBackupDeletePolicy {
+                        root_id: root.id,
+                        policy,
+                    },
+                )
+                .await?;
+                return handle_root_ipc_response(resp, dp_args.json);
+            }
+            let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+            store.set_root_backup_delete_policy(root.id, policy)?;
+            let cleared = clear_stale_circuit_breaker_report(
+                &store,
+                ReconcilePolicy::default().max_local_deletes_per_batch,
+            );
+            if dp_args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "root_id": root.id,
+                        "name": root.name,
+                        "delete_policy": policy.as_meta_string(),
+                        "label": policy.short_label(),
+                        "cleared_stale_circuit_breaker": cleared.as_ref().map(|(_, r)| r),
+                    }))?
+                );
+            } else {
+                println!(
+                    "Updated backup root #{} '{}' -> delete policy {}{}",
+                    root.id,
+                    root.name,
+                    policy.short_label(),
+                    cleared
+                        .as_ref()
+                        .map(|(_, r)| format!(" (cleared outdated safety pause: {r})"))
+                        .unwrap_or_default()
                 );
             }
             Ok(())
@@ -2688,9 +2820,17 @@ pub struct RestoreCommandArgs {
     #[arg(long = "to")]
     pub target_dir: PathBuf,
 
-    /// Preview folders, files, and total bytes to restore without writing anything to disk
+    /// Optional subfolder or single-file relative path inside the Box folder to restore or verify (e.g. `team/2026`)
     #[arg(long)]
+    pub prefix: Option<String>,
+
+    /// Preview folders, files, and total bytes to restore without writing anything to disk
+    #[arg(long, conflicts_with = "verify_only")]
     pub dry_run: bool,
+
+    /// Read-only SHA-1 integrity audit comparing Box against `--to` with zero disk writes or downloads
+    #[arg(long, conflicts_with_all = ["dry_run", "overwrite"])]
+    pub verify_only: bool,
 
     /// Atomically overwrite existing local files whose content differs from Box (default: keep existing differing files)
     #[arg(long)]
@@ -2765,13 +2905,16 @@ pub async fn run_restore_command(
         &RestoreOptions {
             box_folder_id,
             target_dir: norm_target,
+            prefix: args.prefix,
             dry_run: args.dry_run,
+            verify_only: args.verify_only,
             conflict_policy: if args.overwrite {
                 RestoreConflictPolicy::Overwrite
             } else {
                 RestoreConflictPolicy::SkipExisting
             },
             concurrency: args.concurrency,
+            cancel: None,
         },
     )
     .await?;
@@ -2779,38 +2922,68 @@ pub async fn run_restore_command(
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        let mode_label = if report.dry_run {
+        let mode_label = if report.verify_only {
+            "VERIFY-ONLY AUDIT"
+        } else if report.dry_run {
             "DRY-RUN PREVIEW"
         } else {
             "RESTORE COMPLETE"
         };
         println!("OpenBoxSync Verified Restore ({mode_label})");
         println!("  Box Folder ID:          {}", report.box_folder_id);
+        if let Some(ref pfx) = report.prefix {
+            println!("  Subpath Prefix:         {pfx}");
+        }
         println!("  Target Directory:       {}", report.target_dir);
         println!("  Folders Discovered:     {}", report.folders_discovered);
         println!("  Files Discovered:       {}", report.files_discovered);
-        if report.dry_run {
+        if report.folders_skipped_vanished > 0 {
             println!(
-                "  Planned Downloads:      {} ({})",
-                report.files_to_download,
-                format_human_bytes(report.bytes_planned)
-            );
-        } else {
-            println!("  Folders Created:        {}", report.folders_created);
-            println!(
-                "  Files Restored (SHA-1): {} ({})",
-                report.files_downloaded,
-                format_human_bytes(report.bytes_downloaded)
+                "  Vanished Folders (Skip):{}",
+                report.folders_skipped_vanished
             );
         }
-        println!(
-            "  Already Verified (Skip):{}",
-            report.files_skipped_verified
-        );
-        println!(
-            "  Existing Differ (Skip): {}",
-            report.files_skipped_different
-        );
+        if report.verify_only {
+            println!(
+                "  Verified Match (SHA-1): {}",
+                report.files_skipped_verified
+            );
+            println!(
+                "  Missing Locally:        {} ({})",
+                report.files_missing,
+                format_human_bytes(report.bytes_planned)
+            );
+            println!("  Mismatched Locally:     {}", report.files_mismatched);
+            for path in report.missing_paths.iter().take(10) {
+                println!("    [missing]    {path}");
+            }
+            for path in report.mismatched_paths.iter().take(10) {
+                println!("    [mismatched] {path}");
+            }
+        } else {
+            if report.dry_run {
+                println!(
+                    "  Planned Downloads:      {} ({})",
+                    report.files_to_download,
+                    format_human_bytes(report.bytes_planned)
+                );
+            } else {
+                println!("  Folders Created:        {}", report.folders_created);
+                println!(
+                    "  Files Restored (SHA-1): {} ({})",
+                    report.files_downloaded,
+                    format_human_bytes(report.bytes_downloaded)
+                );
+            }
+            println!(
+                "  Already Verified (Skip):{}",
+                report.files_skipped_verified
+            );
+            println!(
+                "  Existing Differ (Skip): {}",
+                report.files_skipped_different
+            );
+        }
         if report.files_skipped_unsafe_path > 0 {
             println!(
                 "  Unsafe Paths Skipped:   {}",
@@ -2826,6 +2999,13 @@ pub async fn run_restore_command(
         }
     }
 
+    if report.verify_only && (report.files_missing > 0 || report.files_mismatched > 0) {
+        bail!(
+            "verify-only audit found {} missing and {} mismatched file(s)",
+            report.files_missing,
+            report.files_mismatched
+        );
+    }
     if report.files_failed > 0 {
         bail!(
             "restore finished with {} failed file(s); re-run the same command to resume safely",

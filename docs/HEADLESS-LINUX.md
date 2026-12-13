@@ -282,13 +282,19 @@ sudo systemctl enable --now openboxsync-system.service
 - Even if compromised, the kernel enforces read-only access to `/home` while `auth/` (`0700`), `state.sqlite` (`0600`), and `run.sock` (`0600`) remain unreadable to ordinary local users.
 - Exports only sanitized health summary metrics (daemon state, last sync timestamp, active transfer count, active root/stage progress counts, Box API/rate-limit counters, and root names/modes — zero tokens, file paths, or account emails) to `/var/lib/openboxsync/public-status.json` (`0644`), which desktop users can view automatically in the read-only **System Backup Service** monitor card inside `openboxsync --ui` (**Settings**).
 
-### Fast-Root-First Scheduling, Subtree Checkpointing & Explicit Scan Priority
+### Fast-Root-First Scheduling, Rolling-Window Checkpointing, Scan Priority & Delete Policy
 
-When multiple uncompleted `BackupUploadOnly` or `LowFreqClone` roots are due at once, OpenBoxSync automatically probes each root with a bounded millisecond-scale check (`<= 2,000` entries / `50 ms`) and runs small critical roots (such as `/etc`) first before multi-terabyte drives so system configuration is backed up within minutes. For large initial `BackupUploadOnly` volumes (`>= 2` top-level folders and `>= 2,000` entries, such as `/home` or `/mnt/data1`), OpenBoxSync automatically scans, uploads, and checkpoints one top-level folder at a time in SQLite `meta` (releasing memory between subtrees) so server restarts skip already-completed top-level folders immediately without rescanning millions of files. You can also set explicit scan priority per root:
+When multiple uncompleted `BackupUploadOnly` or `LowFreqClone` roots are due at once, OpenBoxSync automatically probes each root with a bounded millisecond-scale check (`<= 10,000` entries / `150 ms`) and runs small critical roots (such as `/etc`) first before multi-terabyte drives so system configuration is backed up within minutes. For large `BackupUploadOnly` volumes (on both initial and scheduled scans, including giant folders and flat directories), OpenBoxSync streams folders in rolling `4,096`-item windows with durable per-folder and mid-folder checkpoints in SQLite `meta` so server restarts skip already-completed folders immediately while keeping RAM flat. You can also set per-root scan priority and per-root local deletion handling (`mirror` default 50-file guard, `keep-on-box` append-only archive, or `limit:<N>` custom guard):
 
 ```bash
 sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-priority 4 high
 sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-priority 3 low
+
+# Append-only archival backup (never delete backed-up copies on Box when deleted locally)
+sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-delete-policy 1 keep-on-box
+
+# Or mirror local deletions with a higher safety threshold (e.g. 500 files per scan)
+sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-delete-policy 1 limit:500
 ```
 
 ### Disaster-Recovery Verified Restore (`openboxsync restore`)
@@ -301,6 +307,12 @@ openboxsync restore --box-folder-id "<BOX_BACKUP_FOLDER_ID>" --to /mnt/recovery/
 
 # 2. Restore with SHA-1 verification and automatic resume if interrupted
 openboxsync restore --box-folder-id "<BOX_BACKUP_FOLDER_ID>" --to /mnt/recovery/etc --concurrency 4
+
+# 3. Restore ONLY one subfolder or single file without crawling unrelated siblings
+openboxsync restore --root /home --prefix "student_a/results" --to /mnt/recovery/home
+
+# 4. Read-only SHA-1 integrity audit comparing Box backup against local disk (0 writes, non-zero exit on drift)
+openboxsync restore --root /home --prefix "student_a/results" --to /home --verify-only
 
 # Optional: overwrite differing existing files (default safely preserves differing local files)
 openboxsync restore --box-folder-id "<BOX_BACKUP_FOLDER_ID>" --to /mnt/recovery/etc --overwrite

@@ -23,6 +23,33 @@ pub struct FileIdentity {
     pub ino: i64,
 }
 
+/// Validates a single local file or folder basename against Box's universal REST API naming rules
+/// (independent of host OS): rejects `/` and `\` (including literal POSIX backslashes such as
+/// Ubuntu `systemd` unit files `snap-canonical\x2dlivepatch-425.mount`), ASCII control chars
+/// (`0x00..=0x1F`, `0x7F`), trailing ASCII spaces, `.` / `..`, empty names, and names exceeding
+/// Box's 255-character limit.
+pub fn validate_box_item_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("name cannot be empty, '.', or '..'");
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err("Box forbids '/' and '\\' characters in file and folder names");
+    }
+    if name
+        .chars()
+        .any(|c| (c as u32) <= 0x1F || (c as u32) == 0x7F)
+    {
+        return Err("Box forbids control characters in file and folder names");
+    }
+    if name.ends_with(' ') {
+        return Err("Box forbids trailing spaces in file and folder names");
+    }
+    if name.chars().count() > 255 {
+        return Err("name exceeds Box's 255-character limit");
+    }
+    Ok(())
+}
+
 /// Strictly normalizes a relative sync path to forward slashes (`/`), stripping leading/trailing
 /// separators and collapsing repeated slashes. Used across all platforms before storing or
 /// querying `rel_path` in SQLite.

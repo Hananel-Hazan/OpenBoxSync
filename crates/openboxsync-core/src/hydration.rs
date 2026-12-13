@@ -15,7 +15,8 @@ pub use crate::startup::validate_cache_path_not_in_sync_roots;
 use crate::startup::{is_path_inside, paths_overlap};
 use crate::transfers::{
     compute_file_sha1, format_mtime_ns_rfc3339, metadata_mtime_ns, parse_rfc3339_to_system_time,
-    upload_file_smart, TransferConfig, TransferError, UploadRequest, DEFAULT_HASH_BUFFER_BYTES,
+    upload_file_smart, FastSha1, TransferConfig, TransferError, UploadRequest,
+    DEFAULT_HASH_BUFFER_BYTES,
 };
 use bytes::{Bytes, BytesMut};
 use chrono::{NaiveDate, Utc};
@@ -23,7 +24,6 @@ use futures_util::StreamExt;
 use reqwest::header::ETAG;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest as Sha1Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -3468,7 +3468,7 @@ impl HydrationCacheManager {
                 #[cfg(unix)]
                 opts.mode(0o600);
                 let mut out = opts.open(&tmp_path)?;
-                let mut hasher = Sha1::new();
+                let mut hasher = FastSha1::new();
                 let mut total = 0u64;
                 let mut buf = vec![0u8; 64 * 1024];
 
@@ -3488,7 +3488,7 @@ impl HydrationCacheManager {
                 if total != spec.size {
                     return Ok(false);
                 }
-                let actual_sha1 = hex::encode(hasher.finalize());
+                let actual_sha1 = hex::encode(hasher.finalize().as_ref());
                 if let Some(ref exp_sha1) = spec.sha1 {
                     if !exp_sha1.eq_ignore_ascii_case(&actual_sha1) {
                         return Ok(false);
@@ -4116,7 +4116,7 @@ async fn download_remote_to_local_verified(
         opts.open(&tmp_path).await?
     };
 
-    let mut hasher = Sha1::new();
+    let mut hasher = FastSha1::new();
     let mut actual_size = 0u64;
     let max_attempts = client.config().max_retries.saturating_add(1).clamp(1, 6);
     let mut attempt = 0usize;
@@ -4153,7 +4153,7 @@ async fn download_remote_to_local_verified(
             if let Err(e) = file.seek(SeekFrom::Start(0)).await {
                 break Err(HydrationError::Io(e));
             }
-            hasher = Sha1::new();
+            hasher = FastSha1::new();
             actual_size = 0;
         }
 
@@ -4222,7 +4222,7 @@ async fn download_remote_to_local_verified(
         }));
     }
 
-    let actual_sha1 = hex::encode(hasher.finalize());
+    let actual_sha1 = hex::encode(hasher.finalize().as_ref());
     if let Some(exp_sha1) = expected_sha1 {
         if !exp_sha1.eq_ignore_ascii_case(&actual_sha1) {
             let _ = tokio::fs::remove_file(&tmp_path).await;

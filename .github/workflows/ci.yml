@@ -29,11 +29,14 @@ jobs:
             binutils \
             cmake \
             curl \
+            dbus \
             fuse3 \
             gcc-aarch64-linux-gnu \
+            gir1.2-glib-2.0 \
             libc6-dev-arm64-cross \
             pkg-config \
             python3 \
+            python3-gi \
             qemu-user-static \
             squashfs-tools \
             libgl1-mesa-dev \
@@ -56,7 +59,9 @@ jobs:
       - name: Check Rust formatting across workspace
         run: cargo fmt --all -- --check
 
-      - name: Run workspace unit and integration tests
+      - name: Run workspace unit, integration & real-seam tests
+        env:
+          OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
         run: cargo test --workspace
 
       - name: Run Clippy with -D warnings across all targets
@@ -216,6 +221,7 @@ jobs:
       - name: Run workspace unit and integration tests on Windows
         env:
           OPENBOXSYNC_DISABLE_DPAPI: "1"
+          OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
         run: cargo test --workspace --no-fail-fast -- --test-threads=4
 
       - name: Build release binaries and run isolated Windows smoke tests

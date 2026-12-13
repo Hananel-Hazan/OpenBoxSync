@@ -1032,3 +1032,298 @@ async fn test_remote_events_do_not_preempt_active_low_freq_scan_and_no_duplicate
     assert_eq!(next.id, ev_op.id);
     assert_eq!(next.op_kind, "remote_events_sync");
 }
+
+#[tokio::test]
+async fn test_stale_circuit_breaker_auto_clears_across_restart_policy_ignore_and_resume_guards() {
+    use openboxsync_core::db::BackupDeletePolicy;
+    use openboxsync_core::ipc::{
+        load_circuit_breaker_report, save_circuit_breaker_report, CircuitBreakerFolderSummary,
+        CircuitBreakerReport, DaemonPhase, IgnoreRuleMutation, RecoveryAction,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    paths.ensure_dirs().unwrap();
+    let real_home = tmp.path().join("real-home");
+    fs::create_dir_all(&real_home).unwrap();
+
+    let backup_dir = tmp.path().join("StudentsHome");
+    fs::create_dir_all(backup_dir.join("student_a")).unwrap();
+    fs::write(backup_dir.join("student_a/keep.txt"), b"keep").unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-stale-cb").unwrap();
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "box-home",
+        "home",
+        SyncMode::BackupUploadOnly,
+        &backup_dir,
+        None,
+    )
+    .unwrap();
+
+    let now = format_utc(Utc::now());
+    let make_cb = |prefix: &str, count: usize| CircuitBreakerReport {
+        sync_root_id: root.id,
+        root_name: "home".to_string(),
+        local_root_path: backup_dir.display().to_string(),
+        detected_file_deletes: count,
+        total_bytes: (count as u64) * 100,
+        limit: 50,
+        tripped_at: now.clone(),
+        topmost_missing_prefixes: vec![prefix.to_string()],
+        folder_summaries: vec![CircuitBreakerFolderSummary {
+            folder_path: prefix.to_string(),
+            file_count: count,
+            total_bytes: (count as u64) * 100,
+        }],
+        sample_paths: vec![format!("{prefix}/f00.txt")],
+    };
+    let seed_missing_tracked = |db: &StateStore, prefix: &str, id_prefix: &str, count: usize| {
+        let mut items = Vec::with_capacity(count + 1);
+        items.push(TrackedItem {
+            box_id: format!("{id_prefix}-dir"),
+            sync_root_id: root.id,
+            parent_box_id: Some("box-home".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: prefix.to_string(),
+            name: prefix.rsplit('/').next().unwrap_or(prefix).to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("ed".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+        });
+        for i in 0..count {
+            let name = format!("f{i:03}.txt");
+            items.push(TrackedItem {
+                box_id: format!("{id_prefix}-{i}"),
+                sync_root_id: root.id,
+                parent_box_id: Some(format!("{id_prefix}-dir")),
+                item_type: ItemType::File,
+                rel_path: format!("{prefix}/{name}"),
+                name,
+                size: 100,
+                sha1: Some("a".repeat(40)),
+                etag: Some("ef".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(12345),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+            });
+        }
+        db.bulk_upsert_tracked_items(&items).unwrap();
+    };
+
+    // Scenario A: Stale persisted circuit breaker (missing files were already deleted/untracked
+    // before restart) MUST auto-clear on daemon startup instead of trapping the daemon in Error!
+    save_circuit_breaker_report(&store, &make_cb("student_a/.claude", 60)).unwrap();
+    drop(store);
+
+    let server = MockServer::start().await;
+    let env = make_test_env(
+        paths.clone(),
+        RealUserHome::from_path(&real_home),
+        "machine-stale-cb",
+    );
+    let daemon1 = start_daemon(make_daemon_cfg(paths.clone(), env.clone(), &server.uri()))
+        .await
+        .unwrap();
+    let st1 = daemon1.status().await;
+    assert_eq!(st1.phase, DaemonPhase::Idle);
+    assert!(!st1.paused);
+    assert!(st1.circuit_breaker.is_none());
+    daemon1.shutdown();
+    daemon1.wait().await;
+
+    // Scenario B: Genuine missing tracked files (55 > 50) MUST stay paused across restart,
+    // `Resume` must refuse to bypass it, and `RestoreCircuitBreakerFiles` must reject BackupUploadOnly!
+    {
+        let db = StateStore::open_in_app_paths(&paths).unwrap();
+        seed_missing_tracked(&db, "student_a/ephemeral_batch", "eb", 55);
+        save_circuit_breaker_report(&db, &make_cb("student_a/ephemeral_batch", 55)).unwrap();
+    }
+    let daemon2 = start_daemon(make_daemon_cfg(paths.clone(), env.clone(), &server.uri()))
+        .await
+        .unwrap();
+    let sock2 = daemon2.socket_path.clone();
+    let st2 = daemon2.status().await;
+    assert_eq!(st2.phase, DaemonPhase::Error);
+    assert!(st2.paused);
+    assert!(st2.circuit_breaker.is_some());
+
+    let resume_blocked = IpcClient::send(&sock2, &IpcRequest::Resume).await.unwrap();
+    assert!(
+        matches!(
+            &resume_blocked,
+            IpcResponse::Error { code, .. } if code == "circuit_breaker_active"
+        ),
+        "Resume must refuse to bypass an active genuine circuit breaker: {resume_blocked:?}"
+    );
+    let restore_blocked = IpcClient::send(
+        &sock2,
+        &IpcRequest::ApplyRecovery {
+            action: RecoveryAction::RestoreCircuitBreakerFiles {
+                sync_root_id: root.id,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &restore_blocked,
+            IpcResponse::Error { code, .. } if code == "unsupported_mode"
+        ),
+        "BackupUploadOnly must reject local-disk restore recovery: {restore_blocked:?}"
+    );
+
+    // Scenario C1: Raising per-root delete limit above 55 via IPC immediately clears pause & resumes!
+    let pol_resp = IpcClient::send(
+        &sock2,
+        &IpcRequest::SetBackupDeletePolicy {
+            root_id: root.id,
+            policy: BackupDeletePolicy::MirrorWithLimit(100),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(pol_resp, IpcResponse::Ok(IpcPayload::Ack { .. })),
+        "unexpected policy resp: {pol_resp:?}"
+    );
+    let st_after_limit = daemon2.status().await;
+    assert!(!st_after_limit.paused);
+    assert_eq!(st_after_limit.phase, DaemonPhase::Idle);
+    assert!(st_after_limit.circuit_breaker.is_none());
+    daemon2.shutdown();
+    daemon2.wait().await;
+
+    // Scenario C2: Switching to `KeepOnBox` while paused immediately clears pause & resumes!
+    {
+        let db = StateStore::open_in_app_paths(&paths).unwrap();
+        db.set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorWithGuard)
+            .unwrap();
+        save_circuit_breaker_report(&db, &make_cb("student_a/ephemeral_batch", 55)).unwrap();
+    }
+    let daemon3 = start_daemon(make_daemon_cfg(paths.clone(), env.clone(), &server.uri()))
+        .await
+        .unwrap();
+    let sock3 = daemon3.socket_path.clone();
+    assert!(daemon3.status().await.paused);
+
+    let keep_resp = IpcClient::send(
+        &sock3,
+        &IpcRequest::SetBackupDeletePolicy {
+            root_id: root.id,
+            policy: BackupDeletePolicy::KeepOnBox,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(keep_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+    let st_after_keep = daemon3.status().await;
+    assert!(!st_after_keep.paused);
+    assert!(st_after_keep.circuit_breaker.is_none());
+    daemon3.shutdown();
+    daemon3.wait().await;
+
+    // Scenario D: Adding an ignore rule covering the missing folder untracks it and auto-unpauses!
+    {
+        let db = StateStore::open_in_app_paths(&paths).unwrap();
+        db.set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorWithGuard)
+            .unwrap();
+        save_circuit_breaker_report(&db, &make_cb("student_a/ephemeral_batch", 55)).unwrap();
+    }
+    let daemon4 = start_daemon(make_daemon_cfg(paths.clone(), env.clone(), &server.uri()))
+        .await
+        .unwrap();
+    let sock4 = daemon4.socket_path.clone();
+    assert!(daemon4.status().await.paused);
+
+    let ig_resp = IpcClient::send(
+        &sock4,
+        &IpcRequest::UpdateIgnoreRules {
+            mutation: IgnoreRuleMutation::AddRootRule {
+                root_id: root.id,
+                pattern: "ephemeral_batch/".to_string(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        ig_resp,
+        IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(_))
+    ));
+    let st_after_ignore = daemon4.status().await;
+    assert!(!st_after_ignore.paused);
+    assert_eq!(st_after_ignore.phase, DaemonPhase::Idle);
+    assert!(st_after_ignore.circuit_breaker.is_none());
+    daemon4.shutdown();
+    daemon4.wait().await;
+
+    // Scenario E: Missing files reappear on disk -> plain `Resume` auto-clears stale stop and resumes!
+    {
+        let db = StateStore::open_in_app_paths(&paths).unwrap();
+        seed_missing_tracked(&db, "student_a/restored_dir", "rd", 55);
+        save_circuit_breaker_report(&db, &make_cb("student_a/restored_dir", 55)).unwrap();
+    }
+    let daemon5 = start_daemon(make_daemon_cfg(paths.clone(), env.clone(), &server.uri()))
+        .await
+        .unwrap();
+    let sock5 = daemon5.socket_path.clone();
+    assert!(daemon5.status().await.paused);
+
+    fs::create_dir_all(backup_dir.join("student_a/restored_dir")).unwrap();
+    for i in 0..55usize {
+        fs::write(
+            backup_dir.join(format!("student_a/restored_dir/f{i:03}.txt")),
+            b"back-on-disk",
+        )
+        .unwrap();
+    }
+    let resume_ok = IpcClient::send(&sock5, &IpcRequest::Resume).await.unwrap();
+    assert!(
+        matches!(resume_ok, IpcResponse::Ok(IpcPayload::Ack { .. })),
+        "Resume should auto-clear stale circuit breaker once files reappear on disk: {resume_ok:?}"
+    );
+    let st_after_resume = daemon5.status().await;
+    assert!(!st_after_resume.paused);
+    assert!(st_after_resume.circuit_breaker.is_none());
+
+    // Scenario F: Removing the root that owns an active circuit breaker clears the report atomically!
+    {
+        let db = StateStore::open_in_app_paths(&paths).unwrap();
+        seed_missing_tracked(&db, "student_a/gone_for_deselect", "gd", 55);
+        save_circuit_breaker_report(&db, &make_cb("student_a/gone_for_deselect", 55)).unwrap();
+    }
+    let rm_resp = IpcClient::send(
+        &sock5,
+        &IpcRequest::DeselectSyncRoot {
+            root_id: root.id,
+            dirty_policy: DeselectDirtyPolicyDto::DiscardLocalEdits,
+            delete_local_files: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(rm_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+    let check_db = StateStore::open_in_app_paths(&paths).unwrap();
+    assert!(load_circuit_breaker_report(&check_db).is_none());
+
+    daemon5.shutdown();
+    daemon5.wait().await;
+}

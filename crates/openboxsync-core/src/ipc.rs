@@ -2,8 +2,9 @@ pub use crate::adopt::{AdoptionJobKind, AdoptionJobPhase, AdoptionJobProgress};
 use crate::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
 pub use crate::box_api::BoxApiTelemetrySnapshot;
 use crate::db::{
-    ActivityEntry, DbError, ExclusionRule, ExclusionRuleType, NoisyFolderCandidate, StateStore,
-    SyncMode, SyncRoot, TrackedIgnorePreview, TransferDirection,
+    ActivityEntry, BackupDeletePolicy, DbError, ExclusionRule, ExclusionRuleType,
+    NoisyFolderCandidate, RootScanPriority, StateStore, SyncMode, SyncRoot, TrackedIgnorePreview,
+    TransferDirection,
 };
 use crate::ignore::{
     normalize_rel_path, validate_user_ignore_pattern, GlobalIgnoreRule, IgnoreFilter,
@@ -12,7 +13,9 @@ use crate::ignore::{
 use crate::platform::{connect_ipc_stream, probe_ipc_endpoint_alive, split_ipc_client_stream};
 use crate::queue::QueueMetricsSnapshot;
 use crate::reconciler::{ConflictResolutionChoice, DeselectDirtyPolicy};
-use crate::startup::{effective_sync_root_path, AuthHealth, RecoveryIssue};
+use crate::startup::{
+    effective_sync_root_path, read_root_marker_for_root, AuthHealth, RecoveryIssue,
+};
 use crate::transfers::{
     summarize_persisted_upload_parts, ACTIVITY_CATEGORY_FILE_DOWNLOADED,
     ACTIVITY_CATEGORY_FILE_UPLOADED,
@@ -345,6 +348,167 @@ pub fn save_circuit_breaker_report(
 pub fn clear_circuit_breaker_report(store: &StateStore) -> Result<(), crate::db::DbError> {
     let _ = store.delete_meta(META_CIRCUIT_BREAKER_REPORT_JSON)?;
     Ok(())
+}
+
+/// Result of re-evaluating a persisted [`CircuitBreakerReport`] against current sync-root state,
+/// backup deletion policy, ignore rules, and actual remaining missing tracked files on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CircuitBreakerValidity {
+    /// No persisted circuit-breaker report exists in SQLite.
+    None,
+    /// The persisted report is still genuinely active (`remaining_missing_files > effective_limit`,
+    /// or the target root is temporarily unmounted so clearing would be unsafe).
+    StillActive {
+        report: CircuitBreakerReport,
+        remaining_missing_files: usize,
+        effective_limit: usize,
+    },
+    /// The persisted report is outdated (e.g. files already deleted/untracked/ignored/restored,
+    /// root removed/disabled/Online-Only, or backup delete policy changed to `keep-on-box` or a
+    /// higher limit) and should be cleared automatically.
+    Stale {
+        report: CircuitBreakerReport,
+        reason: String,
+    },
+}
+
+/// Evaluates whether the persisted [`CircuitBreakerReport`] in SQLite is still genuinely active.
+///
+/// Runs in `O(effective_limit)` bounded keyset batches (`O(1)` memory) and fails safe (returns
+/// `StillActive`) whenever the sync root's disk or marker is temporarily unreachable/unmounted.
+pub fn evaluate_persisted_circuit_breaker(
+    store: &StateStore,
+    default_limit: usize,
+) -> CircuitBreakerValidity {
+    let Some(report) = load_circuit_breaker_report(store) else {
+        return CircuitBreakerValidity::None;
+    };
+    let root = match store.get_sync_root(report.sync_root_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return CircuitBreakerValidity::Stale {
+                reason: format!(
+                    "Sync folder '{}' (#{}) was removed",
+                    report.root_name, report.sync_root_id
+                ),
+                report,
+            };
+        }
+        Err(_) => {
+            return CircuitBreakerValidity::StillActive {
+                remaining_missing_files: report.detected_file_deletes,
+                effective_limit: report.limit.max(1),
+                report,
+            };
+        }
+    };
+    if !root.enabled {
+        return CircuitBreakerValidity::Stale {
+            reason: format!("Sync folder '{}' is disabled", root.name),
+            report,
+        };
+    }
+    if root.sync_mode == SyncMode::OnlineOnly {
+        return CircuitBreakerValidity::Stale {
+            reason: format!("Sync folder '{}' is in Online-Only mode", root.name),
+            report,
+        };
+    }
+
+    let effective_limit = if root.sync_mode == SyncMode::BackupUploadOnly {
+        match store
+            .get_root_backup_delete_policy(root.id)
+            .unwrap_or_default()
+        {
+            BackupDeletePolicy::KeepOnBox => {
+                return CircuitBreakerValidity::Stale {
+                    reason: format!(
+                        "Backup folder '{}' is configured to keep deleted files on Box",
+                        root.name
+                    ),
+                    report,
+                };
+            }
+            BackupDeletePolicy::MirrorWithLimit(lim) => lim.max(1),
+            BackupDeletePolicy::MirrorWithGuard => default_limit.max(1),
+        }
+    } else {
+        default_limit.max(1)
+    };
+
+    if report.detected_file_deletes <= effective_limit {
+        return CircuitBreakerValidity::Stale {
+            reason: format!(
+                "Deletion limit on '{}' is now {} (>= {} previously blocked files)",
+                root.name, effective_limit, report.detected_file_deletes
+            ),
+            report,
+        };
+    }
+
+    // Fail-safe: if the root drive/marker is currently missing or unmounted, NEVER auto-clear a
+    // persisted circuit breaker (treat it as still active until the drive reconnects and validates).
+    let root_dir = effective_sync_root_path(&root);
+    let marker_ok = read_root_marker_for_root(&root, root_dir, store.state_root_dir().as_deref())
+        .is_ok_and(|m| m.uuid == root.root_marker_uuid);
+    if !marker_ok {
+        return CircuitBreakerValidity::StillActive {
+            remaining_missing_files: report.detected_file_deletes,
+            effective_limit,
+            report,
+        };
+    }
+
+    let Ok(base_ignore) = store.load_root_ignore_filter(root.id, root_dir) else {
+        return CircuitBreakerValidity::StillActive {
+            remaining_missing_files: report.detected_file_deletes,
+            effective_limit,
+            report,
+        };
+    };
+
+    match store.count_missing_non_ignored_tracked_files_capped(
+        root.id,
+        root_dir,
+        &report.topmost_missing_prefixes,
+        &base_ignore,
+        effective_limit.saturating_add(1),
+    ) {
+        Ok(remaining_missing) if remaining_missing <= effective_limit => {
+            CircuitBreakerValidity::Stale {
+                reason: format!(
+                    "Only {remaining_missing} missing tracked file(s) remain in '{}' (limit {effective_limit})",
+                    root.name
+                ),
+                report,
+            }
+        }
+        Ok(remaining_missing) => CircuitBreakerValidity::StillActive {
+            remaining_missing_files: remaining_missing,
+            effective_limit,
+            report,
+        },
+        Err(_) => CircuitBreakerValidity::StillActive {
+            remaining_missing_files: report.detected_file_deletes,
+            effective_limit,
+            report,
+        },
+    }
+}
+
+/// Evaluates any persisted circuit-breaker report and deletes it from SQLite if outdated.
+/// Returns `Some((report, reason))` when an outdated report was automatically cleared.
+pub fn clear_stale_circuit_breaker_report(
+    store: &StateStore,
+    default_limit: usize,
+) -> Option<(CircuitBreakerReport, String)> {
+    match evaluate_persisted_circuit_breaker(store, default_limit) {
+        CircuitBreakerValidity::Stale { report, reason } => {
+            let _ = clear_circuit_breaker_report(store);
+            Some((report, reason))
+        }
+        CircuitBreakerValidity::None | CircuitBreakerValidity::StillActive { .. } => None,
+    }
 }
 
 pub const META_DISMISSED_MOVE_REJECTION_IDS: &str = "dismissed_move_rejection_ids";
@@ -1438,6 +1602,14 @@ pub enum IpcRequest {
         root_id: i64,
         sync_mode: SyncMode,
     },
+    SetBackupDeletePolicy {
+        root_id: i64,
+        policy: BackupDeletePolicy,
+    },
+    SetRootScanPriority {
+        root_id: i64,
+        priority: RootScanPriority,
+    },
     GetTransferSettings,
     UpdateTransferSettings {
         #[serde(default)]
@@ -1815,6 +1987,14 @@ mod tests {
             IpcRequest::AnalyzeNoisyFolders {
                 root_id: Some(1),
                 limit: 15,
+            },
+            IpcRequest::SetBackupDeletePolicy {
+                root_id: 1,
+                policy: BackupDeletePolicy::KeepOnBox,
+            },
+            IpcRequest::SetRootScanPriority {
+                root_id: 1,
+                priority: RootScanPriority::High,
             },
             IpcRequest::Quit,
         ];

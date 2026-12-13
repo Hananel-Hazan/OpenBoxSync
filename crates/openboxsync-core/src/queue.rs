@@ -464,6 +464,7 @@ impl TwoLaneExecutor {
         let max_heavy_window = self.config.heavy_lane_workers.max(1).saturating_mul(2);
         let mut fast_spawned = 0usize;
         let mut heavy_spawned = 0usize;
+        let mut popped_since_shrink = 0usize;
         let mut set: JoinSet<(TransferLane, Result<T, E>)> = JoinSet::new();
         let cancel_owned = cancel.cloned();
 
@@ -480,6 +481,7 @@ impl TwoLaneExecutor {
                     let Some(item) = fast_pending.pop_front() else {
                         break;
                     };
+                    popped_since_shrink += 1;
                     let fut = make_fut(item);
                     fast_spawned += 1;
                     let exec = self.clone();
@@ -501,6 +503,7 @@ impl TwoLaneExecutor {
                     let Some(item) = heavy_pending.pop_front() else {
                         break;
                     };
+                    popped_since_shrink += 1;
                     let fut = make_fut(item);
                     heavy_spawned += 1;
                     let exec = self.clone();
@@ -517,6 +520,15 @@ impl TwoLaneExecutor {
                             .await;
                         (TransferLane::Heavy, res)
                     });
+                }
+                if popped_since_shrink >= 16_384 {
+                    popped_since_shrink = 0;
+                    if fast_pending.capacity() > fast_pending.len().saturating_mul(2) + 4096 {
+                        fast_pending.shrink_to_fit();
+                    }
+                    if heavy_pending.capacity() > heavy_pending.len().saturating_mul(2) + 1024 {
+                        heavy_pending.shrink_to_fit();
+                    }
                 }
             }
 

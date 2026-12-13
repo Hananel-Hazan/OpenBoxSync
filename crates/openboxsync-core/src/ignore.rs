@@ -52,6 +52,7 @@ pub enum IgnorePresetId {
     IdeMetadata,
     LogsAndTemp,
     GitRepositories,
+    EnvAndSystemCaches,
 }
 
 impl IgnorePresetId {
@@ -61,6 +62,7 @@ impl IgnorePresetId {
         Self::IdeMetadata,
         Self::LogsAndTemp,
         Self::GitRepositories,
+        Self::EnvAndSystemCaches,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -70,6 +72,7 @@ impl IgnorePresetId {
             Self::IdeMetadata => "ide_metadata",
             Self::LogsAndTemp => "logs_and_temp",
             Self::GitRepositories => "git_repositories",
+            Self::EnvAndSystemCaches => "env_and_system_caches",
         }
     }
 
@@ -80,6 +83,9 @@ impl IgnorePresetId {
             "ide_metadata" | "ide" | "editor" => Some(Self::IdeMetadata),
             "logs_and_temp" | "logs" | "temp" | "tmp" => Some(Self::LogsAndTemp),
             "git_repositories" | "git" | ".git" => Some(Self::GitRepositories),
+            "env_and_system_caches" | "server" | "conda" | "caches" | "env-caches" => {
+                Some(Self::EnvAndSystemCaches)
+            }
             _ => None,
         }
     }
@@ -91,6 +97,7 @@ impl IgnorePresetId {
             Self::IdeMetadata => "IDE & Editor Workspace Metadata",
             Self::LogsAndTemp => "Logs, Backups & Temp Files",
             Self::GitRepositories => "Git Repository Internals (.git/)",
+            Self::EnvAndSystemCaches => "Conda, Remote IDE & OS Caches (Server/Lab)",
         }
     }
 
@@ -110,6 +117,9 @@ impl IgnorePresetId {
             }
             Self::GitRepositories => {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
+            }
+            Self::EnvAndSystemCaches => {
+                "Skips reinstallable Conda/Mamba/toolchain installs, user .cache/, GPU shader/kernel caches (.nv/ComputeCache/, .triton/cache/), remote IDE servers (.vscode-server/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), browser/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
             }
         }
     }
@@ -152,6 +162,47 @@ impl IgnorePresetId {
             ],
             Self::LogsAndTemp => &["*.tmp", "*.temp", "*.bak", "*.orig", "*.log", "core.*"],
             Self::GitRepositories => &[".git/"],
+            Self::EnvAndSystemCaches => &[
+                "miniconda3/",
+                "anaconda3/",
+                "mambaforge/",
+                "miniforge3/",
+                "micromamba/",
+                ".conda/",
+                ".cache/",
+                ".vscode-server/",
+                ".antigravity-server/",
+                ".cursor-server/",
+                ".pnpm-store/",
+                ".npm/",
+                ".Trash-*/",
+                "lost+found/",
+                "aquota.user",
+                "aquota.group",
+                "snap/",
+                "**/.local/share/Trash/",
+                "**/.nv/ComputeCache/",
+                "**/.triton/cache/",
+                "**/.choosenim/toolchains/",
+                "**/.rustup/toolchains/",
+                "**/.cargo/registry/cache/",
+                "**/.cargo/registry/src/",
+                "**/.gradle/caches/",
+                "**/.m2/repository/",
+                "**/.var/app/*/cache/",
+                "**/.mozilla/firefox/*/cache2/",
+                "**/.claude/cache/",
+                "**/.claude/file-history/",
+                "**/.claude/backups/",
+                "**/.claude/debug/",
+                "**/.claude/shell-snapshots/",
+                "**/.claude/session-env/",
+                "**/.claude/sessions/",
+                "**/.claude/statsig/",
+                "**/.claude/todos/",
+                "**/.codex/sessions/",
+                "**/.codex/log/",
+            ],
         }
     }
 }
@@ -1273,5 +1324,89 @@ build/
         let (_, sug_cmake_files) = classify_known_noisy_folder_name("CMakeFiles").unwrap();
         assert_eq!(sug_dot_cmake, ".cmake/");
         assert_eq!(sug_cmake_files, "CMakeFiles/");
+    }
+
+    #[test]
+    fn test_env_and_system_caches_preset_matches_server_caches_without_blocking_user_work() {
+        assert_eq!(
+            IgnorePresetId::parse("server"),
+            Some(IgnorePresetId::EnvAndSystemCaches)
+        );
+        assert_eq!(
+            IgnorePresetId::parse("conda"),
+            Some(IgnorePresetId::EnvAndSystemCaches)
+        );
+        let filter = IgnoreFilter::from_global_and_exclusion_rules(
+            &GlobalIgnoreConfig {
+                enabled_presets: vec![IgnorePresetId::EnvAndSystemCaches],
+                custom_rules: Vec::new(),
+            },
+            &[],
+        );
+        for (path, is_dir) in [
+            ("alice/miniconda3", true),
+            ("alice/miniconda3/lib/python3.11/os.py", false),
+            ("bob/.vscode-server/bin/abc/node", false),
+            ("bob/.antigravity-server/bin/server", false),
+            ("bob/.cache/pip/wheel.whl", false),
+            (".pnpm-store/v3/files/00/abc", false),
+            (".Trash-1001/deleted.dat", false),
+            ("lost+found", true),
+            ("aquota.user", false),
+            ("aquota.group", false),
+            ("alice/snap/firefox/common/cache", false),
+            (".claude/file-history/root_snap@v1", false),
+            ("alice/.claude/file-history/abc/snap@v2", false),
+            ("alice/.claude/cache/model-catalog/item.json", false),
+            ("alice/.claude/backups/.claude.json.backup.123", false),
+            ("alice/.claude/shell-snapshots/snap.sh", false),
+            ("alice/.claude/sessions/123.json", false),
+            ("alice/.codex/sessions/run.jsonl", false),
+            (".local/share/Trash/files/old.bin", false),
+            ("alice/.local/share/Trash/files/old.bin", false),
+            ("alice/.nv/ComputeCache/0/shader.bin", false),
+            ("alice/.triton/cache/abc123/kernel.cubin", false),
+            ("alice/.choosenim/toolchains/nim-2.2.4/bin/nim", false),
+            ("alice/.rustup/toolchains/stable/bin/rustc", false),
+            (
+                "alice/.cargo/registry/cache/index.crates.io/foo.crate",
+                false,
+            ),
+            (
+                "alice/.cargo/registry/src/index.crates.io/foo/lib.rs",
+                false,
+            ),
+            ("alice/.gradle/caches/modules-2/a.jar", false),
+            ("alice/.m2/repository/org/example/a.jar", false),
+            ("alice/.var/app/org.mozilla.firefox/cache/tmp.dat", false),
+            (
+                "alice/.mozilla/firefox/abcd.default/cache2/entries/01",
+                false,
+            ),
+        ] {
+            assert!(
+                filter.should_ignore_local(path, is_dir),
+                "expected `{path}` to be ignored by EnvAndSystemCaches preset"
+            );
+        }
+        for (path, is_dir) in [
+            ("alice/Documents/paper.pdf", false),
+            ("bob/project/train.py", false),
+            ("bob/environment.yml", false),
+            ("data/experiment_01/results.csv", false),
+            ("alice/.claude/CLAUDE.md", false),
+            ("alice/.claude/settings.json", false),
+            ("alice/.claude/skills/custom/SKILL.md", false),
+            ("alice/.codex/config.toml", false),
+            ("alice/.local/share/notes/journal.sqlite", false),
+            ("alice/.cargo/config.toml", false),
+            ("alice/.mozilla/firefox/abcd.default/places.sqlite", false),
+            ("alice/.var/app/org.mozilla.firefox/config/prefs.ini", false),
+        ] {
+            assert!(
+                !filter.should_ignore_local(path, is_dir),
+                "expected `{path}` NOT to be ignored by EnvAndSystemCaches preset"
+            );
+        }
     }
 }

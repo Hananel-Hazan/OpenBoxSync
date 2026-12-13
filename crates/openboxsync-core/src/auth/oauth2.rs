@@ -1,5 +1,7 @@
 use crate::auth::{
-    format_loopback_bind_error, AuthError, AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
+    expired_refresh_cooldown, format_loopback_bind_error, post_token_form_with_retry,
+    proactive_refresh_cooldown, AuthError, AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
+    DEFAULT_TOKEN_RETRY_BASE_DELAY, STILL_VALID_FALLBACK_MIN_SECS,
 };
 use crate::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use crate::paths::{read_secret_file, write_secret_file_atomic};
@@ -311,12 +313,19 @@ struct BoxTokenResponse {
     token_type: String,
 }
 
+#[derive(Default)]
+struct OAuth2TokenState {
+    tokens: Option<StoredOAuth2Tokens>,
+    refresh_cooldown_until: Option<tokio::time::Instant>,
+}
+
 /// Native Rust Box OAuth 2.0 Authorization Code provider with single-flight rotating refresh.
 pub struct NativeOAuth2Provider {
     config: OAuth2ClientConfig,
     tokens_path: PathBuf,
     http: reqwest::Client,
-    tokens: Arc<Mutex<Option<StoredOAuth2Tokens>>>,
+    retry_base_delay: Duration,
+    state: Arc<Mutex<OAuth2TokenState>>,
 }
 
 impl NativeOAuth2Provider {
@@ -333,8 +342,18 @@ impl NativeOAuth2Provider {
             config,
             tokens_path,
             http,
-            tokens: Arc::new(Mutex::new(initial)),
+            retry_base_delay: DEFAULT_TOKEN_RETRY_BASE_DELAY,
+            state: Arc::new(Mutex::new(OAuth2TokenState {
+                tokens: initial,
+                refresh_cooldown_until: None,
+            })),
         })
+    }
+
+    /// Overrides the base retry delay for transient token-endpoint errors (used by tests).
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
     }
 
     /// Generates a cryptographically random URL-safe CSRF `state` token.
@@ -419,8 +438,9 @@ impl NativeOAuth2Provider {
         let tokens = self.post_token_form(&token_params).await?;
         tokens.save(&self.tokens_path)?;
         {
-            let mut guard = self.tokens.lock().await;
-            *guard = Some(tokens.clone());
+            let mut guard = self.state.lock().await;
+            guard.tokens = Some(tokens.clone());
+            guard.refresh_cooldown_until = None;
         }
         Ok(tokens)
     }
@@ -616,8 +636,9 @@ impl NativeOAuth2Provider {
 
             tokens.save(&self.tokens_path)?;
             {
-                let mut guard = self.tokens.lock().await;
-                *guard = Some(tokens.clone());
+                let mut guard = self.state.lock().await;
+                guard.tokens = Some(tokens.clone());
+                guard.refresh_cooldown_until = None;
             }
 
             send_http_html(
@@ -634,28 +655,19 @@ impl NativeOAuth2Provider {
 
     async fn post_token_form(
         &self,
-        params: &[(&str, &str)],
+        params: &[(&'static str, &str)],
     ) -> Result<StoredOAuth2Tokens, AuthError> {
-        let resp = self
-            .http
-            .post(&self.config.token_url)
-            .form(params)
-            .send()
-            .await
-            .map_err(|e| AuthError::Http(e.to_string()))?;
-
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| AuthError::Http(e.to_string()))?;
-
-        if !status.is_success() {
-            return Err(AuthError::TokenRefreshFailed {
-                status: status.as_u16(),
-                message: format_oauth_token_error_body(&body),
-            });
-        }
+        let owned: Vec<(&'static str, String)> =
+            params.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
+        let body = post_token_form_with_retry(
+            &self.http,
+            &self.config.token_url,
+            "native-oauth2",
+            self.retry_base_delay,
+            || Ok(owned.clone()),
+            format_oauth_token_error_body,
+        )
+        .await?;
 
         let parsed: BoxTokenResponse = serde_json::from_str(&body)?;
         Ok(StoredOAuth2Tokens {
@@ -667,23 +679,25 @@ impl NativeOAuth2Provider {
         })
     }
 
-    /// Performs token refresh while holding the single-flight `tokens` mutex so
+    /// Performs token refresh while holding the single-flight `state` mutex so
     /// Box's single-use rotating refresh token is never spent concurrently twice.
-    async fn refresh_locked(
-        &self,
-        guard: &mut Option<StoredOAuth2Tokens>,
-    ) -> Result<String, AuthError> {
-        let current = guard.as_ref().ok_or_else(|| {
-            AuthError::NotAuthenticated(format!(
-                "no OAuth2 tokens stored at {}; run `openboxsync auth-test --login`",
-                self.tokens_path.display()
-            ))
-        })?;
+    async fn refresh_locked(&self, state: &mut OAuth2TokenState) -> Result<String, AuthError> {
+        let refresh_token = state
+            .tokens
+            .as_ref()
+            .ok_or_else(|| {
+                AuthError::NotAuthenticated(format!(
+                    "no OAuth2 tokens stored at {}; run `openboxsync auth-test --login`",
+                    self.tokens_path.display()
+                ))
+            })?
+            .refresh_token
+            .clone();
 
         let updated = self
             .post_token_form(&[
                 ("grant_type", "refresh_token"),
-                ("refresh_token", current.refresh_token.as_str()),
+                ("refresh_token", refresh_token.as_str()),
                 ("client_id", self.config.client_id.as_str()),
                 ("client_secret", self.config.client_secret.as_str()),
             ])
@@ -691,7 +705,8 @@ impl NativeOAuth2Provider {
 
         updated.save(&self.tokens_path)?;
         let access = updated.access_token.clone();
-        *guard = Some(updated);
+        state.tokens = Some(updated);
+        state.refresh_cooldown_until = None;
         Ok(access)
     }
 }
@@ -703,31 +718,88 @@ impl AuthProvider for NativeOAuth2Provider {
     }
 
     async fn access_token(&self) -> Result<String, AuthError> {
-        let mut guard = self.tokens.lock().await;
-        if guard.is_none() {
-            *guard = StoredOAuth2Tokens::load(&self.tokens_path)?;
+        let mut guard = self.state.lock().await;
+        if guard.tokens.is_none() {
+            guard.tokens = StoredOAuth2Tokens::load(&self.tokens_path)?;
         }
 
-        if let Some(ref current) = *guard {
+        let mut still_valid_fallback: Option<String> = None;
+        if let Some(ref current) = guard.tokens {
             if !current.is_expiring_within(REFRESH_MARGIN_SECS) {
                 return Ok(current.access_token.clone());
             }
+            if !current.is_expiring_within(STILL_VALID_FALLBACK_MIN_SECS) {
+                if guard
+                    .refresh_cooldown_until
+                    .is_some_and(|until| tokio::time::Instant::now() < until)
+                {
+                    return Ok(current.access_token.clone());
+                }
+                still_valid_fallback = Some(current.access_token.clone());
+            }
         }
 
-        self.refresh_locked(&mut guard).await
+        if still_valid_fallback.is_none() {
+            if let Some(until) = guard.refresh_cooldown_until {
+                let now = tokio::time::Instant::now();
+                if until > now {
+                    tokio::time::sleep(until - now).await;
+                }
+            }
+        }
+
+        match self.refresh_locked(&mut guard).await {
+            Ok(tok) => Ok(tok),
+            Err(err) if err.is_transient() => {
+                if let Some(fallback) = still_valid_fallback {
+                    guard.refresh_cooldown_until = Some(
+                        tokio::time::Instant::now()
+                            + proactive_refresh_cooldown(self.retry_base_delay),
+                    );
+                    tracing::warn!(
+                        provider = "native-oauth2",
+                        error = %err,
+                        "proactive Box token refresh transiently failed; reusing still-valid access token during cooldown"
+                    );
+                    Ok(fallback)
+                } else {
+                    guard.refresh_cooldown_until = Some(
+                        tokio::time::Instant::now()
+                            + expired_refresh_cooldown(self.retry_base_delay),
+                    );
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn force_refresh(&self) -> Result<String, AuthError> {
-        let mut guard = self.tokens.lock().await;
-        if guard.is_none() {
-            *guard = StoredOAuth2Tokens::load(&self.tokens_path)?;
+        let mut guard = self.state.lock().await;
+        if guard.tokens.is_none() {
+            guard.tokens = StoredOAuth2Tokens::load(&self.tokens_path)?;
+        }
+        self.refresh_locked(&mut guard).await
+    }
+
+    async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
+        let mut guard = self.state.lock().await;
+        if guard.tokens.is_none() {
+            guard.tokens = StoredOAuth2Tokens::load(&self.tokens_path)?;
+        }
+        if let Some(ref current) = guard.tokens {
+            if current.access_token != failed_token
+                && !current.is_expiring_within(STILL_VALID_FALLBACK_MIN_SECS)
+            {
+                return Ok(current.access_token.clone());
+            }
         }
         self.refresh_locked(&mut guard).await
     }
 
     async fn is_authenticated(&self) -> bool {
-        let guard = self.tokens.lock().await;
-        if guard.is_some() {
+        let guard = self.state.lock().await;
+        if guard.tokens.is_some() {
             return true;
         }
         self.tokens_path.exists()
@@ -1311,5 +1383,141 @@ mod tests {
             .user_hint(DEFAULT_REDIRECT_URI)
             .expect("expected invalid_client hint");
         assert!(hint.title.contains("Invalid Client ID"));
+        assert!(!err.is_transient());
+    }
+
+    #[tokio::test]
+    async fn test_oauth2_transient_429_retries_still_valid_fallback_and_deduplicates_401_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Expired token + two transient HTTP 429 responses followed by 200 OK succeeds seamlessly!
+        let server = MockServer::start().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 2 {
+                    ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                        "error": "temporarily_unavailable",
+                        "error_description": "The server is currently unable to handle the request"
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": format!("recovered-access-{n}"),
+                        "refresh_token": format!("recovered-refresh-{n}"),
+                        "expires_in": 3600,
+                        "token_type": "bearer"
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let tok_path = tmp.path().join("retry_tokens.json");
+        StoredOAuth2Tokens {
+            access_token: "expired-tok".to_string(),
+            refresh_token: "ref-retry".to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp() - 7200,
+            token_type: "bearer".to_string(),
+        }
+        .save(&tok_path)
+        .unwrap();
+
+        let provider = NativeOAuth2Provider::new(test_config(&server), tok_path)
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(5));
+        let tok = provider.access_token().await.unwrap();
+        assert_eq!(tok, "recovered-access-3");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // 2. Concurrent `force_refresh_if_matches` after 401 with the same stale token calls
+        //    `/oauth2/token` strictly ONCE across 4 concurrent workers!
+        let before_401 = attempts.load(Ordering::SeqCst);
+        let p_arc = Arc::new(provider);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = Arc::clone(&p_arc);
+            handles.push(tokio::spawn(async move {
+                p.force_refresh_if_matches("recovered-access-3")
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap());
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst) - before_401,
+            1,
+            "4 concurrent 401 force refreshes for the same failed token must deduplicate to 1 POST"
+        );
+        assert!(results.iter().all(|t| t == "recovered-access-4"));
+
+        // 3. Proactive pre-expiry refresh (60s left, within 120s margin) hitting persistent HTTP 429
+        //    falls back to the still-valid token and enters cooldown instead of hammering Box!
+        let server_429 = MockServer::start().await;
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let hits_429_srv = Arc::clone(&hits_429);
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits_429_srv.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                    "error": "temporarily_unavailable",
+                    "error_description": "overloaded"
+                }))
+            })
+            .mount(&server_429)
+            .await;
+
+        let tok_path_2 = tmp.path().join("proactive_tokens.json");
+        StoredOAuth2Tokens {
+            access_token: "still-valid-60s".to_string(),
+            refresh_token: "ref-proactive".to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp() - 3540, // 60s remaining (> 15s fallback min)
+            token_type: "bearer".to_string(),
+        }
+        .save(&tok_path_2)
+        .unwrap();
+
+        let p_proactive = NativeOAuth2Provider::new(test_config(&server_429), tok_path_2)
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(5));
+        let t1 = p_proactive.access_token().await.unwrap();
+        assert_eq!(t1, "still-valid-60s");
+        let after_first_hits = hits_429.load(Ordering::SeqCst);
+        // Immediate subsequent calls during cooldown reuse still-valid token with ZERO extra HTTP hits!
+        let t2 = p_proactive.access_token().await.unwrap();
+        let t3 = p_proactive.access_token().await.unwrap();
+        assert_eq!(t2, "still-valid-60s");
+        assert_eq!(t3, "still-valid-60s");
+        assert_eq!(
+            hits_429.load(Ordering::SeqCst),
+            after_first_hits,
+            "cooldown must prevent thundering-herd retries while current token is still valid"
+        );
+
+        // 4. Verify AuthError::is_transient distinguishes 429/503 from permanent 400/401.
+        assert!(AuthError::TokenRefreshFailed {
+            status: 429,
+            message: "temporarily_unavailable".to_string()
+        }
+        .is_transient());
+        assert!(AuthError::TokenRefreshFailed {
+            status: 503,
+            message: "service unavailable".to_string()
+        }
+        .is_transient());
+        assert!(!AuthError::TokenRefreshFailed {
+            status: 400,
+            message: "invalid_grant".to_string()
+        }
+        .is_transient());
     }
 }

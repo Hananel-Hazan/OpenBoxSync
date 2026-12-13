@@ -31,9 +31,9 @@ use openboxsync_core::box_api::{
     DEFAULT_BOX_UPLOAD_BASE_URL,
 };
 use openboxsync_core::db::{
-    format_utc, ActivityLevel, DirtyStagingState, ExclusionRule, ExclusionRuleType, ItemType,
-    NewActivityEntry, PendingOperation, RootScanPriority, StateStore, SyncMode, SyncRoot,
-    SyncState, OP_PRIORITY_BACKGROUND_MAX, OP_PRIORITY_HEAVY_BACKGROUND,
+    format_utc, ActivityLevel, BackupDeletePolicy, DirtyStagingState, ExclusionRule,
+    ExclusionRuleType, ItemType, NewActivityEntry, PendingOperation, RootScanPriority, StateStore,
+    SyncMode, SyncRoot, SyncState, OP_PRIORITY_BACKGROUND_MAX, OP_PRIORITY_HEAVY_BACKGROUND,
     OP_PRIORITY_HEAVY_BACKGROUND_LOW, OP_PRIORITY_HEAVY_BACKGROUND_NORMAL, OP_PRIORITY_INTERACTIVE,
 };
 use openboxsync_core::hydration::{
@@ -48,13 +48,14 @@ use openboxsync_core::ignore::{
 use openboxsync_core::ipc::{
     build_ignore_rules_snapshot, clear_circuit_breaker_report, collect_active_and_recent_transfers,
     collect_undismissed_move_rejections, dismiss_move_rejection, evaluate_ignore_path_test,
-    find_move_rejection_by_activity_id, is_move_rejection_activity_entry,
-    load_circuit_breaker_report, AdoptionJobState, BadgesStatusDto, BoxFolderItemDto,
-    BoxFolderListing, ConflictSummary, DaemonPhase, DaemonStatus, HydrationStatusDto,
-    IgnorePathTestResultDto, IgnoreRuleMutation, IgnoreRulesSnapshotDto,
-    IgnoreRulesUpdateResultDto, IpcPayload, IpcRequest, IpcResponse, NoisyFolderAdvisorDto,
-    PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary,
-    SystemCheckInfo, TransferSettingsDto, MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
+    evaluate_persisted_circuit_breaker, find_move_rejection_by_activity_id,
+    is_move_rejection_activity_entry, load_circuit_breaker_report, AdoptionJobState,
+    BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, CircuitBreakerValidity, ConflictSummary,
+    DaemonPhase, DaemonStatus, HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation,
+    IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcPayload, IpcRequest, IpcResponse,
+    NoisyFolderAdvisorDto, PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction,
+    RootStatusSummary, SystemCheckInfo, TransferSettingsDto, MAX_BADGE_QUERY_PATHS,
+    MAX_IPC_MESSAGE_BYTES,
 };
 use openboxsync_core::paths::{
     open_url_on_host, spawn_detached_daemon_with_target, write_file_atomic_preserve_dir, AppPaths,
@@ -62,9 +63,10 @@ use openboxsync_core::paths::{
 };
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
-    find_newly_unignored_local_prefixes_with_old_boxignores, is_low_freq_scan_due,
-    unlink_local_path, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
-    RemoteEventsCycleOutcome, SyncEngine, SyncProgressCallback, SyncRunReport,
+    clear_backup_scan_checkpoint, find_newly_unignored_local_prefixes_with_old_boxignores,
+    invalidate_backup_checkpoint_for_prefixes, is_low_freq_scan_due, unlink_local_path,
+    DeselectDirtyPolicy, ReconcileError, ReconcilePolicy, RemoteEventsCycleOutcome, SyncEngine,
+    SyncProgressCallback, SyncRunReport,
 };
 use openboxsync_core::service::SystemBackupPublicStatus;
 use openboxsync_core::startup::{
@@ -332,6 +334,9 @@ enum CoordinatedOutcome {
     BackgroundCompleted,
     PreemptedOrCancelled,
     BackgroundTransientError(String),
+    /// Transient background failure after verified forward progress (e.g. files uploaded or
+    /// checkpoint advanced), which resets the op's consecutive failure counter on requeue.
+    BackgroundTransientErrorWithProgress(String),
 }
 
 #[derive(Debug, Clone)]
@@ -361,6 +366,7 @@ pub struct DaemonController {
     sync_lock: Arc<Mutex<()>>,
     ops: Arc<OperationCoordinator>,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_cancel: CancelSignal,
     started_at: Instant,
     reconcile_policy: ReconcilePolicy,
     hydration_config: HydrationConfig,
@@ -592,6 +598,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     };
 
     let executor = TwoLaneExecutor::new(QueueConfig::default());
+    let shutdown_cancel = CancelSignal::new();
     let (effective_api_url, effective_upload_url) =
         resolve_configured_api_urls(&config.paths, &config.api_base_url, &config.upload_base_url);
     let (mut engine, hydration) = match auth.as_ref() {
@@ -602,7 +609,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                 ..BoxApiConfig::default()
             };
             let client = BoxApiClient::new(Arc::clone(provider), api_cfg)?
-                .with_bandwidth_limiter(Arc::clone(&bandwidth_limiter));
+                .with_bandwidth_limiter(Arc::clone(&bandwidth_limiter))
+                .with_shutdown_cancel(shutdown_cancel.clone());
             let hyd = HydrationCacheManager::open(
                 config.paths.clone(),
                 Arc::clone(&store),
@@ -669,14 +677,42 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     };
     let mut initial_last_error: Option<String> = None;
     if initial_phase == DaemonPhase::Idle {
-        if let Some(cb) = load_circuit_breaker_report(&store) {
-            executor.pause();
-            initial_phase = DaemonPhase::Error;
-            initial_paused = true;
-            initial_last_error = Some(format!(
-                "Mass deletion circuit breaker tripped ({} deletes > limit {})",
-                cb.detected_file_deletes, cb.limit
-            ));
+        match evaluate_persisted_circuit_breaker(
+            &store,
+            config.reconcile_policy.max_local_deletes_per_batch,
+        ) {
+            CircuitBreakerValidity::StillActive {
+                report: cb,
+                effective_limit,
+                ..
+            } => {
+                executor.pause();
+                initial_phase = DaemonPhase::Error;
+                initial_paused = true;
+                initial_last_error = Some(format!(
+                    "Mass deletion circuit breaker tripped ({} deletes > limit {})",
+                    cb.detected_file_deletes, effective_limit
+                ));
+            }
+            CircuitBreakerValidity::Stale { report: cb, reason } => {
+                let _ = clear_circuit_breaker_report(&store);
+                tracing::info!(
+                    root_id = cb.sync_root_id,
+                    root = %cb.root_name,
+                    reason = %reason,
+                    "cleared outdated persisted mass-deletion safety pause on startup"
+                );
+                let _ = store.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "circuit_breaker_auto_cleared".to_string(),
+                    sync_root_id: Some(cb.sync_root_id),
+                    box_id: None,
+                    rel_path: None,
+                    message: format!("Cleared outdated safety pause on startup: {reason}"),
+                    details_json: None,
+                });
+            }
+            CircuitBreakerValidity::None => {}
         }
     }
 
@@ -743,6 +779,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         sync_lock: Arc::new(Mutex::new(())),
         ops,
         shutdown_tx: shutdown_tx.clone(),
+        shutdown_cancel: shutdown_cancel.clone(),
         started_at: Instant::now(),
         reconcile_policy: config.reconcile_policy.clone(),
         hydration_config: config.hydration_config.clone(),
@@ -1050,13 +1087,20 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     }));
 
     // 8. Durable Operation Coordinator (recovers interrupted SQLite ops + dirty OnlineOnly uploads,
-    //    coordinates Priority 1 interactive ops vs Priority 2/3 sync with cooperative preemption).
+    //    re-ranks any queued LowFreqClone/BackupUploadOnly scans so small/High roots overtake huge
+    //    multi-terabyte volumes across restarts, and coordinates Priority 1 interactive ops vs
+    //    Priority 2/3+ sync with cooperative preemption).
     controller.ops.recover_on_startup();
+    controller
+        .reprioritize_queued_low_freq_scans_on_startup()
+        .await;
     let ops_for_shutdown = Arc::clone(&controller.ops);
     let exec_for_shutdown = controller.executor.clone();
+    let api_cancel_for_shutdown = controller.shutdown_cancel.clone();
     let mut cancel_on_shutdown = shutdown_rx.clone();
     tasks.push(tokio::spawn(async move {
         let _ = cancel_on_shutdown.wait_for(|v| *v).await;
+        api_cancel_for_shutdown.cancel();
         ops_for_shutdown.cancel_active_for_shutdown();
         exec_for_shutdown.resume();
     }));
@@ -1535,19 +1579,55 @@ impl DaemonController {
                 }
 
                 if val.issues.is_empty() {
+                    let active_cb = match self.evaluate_circuit_breaker_async().await {
+                        CircuitBreakerValidity::StillActive {
+                            report: cb,
+                            effective_limit,
+                            ..
+                        } => Some((cb, effective_limit)),
+                        CircuitBreakerValidity::Stale { report: cb, reason } => {
+                            let _ = clear_circuit_breaker_report(&self.store);
+                            tracing::info!(
+                                root_id = cb.sync_root_id,
+                                root = %cb.root_name,
+                                reason = %reason,
+                                "cleared outdated mass-deletion safety pause after drive reconnect"
+                            );
+                            let _ = self.store.log_activity(&NewActivityEntry {
+                                level: ActivityLevel::Info,
+                                category: "circuit_breaker_auto_cleared".to_string(),
+                                sync_root_id: Some(cb.sync_root_id),
+                                box_id: None,
+                                rel_path: None,
+                                message: format!("Cleared outdated safety pause: {reason}"),
+                                details_json: None,
+                            });
+                            None
+                        }
+                        CircuitBreakerValidity::None => None,
+                    };
                     let next_phase = {
                         let mut st = self.state.lock().await;
                         st.recovery_issues.clear();
-                        st.last_error = None;
-                        st.paused = user_paused;
-                        st.phase = if user_paused {
-                            DaemonPhase::Paused
+                        if let Some((ref cb, eff_limit)) = active_cb {
+                            st.paused = true;
+                            st.phase = DaemonPhase::Error;
+                            st.last_error = Some(format!(
+                                "Mass deletion circuit breaker tripped ({} deletes > limit {})",
+                                cb.detected_file_deletes, eff_limit
+                            ));
                         } else {
-                            compute_active_phase(&st.auth_health, true, false)
-                        };
+                            st.last_error = None;
+                            st.paused = user_paused;
+                            st.phase = if user_paused {
+                                DaemonPhase::Paused
+                            } else {
+                                compute_active_phase(&st.auth_health, true, false)
+                            };
+                        }
                         st.phase
                     };
-                    if !user_paused {
+                    if active_cb.is_none() && !user_paused {
                         self.executor.resume();
                         self.ops.wake();
                     }
@@ -1557,12 +1637,14 @@ impl DaemonController {
                     tracing::info!(
                         phase = ?next_phase,
                         healthy_roots = val.healthy_roots.len(),
-                        "sync drive mounted and verified; resumed automatically"
+                        "sync drive mounted and verified"
                     );
                     self.notifier
                         .notify(
                             "OpenBoxSync — Drive Connected",
-                            if user_paused {
+                            if active_cb.is_some() {
+                                "Sync drive connected, but syncing remains paused for pending mass-deletion review."
+                            } else if user_paused {
                                 "Sync drive connected and verified. Syncing remains paused at your request."
                             } else {
                                 "Sync drive connected and verified. Syncing has resumed automatically."
@@ -1777,8 +1859,12 @@ impl DaemonController {
             .map(|r| self.root_summary_for_with_roots(r, &watched_ids, &roots))
             .collect();
 
-        let rejected = self.store.list_all_rejected_uploads().unwrap_or_default();
-        let rejected_uploads_count = rejected.len();
+        let rejected_uploads_count =
+            self.store.count_rejected_uploads().unwrap_or(0).max(0) as usize;
+        let rejected = self
+            .store
+            .list_recent_rejected_uploads(10)
+            .unwrap_or_default();
         let mut warnings: Vec<String> = Vec::new();
         if roots
             .iter()
@@ -1869,8 +1955,24 @@ impl DaemonController {
             last_error,
         };
         if self.system_mode {
-            let _ = SystemBackupPublicStatus::from_daemon_status(&status)
-                .write_to_app_paths(&self.paths);
+            let mut pub_status = SystemBackupPublicStatus::from_daemon_status(&status);
+            let unit_progress = pub_status.active_root.as_deref().and_then(|active_name| {
+                roots.iter().find(|r| r.name == active_name).and_then(|r| {
+                    openboxsync_core::reconciler::read_backup_checkpoint_unit_progress(
+                        &self.store,
+                        r.id,
+                    )
+                })
+            });
+            let rejected_by_reason = if status.rejected_uploads_count > 0 {
+                self.store
+                    .count_rejected_uploads_by_reason()
+                    .unwrap_or_default()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            pub_status = pub_status.with_backup_telemetry(unit_progress, rejected_by_reason);
+            let _ = pub_status.write_to_app_paths(&self.paths);
         }
         status
     }
@@ -2546,6 +2648,30 @@ impl DaemonController {
                     )
                     .await
             }
+            IpcRequest::SetBackupDeletePolicy { root_id, policy } => {
+                match self.set_backup_delete_policy(root_id, policy).await {
+                    Ok(message) => {
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack { message, status })
+                    }
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::SetRootScanPriority { root_id, priority } => {
+                match self.set_root_scan_priority(root_id, priority).await {
+                    Ok(message) => {
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack { message, status })
+                    }
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
             IpcRequest::GetTransferSettings => IpcResponse::Ok(IpcPayload::TransferSettings(
                 self.current_transfer_settings_dto(),
             )),
@@ -2691,6 +2817,40 @@ impl DaemonController {
             }
             self.ops.wake();
             return Ok(msg);
+        }
+        match self.evaluate_circuit_breaker_async().await {
+            CircuitBreakerValidity::StillActive {
+                report,
+                remaining_missing_files,
+                effective_limit,
+            } => {
+                return Err((
+                    "circuit_breaker_active",
+                    format!(
+                        "Mass deletion safety guard is still active on '{}' ({remaining_missing_files} missing file(s) > limit {effective_limit}). Review with `openboxsync circuit-breaker approve|restore|skip` or `openboxsync recovery apply clear-circuit-breaker`.",
+                        report.root_name
+                    ),
+                ));
+            }
+            CircuitBreakerValidity::Stale { report, reason } => {
+                let _ = clear_circuit_breaker_report(&self.store);
+                tracing::info!(
+                    root_id = report.sync_root_id,
+                    root = %report.root_name,
+                    reason = %reason,
+                    "cleared outdated mass-deletion safety pause during resume"
+                );
+                let _ = self.store.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "circuit_breaker_auto_cleared".to_string(),
+                    sync_root_id: Some(report.sync_root_id),
+                    box_id: None,
+                    rel_path: None,
+                    message: format!("Cleared outdated safety pause on resume: {reason}"),
+                    details_json: None,
+                });
+            }
+            CircuitBreakerValidity::None => {}
         }
         {
             let mut st = self.state.lock().await;
@@ -2894,7 +3054,8 @@ impl DaemonController {
         };
         let client = BoxApiClient::new(Arc::clone(&provider), api_cfg)
             .map_err(|e| ("http_client_error", e.to_string()))?
-            .with_bandwidth_limiter(Arc::clone(&self.bandwidth_limiter));
+            .with_bandwidth_limiter(Arc::clone(&self.bandwidth_limiter))
+            .with_shutdown_cancel(self.shutdown_cancel.clone());
         let new_hydration = HydrationCacheManager::open(
             self.paths.clone(),
             Arc::clone(&self.store),
@@ -2937,7 +3098,7 @@ impl DaemonController {
         let token = match provider.access_token().await {
             Ok(t) => t,
             Err(err) => {
-                {
+                if !err.is_transient() {
                     let mut st = self.state.lock().await;
                     st.auth_configured = true;
                     st.auth_health = AuthHealth::NeedsReauth(err.to_string());
@@ -2947,6 +3108,10 @@ impl DaemonController {
                     {
                         st.phase = DaemonPhase::AuthRequired;
                     }
+                } else {
+                    let mut st = self.state.lock().await;
+                    st.auth_configured = true;
+                    st.last_error = Some(err.to_string());
                 }
                 self.refresh_tray().await;
                 return Err(("auth_failed", err.to_string()));
@@ -3450,7 +3615,11 @@ impl DaemonController {
                 write_detached_backup_marker(self.paths.root(), Path::new(new_eff), &marker)
                     .map_err(|e| ("root_update_failed", e.to_string()))?;
             }
-            if effective_sync_root_path(&updated_mode) != Path::new(new_eff) {
+            let path_changed = effective_sync_root_path(&updated_mode) != Path::new(new_eff);
+            if old_mode != sync_mode || path_changed {
+                clear_backup_scan_checkpoint(&self.store, updated_mode.id);
+            }
+            if path_changed {
                 match move_sync_root_local_dir(
                     &self.store,
                     &mount_table,
@@ -3557,6 +3726,7 @@ impl DaemonController {
         self.sync_online_only_mounts()
             .await
             .map_err(|e| ("fuse_mount_failed", e.to_string()))?;
+        let _ = self.reconcile_circuit_breaker_state().await;
         self.refresh_tray().await;
         let current_root = self
             .store
@@ -3655,10 +3825,12 @@ impl DaemonController {
             }
         };
 
+        clear_backup_scan_checkpoint(&self.store, updated.id);
         self.sync_watcher_from_store_async().await;
         if let Err(err) = self.sync_online_only_mounts().await {
             return Err(("fuse_mount_failed", err.to_string()));
         }
+        let _ = self.reconcile_circuit_breaker_state().await;
         self.refresh_tray().await;
         let watched_ids = self.watched_root_ids();
         Ok(self.root_summary_for(&updated, &watched_ids))
@@ -3714,6 +3886,7 @@ impl DaemonController {
                 .deselect_sync_root(root_id)
                 .map_err(|e| ("db_error", e.to_string()))?;
             self.sync_watcher_from_store_async().await;
+            let _ = self.reconcile_circuit_breaker_state().await;
             self.refresh_tray().await;
             return Ok(DeselectIpcOutcome::Done(format!(
                 "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
@@ -3832,6 +4005,7 @@ impl DaemonController {
 
         self.sync_watcher_from_store_async().await;
         let _ = self.sync_online_only_mounts().await;
+        let _ = self.reconcile_circuit_breaker_state().await;
         self.refresh_tray().await;
         Ok(DeselectIpcOutcome::Done(format!(
             "Deselected '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
@@ -3891,6 +4065,7 @@ impl DaemonController {
                 details_json: None,
             });
             self.mount_manager.invalidate_root(root.id).await;
+            let _ = self.reconcile_circuit_breaker_state().await;
             self.refresh_tray().await;
             return Ok(DeselectIpcOutcome::Done(format!(
                 "Skipped '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
@@ -4010,6 +4185,7 @@ impl DaemonController {
                     ),
                     details_json: None,
                 });
+                let _ = self.reconcile_circuit_breaker_state().await;
                 self.refresh_tray().await;
                 Ok(DeselectIpcOutcome::Done(format!(
                     "Skipped '{}' ({} item(s) removed, {} DB page(s) reclaimed)",
@@ -4473,9 +4649,34 @@ impl DaemonController {
                 self.executor.resume();
                 self.refresh_tray().await;
 
-                let run_res = approved_engine
-                    .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
-                    .await;
+                let existing_cb = load_circuit_breaker_report(&self.store);
+                let scoped_prefixes: Option<Vec<String>> = existing_cb
+                    .as_ref()
+                    .filter(|cb| cb.sync_root_id == sync_root_id)
+                    .map(|cb| &cb.topmost_missing_prefixes)
+                    .filter(|pfxs| {
+                        !pfxs.is_empty() && pfxs.iter().all(|p| !p.trim_matches('/').is_empty())
+                    })
+                    .cloned();
+
+                let run_res = if let Some(prefixes) = scoped_prefixes {
+                    approved_engine
+                        .reconcile_local_subtrees_with_hooks(
+                            &root,
+                            &prefixes,
+                            Some(cancel),
+                            Some(progress),
+                        )
+                        .await
+                } else {
+                    approved_engine
+                        .reconcile_local_full_disk_diff_with_hooks(
+                            &root,
+                            Some(cancel),
+                            Some(progress),
+                        )
+                        .await
+                };
 
                 match run_res {
                     Ok(report) => {
@@ -4512,6 +4713,30 @@ impl DaemonController {
                             "Confirmed bulk deletion completed: moved {deleted_count} item(s) to Box Trash. Normal 50-file protection remains active."
                         ));
                     }
+                    Err(ReconcileError::Cancelled) => {
+                        if let Some(reason) = self.reconcile_circuit_breaker_state().await {
+                            return Ok(format!(
+                                "Confirmed bulk deletion interrupted after resolving missing items ({reason}); syncing resumed."
+                            ));
+                        }
+                        {
+                            let mut st = self.state.lock().await;
+                            st.phase = DaemonPhase::Error;
+                            st.paused = true;
+                            if let Some(cb) = load_circuit_breaker_report(&self.store) {
+                                st.last_error = Some(format!(
+                                    "Mass deletion circuit breaker tripped ({} deletes > limit {})",
+                                    cb.detected_file_deletes, cb.limit
+                                ));
+                            }
+                        }
+                        self.executor.pause();
+                        self.refresh_tray().await;
+                        return Err((
+                            "cancelled",
+                            "Confirmed bulk deletion was interrupted before completion".to_string(),
+                        ));
+                    }
                     Err(err) => {
                         {
                             let mut st = self.state.lock().await;
@@ -4543,6 +4768,15 @@ impl DaemonController {
                     .get_sync_root(sync_root_id)
                     .map_err(|e| ("db_error", e.to_string()))?
                     .ok_or(("not_found", format!("Sync root {sync_root_id} not found")))?;
+                if root.sync_mode == SyncMode::BackupUploadOnly {
+                    return Err((
+                        "unsupported_mode",
+                        format!(
+                            "One-Way Backup folder '{}' never writes to local disk. Use `openboxsync restore --root {} --to <DEST>` to recover files safely, or choose approve/skip.",
+                            root.name, root.id
+                        ),
+                    ));
+                }
                 let engine = self.current_engine().await.ok_or((
                     "auth_required",
                     "Authentication is required before restoring files from Box".to_string(),
@@ -4766,20 +5000,64 @@ impl DaemonController {
 
         let msg = match report.mode {
             StartupMode::Ready => {
+                let active_cb = match self.evaluate_circuit_breaker_async().await {
+                    CircuitBreakerValidity::StillActive {
+                        report: cb,
+                        effective_limit,
+                        ..
+                    } => Some((cb, effective_limit)),
+                    CircuitBreakerValidity::Stale { report: cb, reason } => {
+                        let _ = clear_circuit_breaker_report(&self.store);
+                        tracing::info!(
+                            root_id = cb.sync_root_id,
+                            root = %cb.root_name,
+                            reason = %reason,
+                            "cleared outdated mass-deletion safety pause during recovery check"
+                        );
+                        let _ = self.store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Info,
+                            category: "circuit_breaker_auto_cleared".to_string(),
+                            sync_root_id: Some(cb.sync_root_id),
+                            box_id: None,
+                            rel_path: None,
+                            message: format!("Cleared outdated safety pause: {reason}"),
+                            details_json: None,
+                        });
+                        None
+                    }
+                    CircuitBreakerValidity::None => None,
+                };
                 {
                     let mut st = self.state.lock().await;
                     st.recovery_issues.clear();
-                    st.paused = false;
-                    st.user_paused = false;
-                    st.last_error = None;
                     st.auth_health = report.auth_health.clone();
-                    st.phase = compute_active_phase(&report.auth_health, true, false);
+                    if let Some((ref cb, eff_limit)) = active_cb {
+                        st.paused = true;
+                        st.phase = DaemonPhase::Error;
+                        st.last_error = Some(format!(
+                            "Mass deletion circuit breaker tripped ({} deletes > limit {})",
+                            cb.detected_file_deletes, eff_limit
+                        ));
+                    } else {
+                        st.paused = false;
+                        st.user_paused = false;
+                        st.last_error = None;
+                        st.phase = compute_active_phase(&report.auth_health, true, false);
+                    }
                 }
-                self.executor.resume();
+                if active_cb.is_none() {
+                    self.executor.resume();
+                } else {
+                    self.executor.pause();
+                }
                 self.sync_watcher_from_store_async().await;
                 let _ = self.sync_online_only_mounts().await;
-                self.ops.wake();
-                "All recovery checks passed; syncing resumed".to_string()
+                if active_cb.is_none() {
+                    self.ops.wake();
+                    "All recovery checks passed; syncing resumed".to_string()
+                } else {
+                    "Drive checks passed, but syncing remains paused for pending mass-deletion review".to_string()
+                }
             }
             StartupMode::PausedNeedsRecovery(issues) => {
                 let waiting_only = is_waiting_for_drive_only(&issues);
@@ -5313,6 +5591,37 @@ impl DaemonController {
         }
     }
 
+    async fn reprioritize_queued_low_freq_scans_on_startup(&self) {
+        let Ok(roots) = self.store.list_sync_roots() else {
+            return;
+        };
+        let bg_roots: Vec<SyncRoot> = roots
+            .into_iter()
+            .filter(|r| {
+                r.enabled
+                    && matches!(
+                        r.sync_mode,
+                        SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
+                    )
+            })
+            .collect();
+        if bg_roots.is_empty() {
+            return;
+        }
+        let store_c = Arc::clone(&self.store);
+        let ordered = tokio::task::spawn_blocking(move || {
+            order_due_low_freq_roots_for_enqueue(&store_c, bg_roots)
+        })
+        .await
+        .unwrap_or_default();
+        for (root, op_priority) in ordered {
+            let dedup_key = format!("low_freq_scan:root={}", root.id);
+            let _ = self
+                .store
+                .update_queued_pending_operation_priority(&dedup_key, op_priority);
+        }
+    }
+
     async fn run_due_low_freq_scans(&self) {
         if self.ensure_sync_allowed().await.is_err() {
             return;
@@ -5377,6 +5686,12 @@ impl DaemonController {
         }
         self.set_syncing_phase(true).await;
         tracing::info!(root_id = root.id, name = %root.name, "running scheduled LowFreqClone local scan");
+        let ckpt_key = openboxsync_core::reconciler::backup_checkpoint_meta_key(root.id);
+        let before_tracked = self
+            .store
+            .count_tracked_items_for_root(root.id)
+            .unwrap_or(0);
+        let before_ckpt = self.store.get_meta(&ckpt_key).ok().flatten();
         match engine
             .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
             .await
@@ -5392,7 +5707,17 @@ impl DaemonController {
             }
             Err(err) => {
                 tracing::error!(root_id = root.id, error = %err, "scheduled LowFreqClone scan failed");
-                CoordinatedOutcome::BackgroundTransientError(err.to_string())
+                let after_tracked = self
+                    .store
+                    .count_tracked_items_for_root(root.id)
+                    .unwrap_or(0);
+                let after_ckpt = self.store.get_meta(&ckpt_key).ok().flatten();
+                let made_progress = after_tracked != before_tracked || after_ckpt != before_ckpt;
+                if made_progress {
+                    CoordinatedOutcome::BackgroundTransientErrorWithProgress(err.to_string())
+                } else {
+                    CoordinatedOutcome::BackgroundTransientError(err.to_string())
+                }
             }
         }
     }
@@ -5819,6 +6144,16 @@ impl DaemonController {
                         });
                         let _ = self.store.complete_pending_operation(op.id);
                     }
+                }
+                CoordinatedOutcome::BackgroundTransientErrorWithProgress(err_msg) => {
+                    let _ = self.ops.finish_active(op.id);
+                    self.record_sync_error(err_msg.clone()).await;
+                    // Reset consecutive failure count because the scan made real forward progress
+                    // before hitting a transient interruption.
+                    let nb = OperationCoordinator::compute_retry_not_before(1);
+                    let _ = self
+                        .store
+                        .requeue_pending_operation_with_backoff_options(op.id, &err_msg, nb, true);
                 }
             }
         }
@@ -6606,13 +6941,145 @@ impl DaemonController {
         })
     }
 
+    async fn evaluate_circuit_breaker_async(&self) -> CircuitBreakerValidity {
+        let store = Arc::clone(&self.store);
+        let default_limit = self.reconcile_policy.max_local_deletes_per_batch;
+        tokio::task::spawn_blocking(move || {
+            evaluate_persisted_circuit_breaker(&store, default_limit)
+        })
+        .await
+        .unwrap_or(CircuitBreakerValidity::None)
+    }
+
+    /// Re-evaluates any persisted mass-deletion circuit breaker against current roots, deletion
+    /// policies, ignore rules, and disk state. Automatically clears outdated pauses and resumes
+    /// syncing when the daemon was paused solely for that stale safety stop.
+    async fn reconcile_circuit_breaker_state(&self) -> Option<String> {
+        let CircuitBreakerValidity::Stale { report, reason } =
+            self.evaluate_circuit_breaker_async().await
+        else {
+            return None;
+        };
+        let _ = clear_circuit_breaker_report(&self.store);
+        tracing::info!(
+            root_id = report.sync_root_id,
+            root = %report.root_name,
+            reason = %reason,
+            "automatically cleared outdated mass-deletion safety pause"
+        );
+        let _ = self.store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: "circuit_breaker_auto_cleared".to_string(),
+            sync_root_id: Some(report.sync_root_id),
+            box_id: None,
+            rel_path: None,
+            message: format!("Cleared outdated safety pause: {reason}"),
+            details_json: None,
+        });
+        let unpaused = {
+            let mut st = self.state.lock().await;
+            if !st.user_paused
+                && st.recovery_issues.is_empty()
+                && st.paused
+                && st.phase == DaemonPhase::Error
+            {
+                st.paused = false;
+                st.last_error = None;
+                st.phase = compute_active_phase(
+                    &st.auth_health,
+                    self.store.is_initialized().unwrap_or(false),
+                    false,
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if unpaused {
+            self.executor.resume();
+            self.ensure_active_roots_watched_if_missing().await;
+            let _ = self.sync_online_only_mounts().await;
+            self.ops.wake();
+            self.refresh_tray().await;
+        }
+        Some(reason)
+    }
+
+    async fn set_backup_delete_policy(
+        &self,
+        root_id: i64,
+        policy: BackupDeletePolicy,
+    ) -> Result<String, (&'static str, String)> {
+        let root = self
+            .store
+            .get_sync_root(root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Sync root #{root_id} not found")))?;
+        if root.sync_mode != SyncMode::BackupUploadOnly {
+            return Err((
+                "unsupported_mode",
+                format!(
+                    "Root #{} '{}' is in {} mode; delete policy applies only to `backup-upload-only` roots.",
+                    root.id,
+                    root.name,
+                    root.sync_mode.as_str()
+                ),
+            ));
+        }
+        self.store
+            .set_root_backup_delete_policy(root.id, policy)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let cleared_reason = self.reconcile_circuit_breaker_state().await;
+        self.refresh_tray().await;
+        let mut msg = format!(
+            "Updated backup root #{} '{}' -> delete policy {}",
+            root.id,
+            root.name,
+            policy.short_label()
+        );
+        if let Some(reason) = cleared_reason {
+            msg.push_str(&format!(" (cleared outdated safety pause: {reason})"));
+        }
+        Ok(msg)
+    }
+
+    async fn set_root_scan_priority(
+        &self,
+        root_id: i64,
+        priority: RootScanPriority,
+    ) -> Result<String, (&'static str, String)> {
+        let root = self
+            .store
+            .get_sync_root(root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Sync root #{root_id} not found")))?;
+        self.store
+            .set_root_scan_priority(root.id, priority)
+            .map_err(|e| ("db_error", e.to_string()))?;
+        let dedup_key = format!("low_freq_scan:root={}", root.id);
+        let _ = self.store.update_queued_pending_operation_priority(
+            &dedup_key,
+            priority.to_background_op_priority(),
+        );
+        self.ops.wake();
+        self.refresh_tray().await;
+        Ok(format!(
+            "Updated sync root #{} '{}' -> scan priority {}",
+            root.id,
+            root.name,
+            priority.as_str()
+        ))
+    }
+
     async fn finish_sync_cycle(&self) {
         {
             let mut st = self.state.lock().await;
-            st.last_sync_at = Some(format_utc(Utc::now()));
-            if !st.paused && st.recovery_issues.is_empty() && st.phase == DaemonPhase::Syncing {
-                st.phase = DaemonPhase::Idle;
-                st.last_error = None;
+            if !st.paused {
+                st.last_sync_at = Some(format_utc(Utc::now()));
+                if st.recovery_issues.is_empty() && st.phase == DaemonPhase::Syncing {
+                    st.phase = DaemonPhase::Idle;
+                    st.last_error = None;
+                }
             }
         }
         self.refresh_tray().await;
@@ -6671,6 +7138,12 @@ impl DaemonController {
                 limit,
                 ..
             } => {
+                tracing::error!(
+                    root_id,
+                    detected_file_deletes,
+                    limit,
+                    "mass deletion circuit breaker tripped; pausing sync pending user review"
+                );
                 self.executor.pause();
                 {
                     let mut st = self.state.lock().await;
@@ -10823,7 +11296,9 @@ impl DaemonController {
                         && target_root_id.is_none_or(|tid| tid == r.id)
                     {
                         let r_dir = effective_sync_root_path(r);
-                        if read_root_marker(r_dir).is_ok_and(|m| m.uuid == r.root_marker_uuid) {
+                        if read_root_marker_for_root(r, r_dir, store.state_root_dir().as_deref())
+                            .is_ok_and(|m| m.uuid == r.root_marker_uuid)
+                        {
                             if let Ok(f) = store.load_root_ignore_filter(r.id, r_dir) {
                                 old_filters.insert(r.id, f);
                             }
@@ -11124,6 +11599,18 @@ impl DaemonController {
                         affected_prefixes.sort();
                         affected_prefixes.dedup();
 
+                        if r.sync_mode == SyncMode::BackupUploadOnly {
+                            if shallow_root {
+                                clear_backup_scan_checkpoint(&store, r.id);
+                            } else {
+                                invalidate_backup_checkpoint_for_prefixes(
+                                    &store,
+                                    r.id,
+                                    &affected_prefixes,
+                                );
+                            }
+                        }
+
                         if r.sync_mode.uses_inotify() {
                             let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
                             if affected_prefixes.is_empty() {
@@ -11204,6 +11691,8 @@ impl DaemonController {
             .invalidate_for_ignore_change(target_root_id)
             .await;
 
+        let cb_cleared_reason = self.reconcile_circuit_breaker_state().await;
+
         let mut queued_rescans = 0usize;
         if self.ensure_sync_allowed().await.is_ok() {
             if let Some((bi_rid, bi_rname)) = boxignore_upload_root {
@@ -11252,6 +11741,9 @@ impl DaemonController {
                 " — untracked {} file(s) and {} folder(s) locally (no files deleted)",
                 untracked_files, untracked_folders
             ));
+        }
+        if let Some(reason) = cb_cleared_reason {
+            message.push_str(&format!(" (cleared outdated safety pause: {reason})"));
         }
 
         let _ = self.store.log_activity(&NewActivityEntry {
@@ -12168,8 +12660,8 @@ fn pick_non_colliding_copy_rel_path(root_dir: &Path, desired_rel_path: &str) -> 
 
 /// Entry cap for fast bounded directory-scale probing used to prioritize small critical initial
 /// backup roots (such as `/etc`) ahead of multi-terabyte volumes in milliseconds.
-const QUICK_ROOT_PROBE_ENTRY_CAP: usize = 2_000;
-const QUICK_ROOT_PROBE_TIME_CAP: Duration = Duration::from_millis(50);
+const QUICK_ROOT_PROBE_ENTRY_CAP: usize = 10_000;
+const QUICK_ROOT_PROBE_TIME_CAP: Duration = Duration::from_millis(150);
 
 /// Walks at most `entry_cap` entries or `time_cap` inside `root_dir` (non-recursively skipping
 /// symlinks and unreadable entries) and returns `(hit_cap, counted_entries)`.
@@ -12205,12 +12697,26 @@ fn quick_estimate_root_entries(
 }
 
 /// Orders due `LowFreqClone` / `BackupUploadOnly` roots so explicit `High` priority roots and
-/// fast small uncompleted initial backups (e.g., `/etc` with `< 2,000` entries) finish within
+/// fast small uncompleted initial backups (e.g., `/etc` with `< 10,000` entries) finish within
 /// minutes before multi-terabyte volumes, while already-started large backups resume ahead of
 /// untouched large volumes.
 pub(crate) fn order_due_low_freq_roots_for_enqueue(
     store: &StateStore,
     roots: Vec<SyncRoot>,
+) -> Vec<(SyncRoot, i32)> {
+    order_due_low_freq_roots_for_enqueue_with_caps(
+        store,
+        roots,
+        QUICK_ROOT_PROBE_ENTRY_CAP,
+        QUICK_ROOT_PROBE_TIME_CAP,
+    )
+}
+
+pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
+    store: &StateStore,
+    roots: Vec<SyncRoot>,
+    entry_cap: usize,
+    time_cap: Duration,
 ) -> Vec<(SyncRoot, i32)> {
     struct RankedRoot {
         root: SyncRoot,
@@ -12230,11 +12736,7 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue(
         let uncompleted = root.last_full_scan_at.is_none();
         let (hit_cap, estimated_entries) = if uncompleted {
             let eff_path = effective_sync_root_path(&root);
-            quick_estimate_root_entries(
-                eff_path,
-                QUICK_ROOT_PROBE_ENTRY_CAP,
-                QUICK_ROOT_PROBE_TIME_CAP,
-            )
+            quick_estimate_root_entries(eff_path, entry_cap, time_cap)
         } else {
             (true, usize::MAX)
         };
@@ -12297,8 +12799,10 @@ mod fast_root_priority_tests {
         std::fs::create_dir_all(&small_etc).unwrap();
         std::fs::create_dir_all(&low_archive).unwrap();
 
-        // Populate `home` and `data1` past QUICK_ROOT_PROBE_ENTRY_CAP (2,000), while `etc` and
-        // `archive` stay tiny (< 20 entries).
+        // Populate `home` and `data1` past a 2,000-entry probe cap while `etc` and `archive`
+        // stay small (< 20 entries). Also verify that the default 10,000-entry cap classifies a
+        // realistic ~3,600-entry `/etc` root as fast and that startup re-ranking updates stale
+        // queued priorities cleanly.
         for idx in 0..2_050usize {
             std::fs::write(big_home.join(format!("h_{idx}.txt")), b"x").unwrap();
             std::fs::write(big_disk.join(format!("d_{idx}.txt")), b"y").unwrap();
@@ -12387,11 +12891,20 @@ mod fast_root_priority_tests {
             .set_root_scan_priority(r_archive.id, RootScanPriority::Low)
             .unwrap();
 
-        let ordered =
-            order_due_low_freq_roots_for_enqueue(&store, vec![r_disk, r_home, r_archive, r_etc]);
+        let ordered = order_due_low_freq_roots_for_enqueue_with_caps(
+            &store,
+            vec![
+                r_disk.clone(),
+                r_home.clone(),
+                r_archive.clone(),
+                r_etc.clone(),
+            ],
+            2_000,
+            Duration::from_secs(5),
+        );
         let summary: Vec<(String, i32)> = ordered
-            .into_iter()
-            .map(|(r, prio)| (r.name, prio))
+            .iter()
+            .map(|(r, prio)| (r.name.clone(), *prio))
             .collect();
         // Expected order:
         // 1. `etc` (small uncompleted initial root -> priority 3)
@@ -12407,5 +12920,30 @@ mod fast_root_priority_tests {
                 ("archive".to_string(), OP_PRIORITY_HEAVY_BACKGROUND_LOW),
             ]
         );
+
+        // Realistic Linux `/etc` (~3,600 entries) is below the default 10,000-entry cap, so
+        // `order_due_low_freq_roots_for_enqueue` classifies the 2,050-entry root as fast too.
+        const { assert!(QUICK_ROOT_PROBE_ENTRY_CAP >= 10_000) };
+        let default_ranked = order_due_low_freq_roots_for_enqueue(&store, vec![r_disk.clone()]);
+        assert_eq!(default_ranked[0].1, OP_PRIORITY_HEAVY_BACKGROUND);
+
+        // Simulate stale pre-upgrade queued ops where `home` was queued first at priority 3 and
+        // `etc` was queued after it at priority 3; re-ranking must demote `home` to priority 4 so
+        // `claim_next_pending_operation` picks `etc` first.
+        let store_arc = Arc::new(store);
+        let ops = OperationCoordinator::new(Arc::clone(&store_arc));
+        ops.enqueue_low_freq_scan_with_priority(r_home.id, "home", OP_PRIORITY_HEAVY_BACKGROUND)
+            .unwrap();
+        ops.enqueue_low_freq_scan_with_priority(r_etc.id, "etc", OP_PRIORITY_HEAVY_BACKGROUND)
+            .unwrap();
+        for (root, op_priority) in ordered {
+            let dedup_key = format!("low_freq_scan:root={}", root.id);
+            let _ = store_arc.update_queued_pending_operation_priority(&dedup_key, op_priority);
+        }
+        let claimed = store_arc
+            .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+            .unwrap()
+            .expect("expected queued op");
+        assert_eq!(claimed.sync_root_id, Some(r_etc.id));
     }
 }

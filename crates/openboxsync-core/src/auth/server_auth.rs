@@ -7,7 +7,11 @@
 //!   Box Developer Console's PBES2-encrypted PKCS#8 `config.json` files.
 
 use crate::auth::oauth2::{sanitize_oauth_input, DEFAULT_TOKEN_URL};
-use crate::auth::{AuthError, AuthProvider, BoxCloudEndpoints, BoxCloudPreset};
+use crate::auth::{
+    expired_refresh_cooldown, post_token_form_with_retry, proactive_refresh_cooldown, AuthError,
+    AuthProvider, BoxCloudEndpoints, BoxCloudPreset, DEFAULT_TOKEN_RETRY_BASE_DELAY,
+    STILL_VALID_FALLBACK_MIN_SECS,
+};
 use crate::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use crate::paths::{read_secret_file, write_secret_file_atomic};
 use async_trait::async_trait;
@@ -28,7 +32,14 @@ use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
+
+#[derive(Default)]
+struct ServerTokenState {
+    token: Option<StoredServerToken>,
+    refresh_cooldown_until: Option<tokio::time::Instant>,
+}
 
 const SERVER_TOKEN_REFRESH_MARGIN_SECS: i64 = 120;
 
@@ -279,7 +290,8 @@ pub struct CcgAuthProvider {
     config: CcgConfig,
     tokens_path: PathBuf,
     http: reqwest::Client,
-    token: Arc<Mutex<Option<StoredServerToken>>>,
+    retry_base_delay: Duration,
+    state: Arc<Mutex<ServerTokenState>>,
 }
 
 impl CcgAuthProvider {
@@ -296,43 +308,43 @@ impl CcgAuthProvider {
             config,
             tokens_path,
             http,
-            token: Arc::new(Mutex::new(initial)),
+            retry_base_delay: DEFAULT_TOKEN_RETRY_BASE_DELAY,
+            state: Arc::new(Mutex::new(ServerTokenState {
+                token: initial,
+                refresh_cooldown_until: None,
+            })),
         })
+    }
+
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
     }
 
     pub fn config(&self) -> &CcgConfig {
         &self.config
     }
 
-    async fn fetch_fresh_locked(
-        &self,
-        guard: &mut Option<StoredServerToken>,
-    ) -> Result<String, AuthError> {
-        let params = [
-            ("grant_type", "client_credentials"),
-            ("client_id", self.config.client_id.as_str()),
-            ("client_secret", self.config.client_secret.as_str()),
-            ("box_subject_type", self.config.subject_type.as_str()),
-            ("box_subject_id", self.config.subject_id.as_str()),
+    async fn fetch_fresh_locked(&self, state: &mut ServerTokenState) -> Result<String, AuthError> {
+        let params = vec![
+            ("grant_type", "client_credentials".to_string()),
+            ("client_id", self.config.client_id.clone()),
+            ("client_secret", self.config.client_secret.clone()),
+            (
+                "box_subject_type",
+                self.config.subject_type.as_str().to_string(),
+            ),
+            ("box_subject_id", self.config.subject_id.clone()),
         ];
-        let resp = self
-            .http
-            .post(&self.config.token_url)
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| AuthError::Http(e.to_string()))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| AuthError::Http(e.to_string()))?;
-        if !status.is_success() {
-            return Err(AuthError::TokenRefreshFailed {
-                status: status.as_u16(),
-                message: format_server_token_error(&body),
-            });
-        }
+        let body = post_token_form_with_retry(
+            &self.http,
+            &self.config.token_url,
+            "box-ccg",
+            self.retry_base_delay,
+            || Ok(params.clone()),
+            format_server_token_error,
+        )
+        .await?;
         let parsed: ServerTokenResponse = serde_json::from_str(&body)?;
         let stored = StoredServerToken {
             access_token: parsed.access_token,
@@ -342,7 +354,8 @@ impl CcgAuthProvider {
         };
         stored.save(&self.tokens_path)?;
         let out = stored.access_token.clone();
-        *guard = Some(stored);
+        state.token = Some(stored);
+        state.refresh_cooldown_until = None;
         Ok(out)
     }
 }
@@ -361,20 +374,76 @@ impl AuthProvider for CcgAuthProvider {
     }
 
     async fn access_token(&self) -> Result<String, AuthError> {
-        let mut guard = self.token.lock().await;
-        if guard.is_none() {
-            *guard = StoredServerToken::load(&self.tokens_path)?;
+        let mut guard = self.state.lock().await;
+        if guard.token.is_none() {
+            guard.token = StoredServerToken::load(&self.tokens_path)?;
         }
-        if let Some(ref cur) = *guard {
+        let mut still_valid_fallback: Option<String> = None;
+        if let Some(ref cur) = guard.token {
             if !cur.is_expiring_within(SERVER_TOKEN_REFRESH_MARGIN_SECS) {
                 return Ok(cur.access_token.clone());
             }
+            if !cur.is_expiring_within(STILL_VALID_FALLBACK_MIN_SECS) {
+                if guard
+                    .refresh_cooldown_until
+                    .is_some_and(|until| tokio::time::Instant::now() < until)
+                {
+                    return Ok(cur.access_token.clone());
+                }
+                still_valid_fallback = Some(cur.access_token.clone());
+            }
         }
-        self.fetch_fresh_locked(&mut guard).await
+        if still_valid_fallback.is_none() {
+            if let Some(until) = guard.refresh_cooldown_until {
+                let now = tokio::time::Instant::now();
+                if until > now {
+                    tokio::time::sleep(until - now).await;
+                }
+            }
+        }
+        match self.fetch_fresh_locked(&mut guard).await {
+            Ok(tok) => Ok(tok),
+            Err(err) if err.is_transient() => {
+                if let Some(fallback) = still_valid_fallback {
+                    guard.refresh_cooldown_until = Some(
+                        tokio::time::Instant::now()
+                            + proactive_refresh_cooldown(self.retry_base_delay),
+                    );
+                    tracing::warn!(
+                        provider = "box-ccg",
+                        error = %err,
+                        "proactive Box CCG token refresh transiently failed; reusing still-valid access token during cooldown"
+                    );
+                    Ok(fallback)
+                } else {
+                    guard.refresh_cooldown_until = Some(
+                        tokio::time::Instant::now()
+                            + expired_refresh_cooldown(self.retry_base_delay),
+                    );
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn force_refresh(&self) -> Result<String, AuthError> {
-        let mut guard = self.token.lock().await;
+        let mut guard = self.state.lock().await;
+        self.fetch_fresh_locked(&mut guard).await
+    }
+
+    async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
+        let mut guard = self.state.lock().await;
+        if guard.token.is_none() {
+            guard.token = StoredServerToken::load(&self.tokens_path)?;
+        }
+        if let Some(ref cur) = guard.token {
+            if cur.access_token != failed_token
+                && !cur.is_expiring_within(STILL_VALID_FALLBACK_MIN_SECS)
+            {
+                return Ok(cur.access_token.clone());
+            }
+        }
         self.fetch_fresh_locked(&mut guard).await
     }
 
@@ -683,7 +752,8 @@ pub struct JwtAuthProvider {
     signing_key: ParsedJwtSigningKey,
     tokens_path: PathBuf,
     http: reqwest::Client,
-    token: Arc<Mutex<Option<StoredServerToken>>>,
+    retry_base_delay: Duration,
+    state: Arc<Mutex<ServerTokenState>>,
 }
 
 impl JwtAuthProvider {
@@ -701,8 +771,17 @@ impl JwtAuthProvider {
             signing_key,
             tokens_path,
             http,
-            token: Arc::new(Mutex::new(initial)),
+            retry_base_delay: DEFAULT_TOKEN_RETRY_BASE_DELAY,
+            state: Arc::new(Mutex::new(ServerTokenState {
+                token: initial,
+                refresh_cooldown_until: None,
+            })),
         })
+    }
+
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
     }
 
     pub fn config(&self) -> &JwtServerConfig {
@@ -753,35 +832,27 @@ impl JwtAuthProvider {
         Ok(format!("{signing_input}.{sig_b64}"))
     }
 
-    async fn fetch_fresh_locked(
-        &self,
-        guard: &mut Option<StoredServerToken>,
-    ) -> Result<String, AuthError> {
-        let assertion = self.build_signed_assertion(Utc::now().timestamp())?;
-        let params = [
-            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-            ("assertion", assertion.as_str()),
-            ("client_id", self.config.client_id.as_str()),
-            ("client_secret", self.config.client_secret.as_str()),
-        ];
-        let resp = self
-            .http
-            .post(&self.config.token_url)
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| AuthError::Http(e.to_string()))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| AuthError::Http(e.to_string()))?;
-        if !status.is_success() {
-            return Err(AuthError::TokenRefreshFailed {
-                status: status.as_u16(),
-                message: format_server_token_error(&body),
-            });
-        }
+    async fn fetch_fresh_locked(&self, state: &mut ServerTokenState) -> Result<String, AuthError> {
+        let body = post_token_form_with_retry(
+            &self.http,
+            &self.config.token_url,
+            "box-jwt",
+            self.retry_base_delay,
+            || {
+                let assertion = self.build_signed_assertion(Utc::now().timestamp())?;
+                Ok(vec![
+                    (
+                        "grant_type",
+                        "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string(),
+                    ),
+                    ("assertion", assertion),
+                    ("client_id", self.config.client_id.clone()),
+                    ("client_secret", self.config.client_secret.clone()),
+                ])
+            },
+            format_server_token_error,
+        )
+        .await?;
         let parsed: ServerTokenResponse = serde_json::from_str(&body)?;
         let stored = StoredServerToken {
             access_token: parsed.access_token,
@@ -791,7 +862,8 @@ impl JwtAuthProvider {
         };
         stored.save(&self.tokens_path)?;
         let out = stored.access_token.clone();
-        *guard = Some(stored);
+        state.token = Some(stored);
+        state.refresh_cooldown_until = None;
         Ok(out)
     }
 }
@@ -810,20 +882,76 @@ impl AuthProvider for JwtAuthProvider {
     }
 
     async fn access_token(&self) -> Result<String, AuthError> {
-        let mut guard = self.token.lock().await;
-        if guard.is_none() {
-            *guard = StoredServerToken::load(&self.tokens_path)?;
+        let mut guard = self.state.lock().await;
+        if guard.token.is_none() {
+            guard.token = StoredServerToken::load(&self.tokens_path)?;
         }
-        if let Some(ref cur) = *guard {
+        let mut still_valid_fallback: Option<String> = None;
+        if let Some(ref cur) = guard.token {
             if !cur.is_expiring_within(SERVER_TOKEN_REFRESH_MARGIN_SECS) {
                 return Ok(cur.access_token.clone());
             }
+            if !cur.is_expiring_within(STILL_VALID_FALLBACK_MIN_SECS) {
+                if guard
+                    .refresh_cooldown_until
+                    .is_some_and(|until| tokio::time::Instant::now() < until)
+                {
+                    return Ok(cur.access_token.clone());
+                }
+                still_valid_fallback = Some(cur.access_token.clone());
+            }
         }
-        self.fetch_fresh_locked(&mut guard).await
+        if still_valid_fallback.is_none() {
+            if let Some(until) = guard.refresh_cooldown_until {
+                let now = tokio::time::Instant::now();
+                if until > now {
+                    tokio::time::sleep(until - now).await;
+                }
+            }
+        }
+        match self.fetch_fresh_locked(&mut guard).await {
+            Ok(tok) => Ok(tok),
+            Err(err) if err.is_transient() => {
+                if let Some(fallback) = still_valid_fallback {
+                    guard.refresh_cooldown_until = Some(
+                        tokio::time::Instant::now()
+                            + proactive_refresh_cooldown(self.retry_base_delay),
+                    );
+                    tracing::warn!(
+                        provider = "box-jwt",
+                        error = %err,
+                        "proactive Box JWT token refresh transiently failed; reusing still-valid access token during cooldown"
+                    );
+                    Ok(fallback)
+                } else {
+                    guard.refresh_cooldown_until = Some(
+                        tokio::time::Instant::now()
+                            + expired_refresh_cooldown(self.retry_base_delay),
+                    );
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn force_refresh(&self) -> Result<String, AuthError> {
-        let mut guard = self.token.lock().await;
+        let mut guard = self.state.lock().await;
+        self.fetch_fresh_locked(&mut guard).await
+    }
+
+    async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
+        let mut guard = self.state.lock().await;
+        if guard.token.is_none() {
+            guard.token = StoredServerToken::load(&self.tokens_path)?;
+        }
+        if let Some(ref cur) = guard.token {
+            if cur.access_token != failed_token
+                && !cur.is_expiring_within(STILL_VALID_FALLBACK_MIN_SECS)
+            {
+                return Ok(cur.access_token.clone());
+            }
+        }
         self.fetch_fresh_locked(&mut guard).await
     }
 

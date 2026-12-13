@@ -9,6 +9,7 @@ use crate::paths::{
 };
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -282,6 +283,9 @@ pub fn render_system_backup_service_unit(spec: &SystemdServiceSpec) -> String {
          RestartSec=10s\n\
          TimeoutStopSec=30s\n\
          LimitNOFILE=65536\n\
+         Environment=MALLOC_ARENA_MAX=2\n\
+         Nice=10\n\
+         IOSchedulingClass=idle\n\
          AmbientCapabilities=CAP_DAC_READ_SEARCH\n\
          CapabilityBoundingSet=CAP_DAC_READ_SEARCH\n\
          NoNewPrivileges=true\n\
@@ -520,6 +524,12 @@ pub struct SystemBackupPublicStatus {
     pub progress_done: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_unit_completed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_unit_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_uploads_by_reason: Option<BTreeMap<String, usize>>,
     #[serde(default)]
     pub queued_operations_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -528,6 +538,14 @@ pub struct SystemBackupPublicStatus {
     pub api_rate_limited_total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_retries_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_deletes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
     pub last_sync_at: Option<String>,
     pub updated_at: String,
 }
@@ -582,6 +600,44 @@ impl SystemBackupPublicStatus {
                 ),
                 None => (None, None, None),
             };
+        let (circuit_breaker_root, circuit_breaker_deletes, circuit_breaker_limit) =
+            match status.circuit_breaker.as_ref() {
+                Some(cb) => (
+                    Some(cb.root_name.clone()),
+                    Some(cb.detected_file_deletes),
+                    Some(cb.limit),
+                ),
+                None => (None, None, None),
+            };
+        // Strictly path-free summary of why syncing is paused/errored (never includes local paths).
+        let pause_reason = if let Some(ref cb) = status.circuit_breaker {
+            Some(format!(
+                "Mass deletion safety guard paused sync on '{}' ({} missing files > limit {})",
+                cb.root_name, cb.detected_file_deletes, cb.limit
+            ))
+        } else if status.phase == DaemonPhase::AuthRequired
+            || matches!(
+                status.auth_health,
+                crate::startup::AuthHealth::NeedsReauth(_)
+            )
+        {
+            Some("Box re-authentication required".to_string())
+        } else if status.phase == DaemonPhase::WaitingForDrive {
+            Some("Waiting for backup storage mount".to_string())
+        } else if status.phase == DaemonPhase::PausedNeedsRecovery
+            || !status.recovery_issues.is_empty()
+        {
+            Some(format!(
+                "Safety recovery required ({} issue(s))",
+                status.recovery_issues.len()
+            ))
+        } else if status.phase == DaemonPhase::Error {
+            Some("Sync error occurred (inspect daemon log or status)".to_string())
+        } else if status.paused {
+            Some("Paused by administrator".to_string())
+        } else {
+            None
+        };
         Self {
             version: status.version.clone(),
             pid: status.pid,
@@ -608,13 +664,37 @@ impl SystemBackupPublicStatus {
             active_stage,
             progress_done,
             progress_total,
+            active_unit_completed: None,
+            active_unit_total: None,
+            rejected_uploads_by_reason: None,
             queued_operations_count: status.queued_operations_total,
             api_requests_total,
             api_rate_limited_total,
             api_retries_total,
+            circuit_breaker_root,
+            circuit_breaker_deletes,
+            circuit_breaker_limit,
+            pause_reason,
             last_sync_at: status.last_sync_at.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         }
+    }
+
+    /// Enriches the sanitized snapshot with path-free incremental backup unit progress and
+    /// rejection-reason breakdown counts (zero local paths or filenames ever written).
+    pub fn with_backup_telemetry(
+        mut self,
+        unit_progress: Option<(usize, Option<usize>)>,
+        rejected_by_reason: BTreeMap<String, usize>,
+    ) -> Self {
+        if let Some((completed, total)) = unit_progress {
+            self.active_unit_completed = Some(completed);
+            self.active_unit_total = total;
+        }
+        if !rejected_by_reason.is_empty() {
+            self.rejected_uploads_by_reason = Some(rejected_by_reason);
+        }
+        self
     }
 
     pub fn write_to_app_paths(&self, paths: &AppPaths) -> io::Result<()> {
@@ -669,6 +749,9 @@ mod tests {
         assert!(sys_unit.contains("AmbientCapabilities=CAP_DAC_READ_SEARCH"));
         assert!(sys_unit.contains("CapabilityBoundingSet=CAP_DAC_READ_SEARCH"));
         assert!(sys_unit.contains("ProtectHome=read-only"));
+        assert!(sys_unit.contains("Environment=MALLOC_ARENA_MAX=2"));
+        assert!(sys_unit.contains("Nice=10"));
+        assert!(sys_unit.contains("IOSchedulingClass=idle"));
         assert!(sys_unit.contains("--system"));
 
         let removed = uninstall_systemd_user_service(
@@ -820,11 +903,24 @@ mod tests {
             last_error: Some("/home/alice/super_secret".to_string()),
         };
 
-        let pub_status = SystemBackupPublicStatus::from_daemon_status(&status);
+        let mut reason_counts = BTreeMap::new();
+        reason_counts.insert("invalid_name".to_string(), 10);
+        reason_counts.insert("file_size_limit".to_string(), 2);
+        let pub_status = SystemBackupPublicStatus::from_daemon_status(&status)
+            .with_backup_telemetry(Some((5, Some(10))), reason_counts);
         assert_eq!(pub_status.active_root.as_deref(), Some("home"));
         assert_eq!(pub_status.active_stage.as_deref(), Some("uploading_files"));
         assert_eq!(pub_status.progress_done, Some(2500));
         assert_eq!(pub_status.progress_total, Some(90_000));
+        assert_eq!(pub_status.active_unit_completed, Some(5));
+        assert_eq!(pub_status.active_unit_total, Some(10));
+        assert_eq!(
+            pub_status
+                .rejected_uploads_by_reason
+                .as_ref()
+                .and_then(|m| m.get("invalid_name")),
+            Some(&10)
+        );
         assert_eq!(pub_status.queued_operations_count, 3);
         assert_eq!(pub_status.api_requests_total, Some(12_345));
         assert_eq!(pub_status.api_rate_limited_total, Some(2));
@@ -835,5 +931,38 @@ mod tests {
         assert!(!serialized.contains("secret"));
         assert!(!serialized.contains("box-123"));
         assert!(!serialized.contains("/home"));
+
+        // Verify circuit breaker summary appears cleanly in public status with ZERO user paths leaked.
+        let mut paused_status = status;
+        paused_status.phase = DaemonPhase::Error;
+        paused_status.paused = true;
+        paused_status.circuit_breaker = Some(crate::ipc::CircuitBreakerReport {
+            sync_root_id: 1,
+            root_name: "home".to_string(),
+            local_root_path: "/home".to_string(),
+            detected_file_deletes: 563,
+            total_bytes: 3_600_000,
+            limit: 50,
+            tripped_at: "2026-12-12T19:39:04Z".to_string(),
+            topmost_missing_prefixes: vec!["alice/private_project".to_string()],
+            folder_summaries: vec![crate::ipc::CircuitBreakerFolderSummary {
+                folder_path: "alice/private_project".to_string(),
+                file_count: 563,
+                total_bytes: 3_600_000,
+            }],
+            sample_paths: vec!["alice/private_project/secret.txt".to_string()],
+        });
+        let paused_pub = SystemBackupPublicStatus::from_daemon_status(&paused_status);
+        assert_eq!(paused_pub.circuit_breaker_root.as_deref(), Some("home"));
+        assert_eq!(paused_pub.circuit_breaker_deletes, Some(563));
+        assert_eq!(paused_pub.circuit_breaker_limit, Some(50));
+        assert!(paused_pub
+            .pause_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("563") && r.contains("limit 50")));
+        let paused_json = serde_json::to_string(&paused_pub).unwrap();
+        assert!(!paused_json.contains("alice"));
+        assert!(!paused_json.contains("private_project"));
+        assert!(!paused_json.contains("secret"));
     }
 }

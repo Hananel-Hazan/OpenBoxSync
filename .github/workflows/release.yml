@@ -51,9 +51,12 @@ jobs:
             binutils \
             cmake \
             curl \
+            dbus \
             fuse3 \
+            gir1.2-glib-2.0 \
             pkg-config \
             python3 \
+            python3-gi \
             squashfs-tools \
             libgl1-mesa-dev \
             libwayland-dev \
@@ -67,7 +70,7 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies and build artifacts
@@ -75,11 +78,18 @@ jobs:
         with:
           shared-key: release-${{ matrix.arch }}
 
-      - name: Run full workspace test & Clippy gates (x86_64)
+      - name: Run mandatory release test, real-seam & Clippy gates (x86_64)
         if: matrix.arch == 'x86_64'
+        env:
+          OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
         run: |
-          cargo test --workspace
+          set -euo pipefail
+          command -v dbus-run-session >/dev/null
+          test -c /dev/fuse
+          python3 -c 'import gi; gi.require_version("GLib", "2.0"); gi.require_version("Gio", "2.0"); from gi.repository import GLib, Gio'
+          cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build OpenBoxSync-${{ matrix.arch }}.AppImage and verify daemon link gate
         run: ./scripts/build-appimage.sh --arch "${{ matrix.arch }}" --target "${{ matrix.target }}"
@@ -170,9 +180,94 @@ jobs:
             dist/openboxsync-headless-${{ matrix.arch }}.tar.gz
             dist/openboxsync-headless-${{ matrix.arch }}.tar.gz.sha256
 
+  dolphin-kf6-plugin:
+    name: KDE Frameworks 6 Dolphin Overlay Plugin Gate
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:41
+
+    steps:
+      - name: Install KF6 KIO, Qt6 Core, CMake, and C++ toolchain
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            binutils \
+            cmake \
+            extra-cmake-modules \
+            gcc-c++ \
+            git \
+            kf6-kcoreaddons-devel \
+            kf6-kio-devel \
+            make \
+            qt6-qtbase-devel
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build openboxsync-dolphin-badges.so with -Werror and verify Qt6 plugin symbols
+        run: |
+          set -euo pipefail
+          BUILD_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$BUILD_STAGE"' EXIT
+          cp -r integrations/dolphin-badges "$BUILD_STAGE/src"
+          cmake -S "$BUILD_STAGE/src" -B "$BUILD_STAGE/build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$BUILD_STAGE/build" --parallel
+          SO_PATH="$BUILD_STAGE/build/bin/kf6/overlayicon/openboxsync-dolphin-badges.so"
+          test -f "$SO_PATH"
+          nm -D "$SO_PATH" | grep -Fq "qt_plugin_instance"
+          nm -D "$SO_PATH" | grep -Fq "qt_plugin_query_metadata_v2"
+
+  windows-test-clippy:
+    name: Windows Mandatory Release Test, Clippy & Smoke Gate (windows-latest)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with clippy and rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting across workspace
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy with -D warnings across all targets on Windows
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit and integration tests on Windows
+        env:
+          OPENBOXSYNC_DISABLE_DPAPI: "1"
+          OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
+        run: cargo test --workspace --no-fail-fast -- --test-threads=4
+
+      - name: Build release binaries and run isolated Windows smoke tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --workspace
+          $stage = Join-Path $env:RUNNER_TEMP ("obs-win-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          try {
+            $tmpHome = Join-Path $stage "smoke.home"
+            & ".\target\release\openboxsync.exe" --version
+            & ".\target\release\openboxsync.exe" --headless --home $tmpHome health-check
+            & ".\target\release\openboxsync.exe" --headless --home $tmpHome cache status
+            & ".\target\release\openboxsync-ui.exe" --home $tmpHome --smoke-check
+            if (-not (Test-Path (Join-Path $tmpHome "state.sqlite"))) {
+              throw "Expected isolated state.sqlite inside $tmpHome"
+            }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+          }
+
   publish:
     name: Assemble SHA256SUMS.txt & Publish GitHub Release
-    needs: build
+    needs: [build, dolphin-kf6-plugin, windows-test-clippy]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

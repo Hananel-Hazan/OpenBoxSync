@@ -5861,6 +5861,8 @@ mod tests {
                 },
             ],
             case_collisions: Vec::new(),
+            invalid_names: Vec::new(),
+            unreadable_prefixes: Vec::new(),
         };
 
         let remotes = vec![
@@ -6008,6 +6010,8 @@ mod tests {
                 },
             ],
             case_collisions: Vec::new(),
+            invalid_names: Vec::new(),
+            unreadable_prefixes: Vec::new(),
         };
 
         let remotes = vec![

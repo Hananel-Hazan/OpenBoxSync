@@ -1,0 +1,2554 @@
+use async_trait::async_trait;
+use chrono::{NaiveDate, Utc};
+use openboxsync_core::auth::{AuthError, AuthProvider};
+use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig};
+use openboxsync_core::db::{
+    format_utc, ActivityLevel, BackupDeletePolicy, ItemType, NewActivityEntry, NewRejectedUpload,
+    NewSyncRoot, StateStore, SyncMode, SyncState, TrackedItem, UploadRejectionReason,
+};
+use openboxsync_core::ignore::IgnorePresetId;
+use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
+use openboxsync_core::reconciler::{
+    backup_checkpoint_meta_key, CancelSignal, ReconcileError, ReconcilePolicy, SyncEngine,
+    SyncRunReport,
+};
+use openboxsync_core::startup::{initialize_sync_root, MountTable};
+use openboxsync_core::transfers::{upload_file_smart, TransferConfig, UploadRequest};
+use serde_json::{json, Value};
+use sha1::{Digest as _, Sha1};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+struct StaticAuth;
+
+#[async_trait]
+impl AuthProvider for StaticAuth {
+    fn provider_name(&self) -> &'static str {
+        "StressTestAuth"
+    }
+
+    async fn access_token(&self) -> Result<String, AuthError> {
+        Ok("stress-test-token".to_string())
+    }
+
+    async fn force_refresh(&self) -> Result<String, AuthError> {
+        Ok("stress-test-token-refreshed".to_string())
+    }
+
+    async fn is_authenticated(&self) -> bool {
+        true
+    }
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    for chunk in out.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let bytes = x.to_le_bytes();
+        let n = chunk.len();
+        chunk.copy_from_slice(&bytes[..n]);
+    }
+    out
+}
+
+fn bump_mtime_forward(path: &Path, secs: u64) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        let target = std::time::SystemTime::now() + Duration::from_secs(secs);
+        let _ = f.set_modified(target);
+    }
+}
+
+#[derive(Clone)]
+struct MockFolder {
+    id: String,
+    name: String,
+    parent_id: Option<String>,
+    etag: u64,
+}
+
+#[derive(Clone)]
+struct MockFile {
+    id: String,
+    name: String,
+    parent_id: String,
+    bytes: Arc<Vec<u8>>,
+    sha1: String,
+    etag: u64,
+    content_modified_at: String,
+}
+
+struct MockUploadSession {
+    folder_id: Option<String>,
+    existing_file_id: Option<String>,
+    file_name: String,
+    file_size: u64,
+    parts: BTreeMap<u64, (String, Vec<u8>)>,
+}
+
+type UploadHook = Arc<dyn Fn(usize, &str) + Send + Sync>;
+
+struct StressMockBoxState {
+    base_url: String,
+    next_id: u64,
+    part_size: u64,
+    folders: HashMap<String, MockFolder>,
+    files: HashMap<String, MockFile>,
+    sessions: HashMap<String, MockUploadSession>,
+    upload_calls: usize,
+    folder_items_list_calls: usize,
+    deleted_file_ids: Vec<String>,
+    deleted_folder_ids: Vec<String>,
+    sessions_aborted: usize,
+    part_429_remaining: HashMap<u64, usize>,
+    part_503_remaining: HashMap<u64, usize>,
+    on_upload: Option<UploadHook>,
+    on_part_put: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    forbid_create_folder_names: HashSet<String>,
+}
+
+impl StressMockBoxState {
+    fn new(base_url: String, part_size: u64) -> Self {
+        let mut folders = HashMap::new();
+        folders.insert(
+            "0".to_string(),
+            MockFolder {
+                id: "0".to_string(),
+                name: "All Files".to_string(),
+                parent_id: None,
+                etag: 1,
+            },
+        );
+        Self {
+            base_url,
+            next_id: 100,
+            part_size,
+            folders,
+            files: HashMap::new(),
+            sessions: HashMap::new(),
+            upload_calls: 0,
+            folder_items_list_calls: 0,
+            deleted_file_ids: Vec::new(),
+            deleted_folder_ids: Vec::new(),
+            sessions_aborted: 0,
+            part_429_remaining: HashMap::new(),
+            part_503_remaining: HashMap::new(),
+            on_upload: None,
+            on_part_put: None,
+            forbid_create_folder_names: HashSet::new(),
+        }
+    }
+
+    fn alloc_id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}_{}", self.next_id)
+    }
+
+    fn folder_json(f: &MockFolder) -> Value {
+        let mut v = json!({
+            "type": "folder",
+            "id": f.id,
+            "name": f.name,
+            "etag": f.etag.to_string(),
+            "item_status": "active",
+            "modified_at": "2026-12-12T12:00:00Z",
+            "content_modified_at": "2026-12-12T12:00:00Z",
+        });
+        if let Some(ref pid) = f.parent_id {
+            v["parent"] = json!({"type": "folder", "id": pid, "name": "parent"});
+        }
+        v
+    }
+
+    fn file_json(f: &MockFile) -> Value {
+        json!({
+            "type": "file",
+            "id": f.id,
+            "name": f.name,
+            "size": f.bytes.len(),
+            "sha1": f.sha1,
+            "etag": f.etag.to_string(),
+            "item_status": "active",
+            "modified_at": f.content_modified_at,
+            "content_modified_at": f.content_modified_at,
+            "parent": {"type": "folder", "id": f.parent_id, "name": "parent"},
+        })
+    }
+
+    fn find_child_ci(&self, parent_id: &str, name: &str) -> Option<(String, &'static str)> {
+        let lower = name.to_lowercase();
+        for f in self.folders.values() {
+            if f.parent_id.as_deref() == Some(parent_id) && f.name.to_lowercase() == lower {
+                return Some((f.id.clone(), "folder"));
+            }
+        }
+        for f in self.files.values() {
+            if f.parent_id == parent_id && f.name.to_lowercase() == lower {
+                return Some((f.id.clone(), "file"));
+            }
+        }
+        None
+    }
+
+    fn remove_folder_recursive(&mut self, folder_id: &str) {
+        let child_folders: Vec<String> = self
+            .folders
+            .values()
+            .filter(|f| f.parent_id.as_deref() == Some(folder_id))
+            .map(|f| f.id.clone())
+            .collect();
+        for cf in child_folders {
+            self.remove_folder_recursive(&cf);
+        }
+        let child_files: Vec<String> = self
+            .files
+            .values()
+            .filter(|f| f.parent_id == folder_id)
+            .map(|f| f.id.clone())
+            .collect();
+        for fid in child_files {
+            self.files.remove(&fid);
+            self.deleted_file_ids.push(fid);
+        }
+        self.folders.remove(folder_id);
+        self.deleted_folder_ids.push(folder_id.to_string());
+    }
+
+    fn rel_path_for_folder(&self, folder_id: &str) -> Option<String> {
+        if folder_id == "0" {
+            return Some(String::new());
+        }
+        let mut parts = Vec::new();
+        let mut cur = folder_id.to_string();
+        for _ in 0..128 {
+            let f = self.folders.get(&cur)?;
+            if f.id == "0" {
+                break;
+            }
+            parts.push(f.name.clone());
+            cur = f.parent_id.clone()?;
+            if cur == "0" {
+                break;
+            }
+        }
+        parts.reverse();
+        Some(parts.join("/"))
+    }
+
+    fn snapshot_files_by_rel(&self) -> BTreeMap<String, (String, usize)> {
+        let mut out = BTreeMap::new();
+        for f in self.files.values() {
+            if let Some(parent_rel) = self.rel_path_for_folder(&f.parent_id) {
+                let rel = if parent_rel.is_empty() {
+                    f.name.clone()
+                } else {
+                    format!("{parent_rel}/{}", f.name)
+                };
+                out.insert(rel, (f.sha1.clone(), f.bytes.len()));
+            }
+        }
+        out
+    }
+}
+
+fn parse_multipart_upload(req: &Request) -> Option<(Value, Vec<u8>)> {
+    let ct = req.headers.get("content-type")?.to_str().ok()?;
+    let boundary = ct
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("boundary="))?
+        .trim_matches('"');
+    let delim = format!("--{boundary}").into_bytes();
+    let body = &req.body;
+    let mut positions = Vec::new();
+    let mut idx = 0;
+    while idx + delim.len() <= body.len() {
+        if &body[idx..idx + delim.len()] == delim.as_slice() {
+            positions.push(idx);
+            idx += delim.len();
+        } else {
+            idx += 1;
+        }
+    }
+    let mut attrs: Option<Value> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+    for w in positions.windows(2) {
+        let part = &body[w[0] + delim.len()..w[1]];
+        let part = part.strip_prefix(b"\r\n").unwrap_or(part);
+        let part = part.strip_suffix(b"\r\n").unwrap_or(part);
+        let sep = part.windows(4).position(|s| s == b"\r\n\r\n")?;
+        let headers = String::from_utf8_lossy(&part[..sep]);
+        let payload = &part[sep + 4..];
+        if headers.contains("name=\"attributes\"") {
+            attrs = serde_json::from_slice(payload).ok();
+        } else if headers.contains("name=\"file\"") {
+            file_bytes = Some(payload.to_vec());
+        }
+    }
+    Some((attrs?, file_bytes?))
+}
+
+struct StressMockBoxResponder {
+    state: Arc<Mutex<StressMockBoxState>>,
+}
+
+impl Respond for StressMockBoxResponder {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let method = req.method.as_str();
+        let path = req.url.path();
+        let mut st = self.state.lock().unwrap();
+
+        // POST /2.0/folders
+        if method == "POST" && path == "/2.0/folders" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let name = body["name"].as_str().unwrap_or("").to_string();
+            let parent_id = body["parent"]["id"].as_str().unwrap_or("0").to_string();
+            if st.forbid_create_folder_names.contains(&name) {
+                return ResponseTemplate::new(403).set_body_json(json!({
+                    "code": "access_denied_insufficient_permissions",
+                    "message": "Read-only folder"
+                }));
+            }
+            if !st.folders.contains_key(&parent_id) {
+                return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+            }
+            if let Some((cid, ctype)) = st.find_child_ci(&parent_id, &name) {
+                return ResponseTemplate::new(409).set_body_json(json!({
+                    "code": "item_name_in_use",
+                    "context_info": {
+                        "conflicts": [{ "type": ctype, "id": cid, "name": name }]
+                    }
+                }));
+            }
+            let id = st.alloc_id("dir");
+            let folder = MockFolder {
+                id: id.clone(),
+                name,
+                parent_id: Some(parent_id),
+                etag: 1,
+            };
+            let j = StressMockBoxState::folder_json(&folder);
+            st.folders.insert(id, folder);
+            return ResponseTemplate::new(201).set_body_json(j);
+        }
+
+        // GET /2.0/folders/{id}/items
+        if method == "GET" && path.starts_with("/2.0/folders/") && path.ends_with("/items") {
+            let fid = path
+                .trim_start_matches("/2.0/folders/")
+                .trim_end_matches("/items");
+            st.folder_items_list_calls += 1;
+            if !st.folders.contains_key(fid) {
+                return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+            }
+            let mut entries = Vec::new();
+            for f in st.folders.values() {
+                if f.parent_id.as_deref() == Some(fid) {
+                    entries.push(StressMockBoxState::folder_json(f));
+                }
+            }
+            for f in st.files.values() {
+                if f.parent_id == fid {
+                    entries.push(StressMockBoxState::file_json(f));
+                }
+            }
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "entries": entries,
+                "total_count": entries.len(),
+                "limit": 1000,
+                "offset": 0,
+            }));
+        }
+
+        // GET /2.0/folders/{id}
+        if method == "GET" && path.starts_with("/2.0/folders/") {
+            let fid = path.trim_start_matches("/2.0/folders/");
+            if let Some(f) = st.folders.get(fid) {
+                return ResponseTemplate::new(200)
+                    .set_body_json(StressMockBoxState::folder_json(f));
+            }
+            return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+        }
+
+        // DELETE /2.0/folders/{id}
+        if method == "DELETE" && path.starts_with("/2.0/folders/") {
+            let fid = path.trim_start_matches("/2.0/folders/").to_string();
+            if !st.folders.contains_key(&fid) {
+                return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+            }
+            st.remove_folder_recursive(&fid);
+            return ResponseTemplate::new(204);
+        }
+
+        // POST /api/2.0/files/content (small upload new file)
+        if method == "POST" && path == "/api/2.0/files/content" {
+            let Some((attrs, bytes)) = parse_multipart_upload(req) else {
+                return ResponseTemplate::new(400).set_body_json(json!({"code": "bad_request"}));
+            };
+            let name = attrs["name"].as_str().unwrap_or("").to_string();
+            let parent_id = attrs["parent"]["id"].as_str().unwrap_or("0").to_string();
+            let cmod = attrs["content_modified_at"]
+                .as_str()
+                .unwrap_or("2026-12-12T12:00:00Z")
+                .to_string();
+            if !st.folders.contains_key(&parent_id) {
+                return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+            }
+            if let Some((cid, ctype)) = st.find_child_ci(&parent_id, &name) {
+                return ResponseTemplate::new(409).set_body_json(json!({
+                    "code": "item_name_in_use",
+                    "context_info": {
+                        "conflicts": [{ "type": ctype, "id": cid, "name": name }]
+                    }
+                }));
+            }
+            let id = st.alloc_id("file");
+            let sha1 = sha1_hex(&bytes);
+            let file = MockFile {
+                id: id.clone(),
+                name: name.clone(),
+                parent_id,
+                bytes: Arc::new(bytes),
+                sha1,
+                etag: 1,
+                content_modified_at: cmod,
+            };
+            let j = StressMockBoxState::file_json(&file);
+            st.files.insert(id, file);
+            st.upload_calls += 1;
+            let count = st.upload_calls;
+            let hook = st.on_upload.clone();
+            drop(st);
+            if let Some(cb) = hook {
+                cb(count, &name);
+            }
+            return ResponseTemplate::new(201).set_body_json(json!({"entries": [j]}));
+        }
+
+        // POST /api/2.0/files/{id}/content (small upload new version)
+        if method == "POST" && path.starts_with("/api/2.0/files/") && path.ends_with("/content") {
+            let fid = path
+                .trim_start_matches("/api/2.0/files/")
+                .trim_end_matches("/content")
+                .to_string();
+            let Some((attrs, bytes)) = parse_multipart_upload(req) else {
+                return ResponseTemplate::new(400).set_body_json(json!({"code": "bad_request"}));
+            };
+            let cmod = attrs["content_modified_at"]
+                .as_str()
+                .unwrap_or("2026-12-12T12:00:00Z")
+                .to_string();
+            let Some(existing) = st.files.get_mut(&fid) else {
+                return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+            };
+            existing.bytes = Arc::new(bytes);
+            existing.sha1 = sha1_hex(&existing.bytes);
+            existing.etag += 1;
+            existing.content_modified_at = cmod;
+            let name = existing.name.clone();
+            let j = StressMockBoxState::file_json(existing);
+            st.upload_calls += 1;
+            let count = st.upload_calls;
+            let hook = st.on_upload.clone();
+            drop(st);
+            if let Some(cb) = hook {
+                cb(count, &name);
+            }
+            return ResponseTemplate::new(201).set_body_json(json!({"entries": [j]}));
+        }
+
+        // GET /2.0/files/{id}
+        if method == "GET" && path.starts_with("/2.0/files/") {
+            let fid = path.trim_start_matches("/2.0/files/");
+            if let Some(f) = st.files.get(fid) {
+                return ResponseTemplate::new(200).set_body_json(StressMockBoxState::file_json(f));
+            }
+            return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+        }
+
+        // DELETE /2.0/files/{id}
+        if method == "DELETE" && path.starts_with("/2.0/files/") {
+            let fid = path.trim_start_matches("/2.0/files/").to_string();
+            if st.files.remove(&fid).is_some() {
+                st.deleted_file_ids.push(fid);
+                return ResponseTemplate::new(204);
+            }
+            return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+        }
+
+        // POST /api/2.0/files/upload_sessions (create new upload session)
+        if method == "POST" && path == "/api/2.0/files/upload_sessions" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let folder_id = body["folder_id"].as_str().unwrap_or("0").to_string();
+            let file_name = body["file_name"].as_str().unwrap_or("").to_string();
+            let file_size = body["file_size"].as_u64().unwrap_or(0);
+            let sid = st.alloc_id("sess");
+            let part_size = st.part_size;
+            let total_parts = file_size.div_ceil(part_size);
+            let base = st.base_url.clone();
+            st.sessions.insert(
+                sid.clone(),
+                MockUploadSession {
+                    folder_id: Some(folder_id),
+                    existing_file_id: None,
+                    file_name,
+                    file_size,
+                    parts: BTreeMap::new(),
+                },
+            );
+            return ResponseTemplate::new(201).set_body_json(json!({
+                "id": sid,
+                "type": "upload_session",
+                "num_parts_processed": 0,
+                "part_size": part_size,
+                "total_parts": total_parts,
+                "session_expires_at": "2099-01-01T00:00:00Z",
+                "session_endpoints": {
+                    "upload_part": format!("{base}/api/2.0/files/upload_sessions/{sid}"),
+                    "commit": format!("{base}/api/2.0/files/upload_sessions/{sid}/commit"),
+                    "abort": format!("{base}/api/2.0/files/upload_sessions/{sid}"),
+                    "list_parts": format!("{base}/api/2.0/files/upload_sessions/{sid}/parts"),
+                    "status": format!("{base}/api/2.0/files/upload_sessions/{sid}"),
+                }
+            }));
+        }
+
+        // POST /api/2.0/files/upload_sessions/{sid}/commit
+        if method == "POST"
+            && path.starts_with("/api/2.0/files/upload_sessions/")
+            && path.ends_with("/commit")
+        {
+            let sid = path
+                .trim_start_matches("/api/2.0/files/upload_sessions/")
+                .trim_end_matches("/commit")
+                .to_string();
+            let Some(sess) = st.sessions.remove(&sid) else {
+                return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+            };
+            let mut full = Vec::with_capacity(sess.file_size as usize);
+            for (_, (_, part_bytes)) in sess.parts {
+                full.extend_from_slice(&part_bytes);
+            }
+            let sha1 = sha1_hex(&full);
+            let fid = sess
+                .existing_file_id
+                .unwrap_or_else(|| st.alloc_id("cfile"));
+            let parent_id = sess.folder_id.unwrap_or_else(|| "0".to_string());
+            let file = MockFile {
+                id: fid.clone(),
+                name: sess.file_name,
+                parent_id,
+                bytes: Arc::new(full),
+                sha1,
+                etag: 1,
+                content_modified_at: "2026-12-12T12:00:00Z".to_string(),
+            };
+            let j = StressMockBoxState::file_json(&file);
+            st.files.insert(fid, file);
+            st.upload_calls += 1;
+            return ResponseTemplate::new(201).set_body_json(json!({"entries": [j]}));
+        }
+
+        // PUT /api/2.0/files/upload_sessions/{sid} (upload part)
+        if method == "PUT" && path.starts_with("/api/2.0/files/upload_sessions/") {
+            let sid = path
+                .trim_start_matches("/api/2.0/files/upload_sessions/")
+                .to_string();
+            let cr = req
+                .headers
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let offset: u64 = cr
+                .strip_prefix("bytes ")
+                .and_then(|s| s.split('-').next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if let Some(rem) = st.part_429_remaining.get_mut(&offset) {
+                if *rem > 0 {
+                    *rem -= 1;
+                    return ResponseTemplate::new(429)
+                        .insert_header("Retry-After", "0")
+                        .set_body_json(json!({"code": "rate_limit_exceeded"}));
+                }
+            }
+            if let Some(rem) = st.part_503_remaining.get_mut(&offset) {
+                if *rem > 0 {
+                    *rem -= 1;
+                    return ResponseTemplate::new(503)
+                        .set_body_json(json!({"code": "unavailable"}));
+                }
+            }
+            let part_hook = st.on_part_put.clone();
+            let Some(sess) = st.sessions.get_mut(&sid) else {
+                return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+            };
+            let part_sha1 = sha1_hex(&req.body);
+            let part_id = format!("part_{offset}");
+            let size = req.body.len() as u64;
+            sess.parts
+                .insert(offset, (part_id.clone(), req.body.clone()));
+            drop(st);
+            if let Some(cb) = part_hook {
+                cb(offset);
+            }
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "part": {
+                    "part_id": part_id,
+                    "offset": offset,
+                    "size": size,
+                    "sha1": part_sha1,
+                }
+            }));
+        }
+
+        // DELETE /api/2.0/files/upload_sessions/{sid} (abort session)
+        if method == "DELETE" && path.starts_with("/api/2.0/files/upload_sessions/") {
+            let sid = path
+                .trim_start_matches("/api/2.0/files/upload_sessions/")
+                .to_string();
+            st.sessions.remove(&sid);
+            st.sessions_aborted += 1;
+            return ResponseTemplate::new(204);
+        }
+
+        ResponseTemplate::new(404).set_body_json(json!({"code": "unhandled", "path": path}))
+    }
+}
+
+fn make_engine(
+    server_url: &str,
+    store: Arc<StateStore>,
+    policy: ReconcilePolicy,
+    large_file_threshold_bytes: u64,
+) -> SyncEngine {
+    let client = BoxApiClient::new(
+        Arc::new(StaticAuth),
+        BoxApiConfig {
+            api_base_url: server_url.to_string(),
+            upload_base_url: server_url.to_string(),
+            max_retries: 5,
+            base_retry_delay: Duration::from_millis(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let executor = TwoLaneExecutor::new(QueueConfig {
+        fast_lane_workers: 4,
+        heavy_lane_workers: 2,
+        ..Default::default()
+    });
+    let transfer_cfg = TransferConfig {
+        chunked_threshold_bytes: large_file_threshold_bytes,
+        part_upload_concurrency: 4,
+        ..Default::default()
+    };
+    SyncEngine::new(client, store, executor, transfer_cfg, policy)
+        .with_mount_table(MountTable::default())
+}
+
+#[tokio::test]
+async fn test_streaming_rolling_window_backup_recursive_split_crash_resume_and_mutations() {
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("server_backup");
+    fs::create_dir_all(&root_dir).unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "ServerBackup",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    // Build a realistic tree that triggers:
+    //  - multi-window `__root_files__` (35 files > window 17)
+    //  - split `big_user` (42 direct files > 17)
+    //  - small child `big_user/a` (5 files <= 17)
+    //  - nested giant split dir `big_user/a_deep/flat` (55 files > 17 + nested `.boxignore` with `!negation`)
+    //  - dash-ordered sibling `big_user/a-extra` (`'-' < '/'` regression guard!)
+    //  - second split branch `big_user/z_branch` (24 files > 17)
+    //  - second top-level unit `small_user` (6 files <= 17)
+    let mut expected_sha1s: BTreeMap<String, String> = BTreeMap::new();
+    let mut write_tracked = |rel: &str, content: &[u8]| {
+        let p = root_dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+        expected_sha1s.insert(rel.to_string(), sha1_hex(content));
+    };
+
+    for i in 0..35usize {
+        let rel = format!("root_{i:03}.dat");
+        write_tracked(&rel, format!("root-payload-{i}").as_bytes());
+    }
+    for i in 0..42usize {
+        let rel = format!("big_user/direct_{i:03}.dat");
+        write_tracked(&rel, format!("direct-payload-{i}").as_bytes());
+    }
+    for i in 0..5usize {
+        let rel = format!("big_user/a/small_{i:02}.txt");
+        write_tracked(&rel, format!("small-a-{i}").as_bytes());
+    }
+    for i in 0..6usize {
+        let rel = format!("big_user/a-extra/dash_{i:02}.txt");
+        write_tracked(&rel, format!("dash-sibling-{i}").as_bytes());
+    }
+    // Nested `.boxignore` with `!keep.tmp` negation inside a giant split flat dir
+    let boxignore_rel = "big_user/a_deep/flat/.boxignore";
+    write_tracked(boxignore_rel, b"*.tmp\n!keep.tmp\n");
+    write_tracked("big_user/a_deep/flat/keep.tmp", b"must-be-kept-by-negation");
+    for i in 0..5usize {
+        // Should be ignored and NEVER uploaded!
+        let p = root_dir.join(format!("big_user/a_deep/flat/ignored_{i:02}.tmp"));
+        fs::write(&p, format!("ignored-{i}")).unwrap();
+    }
+    for i in 0..55usize {
+        let rel = format!("big_user/a_deep/flat/item_{i:03}.bin");
+        write_tracked(&rel, format!("flat-item-{i}").as_bytes());
+    }
+    // Tail sentinel file to test post-last-file deletion later
+    write_tracked("big_user/a_deep/flat/zzz_tail.bin", b"tail-file-v1");
+    for i in 0..24usize {
+        let rel = format!("big_user/z_branch/z_{i:03}.txt");
+        write_tracked(&rel, format!("z-branch-{i}").as_bytes());
+    }
+    for i in 0..6usize {
+        let rel = format!("small_user/s_{i:02}.txt");
+        write_tracked(&rel, format!("small-user-{i}").as_bytes());
+    }
+    // Pre-create swap targets inside `big_user` for Phase D type-swap tests
+    write_tracked("big_user/swap_file_to_dir", b"i-am-a-file-first");
+    write_tracked("big_user/swap_dir_to_file/inside.txt", b"i-am-a-dir-first");
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy {
+            hostname: "stress-host".to_string(),
+            today: Some(NaiveDate::from_ymd_opt(2026, 12, 12).unwrap()),
+            ..Default::default()
+        },
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(10)
+    .with_backup_streaming_window_size(17);
+
+    // Phase A: Cancel mid-stream after 55 uploads (after `__root_files__` completes and mid-way
+    // through `big_user`'s direct-file rolling windows).
+    let cancel_a = CancelSignal::new();
+    let cancel_a_clone = cancel_a.clone();
+    state.lock().unwrap().on_upload = Some(Arc::new(move |count, _name| {
+        if count >= 55 {
+            cancel_a_clone.cancel();
+        }
+    }));
+    let err_a = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, Some(&cancel_a), None)
+        .await
+        .expect_err("Phase A should unwind cleanly on cancel");
+    assert!(matches!(err_a, ReconcileError::Cancelled));
+
+    // Verify durable batched DB flush on cancel AND mid-unit checkpoint cursor persisted!
+    let ckpt_key = backup_checkpoint_meta_key(root.id);
+    let ckpt_a_raw = store
+        .get_meta(&ckpt_key)
+        .unwrap()
+        .expect("checkpoint must exist after mid-stream cancel");
+    let ckpt_a: Value = serde_json::from_str(&ckpt_a_raw).unwrap();
+    assert!(
+        ckpt_a["completed_units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "__root_files__"),
+        "expected __root_files__ completed in Phase A checkpoint: {ckpt_a}"
+    );
+    assert_eq!(
+        ckpt_a["active_unit"].as_str(),
+        Some("big_user"),
+        "expected active_unit=big_user in Phase A checkpoint: {ckpt_a}"
+    );
+    let uploaded_after_a = state.lock().unwrap().files.len();
+    let tracked_files_after_a = store
+        .list_tracked_items_for_root(root.id)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.item_type == ItemType::File)
+        .count();
+    assert_eq!(
+        tracked_files_after_a, uploaded_after_a,
+        "batched DB writer must flush 100% of completed uploads on cancel"
+    );
+
+    // Phase B: Resume and cancel a SECOND time deep inside `big_user/a_deep/flat` (after +55 uploads).
+    let cancel_b = CancelSignal::new();
+    let cancel_b_clone = cancel_b.clone();
+    let target_b = state.lock().unwrap().upload_calls + 55;
+    state.lock().unwrap().on_upload = Some(Arc::new(move |count, _name| {
+        if count >= target_b {
+            cancel_b_clone.cancel();
+        }
+    }));
+    let err_b = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, Some(&cancel_b), None)
+        .await
+        .expect_err("Phase B should unwind cleanly on cancel");
+    assert!(matches!(err_b, ReconcileError::Cancelled));
+
+    let ckpt_b_raw = store
+        .get_meta(&ckpt_key)
+        .unwrap()
+        .expect("checkpoint must still exist after Phase B cancel");
+    let ckpt_b: Value = serde_json::from_str(&ckpt_b_raw).unwrap();
+    assert_eq!(ckpt_b["active_unit"].as_str(), Some("big_user"));
+    assert!(
+        ckpt_b["active_unit_dir_cursor"].is_string(),
+        "expected active_unit_dir_cursor persisted after nested progress: {ckpt_b}"
+    );
+
+    // Phase C: Resume to 100% completion without cancellation.
+    state.lock().unwrap().on_upload = None;
+    let rep_c = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep_c, SyncRunReport::Completed { .. }));
+    assert!(
+        store.get_meta(&ckpt_key).unwrap().is_none(),
+        "checkpoint must be cleared once full pass completes"
+    );
+
+    // Verify 100% exact file & SHA-1 parity on mock Box (including `a-extra` dash sibling and
+    // `!keep.tmp`, and excluding `ignored_*.tmp`), with ZERO redundant re-uploads!
+    {
+        let st = state.lock().unwrap();
+        let remote_snap = st.snapshot_files_by_rel();
+        assert_eq!(
+            remote_snap.len(),
+            expected_sha1s.len(),
+            "remote file count mismatch! missing={:?} extra={:?}",
+            expected_sha1s
+                .keys()
+                .filter(|k| !remote_snap.contains_key(*k))
+                .collect::<Vec<_>>(),
+            remote_snap
+                .keys()
+                .filter(|k| !expected_sha1s.contains_key(*k))
+                .collect::<Vec<_>>()
+        );
+        for (rel, exp_sha) in &expected_sha1s {
+            let (got_sha, _) = remote_snap
+                .get(rel)
+                .unwrap_or_else(|| panic!("missing remote file {rel}"));
+            assert_eq!(got_sha, exp_sha, "SHA-1 mismatch for {rel}");
+        }
+        assert_eq!(
+            st.upload_calls,
+            expected_sha1s.len(),
+            "expected zero duplicate re-uploads across two mid-stream crash-resumes"
+        );
+    }
+
+    // Phase D: Incremental rescan with edits, head/middle/tail deletions, bidirectional type swaps,
+    // and newly-added ignore rule inside a split dir.
+    let uploads_before_d = state.lock().unwrap().upload_calls;
+
+    // 1. Edit 2 files inside split flat dir
+    let edited1 = root_dir.join("big_user/a_deep/flat/item_010.bin");
+    fs::write(&edited1, b"flat-item-10-updated-v2").unwrap();
+    bump_mtime_forward(&edited1, 10);
+    expected_sha1s.insert(
+        "big_user/a_deep/flat/item_010.bin".to_string(),
+        sha1_hex(b"flat-item-10-updated-v2"),
+    );
+
+    let edited2 = root_dir.join("big_user/direct_020.dat");
+    fs::write(&edited2, b"direct-20-updated-v2").unwrap();
+    bump_mtime_forward(&edited2, 10);
+    expected_sha1s.insert(
+        "big_user/direct_020.dat".to_string(),
+        sha1_hex(b"direct-20-updated-v2"),
+    );
+
+    // 2. Delete head, middle, and post-last-file tail inside `big_user/a_deep/flat`
+    for gone in [
+        "big_user/a_deep/flat/item_000.bin",
+        "big_user/a_deep/flat/item_030.bin",
+        "big_user/a_deep/flat/zzz_tail.bin",
+    ] {
+        fs::remove_file(root_dir.join(gone)).unwrap();
+        expected_sha1s.remove(gone);
+    }
+
+    // 3. Bidirectional type-swaps inside split dir `big_user`
+    fs::remove_file(root_dir.join("big_user/swap_file_to_dir")).unwrap();
+    fs::create_dir_all(root_dir.join("big_user/swap_file_to_dir")).unwrap();
+    fs::write(
+        root_dir.join("big_user/swap_file_to_dir/nested.txt"),
+        b"now-inside-folder",
+    )
+    .unwrap();
+    expected_sha1s.remove("big_user/swap_file_to_dir");
+    expected_sha1s.insert(
+        "big_user/swap_file_to_dir/nested.txt".to_string(),
+        sha1_hex(b"now-inside-folder"),
+    );
+
+    fs::remove_dir_all(root_dir.join("big_user/swap_dir_to_file")).unwrap();
+    fs::write(
+        root_dir.join("big_user/swap_dir_to_file"),
+        b"now-a-regular-file",
+    )
+    .unwrap();
+    expected_sha1s.remove("big_user/swap_dir_to_file/inside.txt");
+    expected_sha1s.insert(
+        "big_user/swap_dir_to_file".to_string(),
+        sha1_hex(b"now-a-regular-file"),
+    );
+
+    // 4. Add a `.boxignore` inside `big_user` ignoring `direct_000.dat` -> must untrack from SQLite
+    //    WITHOUT deleting `direct_000.dat` from Box!
+    fs::write(root_dir.join("big_user/.boxignore"), b"direct_000.dat\n").unwrap();
+    expected_sha1s.insert(
+        "big_user/.boxignore".to_string(),
+        sha1_hex(b"direct_000.dat\n"),
+    );
+
+    let rep_d = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep_d, SyncRunReport::Completed { .. }));
+
+    // Verify `big_user/direct_000.dat` was untracked in SQLite but STILL preserved on Box!
+    assert!(
+        store
+            .get_tracked_item_by_rel_path(root.id, "big_user/direct_000.dat")
+            .unwrap()
+            .is_none(),
+        "newly ignored file inside split dir must be untracked in SQLite"
+    );
+    {
+        let st = state.lock().unwrap();
+        let remote_snap = st.snapshot_files_by_rel();
+        assert_eq!(remote_snap.len(), expected_sha1s.len());
+        for (rel, exp_sha) in &expected_sha1s {
+            let (got_sha, _) = remote_snap
+                .get(rel)
+                .unwrap_or_else(|| panic!("Phase D missing remote file {rel}"));
+            assert_eq!(got_sha, exp_sha, "Phase D SHA-1 mismatch for {rel}");
+        }
+        // Only the 5 changed/new files should have been uploaded in Phase D (zero churn on unchanged files).
+        assert_eq!(
+            st.upload_calls - uploads_before_d,
+            5,
+            "expected exactly 5 uploads in Phase D (2 edits + 2 swap files + .boxignore)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_streaming_backup_cumulative_circuit_breaker_across_windows_and_large_missing_folder()
+{
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("breaker_root");
+    fs::create_dir_all(&root_dir).unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "BreakerBackup",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    fs::create_dir_all(root_dir.join("flat_data")).unwrap();
+    fs::create_dir_all(root_dir.join("big_folder")).unwrap();
+    for i in 0..100usize {
+        fs::write(
+            root_dir.join(format!("flat_data/f_{i:03}.dat")),
+            format!("flat-{i}"),
+        )
+        .unwrap();
+    }
+    for i in 0..75usize {
+        fs::write(
+            root_dir.join(format!("big_folder/g_{i:03}.dat")),
+            format!("big-{i}"),
+        )
+        .unwrap();
+    }
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy {
+            max_local_deletes_per_batch: 50,
+            hostname: "breaker-host".to_string(),
+            today: Some(NaiveDate::from_ymd_opt(2026, 12, 12).unwrap()),
+            ..Default::default()
+        },
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(10)
+    .with_backup_streaming_window_size(15);
+
+    // Initial full backup
+    let init_rep = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(init_rep, SyncRunReport::Completed { .. }));
+    assert_eq!(state.lock().unwrap().files.len(), 175);
+
+    // Subtest A: Delete the entire `big_folder` (75 files > window_size=15 and > limit=50).
+    // Must trip circuit breaker IMMEDIATELY via single `GET /folders/{id}` + indexed SQLite summary,
+    // with ZERO `GET /folders/*/items` crawls and ZERO remote deletions!
+    fs::remove_dir_all(root_dir.join("big_folder")).unwrap();
+    state.lock().unwrap().folder_items_list_calls = 0;
+
+    let rep_a = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    match rep_a {
+        SyncRunReport::CircuitBreakerTripped {
+            detected_file_deletes,
+            limit,
+            ..
+        } => {
+            assert_eq!(limit, 50);
+            assert_eq!(detected_file_deletes, 75);
+        }
+        other => panic!("expected CircuitBreakerTripped for deleted big_folder, got {other:?}"),
+    }
+    assert_eq!(
+        state.lock().unwrap().folder_items_list_calls,
+        0,
+        "large missing folder circuit breaker must NOT crawl remote Box folder items"
+    );
+    assert_eq!(state.lock().unwrap().deleted_file_ids.len(), 0);
+
+    // Restore `big_folder` cleanly with matching tracked files (skip deleting it) and instead delete
+    // 60 files scattered across `flat_data` (15 per rolling window, each window <= 50, total 60 > 50).
+    // Clear checkpoint so the new pass starts fresh at `flat_data`.
+    let _ = store.delete_meta(&backup_checkpoint_meta_key(root.id));
+    fs::create_dir_all(root_dir.join("big_folder")).unwrap();
+    for i in 0..75usize {
+        fs::write(
+            root_dir.join(format!("big_folder/g_{i:03}.dat")),
+            format!("big-{i}"),
+        )
+        .unwrap();
+    }
+    // Delete 60 files across indices 0..60 in `flat_data` (window size 15 -> 4 windows of 15 deletes!).
+    for i in 0..60usize {
+        fs::remove_file(root_dir.join(format!("flat_data/f_{i:03}.dat"))).unwrap();
+    }
+
+    let rep_b = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    match rep_b {
+        SyncRunReport::CircuitBreakerTripped {
+            detected_file_deletes,
+            limit,
+            ..
+        } => {
+            assert_eq!(limit, 50);
+            assert!(
+                detected_file_deletes > 50,
+                "expected cumulative detected deletes > 50, got {detected_file_deletes}"
+            );
+        }
+        other => panic!(
+            "expected cumulative CircuitBreakerTripped across rolling windows, got {other:?}"
+        ),
+    }
+    assert!(
+        state.lock().unwrap().deleted_file_ids.len() <= 50,
+        "cumulative remote deletes must NEVER exceed circuit breaker cap of 50 (deleted {})",
+        state.lock().unwrap().deleted_file_ids.len()
+    );
+}
+
+#[test]
+fn test_sqlite_v2_to_v3_lean_index_migration_and_keyset_window_correctness() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("legacy_v2.sqlite");
+
+    // 1. Seed a real v2 SQLite DB with all 6 legacy redundant/full indexes + 2,500 rows.
+    let root_id: i64 = {
+        let store = StateStore::open(&db_path).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "MigRoot".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("MigRoot").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-mig-v2-v3".to_string(),
+                expected_mount_point: Some("/".to_string()),
+                expected_device_id: Some(1),
+                enabled: true,
+            })
+            .unwrap();
+        let now_s = format_utc(Utc::now());
+        let mut items = Vec::with_capacity(2_520);
+        // Folder `alpha` (box_id = "dir_alpha") with 200 direct files + 2 child folders
+        items.push(TrackedItem {
+            box_id: "dir_alpha".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "alpha".to_string(),
+            name: "alpha".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now_s.clone()),
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+        });
+        for i in 0..200usize {
+            let name = format!("file_{i:04}.txt");
+            // Make every 25th row a legacy `parent_box_id = None` row to test hybrid keyset fallback!
+            let parent = if i % 25 == 0 {
+                None
+            } else {
+                Some("dir_alpha".to_string())
+            };
+            items.push(TrackedItem {
+                box_id: format!("af_{i:04}"),
+                sync_root_id: root.id,
+                parent_box_id: parent,
+                item_type: ItemType::File,
+                rel_path: format!("alpha/{name}"),
+                name,
+                size: 1024,
+                sha1: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: Some(1_700_000_000_000_000_000),
+                local_dev: Some(1),
+                local_ino: Some((i + 10) as i64),
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            });
+        }
+        // Two direct subfolders of `alpha` (`alpha/sub_b` and `alpha/sub_c`) containing 2,000 nested files
+        // whose names lexicographically interleave with `alpha/file_*`!
+        for sub in ["sub_b", "sub_c"] {
+            let sub_id = format!("dir_{sub}");
+            items.push(TrackedItem {
+                box_id: sub_id.clone(),
+                sync_root_id: root.id,
+                parent_box_id: Some("dir_alpha".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: format!("alpha/{sub}"),
+                name: sub.to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            });
+            // Grandchild folder `alpha/sub_b/grandchild` (must NOT appear in `list_direct_tracked_subfolders("alpha")`)
+            items.push(TrackedItem {
+                box_id: format!("dir_{sub}_gc"),
+                sync_root_id: root.id,
+                parent_box_id: Some(sub_id.clone()),
+                item_type: ItemType::Folder,
+                rel_path: format!("alpha/{sub}/grandchild"),
+                name: "grandchild".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            });
+            for j in 0..1_000usize {
+                let name = format!("nested_{j:04}.dat");
+                items.push(TrackedItem {
+                    box_id: format!("nf_{sub}_{j:04}"),
+                    sync_root_id: root.id,
+                    parent_box_id: Some(sub_id.clone()),
+                    item_type: ItemType::File,
+                    rel_path: format!("alpha/{sub}/{name}"),
+                    name,
+                    size: 2048,
+                    sha1: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+                    etag: Some("1".to_string()),
+                    remote_modified_at: Some(now_s.clone()),
+                    local_mtime_ns: Some(1_700_000_000_000_000_000),
+                    local_dev: Some(1),
+                    local_ino: Some((10_000 + j) as i64),
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now_s.clone()),
+                    updated_at: now_s.clone(),
+                });
+            }
+        }
+        store.bulk_upsert_tracked_items(&items).unwrap();
+        root.id
+    };
+
+    // Simulate legacy v2 indexes using rusqlite directly, then re-open with StateStore::open.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_root ON tracked_items(sync_root_id);
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_parent ON tracked_items(parent_box_id);
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_state ON tracked_items(sync_state);
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_root_type ON tracked_items(sync_root_id, item_type);
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_dev_ino ON tracked_items(local_dev, local_ino);
+            CREATE INDEX IF NOT EXISTS idx_tracked_items_root_size ON tracked_items(sync_root_id, size);
+            UPDATE meta SET value = '2' WHERE key = 'schema_version';
+            ",
+        )
+        .unwrap();
+    }
+
+    let store = StateStore::open(&db_path).unwrap();
+    assert_eq!(
+        store.get_meta("schema_version").unwrap().as_deref(),
+        Some("3")
+    );
+    store.integrity_check().unwrap();
+
+    // Verify all 6 legacy indexes are gone.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let legacy_left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index'
+                   AND name IN (
+                       'idx_tracked_items_root',
+                       'idx_tracked_items_parent',
+                       'idx_tracked_items_state',
+                       'idx_tracked_items_root_type',
+                       'idx_tracked_items_dev_ino',
+                       'idx_tracked_items_root_size'
+                   );",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_left, 0, "all 6 legacy v2 indexes must be dropped");
+    }
+
+    // Verify `list_direct_tracked_subfolders` returns ONLY direct subfolders (`alpha/sub_b`, `alpha/sub_c`).
+    let direct_subs = store
+        .list_direct_tracked_subfolders(root_id, "alpha")
+        .unwrap();
+    let direct_sub_rels: Vec<&str> = direct_subs.iter().map(|s| s.rel_path.as_str()).collect();
+    assert_eq!(direct_sub_rels, vec!["alpha/sub_b", "alpha/sub_c"]);
+
+    // Verify `list_direct_tracked_files_in_name_range` streams ALL 200 direct files (including
+    // legacy `parent_box_id = None` rows) in 30-item pages with ZERO child-folder leakage!
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut page = store
+            .list_direct_tracked_files_in_name_range(
+                root_id,
+                "dir_alpha",
+                "alpha",
+                cursor.as_deref(),
+                None,
+                Some(31),
+            )
+            .unwrap();
+        let has_more = page.len() > 30;
+        if has_more {
+            page.truncate(30);
+        }
+        if page.is_empty() {
+            break;
+        }
+        cursor = Some(page.last().unwrap().name.clone());
+        collected.extend(page.into_iter().map(|i| i.rel_path));
+        if !has_more {
+            break;
+        }
+    }
+    assert_eq!(collected.len(), 200);
+    assert_eq!(collected.first().unwrap(), "alpha/file_0000.txt");
+    assert_eq!(collected.last().unwrap(), "alpha/file_0199.txt");
+
+    // Verify `bulk_record_uploaded_items` commits items + activities atomically and maintains counts.
+    let count_before = store.count_tracked_items_for_root(root_id).unwrap();
+    let now_s = format_utc(Utc::now());
+    let mut batch_items = Vec::new();
+    let mut batch_acts = Vec::new();
+    for k in 0..50usize {
+        batch_items.push(TrackedItem {
+            box_id: format!("batched_{k:03}"),
+            sync_root_id: root_id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::File,
+            rel_path: format!("batched_{k:03}.bin"),
+            name: format!("batched_{k:03}.bin"),
+            size: 512,
+            sha1: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now_s.clone()),
+            local_mtime_ns: Some(1_700_000_000_000_000_000),
+            local_dev: Some(1),
+            local_ino: Some((50_000 + k) as i64),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+        });
+        batch_acts.push(NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: "upload".to_string(),
+            sync_root_id: Some(root_id),
+            box_id: Some(format!("batched_{k:03}")),
+            rel_path: Some(format!("batched_{k:03}.bin")),
+            message: format!("Uploaded batched_{k:03}.bin"),
+            details_json: None,
+        });
+    }
+    store
+        .bulk_record_uploaded_items(&batch_items, &batch_acts)
+        .unwrap();
+    assert_eq!(
+        store.count_tracked_items_for_root(root_id).unwrap(),
+        count_before + 50
+    );
+}
+
+#[tokio::test]
+async fn test_overlapped_streaming_chunked_upload_under_faults_and_hardware_sha1_verification() {
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("chunk_root");
+    fs::create_dir_all(&root_dir).unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "ChunkRoot",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    // 8 parts * 256 KiB = 2 MiB file
+    let part_size: u64 = 256 * 1024;
+    let payload = deterministic_bytes((part_size * 8) as usize, 42);
+    let expected_sha1 = sha1_hex(&payload);
+    let big_path = root_dir.join("dataset.tar");
+    fs::write(&big_path, &payload).unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(server.uri(), part_size)));
+    // Inject transient 429 on part 2 and 503 on part 5.
+    state
+        .lock()
+        .unwrap()
+        .part_429_remaining
+        .insert(part_size * 2, 1);
+    state
+        .lock()
+        .unwrap()
+        .part_503_remaining
+        .insert(part_size * 5, 1);
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let client = BoxApiClient::new(
+        Arc::new(StaticAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 5,
+            base_retry_delay: Duration::from_millis(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg = TransferConfig {
+        chunked_threshold_bytes: 512 * 1024,
+        part_upload_concurrency: 4,
+        ..Default::default()
+    };
+
+    let outcome = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            rel_path: "dataset.tar",
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &big_path,
+            content_modified_at: None,
+        },
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.used_chunked);
+    assert_eq!(outcome.entry.sha1.as_deref(), Some(expected_sha1.as_str()));
+    {
+        let st = state.lock().unwrap();
+        let remote = st
+            .files
+            .values()
+            .find(|f| f.name == "dataset.tar")
+            .expect("chunked dataset.tar missing on mock Box");
+        assert_eq!(remote.sha1, expected_sha1);
+        assert_eq!(remote.bytes.as_slice(), payload.as_slice());
+    }
+
+    // Subtest B: Mutate a second large file mid-upload -> overlapped producer must detect
+    // mutation, abort the Box upload session cleanly, and never commit corrupted bytes.
+    let mut_path = root_dir.join("mutating.bin");
+    fs::write(&mut_path, deterministic_bytes((part_size * 8) as usize, 99)).unwrap();
+    let mutated = Arc::new(AtomicBool::new(false));
+    let mut_path_hook = mut_path.clone();
+    let mutated_hook = Arc::clone(&mutated);
+    state.lock().unwrap().on_part_put = Some(Arc::new(move |_offset| {
+        if !mutated_hook.swap(true, Ordering::SeqCst) {
+            let _ = fs::write(&mut_path_hook, b"truncated-mid-stream");
+        }
+    }));
+
+    let err = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            rel_path: "mutating.bin",
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &mut_path,
+            content_modified_at: None,
+        },
+        &cfg,
+    )
+    .await
+    .expect_err("mutating file mid-stream must abort chunked upload");
+    assert!(
+        err.is_skippable_local_source_error(),
+        "expected skippable local mutation error, got {err:?}"
+    );
+    assert!(
+        state.lock().unwrap().sessions_aborted >= 1,
+        "aborted chunked upload must invoke DELETE on Box upload session"
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .files
+            .values()
+            .any(|f| f.name == "mutating.bin"),
+        "corrupted mutating.bin must never be committed to Box"
+    );
+}
+
+#[tokio::test]
+async fn test_parallel_directory_scanner_determinism_nested_boxignore_and_cancellation() {
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("parallel_scan");
+    fs::create_dir_all(&root_dir).unwrap();
+
+    // Create 60 branches * 3 nested dirs = 180 directories and ~900 files with nested `.boxignore`.
+    let mut expected_kept = HashSet::new();
+    for b in 0..60usize {
+        let b_dir = format!("branch_{b:02}");
+        fs::create_dir_all(root_dir.join(&b_dir)).unwrap();
+        if b % 10 == 0 {
+            let bi_rel = format!("{b_dir}/.boxignore");
+            fs::write(root_dir.join(&bi_rel), b"*.bak\n!keep.bak\n").unwrap();
+            expected_kept.insert(bi_rel);
+            let keep_rel = format!("{b_dir}/keep.bak");
+            fs::write(root_dir.join(&keep_rel), b"kept").unwrap();
+            expected_kept.insert(keep_rel);
+            fs::write(root_dir.join(format!("{b_dir}/drop.bak")), b"ignored").unwrap();
+        }
+        for sub in 0..3usize {
+            let sub_dir = format!("{b_dir}/sub_{sub}");
+            fs::create_dir_all(root_dir.join(&sub_dir)).unwrap();
+            for f in 0..4usize {
+                let rel = format!("{sub_dir}/f_{f}.txt");
+                fs::write(root_dir.join(&rel), format!("{b}-{sub}-{f}")).unwrap();
+                expected_kept.insert(rel);
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    // Run full non-chunked backup (exercises parallel `scan_local_subtree_checked_with_progress`)
+    // twice into two independent stores and confirm 100% deterministic parity.
+    let mut snapshots = Vec::new();
+    for run_idx in 0..2usize {
+        let store =
+            Arc::new(StateStore::open(&tmp.path().join(format!("det_{run_idx}.sqlite"))).unwrap());
+        let root = initialize_sync_root(
+            &store,
+            &MountTable::default(),
+            "0",
+            "DetRoot",
+            SyncMode::BackupUploadOnly,
+            &root_dir,
+            None,
+        )
+        .unwrap();
+        let engine = make_engine(
+            &server.uri(),
+            Arc::clone(&store),
+            ReconcilePolicy::default(),
+            50 * 1024 * 1024,
+        )
+        .with_backup_subtree_checkpoint_threshold(0); // Force single parallel scan of full tree
+
+        // Reset mock Box state for clean second run
+        if run_idx > 0 {
+            let mut st = state.lock().unwrap();
+            st.files.clear();
+            st.folders.retain(|k, _| k == "0");
+        }
+
+        let rep = engine
+            .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(rep, SyncRunReport::Completed { .. }));
+        let tracked_files: Vec<String> = store
+            .list_tracked_items_for_root(root.id)
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.item_type == ItemType::File)
+            .map(|i| i.rel_path)
+            .collect();
+        snapshots.push(tracked_files);
+    }
+
+    assert_eq!(
+        snapshots[0], snapshots[1],
+        "parallel directory scanner must be 100% deterministic across runs"
+    );
+    let got_set: HashSet<String> = snapshots[0].iter().cloned().collect();
+    assert_eq!(
+        got_set, expected_kept,
+        "parallel scanner must honor nested .boxignore + !negation overrides exactly"
+    );
+
+    // Pre-cancelled signal must abort immediately without deadlock or panic.
+    let store_cancel = Arc::new(StateStore::open(&tmp.path().join("cancel.sqlite")).unwrap());
+    let root_cancel = initialize_sync_root(
+        &store_cancel,
+        &MountTable::default(),
+        "0",
+        "CancelRoot",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+    let engine_cancel = make_engine(
+        &server.uri(),
+        Arc::clone(&store_cancel),
+        ReconcilePolicy::default(),
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(0);
+    let cancel = CancelSignal::new();
+    let seen_progress = Arc::new(AtomicUsize::new(0));
+    let cancel_cb = cancel.clone();
+    let seen_cb = Arc::clone(&seen_progress);
+    let cb: openboxsync_core::reconciler::SyncProgressCallback = Arc::new(move |_| {
+        if seen_cb.fetch_add(1, Ordering::SeqCst) >= 1 {
+            cancel_cb.cancel();
+        }
+    });
+    let res = engine_cancel
+        .reconcile_local_full_disk_diff_with_hooks(&root_cancel, Some(&cancel), Some(&cb))
+        .await;
+    assert!(
+        matches!(res, Err(ReconcileError::Cancelled)),
+        "expected Cancelled when cancelled mid-parallel-scan, got {res:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_flat_zero_subdir_root_mid_window_resume_and_403_split_folder_guard() {
+    // Part 1: Flat root with ZERO subdirectories and 120 loose root files -> must enter
+    // rolling-window mode, persist `active_flat_dir = ""` on mid-run cancel, resume with zero
+    // duplicate uploads, and resolve a root-level Folder -> File type swap cleanly.
+    let tmp = TempDir::new().unwrap();
+    let flat_root_dir = tmp.path().join("flat_only_root");
+    fs::create_dir_all(&flat_root_dir).unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("flat_state.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "FlatOnlyRoot",
+        SyncMode::BackupUploadOnly,
+        &flat_root_dir,
+        None,
+    )
+    .unwrap();
+
+    for i in 0..120usize {
+        fs::write(
+            flat_root_dir.join(format!("photo_{i:04}.jpg")),
+            format!("jpeg-bytes-{i}"),
+        )
+        .unwrap();
+    }
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy::default(),
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(20)
+    .with_backup_streaming_window_size(25);
+
+    // Cancel after 55 uploads (after window 2 finishes at photo_0049.jpg, mid-way through window 3).
+    let cancel = CancelSignal::new();
+    let cancel_hook = cancel.clone();
+    state.lock().unwrap().on_upload = Some(Arc::new(move |count, _| {
+        if count >= 55 {
+            cancel_hook.cancel();
+        }
+    }));
+
+    let err = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, Some(&cancel), None)
+        .await
+        .expect_err("flat root should cancel mid-window");
+    assert!(matches!(err, ReconcileError::Cancelled));
+
+    let ckpt_key = backup_checkpoint_meta_key(root.id);
+    let ckpt: Value = serde_json::from_str(&store.get_meta(&ckpt_key).unwrap().unwrap()).unwrap();
+    assert_eq!(ckpt["active_flat_dir"].as_str(), Some(""));
+    assert!(ckpt["active_flat_file_cursor"].is_string());
+
+    // Resume to completion -> 0 duplicate uploads!
+    state.lock().unwrap().on_upload = None;
+    let rep = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep, SyncRunReport::Completed { .. }));
+    assert!(store.get_meta(&ckpt_key).unwrap().is_none());
+    assert_eq!(state.lock().unwrap().files.len(), 120);
+    assert_eq!(
+        state.lock().unwrap().upload_calls,
+        120,
+        "flat root mid-window resume must have zero duplicate uploads"
+    );
+
+    // Part 2: Split folder whose remote creation returns 403 -> must skip descending into its
+    // 40 files & nested subdirs, record rejection, skip retrying on rescan, and still upload siblings!
+    let ro_dir = tmp.path().join("ro_split_root");
+    fs::create_dir_all(ro_dir.join("parent_big/locked_split/deep")).unwrap();
+    fs::create_dir_all(ro_dir.join("parent_big/ok_split")).unwrap();
+    for i in 0..35usize {
+        fs::write(
+            ro_dir.join(format!("parent_big/locked_split/nope_{i:02}.dat")),
+            format!("locked-{i}"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        ro_dir.join("parent_big/locked_split/deep/never.dat"),
+        b"never-uploaded",
+    )
+    .unwrap();
+    for i in 0..30usize {
+        fs::write(
+            ro_dir.join(format!("parent_big/ok_split/good_{i:02}.dat")),
+            format!("ok-{i}"),
+        )
+        .unwrap();
+    }
+
+    let ro_store = Arc::new(StateStore::open(&tmp.path().join("ro_state.sqlite")).unwrap());
+    let ro_root = initialize_sync_root(
+        &ro_store,
+        &MountTable::default(),
+        "0",
+        "RoSplitRoot",
+        SyncMode::BackupUploadOnly,
+        &ro_dir,
+        None,
+    )
+    .unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.files.clear();
+        st.folders.retain(|k, _| k == "0");
+        st.upload_calls = 0;
+        st.forbid_create_folder_names
+            .insert("locked_split".to_string());
+    }
+    let ro_engine = make_engine(
+        &server.uri(),
+        Arc::clone(&ro_store),
+        ReconcilePolicy::default(),
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(10)
+    .with_backup_streaming_window_size(15);
+
+    let rep1 = ro_engine
+        .reconcile_local_full_disk_diff_with_hooks(&ro_root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep1, SyncRunReport::Completed { .. }));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.files.len(), 30, "only ok_split files should upload");
+        assert!(
+            !st.files
+                .values()
+                .any(|f| f.name.starts_with("nope_") || f.name == "never.dat"),
+            "must never attempt uploading children of a 403-rejected split folder"
+        );
+    }
+    assert!(
+        ro_store
+            .get_rejected_upload(ro_root.id, "parent_big/locked_split")
+            .unwrap()
+            .is_some(),
+        "403 split folder must be recorded in rejected_uploads"
+    );
+
+    // Rescan must make ZERO upload calls (unchanged 403 folder skipped cleanly).
+    let calls_before = state.lock().unwrap().upload_calls;
+    let rep2 = ro_engine
+        .reconcile_local_full_disk_diff_with_hooks(&ro_root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep2, SyncRunReport::Completed { .. }));
+    assert_eq!(state.lock().unwrap().upload_calls, calls_before);
+}
+
+#[tokio::test]
+async fn test_2500_file_high_scale_streaming_backup_stress_and_rescan_noop() {
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("scale_2500");
+    fs::create_dir_all(&root_dir).unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("scale_2500.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "Scale2500",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    // 5 top-level users * 500 files each (mix of flat dirs + nested dirs) = 2,500 files total.
+    for u in 0..5usize {
+        let user_dir = root_dir.join(format!("user_{u:02}"));
+        let flat_dir = user_dir.join("flat_250");
+        fs::create_dir_all(&flat_dir).unwrap();
+        for f in 0..250usize {
+            fs::write(
+                flat_dir.join(format!("img_{f:04}.dat")),
+                format!("u{u}-flat-{f}"),
+            )
+            .unwrap();
+        }
+        for sub in 0..5usize {
+            let sub_dir = user_dir.join(format!("proj_{sub:02}"));
+            fs::create_dir_all(&sub_dir).unwrap();
+            for f in 0..50usize {
+                fs::write(
+                    sub_dir.join(format!("rec_{f:03}.txt")),
+                    format!("u{u}-p{sub}-r{f}"),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy::default(),
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(100)
+    .with_backup_streaming_window_size(64);
+
+    let rep1 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    match rep1 {
+        SyncRunReport::Completed { uploads, .. } => assert_eq!(uploads, 2_500),
+        other => panic!("expected Completed with 2500 uploads, got {other:?}"),
+    }
+    assert_eq!(state.lock().unwrap().files.len(), 2_500);
+    store.integrity_check().unwrap();
+
+    // Rescan with zero local changes must issue ZERO uploads and ZERO Box folder listings!
+    let uploads_before = state.lock().unwrap().upload_calls;
+    state.lock().unwrap().folder_items_list_calls = 0;
+    let rep2 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    match rep2 {
+        SyncRunReport::Completed {
+            uploads,
+            actions_executed,
+            ..
+        } => {
+            assert_eq!(uploads, 0);
+            assert_eq!(actions_executed, 0);
+        }
+        other => panic!("expected 0-op Completed on clean rescan, got {other:?}"),
+    }
+    assert_eq!(state.lock().unwrap().upload_calls, uploads_before);
+    assert_eq!(state.lock().unwrap().folder_items_list_calls, 0);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn test_box_invalid_backslash_filenames_skipped_cleanly_without_failing_root() {
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("etc_root");
+    fs::create_dir_all(root_dir.join("systemd/system")).unwrap();
+    fs::create_dir_all(root_dir.join("ssh")).unwrap();
+
+    // Real Ubuntu systemd mount files containing literal POSIX backslashes (`\x2d`), plus a
+    // trailing-space file, alongside normal valid config files.
+    fs::write(
+        root_dir.join(r"systemd/system/snap-canonical\x2dlivepatch-425.mount"),
+        b"[Mount]\nWhat=/var/lib/snapd/snaps/canonical-livepatch_425.snap\n",
+    )
+    .unwrap();
+    fs::write(
+        root_dir.join(r"systemd/system/snap-gnome\x2d42\x2d2204-263.mount"),
+        b"[Mount]\n",
+    )
+    .unwrap();
+    fs::write(root_dir.join("systemd/system/trailing "), b"space").unwrap();
+    fs::write(root_dir.join("systemd/system/sshd.service"), b"[Unit]\n").unwrap();
+    fs::write(root_dir.join("ssh/sshd_config"), b"Port 22\n").unwrap();
+
+    let store = Arc::new(StateStore::open(&tmp.path().join("etc_state.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "etc",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy::default(),
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(2);
+
+    let rep = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .expect("backslash filenames must be skipped cleanly instead of failing root");
+    assert!(matches!(rep, SyncRunReport::Completed { uploads: 2, .. }));
+
+    let remote_snap = state.lock().unwrap().snapshot_files_by_rel();
+    assert!(remote_snap.contains_key("systemd/system/sshd.service"));
+    assert!(remote_snap.contains_key("ssh/sshd_config"));
+    assert_eq!(remote_snap.len(), 2);
+
+    let rejected = store.list_rejected_uploads_for_root(root.id).unwrap();
+    assert_eq!(rejected.len(), 3);
+    assert!(rejected
+        .iter()
+        .all(|r| r.reason == UploadRejectionReason::InvalidName));
+
+    // Removing the invalid files clears their `InvalidName` warnings automatically on rescan.
+    fs::remove_file(root_dir.join(r"systemd/system/snap-canonical\x2dlivepatch-425.mount"))
+        .unwrap();
+    fs::remove_file(root_dir.join(r"systemd/system/snap-gnome\x2d42\x2d2204-263.mount")).unwrap();
+    fs::remove_file(root_dir.join("systemd/system/trailing ")).unwrap();
+    let rep2 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep2, SyncRunReport::Completed { .. }));
+    assert!(store
+        .list_rejected_uploads_for_root(root.id)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_backup_delete_policy_keep_on_box_and_custom_limit_and_stale_warning_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("policy_root");
+    fs::create_dir_all(root_dir.join("student_a/ephemeral")).unwrap();
+    fs::create_dir_all(root_dir.join("student_b")).unwrap();
+    for i in 0..80usize {
+        fs::write(
+            root_dir.join(format!("student_a/ephemeral/f_{i:03}.dat")),
+            format!("ephemeral-{i}"),
+        )
+        .unwrap();
+    }
+    for i in 0..70usize {
+        fs::write(
+            root_dir.join(format!("student_b/g_{i:03}.dat")),
+            format!("student-b-{i}"),
+        )
+        .unwrap();
+    }
+
+    let store = Arc::new(StateStore::open(&tmp.path().join("policy.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "LabHome",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy {
+            max_local_deletes_per_batch: 50,
+            ..Default::default()
+        },
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(10)
+    .with_backup_streaming_window_size(20);
+
+    // 1. Initial backup uploads all 150 files.
+    let rep1 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep1,
+        SyncRunReport::Completed { uploads: 150, .. }
+    ));
+
+    // 2. Enable `KeepOnBox` archival policy, delete all 80 files in `student_a/ephemeral` (>50!).
+    //    Must NOT trip circuit breaker, must issue ZERO Box deletes (all 150 files stay safe on Box),
+    //    and must untrack those 80 files locally in SQLite.
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::KeepOnBox)
+        .unwrap();
+    fs::remove_dir_all(root_dir.join("student_a/ephemeral")).unwrap();
+
+    let rep2 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep2,
+        SyncRunReport::Completed {
+            remote_deletes: 0,
+            ..
+        }
+    ));
+    assert_eq!(state.lock().unwrap().deleted_file_ids.len(), 0);
+    assert_eq!(state.lock().unwrap().files.len(), 150);
+    assert!(store
+        .list_tracked_items_by_prefix(root.id, "student_a/ephemeral")
+        .unwrap()
+        .is_empty());
+
+    // 3. Switch to `MirrorWithLimit(65)`: deleting 60 files in `student_b` (>50 default, <=65 limit)
+    //    succeeds cleanly; deleting 10 more later or 70 at once would trip with limit=65.
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorWithLimit(65))
+        .unwrap();
+    for i in 0..60usize {
+        fs::remove_file(root_dir.join(format!("student_b/g_{i:03}.dat"))).unwrap();
+    }
+    let rep3 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep3,
+        SyncRunReport::Completed {
+            remote_deletes: 60,
+            ..
+        }
+    ));
+    assert_eq!(state.lock().unwrap().deleted_file_ids.len(), 60);
+
+    // 4. Stale `rejected_uploads` warning (not in `tracked_items`) inside newly ignored folder
+    //    must be swept cleanly when `EnvAndSystemCaches` preset is enabled.
+    store
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "subhangi/miniconda3/share/terminfo/x".to_string(),
+            item_type: ItemType::File,
+            size: 100,
+            mtime_ns: 12345,
+            reason: UploadRejectionReason::CaseCollision,
+            message: "stale warning".to_string(),
+        })
+        .unwrap();
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::EnvAndSystemCaches, true)
+        .unwrap();
+    store
+        .untrack_ignored_items_for_root(root.id, &root_dir, &[])
+        .unwrap();
+    assert!(store
+        .get_rejected_upload(root.id, "subhangi/miniconda3/share/terminfo/x")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_backup_upload_only_scoped_approve_zero_local_writes_checkpoint_invalidation_and_prefix_cleanup(
+) {
+    use openboxsync_core::db::{
+        BackupDeletePolicy, ItemType, NewRejectedUpload, TransferDirection, TransferSession,
+        UploadRejectionReason,
+    };
+    use openboxsync_core::reconciler::{
+        clear_backup_scan_checkpoint, invalidate_backup_checkpoint_for_prefixes,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("scoped_backup_root");
+    fs::create_dir_all(root_dir.join("alice/old_batch")).unwrap();
+    fs::create_dir_all(root_dir.join("bob")).unwrap();
+    for i in 0..55usize {
+        fs::write(
+            root_dir.join(format!("alice/old_batch/f_{i:03}.txt")),
+            format!("old-{i}"),
+        )
+        .unwrap();
+    }
+    fs::write(root_dir.join("bob/stay.txt"), b"bob-stays").unwrap();
+
+    let store = Arc::new(StateStore::open(&tmp.path().join("scoped_backup.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "ScopedBackup",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy::default(),
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(10)
+    .with_backup_streaming_window_size(20);
+
+    // 1. Initial upload of 56 files across `alice/old_batch` and `bob`.
+    let rep1 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep1, SyncRunReport::Completed { uploads: 56, .. }));
+
+    // Add a remote-only file inside `bob` on Box — scoped BackupUploadOnly MUST NEVER download it!
+    {
+        let mut st = state.lock().unwrap();
+        let bob_id = st
+            .folders
+            .values()
+            .find(|f| f.name == "bob")
+            .unwrap()
+            .id
+            .clone();
+        st.files.insert(
+            "remote-only-bob".to_string(),
+            MockFile {
+                id: "remote-only-bob".to_string(),
+                parent_id: bob_id,
+                name: "cloud_secret.txt".to_string(),
+                bytes: Arc::new(b"must-never-download".to_vec()),
+                sha1: sha1_hex(b"must-never-download"),
+                etag: 1,
+                content_modified_at: "2026-12-12T00:00:00Z".to_string(),
+            },
+        );
+    }
+
+    // Seed a rejected warning + transfer session under `alice/old_batch` and a main checkpoint
+    // marking `bob` completed so we can verify both prefix cleanup AND checkpoint preservation.
+    store
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "alice/old_batch/bad_warning.txt".to_string(),
+            item_type: ItemType::File,
+            size: 10,
+            mtime_ns: 1,
+            reason: UploadRejectionReason::InvalidName,
+            message: "bad name".to_string(),
+        })
+        .unwrap();
+    let now_str = openboxsync_core::db::format_utc(chrono::Utc::now());
+    store
+        .upsert_transfer_session(&TransferSession {
+            session_id: "sess-old-batch".to_string(),
+            sync_root_id: root.id,
+            box_item_id: None,
+            rel_path: "alice/old_batch/f_000.txt".to_string(),
+            direction: TransferDirection::Upload,
+            local_temp_path: None,
+            total_size: 100,
+            part_size: 8_388_608,
+            completed_parts_json: "[]".to_string(),
+            etag: None,
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+            created_at: now_str.clone(),
+            updated_at: now_str,
+        })
+        .unwrap();
+    let ckpt_key = backup_checkpoint_meta_key(root.id);
+    let initial_ckpt = serde_json::json!({
+        "completed_units": ["__root_files__", "bob", "charlie"],
+        "started_at": "2026-12-12T00:00:00Z"
+    })
+    .to_string();
+    store.set_meta(&ckpt_key, &initial_ckpt).unwrap();
+
+    // Delete `alice/old_batch` locally (55 files > limit 50) and run scoped approval with `usize::MAX`.
+    fs::remove_dir_all(root_dir.join("alice/old_batch")).unwrap();
+    let approved_policy = ReconcilePolicy {
+        max_local_deletes_per_batch: usize::MAX,
+        ..Default::default()
+    };
+    let approved_engine = engine.with_policy_override(approved_policy);
+
+    let rep_approve = approved_engine
+        .reconcile_local_subtrees_with_hooks(&root, &["alice/old_batch".to_string()], None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_approve,
+        SyncRunReport::Completed {
+            remote_deletes: 1,
+            downloads: 0,
+            local_deletes: 0,
+            ..
+        }
+    ));
+    // Verify zero local writes occurred (remote-only `bob/cloud_secret.txt` never downloaded).
+    assert!(!root_dir.join("bob/cloud_secret.txt").exists());
+    // Verify SQLite cleaned tracked items, rejected_uploads, AND transfer_sessions under `alice/old_batch`.
+    assert!(store
+        .list_tracked_items_by_prefix(root.id, "alice/old_batch")
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .get_rejected_upload(root.id, "alice/old_batch/bad_warning.txt")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .list_active_transfer_sessions(chrono::Utc::now())
+        .unwrap()
+        .is_empty());
+    // Main backup checkpoint must remain completely untouched by scoped run!
+    assert_eq!(
+        store.get_meta(&ckpt_key).unwrap().as_deref(),
+        Some(initial_ckpt.as_str())
+    );
+
+    // 2. Selective checkpoint invalidation: invalidating `bob/newly_unignored` removes ONLY `bob`
+    //    from `completed_units` while preserving `__root_files__` and `charlie`!
+    invalidate_backup_checkpoint_for_prefixes(
+        &store,
+        root.id,
+        &["bob/newly_unignored".to_string()],
+    );
+    let updated_ckpt: Value =
+        serde_json::from_str(&store.get_meta(&ckpt_key).unwrap().unwrap()).unwrap();
+    let completed: Vec<&str> = updated_ckpt["completed_units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(completed, vec!["__root_files__", "charlie"]);
+
+    clear_backup_scan_checkpoint(&store, root.id);
+    assert!(store.get_meta(&ckpt_key).unwrap().is_none());
+
+    // 3. Full `reconcile_and_sync_root_with_hooks` must ALSO honor `BackupDeletePolicy::KeepOnBox`
+    //    without tripping the circuit breaker or deleting files on Box!
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::KeepOnBox)
+        .unwrap();
+    fs::remove_file(root_dir.join("bob/stay.txt")).unwrap();
+    let deletes_before = state.lock().unwrap().deleted_file_ids.len();
+    let rep_keep = engine
+        .reconcile_and_sync_root_with_hooks(&root, true, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_keep,
+        SyncRunReport::Completed {
+            remote_deletes: 0,
+            downloads: 0,
+            ..
+        }
+    ));
+    assert_eq!(state.lock().unwrap().deleted_file_ids.len(), deletes_before);
+    assert!(!root_dir.join("bob/cloud_secret.txt").exists());
+    assert!(store
+        .get_tracked_item_by_rel_path(root.id, "bob/stay.txt")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_coalesced_small_sibling_subtrees_crash_resume_telemetry_and_progress_retry_reset() {
+    use openboxsync_core::db::NewPendingOperation;
+    use openboxsync_core::reconciler::SyncProgressCallback;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root_dir = tmp.path().join("backup_coalesced");
+    fs::create_dir_all(&root_dir).unwrap();
+
+    // Build a large top-level unit (`dataset`) containing 18 small sibling subdirectories of 6
+    // files each (108 files + 19 folders = 127 items) plus a second unit (`small_unit`).
+    // With `window_size = 30`, multiple sibling folders coalesce into each rolling batch instead
+    // of draining workers every 6 files.
+    for d in 0..18usize {
+        let sub = root_dir.join(format!("dataset/batch_{d:02}"));
+        fs::create_dir_all(&sub).unwrap();
+        for f in 0..6usize {
+            fs::write(sub.join(format!("item_{f:02}.dat")), format!("d{d}-f{f}")).unwrap();
+        }
+    }
+    fs::create_dir_all(root_dir.join("small_unit")).unwrap();
+    fs::write(root_dir.join("small_unit/readme.txt"), b"ok").unwrap();
+
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "backup_coalesced",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy::default(),
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(10)
+    .with_backup_streaming_window_size(30);
+
+    // 1. Mid-unit cancel after ~18 uploads must persist checkpoint progress and resume cleanly.
+    let cancel = CancelSignal::new();
+    let cancel_cb = cancel.clone();
+    let saw_coalesced_batch = Arc::new(AtomicBool::new(false));
+    let saw_coalesced_cb = Arc::clone(&saw_coalesced_batch);
+    let progress_cb: SyncProgressCallback = Arc::new(move |u| {
+        if let Some(tot) = u.total {
+            if tot > 12 {
+                // Single sibling folder has only 6 files; seeing total > 12 proves sibling
+                // small subtrees were coalesced into one rolling upload batch!
+                saw_coalesced_cb.store(true, Ordering::SeqCst);
+            }
+        }
+        if u.detail.starts_with("Uploading ") && u.completed.unwrap_or(0) >= 18 {
+            cancel_cb.cancel();
+        }
+    });
+
+    let first_res = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, Some(&cancel), Some(&progress_cb))
+        .await;
+    assert!(
+        matches!(first_res, Err(ReconcileError::Cancelled)),
+        "expected mid-pass cancellation, got {first_res:?}"
+    );
+    assert!(
+        saw_coalesced_batch.load(Ordering::SeqCst),
+        "expected consecutive small sibling subtrees to coalesce into a batch > 12 files"
+    );
+
+    // Check path-free checkpoint unit progress telemetry (`read_backup_checkpoint_unit_progress`).
+    let unit_prog =
+        openboxsync_core::reconciler::read_backup_checkpoint_unit_progress(&store, root.id);
+    assert_eq!(
+        unit_prog,
+        Some((1, Some(3))),
+        "expected __root_files__ done (1 of 3 total units)"
+    );
+
+    // 2. Resume to completion: every remaining file uploads with zero duplicates and clears checkpoint.
+    let rep_resume = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep_resume, SyncRunReport::Completed { .. }));
+    assert!(
+        openboxsync_core::reconciler::read_backup_checkpoint_unit_progress(&store, root.id)
+            .is_none(),
+        "completed pass must clear scan checkpoint"
+    );
+    // 108 files in dataset + 19 dataset folders + 1 file + 1 folder in small_unit = 129 items.
+    assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 129);
+
+    // 3. Subsequent clean rescan must perform ZERO Box API calls.
+    let uploads_before = state.lock().unwrap().upload_calls;
+    let rep_clean = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_clean,
+        SyncRunReport::Completed {
+            uploads: 0,
+            actions_executed: 0,
+            ..
+        }
+    ));
+    assert_eq!(state.lock().unwrap().upload_calls, uploads_before);
+
+    // 4. Verify `count_rejected_uploads_by_reason` and progress-aware op attempt reset.
+    store
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "bad\\name.txt".to_string(),
+            item_type: ItemType::File,
+            size: 10,
+            mtime_ns: 1,
+            reason: UploadRejectionReason::InvalidName,
+            message: "invalid".to_string(),
+        })
+        .unwrap();
+    store
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "huge.bin".to_string(),
+            item_type: ItemType::File,
+            size: 999_999_999,
+            mtime_ns: 1,
+            reason: UploadRejectionReason::FileSizeLimitExceeded,
+            message: "too large".to_string(),
+        })
+        .unwrap();
+    let by_reason = store.count_rejected_uploads_by_reason().unwrap();
+    assert_eq!(by_reason.get("invalid_name"), Some(&1));
+    assert_eq!(by_reason.get("file_size_limit_exceeded"), Some(&1));
+
+    let op = store
+        .enqueue_pending_operation(&NewPendingOperation {
+            priority: 3,
+            op_kind: "low_freq_scan".to_string(),
+            dedup_key: "low_freq:coalesced".to_string(),
+            sync_root_id: Some(root.id),
+            label: "Scan backup_coalesced".to_string(),
+            payload_json: "{}".to_string(),
+        })
+        .unwrap();
+    let claimed = store
+        .claim_next_pending_operation(5, chrono::Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, op.id);
+    assert_eq!(claimed.attempts, 1);
+    store
+        .requeue_pending_operation_with_backoff_options(
+            op.id,
+            "transient 429 after progress",
+            chrono::Utc::now() - chrono::Duration::seconds(1),
+            true,
+        )
+        .unwrap();
+    let reclaimed = store
+        .claim_next_pending_operation(5, chrono::Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reclaimed.attempts, 1,
+        "reset_attempts=true must reset prior attempt count before next claim increments to 1"
+    );
+}

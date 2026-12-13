@@ -21,6 +21,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 clap.workspace = true
+mimalloc.workspace = true
 notify.workspace = true
 openboxsync-core = { path = "../openboxsync-core" }
 serde.workspace = true
