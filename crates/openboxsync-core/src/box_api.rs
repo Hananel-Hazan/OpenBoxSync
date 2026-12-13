@@ -510,19 +510,38 @@ struct RequestRetryPolicy<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateLimitBucket {
-    /// General Box API (`api.box.com` metadata, folder creation, downloads, chunked upload sessions).
+    /// General Box API (`api.box.com` metadata, folder creation, downloads, and chunked `PUT`
+    /// part uploads, which do not share Box's 240/min upload-creation quota).
     General,
-    /// Single-shot small-file uploads (`POST /api/2.0/files/content` and `/files/{id}/content`),
-    /// which Box enforces under a separate ~240 uploads/min limit so bursts never stall chunked
-    /// heavy-lane uploads or metadata requests.
-    SmallUpload,
+    /// Box upload-creation `POST` endpoints (`POST .../files/content`,
+    /// `POST .../files/{id}/content`, `POST .../files/upload_sessions`,
+    /// `POST .../files/{id}/upload_sessions`, and `POST .../files/upload_sessions/{id}/commit`),
+    /// which share Box's ~240 uploads/min burst quota so bursts never stall chunked `PUT` part
+    /// uploads or metadata requests.
+    UploadWrite,
 }
+
+/// Initial per-request pacing applied to Box upload-creation `POST` endpoints after Box returns
+/// a real quota-window `429` (`Retry-After >= 2s`), keeping sustained bulk uploads right beneath
+/// Box's ~240 uploads/min ceiling without burst-and-retry waste while leaving unthrottled bursts
+/// and local tests at full speed.
+const INITIAL_UPLOAD_WRITE_MIN_INTERVAL: Duration = Duration::from_millis(255);
+const MAX_UPLOAD_WRITE_MIN_INTERVAL: Duration = Duration::from_millis(1000);
+const UPLOAD_WRITE_STEP_UP_COOLDOWN: Duration = Duration::from_secs(15);
+const UPLOAD_WRITE_RELAX_AFTER_QUIET: Duration = Duration::from_secs(300);
+const UPLOAD_WRITE_RELAX_STEP_INTERVAL: Duration = Duration::from_secs(60);
+const UPLOAD_WRITE_MIN_RELAX_FLOOR: Duration = Duration::from_millis(50);
 
 fn rate_limit_bucket_for_request(method: &reqwest::Method, url: &reqwest::Url) -> RateLimitBucket {
     if *method == reqwest::Method::POST {
         let p = url.path();
-        if p.ends_with("/files/content") || (p.contains("/files/") && p.ends_with("/content")) {
-            return RateLimitBucket::SmallUpload;
+        let is_direct_upload =
+            p.ends_with("/files/content") || (p.contains("/files/") && p.ends_with("/content"));
+        let is_session_create = p.ends_with("/files/upload_sessions")
+            || (p.contains("/files/") && p.ends_with("/upload_sessions"));
+        let is_session_commit = p.contains("/files/upload_sessions/") && p.ends_with("/commit");
+        if is_direct_upload || is_session_create || is_session_commit {
+            return RateLimitBucket::UploadWrite;
         }
     }
     RateLimitBucket::General
@@ -531,7 +550,12 @@ fn rate_limit_bucket_for_request(method: &reqwest::Method, url: &reqwest::Url) -
 #[derive(Debug, Default)]
 struct RateLimitThrottleState {
     cooldown_until: Option<tokio::time::Instant>,
-    small_upload_cooldown_until: Option<tokio::time::Instant>,
+    upload_write_cooldown_until: Option<tokio::time::Instant>,
+    upload_write_min_interval: Duration,
+    next_upload_write_slot: Option<tokio::time::Instant>,
+    last_upload_write_429_at: Option<tokio::time::Instant>,
+    last_upload_write_step_up_at: Option<tokio::time::Instant>,
+    last_upload_write_relax_at: Option<tokio::time::Instant>,
     recent_429_count: u32,
     last_429_at: Option<tokio::time::Instant>,
 }
@@ -801,7 +825,7 @@ impl BoxApiClient {
                     .ok()
                     .and_then(|guard| match bucket {
                         RateLimitBucket::General => guard.cooldown_until,
-                        RateLimitBucket::SmallUpload => guard.small_upload_cooldown_until,
+                        RateLimitBucket::UploadWrite => guard.upload_write_cooldown_until,
                     })
             };
             let Some(until) = deadline else {
@@ -828,15 +852,65 @@ impl BoxApiClient {
         }
     }
 
+    async fn wait_for_upload_write_pacing_slot(&self) {
+        let sleep_until = {
+            let Ok(mut guard) = self.rate_limit_state.lock() else {
+                return;
+            };
+            if guard.upload_write_min_interval.is_zero() {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if guard.last_upload_write_429_at.is_some_and(|last| {
+                now.saturating_duration_since(last) >= UPLOAD_WRITE_RELAX_AFTER_QUIET
+            }) && guard.last_upload_write_relax_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= UPLOAD_WRITE_RELAX_STEP_INTERVAL
+            }) {
+                let relaxed_ms = (guard.upload_write_min_interval.as_millis() as u64) * 9 / 10;
+                guard.upload_write_min_interval =
+                    if relaxed_ms < UPLOAD_WRITE_MIN_RELAX_FLOOR.as_millis() as u64 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(relaxed_ms)
+                    };
+                guard.last_upload_write_relax_at = Some(now);
+                if guard.upload_write_min_interval.is_zero() {
+                    guard.next_upload_write_slot = None;
+                    return;
+                }
+            }
+            let interval = guard.upload_write_min_interval;
+            let floor = guard
+                .upload_write_cooldown_until
+                .map_or(now, |cd| cd.max(now));
+            let slot = guard
+                .next_upload_write_slot
+                .map_or(floor, |next| next.max(floor));
+            guard.next_upload_write_slot = Some(slot + interval);
+            (slot > now).then_some(slot)
+        };
+        if let Some(target) = sleep_until {
+            tokio::time::sleep_until(target).await;
+            let _ = self
+                .wait_for_rate_limit_cooldown_in_bucket(RateLimitBucket::UploadWrite, None)
+                .await;
+        }
+    }
+
     async fn wait_for_rate_limit_cooldown(&self) {
         let _ = self.wait_for_rate_limit_cooldown_cancellable(None).await;
     }
 
     fn record_rate_limit_cooldown(&self, delay: Duration) {
-        self.record_rate_limit_cooldown_in_bucket(RateLimitBucket::General, delay);
+        self.record_rate_limit_cooldown_in_bucket(RateLimitBucket::General, delay, None);
     }
 
-    fn record_rate_limit_cooldown_in_bucket(&self, bucket: RateLimitBucket, delay: Duration) {
+    fn record_rate_limit_cooldown_in_bucket(
+        &self,
+        bucket: RateLimitBucket,
+        delay: Duration,
+        retry_after_secs: Option<u64>,
+    ) {
         let capped = delay.min(MAX_RATE_LIMIT_COOLDOWN);
         let now = tokio::time::Instant::now();
         let until = now + capped;
@@ -856,12 +930,33 @@ impl BoxApiClient {
                     guard.recent_429_count = guard.recent_429_count.saturating_add(1).min(10);
                     guard.last_429_at = Some(now);
                 }
-                RateLimitBucket::SmallUpload => {
+                RateLimitBucket::UploadWrite => {
                     let should_extend = guard
-                        .small_upload_cooldown_until
+                        .upload_write_cooldown_until
                         .is_none_or(|existing| until > existing);
                     if should_extend {
-                        guard.small_upload_cooldown_until = Some(until);
+                        guard.upload_write_cooldown_until = Some(until);
+                    }
+                    if guard
+                        .next_upload_write_slot
+                        .is_none_or(|existing| until > existing)
+                    {
+                        guard.next_upload_write_slot = Some(until);
+                    }
+                    guard.last_upload_write_429_at = Some(now);
+                    if retry_after_secs.is_some_and(|s| s >= 2) {
+                        if guard.upload_write_min_interval.is_zero() {
+                            guard.upload_write_min_interval = INITIAL_UPLOAD_WRITE_MIN_INTERVAL;
+                            guard.last_upload_write_step_up_at = Some(now);
+                        } else if guard.last_upload_write_step_up_at.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= UPLOAD_WRITE_STEP_UP_COOLDOWN
+                        }) {
+                            let cur_ms = guard.upload_write_min_interval.as_millis() as u64;
+                            let next_ms = (cur_ms * 115 / 100).max(cur_ms + 10);
+                            guard.upload_write_min_interval =
+                                Duration::from_millis(next_ms).min(MAX_UPLOAD_WRITE_MIN_INTERVAL);
+                            guard.last_upload_write_step_up_at = Some(now);
+                        }
                     }
                 }
             }
@@ -2007,6 +2102,9 @@ impl BoxApiClient {
             let _ = self
                 .wait_for_rate_limit_cooldown_in_bucket(bucket, None)
                 .await;
+            if bucket == RateLimitBucket::UploadWrite {
+                self.wait_for_upload_write_pacing_slot().await;
+            }
             let diag_method = built_req.method().as_str().to_string();
             let diag_endpoint = sanitize_url_for_diagnostics(built_req.url());
 
@@ -2085,7 +2183,7 @@ impl BoxApiClient {
                     .map(Duration::from_secs)
                     .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, attempt))
                     .min(MAX_RATE_LIMIT_COOLDOWN);
-                self.record_rate_limit_cooldown_in_bucket(bucket, cooldown);
+                self.record_rate_limit_cooldown_in_bucket(bucket, cooldown, retry_after);
             }
 
             if mapped.is_transient_http_error(status) && attempt < self.config.max_retries {
@@ -3378,6 +3476,116 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "small-upload 429 must not stall general/chunked requests, took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upload_write_bucket_classification_and_adaptive_pacing() {
+        let post = reqwest::Method::POST;
+        let put = reqwest::Method::PUT;
+        let get = reqwest::Method::GET;
+
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        assert_eq!(
+            rate_limit_bucket_for_request(
+                &post,
+                &url("https://upload.box.com/api/2.0/files/content")
+            ),
+            RateLimitBucket::UploadWrite
+        );
+        assert_eq!(
+            rate_limit_bucket_for_request(
+                &post,
+                &url("https://upload.box.com/api/2.0/files/99/content")
+            ),
+            RateLimitBucket::UploadWrite
+        );
+        assert_eq!(
+            rate_limit_bucket_for_request(
+                &post,
+                &url("https://upload.box.com/api/2.0/files/upload_sessions")
+            ),
+            RateLimitBucket::UploadWrite
+        );
+        assert_eq!(
+            rate_limit_bucket_for_request(
+                &post,
+                &url("https://upload.app.box.com/api/2.0/files/upload_sessions/ABC/commit")
+            ),
+            RateLimitBucket::UploadWrite
+        );
+        // Chunked part PUTs, /plan, folder creates, and downloads remain in General!
+        assert_eq!(
+            rate_limit_bucket_for_request(
+                &put,
+                &url("https://upload.app.box.com/api/2.0/files/upload_sessions/ABC")
+            ),
+            RateLimitBucket::General
+        );
+        assert_eq!(
+            rate_limit_bucket_for_request(
+                &post,
+                &url("https://upload.app.box.com/api/2.0/files/upload_sessions/ABC/plan")
+            ),
+            RateLimitBucket::General
+        );
+        assert_eq!(
+            rate_limit_bucket_for_request(&post, &url("https://api.box.com/2.0/folders")),
+            RateLimitBucket::General
+        );
+        assert_eq!(
+            rate_limit_bucket_for_request(&get, &url("https://api.box.com/2.0/files/99/content")),
+            RateLimitBucket::General
+        );
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticTestAuth::new("tok", "tok2")),
+            BoxApiConfig::default(),
+        )
+        .expect("client");
+
+        // A transient 429 without Retry-After >= 2s must NOT engage sustained pacing.
+        client.record_rate_limit_cooldown_in_bucket(
+            RateLimitBucket::UploadWrite,
+            Duration::from_millis(10),
+            None,
+        );
+        assert_eq!(
+            client
+                .rate_limit_state
+                .lock()
+                .unwrap()
+                .upload_write_min_interval,
+            Duration::ZERO
+        );
+
+        // A real quota-window 429 (`Retry-After >= 2s`) engages smooth adaptive pacing and
+        // staggers 3 concurrent upload-write reservations across >= 2 intervals.
+        client.record_rate_limit_cooldown_in_bucket(
+            RateLimitBucket::UploadWrite,
+            Duration::from_millis(20),
+            Some(12),
+        );
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            assert_eq!(
+                guard.upload_write_min_interval,
+                INITIAL_UPLOAD_WRITE_MIN_INTERVAL
+            );
+            guard.upload_write_cooldown_until = None;
+            guard.next_upload_write_slot = None;
+        }
+        let started = std::time::Instant::now();
+        tokio::join!(
+            client.wait_for_upload_write_pacing_slot(),
+            client.wait_for_upload_write_pacing_slot(),
+            client.wait_for_upload_write_pacing_slot(),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "expected 3 concurrent upload-write slots to stagger over >= 2 intervals, got {:?}",
+            elapsed
         );
     }
 }

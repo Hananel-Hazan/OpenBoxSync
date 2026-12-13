@@ -7,6 +7,13 @@
 
 ---
 
+## [0.5.7] — 2026-12-12
+
+### Highlights
+- **Adaptive Box Upload-Creation Pacing & Full Upload-Write Rate-Limit Isolation:** Expanded the isolated `UploadWrite` rate-limit bucket in `BoxApiClient` to cover all Box upload-creation `POST` endpoints (`files/content`, `files/{id}/content`, `files/upload_sessions`, `files/{id}/upload_sessions`, and `upload_sessions/{id}/commit`) so neither direct uploads nor session create/commit `429` bursts ever stall concurrent multi-GB chunked `PUT` part transfers or metadata/FUSE calls, and added an adaptive upload-write slot pacer (`~255ms` initial spacing after a real `Retry-After >= 2s` quota `429`, stepping up gently under sustained pressure and relaxing back to `0ms` after 5 quiet minutes) to eliminate burst-and-retry `429` storms and wasted multipart re-uploads while keeping short desktop bursts and local tests 100% unthrottled.
+
+---
+
 ## [0.5.6] — 2026-12-12
 
 ### Highlights
