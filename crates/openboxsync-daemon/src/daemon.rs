@@ -4855,72 +4855,117 @@ impl DaemonController {
         let has_cursor = self.store.event_stream_position().ok().flatten().is_some();
 
         if root_id.is_none() {
-            match self
-                .consume_remote_events_with_fuse_safety(&engine, &targets, cancel, progress)
-                .await
-            {
-                Ok((outcome, healed_count)) => {
-                    total_actions += healed_count;
-                    let has_more_pages = outcome.has_more_pages;
-                    if !outcome.reports.is_empty() {
-                        for (rid, rep) in outcome.reports {
-                            total_actions += self.process_sync_report(rid, rep).await;
-                        }
-                        if has_more_pages {
+            let remote_targets: Vec<SyncRoot> = targets
+                .iter()
+                .filter(|r| root_needs_remote_events(r))
+                .cloned()
+                .collect();
+            let backup_targets: Vec<SyncRoot> = targets
+                .iter()
+                .filter(|r| r.sync_mode == SyncMode::BackupUploadOnly)
+                .cloned()
+                .collect();
+
+            if !remote_targets.is_empty() {
+                match self
+                    .consume_remote_events_with_fuse_safety(
+                        &engine,
+                        &remote_targets,
+                        cancel,
+                        progress,
+                    )
+                    .await
+                {
+                    Ok((outcome, healed_count)) => {
+                        total_actions += healed_count;
+                        let has_more_pages = outcome.has_more_pages;
+                        if !outcome.reports.is_empty() {
+                            for (rid, rep) in outcome.reports {
+                                total_actions += self.process_sync_report(rid, rep).await;
+                            }
+                            if has_more_pages {
+                                let _ = self.ops.enqueue_remote_events_sync();
+                            }
+                        } else if has_more_pages {
                             let _ = self.ops.enqueue_remote_events_sync();
-                        }
-                    } else if has_more_pages {
-                        let _ = self.ops.enqueue_remote_events_sync();
-                    } else {
-                        for root in targets
-                            .iter()
-                            .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
-                        {
-                            let sync_res = if has_cursor && root.last_full_scan_at.is_some() {
-                                engine
-                                    .reconcile_local_full_disk_diff_with_hooks(
-                                        root, cancel, progress,
-                                    )
-                                    .await
-                            } else {
-                                engine
-                                    .reconcile_and_sync_root_with_hooks(
-                                        root, true, cancel, progress,
-                                    )
-                                    .await
-                            };
-                            match sync_res {
-                                Ok(rep) => {
-                                    total_actions += self.process_sync_report(root.id, rep).await
-                                }
-                                Err(ReconcileError::Cancelled) => {
-                                    self.clear_syncing_phase_without_error().await;
-                                    return Err(SyncOpError::Cancelled);
-                                }
-                                Err(err) => {
-                                    self.record_sync_error(err.to_string()).await;
-                                    return Err(SyncOpError::User("sync_failed", err.to_string()));
+                        } else {
+                            for root in remote_targets
+                                .iter()
+                                .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
+                            {
+                                let sync_res = if has_cursor && root.last_full_scan_at.is_some() {
+                                    engine
+                                        .reconcile_local_full_disk_diff_with_hooks(
+                                            root, cancel, progress,
+                                        )
+                                        .await
+                                } else {
+                                    engine
+                                        .reconcile_and_sync_root_with_hooks(
+                                            root, true, cancel, progress,
+                                        )
+                                        .await
+                                };
+                                match sync_res {
+                                    Ok(rep) => {
+                                        total_actions +=
+                                            self.process_sync_report(root.id, rep).await
+                                    }
+                                    Err(ReconcileError::Cancelled) => {
+                                        self.clear_syncing_phase_without_error().await;
+                                        return Err(SyncOpError::Cancelled);
+                                    }
+                                    Err(err) => {
+                                        self.record_sync_error(err.to_string()).await;
+                                        return Err(SyncOpError::User(
+                                            "sync_failed",
+                                            err.to_string(),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
+                    Err(ReconcileError::Cancelled) => {
+                        self.clear_syncing_phase_without_error().await;
+                        return Err(SyncOpError::Cancelled);
+                    }
+                    Err(err) => {
+                        self.record_sync_error(err.to_string()).await;
+                        return Err(SyncOpError::User("sync_failed", err.to_string()));
+                    }
                 }
-                Err(ReconcileError::Cancelled) => {
-                    self.clear_syncing_phase_without_error().await;
-                    return Err(SyncOpError::Cancelled);
-                }
-                Err(err) => {
-                    self.record_sync_error(err.to_string()).await;
-                    return Err(SyncOpError::User("sync_failed", err.to_string()));
+            }
+
+            for root in &backup_targets {
+                match engine
+                    .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                    .await
+                {
+                    Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
+                    Err(ReconcileError::Cancelled) => {
+                        self.clear_syncing_phase_without_error().await;
+                        return Err(SyncOpError::Cancelled);
+                    }
+                    Err(err) => {
+                        self.record_sync_error(err.to_string()).await;
+                        return Err(SyncOpError::User("sync_failed", err.to_string()));
+                    }
                 }
             }
         } else {
             for root in &targets {
-                let scan_local = root.sync_mode != SyncMode::OnlineOnly;
-                match engine
-                    .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
-                    .await
-                {
+                let sync_res = if root.sync_mode == SyncMode::BackupUploadOnly {
+                    engine
+                        .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                        .await
+                } else {
+                    let scan_local = root.sync_mode != SyncMode::OnlineOnly;
+                    engine
+                        .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
+                        .await
+                };
+                match sync_res {
                     Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
                     Err(ReconcileError::Cancelled) => {
                         self.clear_syncing_phase_without_error().await;
@@ -5263,6 +5308,7 @@ impl DaemonController {
                     r.sync_mode,
                     SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
                 )
+                && !self.ops.is_low_freq_scan_active(r.id)
                 && is_low_freq_scan_due(r, now, &dyn_policy)
         }) {
             let _ = self.ops.enqueue_low_freq_scan(root.id, &root.name);
@@ -5361,6 +5407,18 @@ impl DaemonController {
                 break;
             }
 
+            let has_remote_event_roots = self
+                .store
+                .list_sync_roots()
+                .ok()
+                .is_some_and(|roots| roots.iter().any(root_needs_remote_events));
+            if !has_remote_event_roots {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(poll_fallback.min(Duration::from_secs(15))) => continue,
+                }
+            }
+
             let engine = match self.ensure_sync_allowed().await {
                 Ok(e) => e,
                 Err(_) => {
@@ -5431,7 +5489,7 @@ impl DaemonController {
         let Ok(roots) = self.store.list_sync_roots() else {
             return;
         };
-        if !roots.iter().any(|r| r.enabled) {
+        if !roots.iter().any(root_needs_remote_events) {
             return;
         }
         let _ = self.ops.enqueue_remote_events_sync();
@@ -5448,7 +5506,7 @@ impl DaemonController {
         let Ok(roots) = self.store.list_sync_roots() else {
             return CoordinatedOutcome::BackgroundCompleted;
         };
-        let enabled: Vec<SyncRoot> = roots.into_iter().filter(|r| r.enabled).collect();
+        let enabled: Vec<SyncRoot> = roots.into_iter().filter(root_needs_remote_events).collect();
         if enabled.is_empty() {
             return CoordinatedOutcome::BackgroundCompleted;
         }
@@ -11960,6 +12018,13 @@ enum DeselectIpcOutcome {
         rel_path_prefix: String,
         dirty_paths: Vec<String>,
     },
+}
+
+/// Returns `true` when `root` consumes Box remote events (strictly `ActiveTwoWay`, `LowFreqClone`,
+/// and `OnlineOnly`). `BackupUploadOnly` roots are strictly one-way (`local -> Box`) and never
+/// poll or reconcile remote Box event notifications.
+fn root_needs_remote_events(root: &SyncRoot) -> bool {
+    root.enabled && root.sync_mode != SyncMode::BackupUploadOnly
 }
 
 pub fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> {

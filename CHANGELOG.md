@@ -7,6 +7,14 @@
 
 ---
 
+## [0.5.2] — 2026-12-11
+
+### Highlights
+- **Fix `BackupUploadOnly` & `LowFreqClone` Remote-Event Self-Preemption Loop:** Stopped `BackupUploadOnly` roots from opening Box realtime long-poll channels or reconciling remote Box events (including manual `SyncNow`), prevented `RemoteEventsSync` from preempting active Priority 3 background scans (`LowFreqScan` / `SyncNow` / `ScanLocalNow`) on their own upload echoes while keeping Priority 2 ordering ahead of queued roots and preserving immediate Priority 1 interactive preemption, and prevented the periodic low-frequency scheduler from enqueuing duplicate `LowFreqScan` rows while a root's scan is already running.
+- **Large Directory-Tree Scan Memory Optimization & `--system ignore` Permission Fix:** Switched `scan_local_subtree_checked_with_progress`'s directory stack from per-folder deep `IgnoreFilter` clones to copy-on-write `Arc<IgnoreFilter>` (eliminating multi-gigabyte regex/DFA duplication across `100K+`-folder trees), moved new local scan entries by value and dropped diff/planning buffers before `execute_plan_with_hooks` with Linux glibc `malloc_trim(0)` heap reclamation, and updated offline `openboxsync --system ignore ...` commands to preserve `0755` permissions on `--system` state roots.
+
+---
+
 ## [0.5.1] — 2026-12-11
 
 ### Highlights

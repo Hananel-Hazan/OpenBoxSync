@@ -831,7 +831,7 @@ async fn main() -> Result<()> {
         Some(Commands::IncludeSubtree(args)) => run_include_subtree_command(&paths, args).await,
         Some(Commands::RenameRoot(args)) => run_rename_root_command(&paths, args).await,
         Some(Commands::CircuitBreaker(args)) => run_circuit_breaker_command(&paths, args).await,
-        Some(Commands::Ignore(args)) => run_ignore_command(&paths, args).await,
+        Some(Commands::Ignore(args)) => run_ignore_command(&paths, system_mode, args).await,
         Some(Commands::AnalyzeRoot(args)) => run_analyze_root_command(&paths, args).await,
         Some(Commands::Update(args)) => run_update_command(&paths, args).await,
         Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
@@ -3322,7 +3322,11 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
     }
 }
 
-async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result<()> {
+async fn run_ignore_command(
+    paths: &AppPaths,
+    system_mode: bool,
+    args: IgnoreCommandArgs,
+) -> Result<()> {
     let sock = paths.socket_path();
     let daemon_live = is_socket_alive(&sock).await;
 
@@ -3337,8 +3341,8 @@ async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result
                     other => bail!("unexpected IPC response: {other:?}"),
                 }
             } else {
-                paths.ensure_dirs()?;
-                let store = StateStore::open(&paths.db_path())?;
+                paths.ensure_dirs_for_mode(system_mode)?;
+                let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
                 build_ignore_rules_snapshot(&store)?
             };
             if let Some(rid) = list_args.root_id {
@@ -3361,7 +3365,15 @@ async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result
                     pattern: add_args.pattern,
                 },
             };
-            run_ignore_mutation(paths, &sock, daemon_live, mutation, add_args.json).await
+            run_ignore_mutation(
+                paths,
+                system_mode,
+                &sock,
+                daemon_live,
+                mutation,
+                add_args.json,
+            )
+            .await
         }
         IgnoreSubcommand::Remove(rem_args) => {
             let mutation = match rem_args.root_id {
@@ -3373,7 +3385,15 @@ async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result
                     id_or_pattern: rem_args.id_or_pattern,
                 },
             };
-            run_ignore_mutation(paths, &sock, daemon_live, mutation, rem_args.json).await
+            run_ignore_mutation(
+                paths,
+                system_mode,
+                &sock,
+                daemon_live,
+                mutation,
+                rem_args.json,
+            )
+            .await
         }
         IgnoreSubcommand::Preset(p_args) => {
             let Some(ref raw_preset) = p_args.preset else {
@@ -3386,8 +3406,8 @@ async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result
                         other => bail!("unexpected IPC response: {other:?}"),
                     }
                 } else {
-                    paths.ensure_dirs()?;
-                    let store = StateStore::open(&paths.db_path())?;
+                    paths.ensure_dirs_for_mode(system_mode)?;
+                    let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
                     build_ignore_rules_snapshot(&store)?
                 };
                 if p_args.json {
@@ -3423,7 +3443,15 @@ async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result
                 preset,
                 enabled: p_args.enable,
             };
-            run_ignore_mutation(paths, &sock, daemon_live, mutation, p_args.json).await
+            run_ignore_mutation(
+                paths,
+                system_mode,
+                &sock,
+                daemon_live,
+                mutation,
+                p_args.json,
+            )
+            .await
         }
         IgnoreSubcommand::Test(t_args) => {
             let res = if daemon_live {
@@ -3446,8 +3474,8 @@ async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result
                     other => bail!("unexpected IPC response: {other:?}"),
                 }
             } else {
-                paths.ensure_dirs()?;
-                let store = StateStore::open(&paths.db_path())?;
+                paths.ensure_dirs_for_mode(system_mode)?;
+                let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
                 evaluate_ignore_path_test(
                     &store,
                     t_args.root_id,
@@ -3470,6 +3498,7 @@ async fn run_ignore_command(paths: &AppPaths, args: IgnoreCommandArgs) -> Result
 
 async fn run_ignore_mutation(
     paths: &AppPaths,
+    system_mode: bool,
     sock: &std::path::Path,
     daemon_live: bool,
     mutation: IgnoreRuleMutation,
@@ -3482,8 +3511,8 @@ async fn run_ignore_mutation(
             other => bail!("unexpected IPC response: {other:?}"),
         }
     } else {
-        paths.ensure_dirs()?;
-        let store = StateStore::open(&paths.db_path())?;
+        paths.ensure_dirs_for_mode(system_mode)?;
+        let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
         apply_offline_ignore_mutation(&store, mutation)?
     };
 

@@ -457,6 +457,14 @@ impl OperationCoordinator {
     }
 
     /// Enqueues (or coalesces) a durable remote Box event stream sync pass.
+    ///
+    /// Deliberately does NOT preempt currently running Priority 3 background scans (`LowFreqScan`,
+    /// `SyncNow`, `ScanLocalNow`): uploading folders/files during a large scan emits remote Box
+    /// events for our own uploads within seconds, so preempting Priority 3 work on remote events
+    /// would cause an infinite scan-cancel-restart loop. Because `RemoteEventsSync` is queued at
+    /// `OP_PRIORITY_INCREMENTAL_SYNC` (Priority 2), it still runs immediately next ahead of any
+    /// remaining Priority 3 roots as soon as the active operation finishes, while Priority 1
+    /// interactive user actions continue to preempt both Priority 2 and Priority 3 immediately.
     pub fn enqueue_remote_events_sync(&self) -> Result<PendingOperation, String> {
         let payload = DurableOpPayload::RemoteEventsSync;
         let label = payload.default_label();
@@ -474,7 +482,6 @@ impl OperationCoordinator {
                 (incoming.to_string(), label.clone())
             })
             .map_err(|e| e.to_string())?;
-        self.preempt_if_lower_priority_active(row.priority, PreemptReason::HigherPriority);
         self.wake();
         Ok(row)
     }
@@ -611,6 +618,16 @@ impl OperationCoordinator {
                 message: "OpenBoxSync daemon is restarting; this operation has been saved and will resume automatically.".to_string(),
             },
         }
+    }
+
+    /// Returns `true` if a scheduled `LowFreqScan` for `root_id` is currently active so the
+    /// periodic scheduler does not enqueue a duplicate row while that root's scan is still running.
+    pub fn is_low_freq_scan_active(&self, root_id: i64) -> bool {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            guard.as_ref().and_then(|act| act.payload.as_ref()),
+            Some(DurableOpPayload::LowFreqScan { root_id: rid }) if *rid == root_id
+        )
     }
 
     /// Preempts any currently active operation whose priority is strictly worse (`> threshold`)

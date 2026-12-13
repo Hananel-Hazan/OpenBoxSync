@@ -1,16 +1,18 @@
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
 use openboxsync_core::auth::{AuthError, AuthProvider};
-use openboxsync_core::box_api::{BandwidthLimiter, BoxApiClient, BoxApiConfig};
+use openboxsync_core::box_api::{BandwidthLimiter, BoxApiClient, BoxApiConfig, BoxEvent};
 use openboxsync_core::db::{format_utc, ItemType, StateStore, SyncMode, SyncState, TrackedItem};
 use openboxsync_core::ipc::{DaemonPhase, IpcClient, IpcPayload, IpcRequest, IpcResponse};
 use openboxsync_core::paths::{AppPaths, RealUserHome};
-use openboxsync_core::reconciler::ReconcilePolicy;
+use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
+use openboxsync_core::reconciler::{ReconcilePolicy, RemoteEventsFetch, SyncEngine};
 use openboxsync_core::service::SystemBackupPublicStatus;
 use openboxsync_core::startup::{
     initialize_sync_root, read_host_machine_id, MountTable, StartupEnvironment,
     DEFAULT_STALE_BOXPART_AGE, ROOT_MARKER_FILENAME,
 };
+use openboxsync_core::transfers::TransferConfig;
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
@@ -1264,4 +1266,212 @@ async fn test_bandwidth_limiter_paces_upload_and_download_streams() {
     let t1 = Instant::now();
     limiter.acquire_download(10 * 1024 * 1024).await;
     assert!(t1.elapsed() < Duration::from_millis(20));
+}
+
+#[tokio::test]
+async fn test_backup_upload_only_daemon_never_polls_remote_events_or_tightens_system_ignore_dir() {
+    let tmp = TempDir::new().unwrap();
+    let sys_state_dir = tmp.path().join("var-lib-openboxsync-backup-loop");
+    let fake_home = tmp.path().join("fake-home");
+    let source_dir = tmp.path().join("backup-source");
+    let sub_dir = source_dir.join("student_a");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&sub_dir).unwrap();
+    let file_path = sub_dir.join("notes.txt");
+    fs::write(&file_path, b"student-notes-payload").unwrap();
+
+    let paths = AppPaths::from_root(sys_state_dir.clone());
+    paths.ensure_dirs_for_mode(true).unwrap();
+
+    let store = StateStore::open_in_app_paths_for_mode(&paths, true).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-backup-no-events").unwrap();
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "box_backup_dir",
+        "home",
+        SyncMode::BackupUploadOnly,
+        &source_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let server = MockServer::start().await;
+    let mock_uri = server.uri();
+
+    // Offline `openboxsync --system ignore add` must preserve 0755 on the `--system` state root!
+    let out_ign = headless_cli_cmd(&sys_state_dir, &mock_uri)
+        .args(["--system", "ignore", "add", ".cache/"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out_ign.status.success(),
+        "system ignore add failed: {}",
+        String::from_utf8_lossy(&out_ign.stderr)
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(&sys_state_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "--system ignore add must not tighten state root from 0755 to 0700"
+    );
+
+    // Strictly ZERO Box realtime long-poll or event-stream calls when only BackupUploadOnly roots exist!
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/box_backup_dir/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 0,
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_delay(Duration::from_millis(250))
+                .set_body_json(json!({
+                    "type": "folder",
+                    "id": "box_fld_student_a",
+                    "name": "student_a",
+                    "etag": "1",
+                    "parent": { "type": "folder", "id": "box_backup_dir" }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "total_count": 1,
+            "entries": [{
+                "type": "file",
+                "id": "box_file_notes",
+                "name": "notes.txt",
+                "size": 21,
+                "sha1": sha1_hex(b"student-notes-payload"),
+                "etag": "1",
+                "content_modified_at": "2026-12-11T12:00:00Z",
+                "parent": { "type": "folder", "id": "box_fld_student_a" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Also verify `apply_fetched_remote_events` directly ignores `BackupUploadOnly` roots (0 Box calls).
+    {
+        let core_store = Arc::new(StateStore::open_in_app_paths_for_mode(&paths, true).unwrap());
+        let api_cfg = BoxApiConfig {
+            api_base_url: mock_uri.clone(),
+            upload_base_url: mock_uri.clone(),
+            ..BoxApiConfig::default()
+        };
+        let client = BoxApiClient::new(Arc::new(DummyAuth), api_cfg).unwrap();
+        let executor = TwoLaneExecutor::new(QueueConfig::default());
+        let engine = SyncEngine::new(
+            client,
+            core_store,
+            executor,
+            TransferConfig::default(),
+            make_test_policy(),
+        );
+        let fetched = RemoteEventsFetch {
+            initial_pos: Some("100".to_string()),
+            next_cursor: "101".to_string(),
+            events: vec![BoxEvent {
+                event_id: "ev-1".to_string(),
+                event_type: "ITEM_CREATE".to_string(),
+                created_at: None,
+                source: Some(
+                    serde_json::from_value(json!({
+                        "id": "box_fld_student_a",
+                        "type": "folder",
+                        "name": "student_a",
+                        "parent": { "id": "box_backup_dir", "type": "folder" }
+                    }))
+                    .unwrap(),
+                ),
+            }],
+            hit_page_cap: false,
+        };
+        let outcome = engine
+            .apply_fetched_remote_events(std::slice::from_ref(&root), fetched, false)
+            .await
+            .unwrap();
+        assert!(
+            outcome.reports.is_empty(),
+            "BackupUploadOnly roots must never reconcile remote Box events"
+        );
+    }
+
+    let env = make_test_env(
+        paths.clone(),
+        RealUserHome::from_path(&fake_home),
+        "machine-backup-no-events",
+    );
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.headless_mode = true;
+    cfg.system_mode = true;
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.api_base_url = mock_uri.clone();
+    cfg.upload_base_url = mock_uri.clone();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.enable_background_update_checks = false;
+    cfg.low_freq_check_interval = Duration::from_millis(200);
+    cfg.event_poll_fallback_interval = Duration::from_millis(200);
+    cfg.reconcile_policy = make_test_policy();
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let _guard = DaemonShutdownGuard(daemon.shutdown_sender());
+
+    // Wait for scheduled LowFreqScan to finish uninterrupted on the first pass!
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = daemon.status().await;
+        let done = st
+            .roots
+            .iter()
+            .any(|r| r.id == root.id && r.last_full_scan_at.is_some() && r.tracked_items >= 2);
+        if done && st.phase == DaemonPhase::Idle {
+            assert_eq!(st.queued_operations_total, 0);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for BackupUploadOnly scheduled scan: {st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Trigger manual `SyncNow` too and verify zero `/2.0/events` calls are made.
+    let sync_resp = IpcClient::send(&paths.socket_path(), &IpcRequest::SyncNow { root_id: None })
+        .await
+        .unwrap();
+    assert!(matches!(sync_resp, IpcResponse::Ok(IpcPayload::Ack { .. })));
+
+    daemon.shutdown();
+    daemon.wait().await;
 }

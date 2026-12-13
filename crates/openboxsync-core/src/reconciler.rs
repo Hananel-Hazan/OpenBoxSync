@@ -44,6 +44,21 @@ pub const DEFAULT_MAX_LOCAL_DELETES_PER_BATCH: usize = 50;
 pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_REMOTE_CRAWL_CONCURRENCY: usize = 8;
 
+/// Advises GNU libc on Linux to return freed heap arenas back to the OS after large local tree
+/// scans or multi-thousand-item reconciliation plans so steady-state daemon RSS stays low.
+#[inline]
+fn trim_allocator_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc advisory call that only releases unused
+        // free pages back to the kernel without affecting any live allocations.
+        let _ = unsafe { malloc_trim(0) };
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalScanProgress {
     pub dirs_scanned: usize,
@@ -602,12 +617,16 @@ where
     let norm_start = normalize_rel_path(start_rel);
     let mut entries = Vec::new();
     let mut case_collisions = Vec::new();
-    let mut stack: Vec<(PathBuf, String, IgnoreFilter)> = Vec::new();
+    let mut stack: Vec<(PathBuf, String, Arc<IgnoreFilter>)> = Vec::new();
     let mut dirs_scanned = 0usize;
     let mut total_bytes = 0u64;
 
     if norm_start.is_empty() {
-        stack.push((root_dir.to_path_buf(), String::new(), base_ignore.clone()));
+        stack.push((
+            root_dir.to_path_buf(),
+            String::new(),
+            Arc::new(base_ignore.clone()),
+        ));
     } else {
         let start_ignore = ignore_for_rel_prefix(root_dir, &norm_start, base_ignore);
         if start_ignore.matches_builtin_or_db_exclusion_local(&norm_start) {
@@ -693,7 +712,7 @@ where
         });
 
         if is_dir {
-            stack.push((full_start, norm_start, start_ignore));
+            stack.push((full_start, norm_start, Arc::new(start_ignore)));
         }
     }
 
@@ -701,10 +720,10 @@ where
         if cancel.is_some_and(CancelSignal::is_cancelled) {
             return Err(ReconcileError::Cancelled);
         }
-        let local_boxignore = dir_path.join(BOXIGNORE_FILENAME);
         if !dir_rel.is_empty() {
+            let local_boxignore = dir_path.join(BOXIGNORE_FILENAME);
             if let Ok(content) = fs::read_to_string(&local_boxignore) {
-                dir_ignore.add_boxignore_file(&dir_rel, &content);
+                Arc::make_mut(&mut dir_ignore).add_boxignore_file(&dir_rel, &content);
             }
         }
 
@@ -722,10 +741,12 @@ where
             if !is_dir {
                 total_bytes = total_bytes.saturating_add(snap.size);
             }
-            let rel_path = snap.rel_path.clone();
-            entries.push(snap);
             if is_dir {
-                stack.push((full_path, rel_path, dir_ignore.clone()));
+                let rel_path = snap.rel_path.clone();
+                entries.push(snap);
+                stack.push((full_path, rel_path, Arc::clone(&dir_ignore)));
+            } else {
+                entries.push(snap);
             }
         }
 
@@ -2583,6 +2604,10 @@ impl SyncEngine {
                 } else {
                     actions
                 };
+                drop(baseline);
+                drop(local);
+                drop(remote);
+                trim_allocator_heap();
                 let report = self
                     .execute_plan_with_hooks(
                         root,
@@ -2594,6 +2619,7 @@ impl SyncEngine {
                         progress,
                     )
                     .await?;
+                trim_allocator_heap();
                 if scan_local {
                     self.store
                         .update_sync_root_last_full_scan(root.id, Utc::now())?;
@@ -2689,6 +2715,7 @@ impl SyncEngine {
         let existing_rejected = self.store.list_rejected_uploads_for_root(root.id)?;
         let case_collisions_skipped =
             self.sync_case_collisions(root.id, &existing_rejected, &scan_out.case_collisions)?;
+        drop(existing_rejected);
 
         let local_entries_all = scan_out.entries;
         let local_by_rel: HashMap<&str, &LocalSnapshotEntry> = local_entries_all
@@ -2716,9 +2743,7 @@ impl SyncEngine {
                 sub_ignore_cache
                     .entry(parent_rel.to_string())
                     .or_insert_with(|| {
-                        let mut f = ignore_for_rel_prefix(&root_dir, &base.rel_path, &base_ignore);
-                        let _ = &mut f;
-                        f
+                        ignore_for_rel_prefix(&root_dir, &base.rel_path, &base_ignore)
                     })
             };
             if eff_ignore.is_box_id_excluded(&base.box_id)
@@ -2757,11 +2782,15 @@ impl SyncEngine {
                 }
             }
         }
+        // Release borrows into `local_entries_all` so new local entries can be moved by value
+        // without duplicating millions of `LocalSnapshotEntry` records during initial backups.
+        drop(local_by_rel);
+        drop(sub_ignore_cache);
 
-        for loc in &local_entries_all {
+        for loc in local_entries_all {
             if !baseline_by_rel.contains_key(loc.rel_path.as_str()) {
-                scoped_local_by_rel.insert(loc.rel_path.clone(), loc.clone());
                 added_local_rels.push(loc.rel_path.clone());
+                scoped_local_by_rel.insert(loc.rel_path.clone(), loc);
             }
         }
 
@@ -3046,6 +3075,7 @@ impl SyncEngine {
         added_local_rels.sort();
         let topmost_added_rels: Vec<String> =
             coalesce_rel_prefixes(&added_local_rels).unwrap_or_default();
+        drop(added_local_rels);
         for rel in &topmost_added_rels {
             check_cancelled(cancel)?;
             let (parent_rel, base_name) = match rel.rsplit_once('/') {
@@ -3144,6 +3174,14 @@ impl SyncEngine {
             }
         }
         check_cancelled(cancel)?;
+        drop(topmost_added_rels);
+        drop(missing_folders);
+        drop(baseline_by_rel);
+        drop(all_baseline);
+        drop(parent_listing_cache);
+        drop(pre_folder_moves);
+        drop(pre_moved_box_ids);
+        drop(pre_moved_local_rels);
 
         let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
         remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -3163,6 +3201,9 @@ impl SyncEngine {
                     .clone()
             },
         );
+        drop(scoped_baseline);
+        drop(remote_entries);
+        drop(shared_sha1_cache);
 
         match outcome {
             ReconcileOutcome::CircuitBreakerTripped {
@@ -3190,6 +3231,9 @@ impl SyncEngine {
                     &rejected,
                     actions,
                 )?;
+                drop(scoped_local);
+                drop(rejected);
+                trim_allocator_heap();
                 let report = self
                     .execute_plan_with_hooks(
                         root,
@@ -3201,6 +3245,7 @@ impl SyncEngine {
                         progress,
                     )
                     .await?;
+                trim_allocator_heap();
                 self.store
                     .update_sync_root_last_full_scan(root.id, Utc::now())?;
                 Ok(report)
@@ -4794,7 +4839,12 @@ impl SyncEngine {
         }
         let disk_roots: Vec<SyncRoot> = roots
             .iter()
-            .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
+            .filter(|r| {
+                !matches!(
+                    r.sync_mode,
+                    SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
+                )
+            })
             .cloned()
             .collect();
 

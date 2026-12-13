@@ -16,7 +16,7 @@ use openboxsync_core::startup::{
 use openboxsync_core::transfers::metadata_mtime_ns;
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
 use openboxsync_daemon::notifications::{NotificationUrgency, Notifier};
-use openboxsync_daemon::ops::DurableOpPayload;
+use openboxsync_daemon::ops::{DurableOpPayload, OperationCoordinator};
 use serde_json::json;
 use sha1::{Digest as _, Sha1};
 use std::fs;
@@ -953,4 +953,82 @@ async fn test_unrelated_mount_table_change_does_not_preempt_active_sync() {
 
     daemon.shutdown();
     daemon.wait().await;
+}
+
+#[tokio::test]
+async fn test_remote_events_do_not_preempt_active_low_freq_scan_and_no_duplicate_requeue() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    paths.ensure_dirs().unwrap();
+    let dir1 = tmp.path().join("backup-home");
+    let dir2 = tmp.path().join("backup-disk0");
+    fs::create_dir_all(&dir1).unwrap();
+    fs::create_dir_all(&dir2).unwrap();
+    let store = Arc::new(StateStore::open_in_app_paths(&paths).unwrap());
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root1 = initialize_sync_root(
+        &store,
+        &mounts,
+        "box-home",
+        "home",
+        SyncMode::BackupUploadOnly,
+        &dir1,
+        None,
+    )
+    .unwrap();
+    let root2 = initialize_sync_root(
+        &store,
+        &mounts,
+        "box-disk0",
+        "data0",
+        SyncMode::BackupUploadOnly,
+        &dir2,
+        None,
+    )
+    .unwrap();
+    let ops = Arc::new(OperationCoordinator::new(Arc::clone(&store)));
+
+    // 1. Enqueue and begin a Priority 3 `LowFreqScan` on root #1.
+    let op1 = ops.enqueue_low_freq_scan(root1.id, "home").unwrap();
+    let claimed = store
+        .claim_next_pending_operation(3, Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, op1.id);
+    let (cancel, _progress) = ops.begin_active(&claimed);
+
+    assert!(ops.is_low_freq_scan_active(root1.id));
+    assert!(!ops.is_low_freq_scan_active(root2.id));
+
+    // 2. While root #1's heavy scan is actively uploading, Box remote events arrive and enqueue
+    //    `RemoteEventsSync` (Priority 2). It MUST NOT cancel/preempt the active `LowFreqScan`!
+    let ev_op = ops.enqueue_remote_events_sync().unwrap();
+    assert_eq!(ev_op.priority, OP_PRIORITY_INCREMENTAL_SYNC);
+    assert!(
+        !cancel.is_cancelled(),
+        "RemoteEventsSync must not preempt an active Priority 3 LowFreqScan on its own upload events"
+    );
+
+    // 3. Also queue another Priority 3 root (#2); once root #1 finishes, Priority 2
+    //    `RemoteEventsSync` MUST still be claimed ahead of root #2.
+    let op2 = ops.enqueue_low_freq_scan(root2.id, "data0").unwrap();
+    assert_ne!(op2.id, op1.id);
+
+    // 4. Priority 1 interactive user operations MUST STILL preempt the active `LowFreqScan`.
+    assert!(ops.preempt_if_lower_priority_active(
+        OP_PRIORITY_INTERACTIVE,
+        openboxsync_daemon::ops::PreemptReason::HigherPriority
+    ));
+    assert!(cancel.is_cancelled());
+
+    let _ = ops.finish_active(claimed.id);
+    store.complete_pending_operation(claimed.id).unwrap();
+    assert!(!ops.is_low_freq_scan_active(root1.id));
+
+    let next = store
+        .claim_next_pending_operation(3, Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.id, ev_op.id);
+    assert_eq!(next.op_kind, "remote_events_sync");
 }
