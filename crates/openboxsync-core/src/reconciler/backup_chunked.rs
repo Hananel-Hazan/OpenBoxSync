@@ -264,6 +264,8 @@ pub(super) struct BackupHeavyTransferPipeline {
     pipeline_cancel: CancelSignal,
     _cancel_forwarder: Option<AbortHandleOnDrop>,
     max_heavy_spawned: usize,
+    heavy_enqueued: Arc<AtomicUsize>,
+    heavy_completed: Arc<AtomicUsize>,
     pending_upload_items: Vec<TrackedItem>,
     pending_upload_activities: Vec<NewActivityEntry>,
     pending_clear_rejected: Vec<String>,
@@ -326,6 +328,8 @@ impl BackupHeavyTransferPipeline {
             pipeline_cancel,
             _cancel_forwarder: cancel_forwarder,
             max_heavy_spawned,
+            heavy_enqueued: Arc::new(AtomicUsize::new(0)),
+            heavy_completed: Arc::new(AtomicUsize::new(0)),
             pending_upload_items: Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS),
             pending_upload_activities: Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS),
             pending_clear_rejected: Vec::new(),
@@ -372,6 +376,14 @@ impl BackupHeavyTransferPipeline {
         }
     }
 
+    fn clear_unstarted_queued_heavy(&mut self) {
+        let dropped = self.queued_heavy.len();
+        if dropped > 0 {
+            self.queued_heavy.clear();
+            self.heavy_enqueued.fetch_sub(dropped, Ordering::Relaxed);
+        }
+    }
+
     fn pump_spawns(&mut self, engine: &SyncEngine, progress: Option<&SyncProgressCallback>) {
         if self.pipeline_cancel.is_cancelled()
             || self.first_fatal_err.is_some()
@@ -403,6 +415,8 @@ impl BackupHeavyTransferPipeline {
             let local_write_hook = engine.local_write_hook.clone();
             let cancel_c = self.pipeline_cancel.clone();
             let progress_c = progress.cloned();
+            let heavy_enq_c = Arc::clone(&self.heavy_enqueued);
+            let heavy_done_c = Arc::clone(&self.heavy_completed);
 
             self.in_flight.spawn(async move {
                 let cancel_for_lane = cancel_c.clone();
@@ -415,6 +429,14 @@ impl BackupHeavyTransferPipeline {
                             if cancel_c.is_cancelled() {
                                 return Err(ReconcileError::Cancelled);
                             }
+                            let done_start = heavy_done_c.load(Ordering::Relaxed);
+                            let tot_start = heavy_enq_c.load(Ordering::Relaxed).max(done_start + 1);
+                            emit_progress(
+                                progress_c.as_ref(),
+                                action_label.clone(),
+                                Some(done_start),
+                                Some(tot_start),
+                            );
                             let out = execute_single_transfer_action(
                                 &client,
                                 &store,
@@ -431,7 +453,14 @@ impl BackupHeavyTransferPipeline {
                                 task.action,
                             )
                             .await;
-                            emit_progress(progress_c.as_ref(), action_label, None, None);
+                            let done_after = heavy_done_c.fetch_add(1, Ordering::Relaxed) + 1;
+                            let tot_after = heavy_enq_c.load(Ordering::Relaxed).max(done_after);
+                            emit_progress(
+                                progress_c.as_ref(),
+                                action_label,
+                                Some(done_after),
+                                Some(tot_after),
+                            );
                             out
                         },
                     )
@@ -640,7 +669,7 @@ impl BackupHeavyTransferPipeline {
             return Ok(());
         }
         self.pipeline_cancel.cancel();
-        self.queued_heavy.clear();
+        self.clear_unstarted_queued_heavy();
         while let Some(joined) = self.in_flight.join_next().await {
             if let Ok((slice_id, res)) = joined {
                 self.handle_joined_result(engine, slice_id, res, ext_cancel);
@@ -648,6 +677,7 @@ impl BackupHeavyTransferPipeline {
         }
         self.flush_pending_db(engine);
         let _ = self.advance_contiguous_cursor(engine, ckpt_key, true);
+        release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
             return Err(ReconcileError::Cancelled);
         }
@@ -678,6 +708,10 @@ impl BackupHeavyTransferPipeline {
         let slice_id = self.next_slice_id;
         self.next_slice_id += 1;
         let heavy_count = tasks.len();
+        if heavy_count > 0 {
+            self.heavy_enqueued
+                .fetch_add(heavy_count, Ordering::Relaxed);
+        }
         for task in tasks {
             self.queued_heavy.push_back((slice_id, task));
         }
@@ -728,7 +762,7 @@ impl BackupHeavyTransferPipeline {
             {
                 self.pump_spawns(engine, progress);
             } else {
-                self.queued_heavy.clear();
+                self.clear_unstarted_queued_heavy();
             }
             let Some(joined) = self.in_flight.join_next().await else {
                 break;
@@ -740,6 +774,7 @@ impl BackupHeavyTransferPipeline {
         }
         self.flush_pending_db(engine);
         self.advance_contiguous_cursor(engine, ckpt_key, true)?;
+        release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
             return Err(ReconcileError::Cancelled);
         }
@@ -758,7 +793,7 @@ impl BackupHeavyTransferPipeline {
         ckpt_key: Option<&str>,
         ext_cancel: Option<&CancelSignal>,
     ) -> Result<(), ReconcileError> {
-        self.queued_heavy.clear();
+        self.clear_unstarted_queued_heavy();
         while let Some(joined) = self.in_flight.join_next().await {
             if ext_cancel.is_some_and(CancelSignal::is_cancelled) {
                 self.saw_external_cancel = true;
@@ -772,6 +807,7 @@ impl BackupHeavyTransferPipeline {
         self.advance_contiguous_cursor(engine, ckpt_key, true)?;
         engine.save_backup_checkpoint(ckpt_key, &self.durable_ckpt)?;
         self.ckpt_dirty = false;
+        release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
             return Err(ReconcileError::Cancelled);
         }
@@ -788,7 +824,7 @@ impl BackupHeavyTransferPipeline {
         ext_cancel: Option<&CancelSignal>,
     ) {
         self.pipeline_cancel.cancel();
-        self.queued_heavy.clear();
+        self.clear_unstarted_queued_heavy();
         while let Some(joined) = self.in_flight.join_next().await {
             if let Ok((slice_id, res)) = joined {
                 self.handle_joined_result(engine, slice_id, res, ext_cancel);
@@ -796,6 +832,7 @@ impl BackupHeavyTransferPipeline {
         }
         self.flush_pending_db(engine);
         let _ = self.advance_contiguous_cursor(engine, ckpt_key, true);
+        release_idle_transfer_pools_and_trim_heap();
     }
 }
 
@@ -1898,16 +1935,17 @@ impl SyncEngine {
             }
 
             // When not mid-flat-dir and not descending through an ancestor of a deeper cursor,
-            // single-pass probe+scan nested directories that fit inside `window_limit`, coalescing
-            // consecutive small sibling subtrees into byte- and entry-bounded slices while heavy
-            // uploads stream concurrently through `BackupHeavyTransferPipeline`.
+            // single-pass probe+scan nested directories that fit inside `small_subtree_cap`
+            // (`<= 1,024` entries), coalescing consecutive small sibling subtrees into byte- and
+            // entry-bounded slices while larger nested subfolders split recursively.
+            let small_subtree_cap = window_limit.clamp(1, MAX_COALESCED_SMALL_BATCH_ENTRIES);
             let resuming_flat_here =
                 planned_ckpt.active_flat_dir.as_deref() == Some(dir_rel.as_str());
             if resume_action == BackupResumeDirAction::ProcessNormally && !resuming_flat_here {
                 let db_count = match self.store.count_tracked_items_under_prefix_capped(
                     root.id,
                     &dir_rel,
-                    window_limit + 1,
+                    small_subtree_cap + 1,
                 ) {
                     Ok(c) => c,
                     Err(err) => {
@@ -1918,7 +1956,7 @@ impl SyncEngine {
                         return Err(err.into());
                     }
                 };
-                let probe_res = if db_count > window_limit {
+                let probe_res = if db_count > small_subtree_cap {
                     SubtreeProbeResult::ExceedsLimit
                 } else {
                     let store_for_lookup = Arc::clone(&self.store);
@@ -1940,7 +1978,7 @@ impl SyncEngine {
                                     .is_some()
                             },
                             trust_inodes,
-                            window_limit,
+                            small_subtree_cap,
                             probe_cancel.as_ref(),
                         )
                     })
@@ -1967,7 +2005,7 @@ impl SyncEngine {
                 if let SubtreeProbeResult::Small(scan_out) = probe_res {
                     let subtree_cost = scan_out.entries.len().max(db_count);
                     let subtree_bytes: u64 = scan_out.entries.iter().map(|e| e.size).sum();
-                    let entry_cap = window_limit.clamp(1, MAX_COALESCED_SMALL_BATCH_ENTRIES);
+                    let entry_cap = small_subtree_cap;
                     if !stream_state.pending_small.prefixes.is_empty()
                         && (stream_state
                             .pending_small

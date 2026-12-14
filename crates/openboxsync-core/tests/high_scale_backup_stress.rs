@@ -2922,11 +2922,27 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
     });
 
     assert!(store.load_persisted_last_sync_at().unwrap().is_none());
+    let saw_heavy_progress_done = Arc::new(AtomicBool::new(false));
+    let saw_heavy_progress_done_c = Arc::clone(&saw_heavy_progress_done);
+    let progress_cb: openboxsync_core::reconciler::SyncProgressCallback = Arc::new(move |upd| {
+        if upd.detail.contains("arr_") && upd.completed == Some(2) && upd.total == Some(2) {
+            saw_heavy_progress_done_c.store(true, Ordering::SeqCst);
+        }
+    });
     let rep_slice1 = engine
-        .reconcile_local_full_disk_diff_with_yield_hooks(&root1, Some(&yield_probe), None, None)
+        .reconcile_local_full_disk_diff_with_yield_hooks(
+            &root1,
+            Some(&yield_probe),
+            None,
+            Some(&progress_cb),
+        )
         .await
         .unwrap();
     assert!(matches!(rep_slice1, SyncRunReport::Completed { .. }));
+    assert!(
+        saw_heavy_progress_done.load(Ordering::SeqCst),
+        "heavy transfer pipeline must emit completed/total batch progress counters"
+    );
     assert!(
         yield_probe.did_yield(),
         "expected BackupYieldProbe to yield cleanly after checkpointing calcium"

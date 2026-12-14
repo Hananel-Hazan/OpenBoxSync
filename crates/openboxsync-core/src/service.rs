@@ -575,6 +575,23 @@ fn classify_sanitized_public_stage(detail: Option<&str>) -> &'static str {
     }
 }
 
+fn is_rejected_upload_warning_line(w: &str) -> bool {
+    [
+        crate::db::UploadRejectionReason::Forbidden,
+        crate::db::UploadRejectionReason::FileSizeLimitExceeded,
+        crate::db::UploadRejectionReason::StorageQuotaExceeded,
+        crate::db::UploadRejectionReason::NameConflict,
+        crate::db::UploadRejectionReason::CaseCollision,
+        crate::db::UploadRejectionReason::InvalidName,
+    ]
+    .into_iter()
+    .any(|reason| {
+        w.strip_prefix('[')
+            .and_then(|rest| rest.strip_prefix(reason.short_label()))
+            .is_some_and(|tail| tail.starts_with("] "))
+    })
+}
+
 impl SystemBackupPublicStatus {
     pub fn from_daemon_status(status: &DaemonStatus) -> Self {
         let (active_root, active_stage, progress_done, progress_total) =
@@ -659,7 +676,11 @@ impl SystemBackupPublicStatus {
             heavy_in_flight: status.queue.heavy_in_flight,
             pending_conflicts: status.pending_conflicts,
             rejected_uploads_count: status.rejected_uploads_count,
-            warnings_count: status.warnings.len(),
+            warnings_count: status
+                .warnings
+                .iter()
+                .filter(|w| !is_rejected_upload_warning_line(w))
+                .count(),
             active_root,
             active_stage,
             progress_done,
@@ -988,7 +1009,11 @@ mod tests {
             queued_operations_total: 3,
             pending_conflicts: 0,
             rejected_uploads_count: 12,
-            warnings: vec!["alice/private/warn.txt".to_string()],
+            warnings: vec![
+                "[Invalid Box Name] etc/systemd/system/snap\\x2d1.mount: invalid name".to_string(),
+                "[Case Collision] alice/Report.pdf: case collision".to_string(),
+                "[read-only] Preserved local edit inalice/private/warn.txt".to_string(),
+            ],
             recovery_issues: Vec::new(),
             circuit_breaker: None,
             move_rejections: Vec::new(),
@@ -1022,6 +1047,10 @@ mod tests {
             Some(&10)
         );
         assert_eq!(pub_status.queued_operations_count, 3);
+        assert_eq!(
+            pub_status.warnings_count, 1,
+            "public status warnings_count must exclude rejected-upload summary lines already tallied in rejected_uploads_count"
+        );
         assert_eq!(pub_status.api_requests_total, Some(12_345));
         assert_eq!(pub_status.api_rate_limited_total, Some(2));
         assert_eq!(pub_status.api_retries_total, Some(4));

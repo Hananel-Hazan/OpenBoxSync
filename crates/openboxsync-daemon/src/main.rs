@@ -808,7 +808,17 @@ fn daemon_tokio_worker_threads() -> usize {
         .clamp(2, 4)
 }
 
+extern "C" {
+    fn mi_collect(force: bool);
+}
+
+fn trim_mimalloc_heap(force: bool) {
+    // SAFETY: `mi_collect` is a thread-safe mimalloc C maintenance routine linked via `MiMalloc`.
+    unsafe { mi_collect(force) };
+}
+
 fn main() -> Result<()> {
+    openboxsync_core::reconciler::register_allocator_trim_hook(trim_mimalloc_heap);
     raise_open_file_limit();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(daemon_tokio_worker_threads())

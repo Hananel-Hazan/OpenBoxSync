@@ -66,8 +66,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -191,11 +191,21 @@ impl SyncRunTotals {
     }
 }
 
-/// Advises GNU libc on Linux to return freed C heap arenas (such as SQLite's C allocations)
-/// back to the OS after large tree scans or multi-thousand-item batches; Rust allocations in
-/// `openboxsync-daemon` are managed separately by `mimalloc`.
+static EXTRA_ALLOCATOR_TRIM_HOOK: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Registers an optional global-allocator collection hook (such as `mimalloc`'s `mi_collect`) so
+/// daemon heap-trim points return both Rust allocator segments and C SQLite/glibc arenas to the OS.
+pub fn register_allocator_trim_hook(hook: fn(bool)) {
+    let _ = EXTRA_ALLOCATOR_TRIM_HOOK.set(hook);
+}
+
+/// Advises the registered Rust global allocator (`force = false`) and GNU libc on Linux to return
+/// unused free pages/arenas back to the OS after large tree scans or multi-thousand-item batches.
 #[inline]
 pub(super) fn trim_allocator_heap() {
+    if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
+        hook(false);
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
@@ -203,6 +213,23 @@ pub(super) fn trim_allocator_heap() {
         }
         // SAFETY: `malloc_trim(0)` is a thread-safe glibc advisory call that only releases unused
         // free pages back to the kernel without affecting any live allocations.
+        let _ = unsafe { malloc_trim(0) };
+    }
+}
+
+/// Clears idle pooled 8 MiB chunk upload buffers and forces both the Rust global allocator
+/// (`mi_collect(true)`) and glibc `malloc_trim(0)` to purge unused segments/arenas back to the OS.
+#[inline]
+pub(super) fn release_idle_transfer_pools_and_trim_heap() {
+    crate::transfers::clear_chunk_buffer_pool();
+    if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
+        hook(true);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
         let _ = unsafe { malloc_trim(0) };
     }
 }

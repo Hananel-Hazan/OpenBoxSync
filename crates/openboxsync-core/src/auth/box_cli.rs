@@ -345,6 +345,35 @@ impl BoxCliBridgeProvider {
         })
     }
 
+    async fn spawn_command_with_etxtbsy_retry(
+        &self,
+        cmd: &mut tokio::process::Command,
+    ) -> Result<tokio::process::Child, AuthError> {
+        #[cfg(unix)]
+        fn is_etxtbsy(err: &std::io::Error) -> bool {
+            err.raw_os_error() == Some(libc::ETXTBSY)
+        }
+        #[cfg(not(unix))]
+        fn is_etxtbsy(_err: &std::io::Error) -> bool {
+            false
+        }
+
+        let mut attempts = 0usize;
+        loop {
+            match cmd.spawn() {
+                Ok(c) => return Ok(c),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(AuthError::CliNotFound(self.config.bin_path.clone()));
+                }
+                Err(e) if is_etxtbsy(&e) && attempts < 12 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => return Err(AuthError::Io(e)),
+            }
+        }
+    }
+
     async fn run_short_cli_command(
         &self,
         args: &[&str],
@@ -359,13 +388,7 @@ impl BoxCliBridgeProvider {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(AuthError::CliNotFound(self.config.bin_path.clone()));
-            }
-            Err(e) => return Err(AuthError::Io(e)),
-        };
+        let mut child = self.spawn_command_with_etxtbsy_retry(&mut cmd).await?;
 
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
@@ -625,13 +648,7 @@ impl BoxCliBridgeProvider {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(AuthError::CliNotFound(self.config.bin_path.clone()));
-            }
-            Err(e) => return Err(AuthError::Io(e)),
-        };
+        let mut child = self.spawn_command_with_etxtbsy_retry(&mut cmd).await?;
 
         let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
         let stdout_task = child

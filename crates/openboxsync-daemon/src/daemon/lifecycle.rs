@@ -1667,6 +1667,26 @@ impl DaemonController {
                         .to_string(),
                 );
             }
+            if let Ok(recent) = store.recent_activity_by_categories(
+                &["read_only_preserved", "read_only_restored"],
+                25,
+            ) {
+                let mut read_only_added = 0usize;
+                for entry in recent {
+                    if read_only_added >= 5 {
+                        break;
+                    }
+                    if is_move_rejection_activity_entry(&entry) {
+                        continue;
+                    }
+                    if entry.level == ActivityLevel::Warn
+                        && !warnings.iter().any(|w| w.contains(&entry.message))
+                    {
+                        warnings.push(format!("[read-only] {}", entry.message));
+                        read_only_added += 1;
+                    }
+                }
+            }
             for r in rejected.iter().take(10) {
                 warnings.push(format!(
                     "[{}] {}: {}",
@@ -1674,26 +1694,6 @@ impl DaemonController {
                     r.rel_path,
                     r.message
                 ));
-            }
-            if warnings.len() < 10 {
-                if let Ok(recent) = store.recent_activity_by_categories(
-                    &["read_only_preserved", "read_only_restored"],
-                    25,
-                ) {
-                    for entry in recent {
-                        if warnings.len() >= 10 {
-                            break;
-                        }
-                        if is_move_rejection_activity_entry(&entry) {
-                            continue;
-                        }
-                        if entry.level == ActivityLevel::Warn
-                            && !warnings.iter().any(|w| w.contains(&entry.message))
-                        {
-                            warnings.push(format!("[read-only] {}", entry.message));
-                        }
-                    }
-                }
             }
 
             let (active_transfers, recent_transfers) =

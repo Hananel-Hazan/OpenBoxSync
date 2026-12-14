@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read as StdRead, Seek as StdSeek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -32,6 +32,65 @@ pub const DEFAULT_HASH_BUFFER_BYTES: usize = 256 * 1024;
 pub const DEFAULT_PART_UPLOAD_CONCURRENCY: usize = 3;
 pub const ACTIVITY_CATEGORY_FILE_UPLOADED: &str = "file_uploaded";
 pub const ACTIVITY_CATEGORY_FILE_DOWNLOADED: &str = "file_downloaded";
+
+const MIN_POOLED_CHUNK_BUFFER_BYTES: usize = 512 * 1024;
+const MAX_POOLED_CHUNK_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+const MAX_POOLED_CHUNK_BUFFERS: usize = 24;
+
+static CHUNK_BUFFER_POOL: OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+
+fn chunk_buffer_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
+    CHUNK_BUFFER_POOL
+        .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(MAX_POOLED_CHUNK_BUFFERS)))
+}
+
+fn take_chunk_buffer_from_pool(len: usize) -> Vec<u8> {
+    if (MIN_POOLED_CHUNK_BUFFER_BYTES..=MAX_POOLED_CHUNK_BUFFER_BYTES).contains(&len) {
+        let mut pool = chunk_buffer_pool()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = pool
+            .iter()
+            .rposition(|b| b.capacity() >= len && b.capacity() <= len.saturating_mul(2))
+        {
+            let mut buf = pool.swap_remove(idx);
+            buf.resize(len, 0);
+            return buf;
+        }
+    }
+    vec![0u8; len]
+}
+
+fn recycle_chunk_bytes_to_pool(bytes: Bytes) {
+    let len = bytes.len();
+    if !(MIN_POOLED_CHUNK_BUFFER_BYTES..=MAX_POOLED_CHUNK_BUFFER_BYTES).contains(&len) {
+        return;
+    }
+    let Ok(bm) = bytes.try_into_mut() else {
+        return;
+    };
+    let mut vec = Vec::<u8>::from(bm);
+    if !(MIN_POOLED_CHUNK_BUFFER_BYTES..=MAX_POOLED_CHUNK_BUFFER_BYTES).contains(&vec.capacity()) {
+        return;
+    }
+    vec.clear();
+    let mut pool = chunk_buffer_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_POOLED_CHUNK_BUFFERS {
+        pool.push(vec);
+    }
+}
+
+/// Releases all pooled large chunk buffers back to the global allocator (called when streaming
+/// backup units yield or finish so idle daemon RSS returns cleanly to baseline).
+pub fn clear_chunk_buffer_pool() {
+    if let Some(lock) = CHUNK_BUFFER_POOL.get() {
+        let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
+        pool.clear();
+        pool.shrink_to_fit();
+    }
+}
 
 /// Formats a byte count into a compact human-readable string (e.g. `52.3 KB`, `512.0 MiB`, `7.65 GiB`).
 pub fn format_human_bytes(bytes: u64) -> String {
@@ -1586,7 +1645,7 @@ async fn upload_parts_single_pass_streaming(
         let mut offset = 0u64;
         while offset < total_size {
             let this_part_len = (total_size - offset).min(part_size);
-            let mut buf = vec![0u8; this_part_len as usize];
+            let mut buf = take_chunk_buffer_from_pool(this_part_len as usize);
             let mut filled = 0usize;
             while filled < buf.len() {
                 match std_file.read(&mut buf[filled..]) {
@@ -1663,7 +1722,8 @@ async fn upload_parts_single_pass_streaming(
                     parts.push(part);
                     let upload_url = endpoints.upload_part.clone();
                     in_flight.push(async move {
-                        client
+                        let recycle_handle = bytes.clone();
+                        let res = client
                             .upload_session_part(
                                 &upload_url,
                                 part_offset,
@@ -1672,7 +1732,9 @@ async fn upload_parts_single_pass_streaming(
                                 bytes,
                             )
                             .await
-                            .map_err(TransferError::Api)
+                            .map_err(TransferError::Api);
+                        recycle_chunk_bytes_to_pool(recycle_handle);
+                        res
                     });
                 }
                 Some(Ok(StreamChunkMsg::Finished {
@@ -1905,7 +1967,8 @@ async fn upload_missing_parts_chunked(
                     ),
                 });
             }
-            let uploaded = client
+            let recycle_handle = chunk.clone();
+            let uploaded_res = client
                 .upload_session_part(
                     &upload_url,
                     part.offset,
@@ -1913,7 +1976,9 @@ async fn upload_missing_parts_chunked(
                     &part.sha1_base64,
                     chunk,
                 )
-                .await?;
+                .await;
+            recycle_chunk_bytes_to_pool(recycle_handle);
+            let uploaded = uploaded_res?;
             Ok::<UploadedPart, TransferError>(uploaded)
         });
     }
@@ -2274,7 +2339,7 @@ fn validate_part_coverage(
 async fn read_file_range(path: &Path, offset: u64, len: usize) -> io::Result<Bytes> {
     let mut file = open_regular_file_nofollow(path).await?;
     file.seek(SeekFrom::Start(offset)).await?;
-    let mut buf = vec![0u8; len];
+    let mut buf = take_chunk_buffer_from_pool(len);
     file.read_exact(&mut buf).await?;
     if len > 0 {
         advise_tokio_file_dontneed(&file, offset, len as u64);
@@ -2945,5 +3010,34 @@ mod tests {
                 "distinct {len}-byte filenames must map to distinct .boxpart names"
             );
         }
+    }
+
+    #[test]
+    fn test_chunk_buffer_pool_recycles_8mib_vec_in_place_and_clears_cleanly() {
+        clear_chunk_buffer_pool();
+        let part_len = 8 * 1024 * 1024;
+        let mut buf = take_chunk_buffer_from_pool(part_len);
+        buf[0] = 0xAA;
+        buf[part_len - 1] = 0x55;
+        let orig_ptr = buf.as_ptr() as usize;
+
+        let bytes = Bytes::from(buf);
+        let recycle_handle = bytes.clone();
+        // Simulate HTTP client dropping its request body clone before recycling.
+        drop(bytes);
+        recycle_chunk_bytes_to_pool(recycle_handle);
+
+        let reused = take_chunk_buffer_from_pool(part_len);
+        assert_eq!(reused.len(), part_len);
+        assert_eq!(
+            reused.as_ptr() as usize,
+            orig_ptr,
+            "recycled 8 MiB chunk buffer must reuse exact backing allocation without page-faulting a new Vec"
+        );
+        recycle_chunk_bytes_to_pool(Bytes::from(reused));
+
+        clear_chunk_buffer_pool();
+        let pool_len = chunk_buffer_pool().lock().unwrap().len();
+        assert_eq!(pool_len, 0);
     }
 }

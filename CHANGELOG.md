@@ -7,6 +7,14 @@
 
 ---
 
+## [0.5.20] — 2026-12-13
+
+### Highlights
+- **Bounded `8 MiB` Chunk Buffer Recycling Pool & `mimalloc` Segment Collection (`transfers.rs`, `reconciler/mod.rs`, `reconciler/backup_chunked.rs`, `openboxsync-daemon/src/main.rs`):** Added a safe zero-copy `Bytes::try_into_mut` buffer pool (`MAX_POOLED_CHUNK_BUFFERS = 24`) across single-pass streaming and multi-part chunked upload workers so concurrent large-file transfers reuse existing `8 MiB` buffers in place without cross-thread page-fault churn, and wired `mimalloc` `mi_collect` (`register_allocator_trim_hook`) alongside glibc `malloc_trim(0)` and `clear_chunk_buffer_pool()` when streaming backup units drain or yield.
+- **Accurate Operational Warnings, Live Heavy-Pipeline Batch Counters & `1,024`-Item Subtree Batch Cap (`daemon/lifecycle.rs`, `service.rs`, `reconciler/backup_chunked.rs`):** Prioritized `[read-only]` folder preservation/restoration warnings ahead of recent `rejected_uploads` lines in `DaemonStatus.warnings` so `>= 10` skipped invalid filenames never crowd out read-only warnings, excluded `rejected_uploads` summary lines from `SystemBackupPublicStatus.warnings_count` (eliminating duplicate warning counts below `Skipped Uploads`), added live `(completed/total)` batch progress counters to `BackupHeavyTransferPipeline`, and aligned nested small-subtree classification (`small_subtree_cap`) with `MAX_COALESCED_SMALL_BATCH_ENTRIES = 1_024`.
+
+---
+
 ## [0.5.19] — 2026-12-13
 
 ### Highlights
