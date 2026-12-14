@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
@@ -333,7 +333,7 @@ pub struct HydrationCacheManager {
     client: Arc<BoxApiClient>,
     config: HydrationConfig,
     settings: RwLock<HydrationSettings>,
-    pool: Mutex<BlockPoolState>,
+    pool: Arc<Mutex<BlockPoolState>>,
     open_writers: Mutex<HashMap<(i64, String), usize>>,
     open_cloud_readers: Mutex<HashMap<String, usize>>,
     dirty_mutation_seq: Mutex<HashMap<(i64, String), u64>>,
@@ -341,7 +341,7 @@ pub struct HydrationCacheManager {
     upload_done_notify: tokio::sync::Notify,
     next_dirty_seq: AtomicU64,
     write_staging_lock: AsyncMutex<()>,
-    migration_lock: RwLock<()>,
+    migration_lock: Arc<RwLock<()>>,
 }
 
 impl HydrationCacheManager {
@@ -378,7 +378,7 @@ impl HydrationCacheManager {
             client,
             config,
             settings: RwLock::new(settings),
-            pool: Mutex::new(BlockPoolState::default()),
+            pool: Arc::new(Mutex::new(BlockPoolState::default())),
             open_writers: Mutex::new(HashMap::new()),
             open_cloud_readers: Mutex::new(HashMap::new()),
             dirty_mutation_seq: Mutex::new(HashMap::new()),
@@ -386,7 +386,7 @@ impl HydrationCacheManager {
             upload_done_notify: tokio::sync::Notify::new(),
             next_dirty_seq: AtomicU64::new(1),
             write_staging_lock: AsyncMutex::new(()),
-            migration_lock: RwLock::new(()),
+            migration_lock: Arc::new(RwLock::new(())),
         });
 
         mgr.reconcile_disk_state_on_startup()?;
@@ -952,13 +952,15 @@ impl HydrationCacheManager {
                     path,
                     refresh_mtime,
                 } => {
-                    let _mig_guard = self.migration_lock.read().await;
-                    let _reader_guard = ActiveBlockReaderGuard {
-                        manager: self,
+                    let reader_guard = OwnedActiveBlockReaderGuard {
+                        pool: Arc::clone(&self.pool),
                         key: key.clone(),
                     };
+                    let mig_guard = Arc::clone(&self.migration_lock).read_owned().await;
                     let want = dst.len();
                     let read_res = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                        let _mig = mig_guard;
+                        let _reader = reader_guard;
                         let mut tmp = vec![0u8; want];
                         let n = read_local_file_slice(&path, in_block_offset as u64, &mut tmp)?;
                         tmp.truncate(n);
@@ -980,7 +982,6 @@ impl HydrationCacheManager {
                         }
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
                             // Backing `.blk` file was removed externally; drop stale pool entry and re-fetch.
-                            drop(_reader_guard);
                             let _ = self.lock_pool().remove_block(&key);
                             continue;
                         }
@@ -1239,7 +1240,7 @@ impl HydrationCacheManager {
 
         // Persist the block into `<cache_dir>/blocks/` ONLY if it fits within `max_cache_bytes`
         // after evicting unreferenced LRU blocks first (so disk usage NEVER exceeds `max_cache_bytes`).
-        let _mig_guard = self.migration_lock.read().await;
+        let mig_guard = Arc::clone(&self.migration_lock).read_owned().await;
         let settings = self.settings.read().await.clone();
         let data_len = data.len() as u64;
 
@@ -1247,8 +1248,8 @@ impl HydrationCacheManager {
             if let Some(evicted_paths) =
                 self.reserve_pool_bytes_evicting_lru(data_len, settings.max_cache_bytes)
             {
-                let mut res_guard = PoolReservationGuard {
-                    manager: self,
+                let mut res_guard = OwnedPoolReservationGuard {
+                    pool: Arc::clone(&self.pool),
                     reserved_bytes: data_len,
                 };
 
@@ -1261,14 +1262,43 @@ impl HydrationCacheManager {
                 ));
 
                 // Clean read blocks are ephemeral and re-fetchable from Box, so skip fdatasync
-                // and run disk eviction + write on a blocking pool thread to avoid stalling
-                // Tokio async HTTP/2 & FUSE workers during heavy streaming reads.
+                // and run disk eviction + write + pool commit atomically inside `spawn_blocking`
+                // while holding `mig_guard` so aborting a reader task can never orphan an
+                // untracked `.blk` file or race `empty_clean_cache()` / `move_cache_dir()`.
+                struct CancelWriteOnDrop {
+                    cancelled: Arc<AtomicBool>,
+                    armed: bool,
+                }
+                impl Drop for CancelWriteOnDrop {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.cancelled.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let mut cancel_guard = CancelWriteOnDrop {
+                    cancelled: Arc::clone(&cancelled),
+                    armed: true,
+                };
+
+                let pool_for_write = Arc::clone(&self.pool);
                 let blk_dir_for_write = blk_dir.clone();
                 let blk_path_for_write = blk_path.clone();
                 let data_for_write = data.clone();
-                let write_res = tokio::task::spawn_blocking(move || {
+                let store_key = BlockKey {
+                    box_file_id: key.box_file_id.clone(),
+                    etag_tag: effective_etag_tag,
+                    block_idx: key.block_idx,
+                };
+
+                let write_res = tokio::task::spawn_blocking(move || -> io::Result<()> {
+                    let _mig = mig_guard;
                     for p in evicted_paths {
                         let _ = fs::remove_file(p);
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(());
                     }
                     write_cache_file_atomic_with_sync(
                         &blk_dir_for_write,
@@ -1276,29 +1306,22 @@ impl HydrationCacheManager {
                         &data_for_write,
                         strict_perms,
                         false,
-                    )
-                })
-                .await
-                .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
-
-                match write_res {
-                    Ok(()) => {
-                        let mut prev_to_unlink = None;
-                        {
-                            let mut pool = self.lock_pool();
+                    )?;
+                    let mut prev_to_unlink = None;
+                    let mut aborted_after_write = false;
+                    {
+                        let mut pool = pool_for_write.lock().unwrap_or_else(|e| e.into_inner());
+                        if cancelled.load(Ordering::Acquire) {
+                            aborted_after_write = true;
+                        } else {
                             res_guard.defuse();
                             pool.reserved_bytes = pool.reserved_bytes.saturating_sub(data_len);
                             pool.next_seq = pool.next_seq.wrapping_add(1);
                             let seq = pool.next_seq;
-                            let store_key = BlockKey {
-                                box_file_id: key.box_file_id.clone(),
-                                etag_tag: effective_etag_tag,
-                                block_idx: key.block_idx,
-                            };
                             if let Some(prev) = pool.insert_block(
                                 store_key,
                                 CachedBlockEntry {
-                                    path: blk_path.clone(),
+                                    path: blk_path_for_write.clone(),
                                     size_bytes: data_len,
                                     last_accessed: Instant::now(),
                                     inherited_age: Duration::ZERO,
@@ -1306,26 +1329,30 @@ impl HydrationCacheManager {
                                     active_readers: 0,
                                 },
                             ) {
-                                if prev.path != blk_path {
+                                if prev.path != blk_path_for_write {
                                     prev_to_unlink = Some(prev.path);
                                 }
                             }
                         }
-                        if let Some(old_path) = prev_to_unlink {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = fs::remove_file(old_path);
-                            })
-                            .await;
-                        }
                     }
-                    Err(err) => {
-                        drop(res_guard);
-                        tracing::warn!(
-                            path = %blk_path.display(),
-                            error = %err,
-                            "failed persisting hydration block; serving read from memory"
-                        );
+                    if aborted_after_write {
+                        let _ = fs::remove_file(&blk_path_for_write);
+                    } else if let Some(old_path) = prev_to_unlink {
+                        let _ = fs::remove_file(old_path);
                     }
+                    Ok(())
+                })
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+
+                cancel_guard.armed = false;
+
+                if let Err(err) = write_res {
+                    tracing::warn!(
+                        path = %blk_path.display(),
+                        error = %err,
+                        "failed persisting hydration block; serving read from memory"
+                    );
                 }
             }
         }
@@ -3335,9 +3362,10 @@ impl HydrationCacheManager {
     }
 
     /// Immediately purges all closed, clean, unpinned read-cache blocks regardless of age,
-    /// leaving `dirty_staging_files`, `pinned_items`, and actively-reading blocks untouched.
+    /// draining any in-flight block writes first while leaving `dirty_staging_files`,
+    /// `pinned_items`, and actively-reading blocks untouched.
     pub async fn empty_clean_cache(&self) -> Result<EvictionReport, HydrationError> {
-        let _mig_guard = self.migration_lock.read().await;
+        let _mig_guard = self.migration_lock.write().await;
         self.evict_clean_blocks_older_than_async(Duration::ZERO)
             .await
     }
@@ -4132,14 +4160,14 @@ impl Drop for WritableStagingHandle {
     }
 }
 
-struct ActiveBlockReaderGuard<'a> {
-    manager: &'a HydrationCacheManager,
+struct OwnedActiveBlockReaderGuard {
+    pool: Arc<Mutex<BlockPoolState>>,
     key: BlockKey,
 }
 
-impl Drop for ActiveBlockReaderGuard<'_> {
+impl Drop for OwnedActiveBlockReaderGuard {
     fn drop(&mut self) {
-        let mut pool = self.manager.lock_pool();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = pool.blocks.get_mut(&self.key) {
             entry.active_readers = entry.active_readers.saturating_sub(1);
             entry.touch(Instant::now());
@@ -4179,21 +4207,21 @@ impl Drop for InFlightBlockGuard<'_> {
     }
 }
 
-struct PoolReservationGuard<'a> {
-    manager: &'a HydrationCacheManager,
+struct OwnedPoolReservationGuard {
+    pool: Arc<Mutex<BlockPoolState>>,
     reserved_bytes: u64,
 }
 
-impl PoolReservationGuard<'_> {
+impl OwnedPoolReservationGuard {
     fn defuse(&mut self) {
         self.reserved_bytes = 0;
     }
 }
 
-impl Drop for PoolReservationGuard<'_> {
+impl Drop for OwnedPoolReservationGuard {
     fn drop(&mut self) {
         if self.reserved_bytes > 0 {
-            let mut pool = self.manager.lock_pool();
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.reserved_bytes = pool.reserved_bytes.saturating_sub(self.reserved_bytes);
         }
     }
