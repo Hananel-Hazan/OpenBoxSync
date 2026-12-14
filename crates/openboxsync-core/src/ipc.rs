@@ -1,5 +1,8 @@
 pub use crate::adopt::{AdoptionJobKind, AdoptionJobPhase, AdoptionJobProgress};
 use crate::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
+pub use crate::alerts::{
+    AlertEmailConfigureRequest, AlertEmailStatusDto, AlertEmailSummaryDto, AlertIncidentDto,
+};
 pub use crate::box_api::BoxApiTelemetrySnapshot;
 use crate::db::{
     ActivityEntry, BackupDeletePolicy, DbError, ExclusionRule, ExclusionRuleType,
@@ -961,6 +964,8 @@ pub struct DaemonStatus {
     pub transfer_settings: Option<TransferSettingsDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_telemetry: Option<BoxApiTelemetrySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_email: Option<AlertEmailSummaryDto>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
 }
@@ -2024,7 +2029,36 @@ pub enum IpcRequest {
         #[serde(default)]
         low_freq_scan_interval_secs: Option<u64>,
     },
+    GetAlertEmailStatus,
+    ConfigureAlertEmail {
+        config: Box<AlertEmailConfigureRequest>,
+    },
+    SendAlertVerificationCode {
+        #[serde(default)]
+        recipient: Option<String>,
+    },
+    VerifyAlertEmailCode {
+        #[serde(default)]
+        recipient: Option<String>,
+        code: String,
+    },
+    SendTestAlertEmail,
+    ListAlertIncidents {
+        #[serde(default)]
+        include_resolved: bool,
+        #[serde(default = "default_alert_incidents_limit")]
+        limit: usize,
+    },
+    AckAlertIncident {
+        incident_key: String,
+        #[serde(default)]
+        snooze_secs: Option<u64>,
+    },
     Quit,
+}
+
+fn default_alert_incidents_limit() -> usize {
+    100
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2147,6 +2181,17 @@ pub enum IpcPayload {
     IgnorePathTested(Box<IgnorePathTestResultDto>),
     NoisyFolders(NoisyFolderAdvisorDto),
     TransferSettings(TransferSettingsDto),
+    AlertEmailStatus(Box<AlertEmailStatusDto>),
+    AlertVerificationSent {
+        recipients: Vec<String>,
+        expires_in_secs: u64,
+        message: String,
+    },
+    AlertIncidents(Vec<AlertIncidentDto>),
+    AlertIncidentUpdated {
+        incident: AlertIncidentDto,
+        message: String,
+    },
 }
 
 /// Async client talking over `.AppImage.home/run.sock` using newline-delimited JSON.
@@ -2473,6 +2518,7 @@ mod tests {
             update_status: None,
             transfer_settings: None,
             api_telemetry: None,
+            alert_email: None,
             last_sync_at: None,
             last_error: None,
         };

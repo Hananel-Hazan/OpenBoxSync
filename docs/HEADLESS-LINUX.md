@@ -108,6 +108,13 @@ OpenBoxSync decrypts the private key in memory, saves the normalized server-auth
 Every setup, folder management, conflict, and recovery workflow available in the desktop GUI has a 1-to-1 CLI command (append `--json` to any command for scripting):
 
 ```bash
+# 0. Configure and verify a Box-independent error alert email (mandatory before first-run headless setup)
+openboxsync --headless alerts setup \
+  --to ops@example.com \
+  --transport smtp --preset gmail --smtp-user ops@example.com --smtp-pass-stdin \
+  --send-code
+openboxsync --headless alerts verify <6-DIGIT-CODE>
+
 # 1. One-shot headless first-run setup (saves auth + initializes sync root)
 openboxsync --headless setup \
   --default-root /data/box \
@@ -152,7 +159,8 @@ Install, inspect, or cleanly remove a hardened user service (`~/.config/systemd/
 
 ```bash
 # Generate, enable, and start ~/.config/systemd/user/openboxsync.service
-openboxsync service install --start
+# Pass --with-watchdog to also install companion crash/health email watchdog units (`OnFailure=` + timer)
+openboxsync service install --start --with-watchdog
 
 # Keep user services running after SSH logout (run once on headless servers)
 loginctl enable-linger "$USER"
@@ -178,7 +186,7 @@ The generated unit runs `ExecStart=... --headless`, sets `Restart=on-failure` an
 For `cron`, `systemd` health timers, Prometheus blackbox scripts, Nagios/Zabbix, or Uptime Kuma:
 
 ```bash
-openboxsync status --check [--json] [--alert-cmd "/usr/local/bin/notify-ops.sh"]
+openboxsync status --check [--email-on-failure] [--json] [--alert-cmd "/usr/local/bin/notify-ops.sh"]
 ```
 
 | Exit Code | Code String | Meaning |

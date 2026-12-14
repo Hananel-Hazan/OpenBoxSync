@@ -196,6 +196,7 @@ impl DaemonController {
             }
         }
         self.refresh_tray().await;
+        self.reconcile_alert_incidents().await;
     }
 
     pub(super) async fn process_sync_report(&self, root_id: i64, report: SyncRunReport) -> usize {
@@ -264,10 +265,528 @@ impl DaemonController {
                         NotificationUrgency::Critical,
                     )
                     .await;
+                self.reconcile_alert_incidents().await;
                 0
             }
         }
     }
+
+    pub(super) fn wake_alert_dispatcher(&self) {
+        self.alert_wake.notify_one();
+    }
+
+    pub(super) fn suggested_alert_recipient_email(&self) -> Option<String> {
+        self.last_box_user_login
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Records a persistent multi-retry sync failure (`attempts >= 3`) in `alert_incidents`.
+    pub(super) async fn record_persistent_sync_failure(
+        &self,
+        sync_root_id: Option<i64>,
+        op_label: &str,
+        attempts: i64,
+        err_msg: &str,
+    ) {
+        let store = Arc::clone(&self.store);
+        let key = match sync_root_id {
+            Some(rid) => AlertIncidentKind::SyncFailurePersistent.root_key(rid),
+            None => AlertIncidentKind::SyncFailurePersistent.global_key(),
+        };
+        let summary = format!("Sync operation '{op_label}' failed {attempts} consecutive time(s)");
+        let details = err_msg.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let update = AlertIncidentUpdate::new(
+                key,
+                AlertIncidentKind::SyncFailurePersistent,
+                sync_root_id,
+                summary,
+                details,
+            );
+            let _ = store.upsert_open_alert_incident(&update, Utc::now());
+        })
+        .await;
+        self.wake_alert_dispatcher();
+    }
+
+    /// Resolves any open `SyncFailurePersistent` incident for `sync_root_id` once syncing succeeds.
+    pub(super) async fn clear_persistent_sync_failure(&self, sync_root_id: Option<i64>) {
+        if !self.store.may_have_pending_alert_work() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let key = match sync_root_id {
+            Some(rid) => AlertIncidentKind::SyncFailurePersistent.root_key(rid),
+            None => AlertIncidentKind::SyncFailurePersistent.global_key(),
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.resolve_alert_incident(&key, Utc::now());
+        })
+        .await;
+        self.wake_alert_dispatcher();
+    }
+
+    /// Reconciles daemon health, auth, recovery, drive, circuit breaker, large conflicts,
+    /// rejected uploads, and Online-Only dirty staging failures into bounded SQLite `alert_incidents`.
+    /// Runs off the Tokio worker pool via `spawn_blocking` and wakes the alert email dispatcher.
+    pub(super) async fn reconcile_alert_incidents(&self) {
+        let (phase, auth_health, recovery_issues, last_error) = {
+            let st = self.state.lock().await;
+            (
+                st.phase,
+                st.auth_health.clone(),
+                st.recovery_issues.clone(),
+                st.last_error.clone(),
+            )
+        };
+        let store = Arc::clone(&self.store);
+        let default_limit = self.reconcile_policy.max_local_deletes_per_batch;
+        let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Relaxed) / 1000).max(60);
+
+        let had_changes = tokio::task::spawn_blocking(move || {
+            reconcile_alert_incidents_sync(
+                &store,
+                phase,
+                &auth_health,
+                &recovery_issues,
+                last_error.as_deref(),
+                default_limit,
+                low_freq_secs,
+                Utc::now(),
+            )
+        })
+        .await
+        .unwrap_or(false);
+
+        if had_changes {
+            self.wake_alert_dispatcher();
+        }
+    }
+
+    /// Checks backup/clone SLA overdue thresholds across enabled roots (called periodically).
+    pub(super) async fn check_backup_sla_overdue(&self) {
+        let store = Arc::clone(&self.store);
+        let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Relaxed) / 1000).max(60);
+        let active_op_label = self.ops.status_snapshot().0.map(|o| o.label);
+        let changed = tokio::task::spawn_blocking(move || {
+            reconcile_backup_sla_overdue_sync(
+                &store,
+                low_freq_secs,
+                active_op_label.as_deref(),
+                Utc::now(),
+            )
+        })
+        .await
+        .unwrap_or(false);
+        if changed {
+            self.wake_alert_dispatcher();
+        }
+    }
+
+    /// Runs one alert email dispatch cycle. Fast-paths with `0` SQLite queries and `0.0%` CPU
+    /// whenever `store.may_have_pending_alert_work()` is `false`.
+    pub(super) async fn run_alert_dispatch_tick(&self) {
+        if !self.store.may_have_pending_alert_work() {
+            return;
+        }
+        let paths = self.paths.clone();
+        let cfg_opt =
+            tokio::task::spawn_blocking(move || load_alert_email_config(&paths).ok().flatten())
+                .await
+                .ok()
+                .flatten();
+        let Some(cfg) = cfg_opt else {
+            return;
+        };
+        if !cfg.is_verified_and_active() {
+            return;
+        }
+        let host = local_hostname_label();
+        let transport_override = self.alert_transport_override.clone();
+        match dispatch_due_alert_emails(&self.store, &cfg, &host, transport_override, Utc::now())
+            .await
+        {
+            Ok(openboxsync_core::alerts::AlertDispatchOutcome::SentOpenDigest {
+                incident_keys,
+                is_reminder,
+            }) => {
+                tracing::info!(
+                    count = incident_keys.len(),
+                    is_reminder,
+                    "sent verified alert email digest"
+                );
+            }
+            Ok(openboxsync_core::alerts::AlertDispatchOutcome::SentResolvedAllClear {
+                incident_keys,
+            }) => {
+                tracing::info!(
+                    count = incident_keys.len(),
+                    "sent resolved/all-clear alert email"
+                );
+            }
+            Ok(openboxsync_core::alerts::AlertDispatchOutcome::DeliveryFailed {
+                incident_keys,
+                error,
+            }) => {
+                tracing::warn!(
+                    count = incident_keys.len(),
+                    error = %error,
+                    "alert email delivery failed; scheduled durable retry backoff"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err.friendly_summary(),
+                    "failed to initialize alert email transport"
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_alert_incidents_sync(
+    store: &StateStore,
+    phase: DaemonPhase,
+    auth_health: &AuthHealth,
+    recovery_issues: &[RecoveryIssue],
+    last_error: Option<&str>,
+    default_cb_limit: usize,
+    low_freq_scan_interval_secs: u64,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let mut touched = false;
+
+    // 1. AuthRequired — strictly permanent `NeedsReauth` (never transient token refresh blips!).
+    let auth_key = AlertIncidentKind::AuthRequired.global_key();
+    if phase == DaemonPhase::AuthRequired || matches!(auth_health, AuthHealth::NeedsReauth(_)) {
+        let detail = match auth_health {
+            AuthHealth::NeedsReauth(msg) => msg.clone(),
+            _ => "Box credentials expired or revoked; re-authentication required.".to_string(),
+        };
+        let update = AlertIncidentUpdate::new(
+            auth_key,
+            AlertIncidentKind::AuthRequired,
+            None,
+            "Box authentication expired or revoked — syncing is paused until you sign in again",
+            detail,
+        );
+        if store.upsert_open_alert_incident(&update, now).is_ok() {
+            touched = true;
+        }
+    } else if store
+        .resolve_alert_incident(&auth_key, now)
+        .unwrap_or(false)
+    {
+        touched = true;
+    }
+
+    // 2. WaitingForDrive vs PausedNeedsRecovery
+    let drive_key = AlertIncidentKind::WaitingForDrive.global_key();
+    let rec_key = AlertIncidentKind::PausedNeedsRecovery.global_key();
+    if phase == DaemonPhase::WaitingForDrive {
+        let detail = format!(
+            "Waiting for disconnected/unmounted drive ({} issue(s)). Syncing will resume automatically once mounted.",
+            recovery_issues.len().max(1)
+        );
+        let update = AlertIncidentUpdate::new(
+            drive_key,
+            AlertIncidentKind::WaitingForDrive,
+            None,
+            "One or more sync folders are waiting for a missing or unmounted drive",
+            detail,
+        );
+        if store.upsert_open_alert_incident(&update, now).is_ok() {
+            touched = true;
+        }
+        if store.resolve_alert_incident(&rec_key, now).unwrap_or(false) {
+            touched = true;
+        }
+    } else if phase == DaemonPhase::PausedNeedsRecovery || !recovery_issues.is_empty() {
+        let summary = format!(
+            "Syncing is paused for safety recovery ({} issue(s))",
+            recovery_issues.len().max(1)
+        );
+        let details = last_error
+            .unwrap_or("Inspect with `openboxsync recovery status`.")
+            .to_string();
+        let update = AlertIncidentUpdate::new(
+            rec_key,
+            AlertIncidentKind::PausedNeedsRecovery,
+            None,
+            summary,
+            details,
+        );
+        if store.upsert_open_alert_incident(&update, now).is_ok() {
+            touched = true;
+        }
+        if store
+            .resolve_alert_incident(&drive_key, now)
+            .unwrap_or(false)
+        {
+            touched = true;
+        }
+    } else {
+        if store
+            .resolve_alert_incident(&drive_key, now)
+            .unwrap_or(false)
+        {
+            touched = true;
+        }
+        if store.resolve_alert_incident(&rec_key, now).unwrap_or(false) {
+            touched = true;
+        }
+    }
+
+    // 3. CircuitBreakerTripped
+    let cb_key = AlertIncidentKind::CircuitBreakerTripped.global_key();
+    let cb_active = match evaluate_persisted_circuit_breaker(store, default_cb_limit) {
+        CircuitBreakerValidity::StillActive {
+            report,
+            effective_limit,
+            ..
+        } => {
+            let update = AlertIncidentUpdate::new(
+                cb_key.clone(),
+                AlertIncidentKind::CircuitBreakerTripped,
+                Some(report.sync_root_id),
+                format!(
+                    "Mass deletion guard paused '{}' ({} missing files > limit {})",
+                    report.root_name, report.detected_file_deletes, effective_limit
+                ),
+                "Review with `openboxsync circuit-breaker status` and choose approve, restore, or skip.".to_string(),
+            );
+            if store.upsert_open_alert_incident(&update, now).is_ok() {
+                touched = true;
+            }
+            true
+        }
+        _ => {
+            if store.resolve_alert_incident(&cb_key, now).unwrap_or(false) {
+                touched = true;
+            }
+            false
+        }
+    };
+
+    // 4. DaemonError (only when phase == Error and NOT solely caused by circuit breaker)
+    let err_key = AlertIncidentKind::DaemonError.global_key();
+    if phase == DaemonPhase::Error && !cb_active {
+        let detail = last_error
+            .unwrap_or("Sync daemon entered Error state; inspect logs or `openboxsync status`.")
+            .to_string();
+        let update = AlertIncidentUpdate::new(
+            err_key,
+            AlertIncidentKind::DaemonError,
+            None,
+            "OpenBoxSync encountered an error state",
+            detail,
+        );
+        if store.upsert_open_alert_incident(&update, now).is_ok() {
+            touched = true;
+        }
+    } else if store.resolve_alert_incident(&err_key, now).unwrap_or(false) {
+        touched = true;
+    }
+
+    // 5. ConflictPendingUser (>= 500 MB large conflicts)
+    let conf_key = AlertIncidentKind::ConflictPendingUser.global_key();
+    let pending_conflicts = store
+        .count_tracked_items_by_state(SyncState::ConflictPendingUser)
+        .unwrap_or(0)
+        .max(0) as usize;
+    if pending_conflicts > 0 {
+        let update = AlertIncidentUpdate::new(
+            conf_key,
+            AlertIncidentKind::ConflictPendingUser,
+            None,
+            format!(
+                "{pending_conflicts} large file conflict(s) (>= 500 MB) waiting for your choice"
+            ),
+            "Run `openboxsync conflicts list` or open Conflicts in the UI to choose Keep Local, Keep Box, or Keep Both.".to_string(),
+        );
+        if store.upsert_open_alert_incident(&update, now).is_ok() {
+            touched = true;
+        }
+    } else if store
+        .resolve_alert_incident(&conf_key, now)
+        .unwrap_or(false)
+    {
+        touched = true;
+    }
+
+    // 6. Persistent rejected_uploads (coalesced per sync root)
+    let roots = store.list_sync_roots().unwrap_or_default();
+    let mut active_rej_keys = std::collections::HashSet::new();
+    let mut active_dirty_keys = std::collections::HashSet::new();
+    for root in &roots {
+        if let Ok(rejs) = store.list_rejected_uploads_for_root(root.id) {
+            if !rejs.is_empty() {
+                let key = AlertIncidentKind::RejectedUploads.root_key(root.id);
+                let samples: Vec<String> = rejs
+                    .iter()
+                    .take(5)
+                    .map(|r| format!("[{}] {}", r.reason.short_label(), r.rel_path))
+                    .collect();
+                let update = AlertIncidentUpdate::new(
+                    key.clone(),
+                    AlertIncidentKind::RejectedUploads,
+                    Some(root.id),
+                    format!("{} file(s) rejected by Box in '{}'", rejs.len(), root.name),
+                    format!("Examples: {}", samples.join("; ")),
+                );
+                if store.upsert_open_alert_incident(&update, now).is_ok() {
+                    touched = true;
+                }
+                active_rej_keys.insert(key);
+            }
+        }
+
+        // 7. OnlineOnly FUSE dirty-staging upload failures (`Rejected` or `Conflict` or persistent error)
+        if let Ok(dirty_rows) = store.list_dirty_staging_for_root(root.id) {
+            let failed_dirty: Vec<_> = dirty_rows
+                .into_iter()
+                .filter(|d| {
+                    matches!(
+                        d.dirty_state,
+                        DirtyStagingState::Rejected | DirtyStagingState::Conflict
+                    ) || d
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| !e.trim().is_empty())
+                })
+                .collect();
+            if !failed_dirty.is_empty() {
+                let key = AlertIncidentKind::OnlineOnlyDirtyUploadFailed.root_key(root.id);
+                let samples: Vec<String> = failed_dirty
+                    .iter()
+                    .take(5)
+                    .map(|d| {
+                        let reason = d
+                            .last_error
+                            .as_deref()
+                            .unwrap_or("upload rejected or conflicted");
+                        format!("{} ({reason})", d.rel_path)
+                    })
+                    .collect();
+                let update = AlertIncidentUpdate::new(
+                    key.clone(),
+                    AlertIncidentKind::OnlineOnlyDirtyUploadFailed,
+                    Some(root.id),
+                    format!(
+                        "{} Online-Only local edit(s) failed to upload in '{}'",
+                        failed_dirty.len(),
+                        root.name
+                    ),
+                    format!(
+                        "Your local edits are kept safely in staging and will not be evicted until uploaded. Affected: {}",
+                        samples.join("; ")
+                    ),
+                );
+                if store.upsert_open_alert_incident(&update, now).is_ok() {
+                    touched = true;
+                }
+                active_dirty_keys.insert(key);
+            }
+        }
+    }
+    if store
+        .resolve_alert_incidents_by_prefix_except("rejected_uploads:", &active_rej_keys, now)
+        .unwrap_or(0)
+        > 0
+    {
+        touched = true;
+    }
+    if store
+        .resolve_alert_incidents_by_prefix_except(
+            "online_only_dirty_upload_failed:",
+            &active_dirty_keys,
+            now,
+        )
+        .unwrap_or(0)
+        > 0
+    {
+        touched = true;
+    }
+
+    if reconcile_backup_sla_overdue_sync(store, low_freq_scan_interval_secs, None, now) {
+        touched = true;
+    }
+
+    touched
+}
+
+fn reconcile_backup_sla_overdue_sync(
+    store: &StateStore,
+    low_freq_scan_interval_secs: u64,
+    active_op_label: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let mut touched = false;
+    let roots = store.list_sync_roots().unwrap_or_default();
+    let threshold_secs = low_freq_scan_interval_secs.saturating_mul(2).max(120) as i64;
+    let mut active_sla_keys = std::collections::HashSet::new();
+
+    for root in &roots {
+        if !root.enabled
+            || !matches!(
+                root.sync_mode,
+                SyncMode::BackupUploadOnly | SyncMode::LowFreqClone
+            )
+        {
+            continue;
+        }
+        // Don't falsely mark a root overdue while it is actively syncing/scanning right now.
+        let actively_running =
+            active_op_label.is_some_and(|lbl| lbl.contains(&format!("'{}'", root.name)));
+        if actively_running {
+            continue;
+        }
+        let baseline_ts = root
+            .last_full_scan_at
+            .as_deref()
+            .unwrap_or(&root.created_at);
+        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(baseline_ts) {
+            let age_secs = now
+                .signed_duration_since(parsed.with_timezone(&Utc))
+                .num_seconds();
+            if age_secs > threshold_secs {
+                let key = AlertIncidentKind::BackupSlaOverdue.root_key(root.id);
+                let update = AlertIncidentUpdate::new(
+                    key.clone(),
+                    AlertIncidentKind::BackupSlaOverdue,
+                    Some(root.id),
+                    format!(
+                        "Scheduled backup/scan overdue for '{}' (last completed {} ago; threshold > 2x interval)",
+                        root.name,
+                        openboxsync_core::alerts::format_duration_brief(age_secs)
+                    ),
+                    format!(
+                        "Configured scan interval is {}. Run `openboxsync status` or `openboxsync scan --root-id {}` to investigate.",
+                        openboxsync_core::alerts::format_duration_brief(low_freq_scan_interval_secs as i64),
+                        root.id
+                    ),
+                );
+                if store.upsert_open_alert_incident(&update, now).is_ok() {
+                    touched = true;
+                }
+                active_sla_keys.insert(key);
+            }
+        }
+    }
+
+    if store
+        .resolve_alert_incidents_by_prefix_except("backup_sla_overdue:", &active_sla_keys, now)
+        .unwrap_or(0)
+        > 0
+    {
+        touched = true;
+    }
+
+    touched
 }
 
 pub(super) fn pick_non_colliding_copy_rel_path(root_dir: &Path, desired_rel_path: &str) -> String {

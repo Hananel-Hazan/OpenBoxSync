@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod alerts;
 pub mod auth;
 pub mod badges;
 pub mod box_api;

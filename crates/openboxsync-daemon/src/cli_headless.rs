@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
+use openboxsync_core::alerts::{is_alert_email_verified_in_paths, run_watchdog_email_check};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{NativeOAuth2Provider, OAuth2ClientConfig};
 use openboxsync_core::auth::probe::probe_box_api_with_as_user;
@@ -40,9 +41,12 @@ use openboxsync_core::restore::{
 use openboxsync_core::service::{
     evaluate_daemon_health_check, evaluate_public_status_health_check,
     install_systemd_user_service, query_systemd_user_service_status,
-    render_system_backup_service_unit, render_user_service_unit, run_alert_hook_command,
-    uninstall_systemd_user_service, HealthCheckVerdict, ServiceStatusDto, SystemBackupPublicStatus,
-    SystemdServiceSpec, HEALTH_EXIT_DAEMON_UNREACHABLE, SYSTEM_SERVICE_UNIT_NAME,
+    render_system_backup_service_unit, render_system_watchdog_service_unit,
+    render_system_watchdog_timer_unit, render_user_service_unit, render_user_watchdog_service_unit,
+    render_user_watchdog_timer_unit, run_alert_hook_command, uninstall_systemd_user_service,
+    HealthCheckVerdict, ServiceStatusDto, SystemBackupPublicStatus, SystemdServiceSpec,
+    DEFAULT_WATCHDOG_INTERVAL_SECS, HEALTH_EXIT_DAEMON_UNREACHABLE, SYSTEM_SERVICE_UNIT_NAME,
+    SYSTEM_WATCHDOG_SERVICE_UNIT_NAME, SYSTEM_WATCHDOG_TIMER_UNIT_NAME,
 };
 use openboxsync_core::startup::{
     effective_sync_root_path, initialize_sync_root, move_sync_root_local_dir,
@@ -182,6 +186,10 @@ pub struct StatusCommandArgs {
     #[arg(long)]
     pub alert_cmd: Option<String>,
 
+    /// Read `<state_root>/auth/alert_email.json` directly and dispatch verified alert/watchdog emails if unhealthy (including when the daemon is crashed/unreachable)
+    #[arg(long)]
+    pub email_on_failure: bool,
+
     /// Emit raw JSON response
     #[arg(long)]
     pub json: bool,
@@ -254,6 +262,17 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
     }
     if pub_status.warnings_count > 0 {
         println!("  Warnings Count:   {}", pub_status.warnings_count);
+    }
+    if pub_status.alert_email_verified.is_some() || pub_status.open_alert_incidents > 0 {
+        let verified_txt = match pub_status.alert_email_verified {
+            Some(true) => "verified",
+            Some(false) => "unverified",
+            None => "unknown",
+        };
+        println!(
+            "  Alert Email:      {verified_txt} (open_incidents={})",
+            pub_status.open_alert_incidents
+        );
     }
     if let Some(deletes) = pub_status.circuit_breaker_deletes {
         println!(
@@ -463,6 +482,15 @@ where
         }
     }
 
+    let mut watchdog_outcome_label: Option<String> = None;
+    if args.email_on_failure {
+        if let Some(outcome) =
+            run_watchdog_email_check(paths, system_mode, &verdict, None, chrono::Utc::now()).await
+        {
+            watchdog_outcome_label = Some(format!("{outcome:?}"));
+        }
+    }
+
     if args.json {
         let mut out = serde_json::json!({
             "healthy": verdict.healthy,
@@ -473,6 +501,9 @@ where
         });
         if let Some(pub_st) = public_status_opt {
             out["public_status"] = serde_json::to_value(pub_st)?;
+        }
+        if let Some(wd) = watchdog_outcome_label {
+            out["watchdog_email_outcome"] = serde_json::Value::String(wd);
         }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else if verdict.healthy {
@@ -996,6 +1027,16 @@ pub async fn run_setup_command(
     }
 
     let real_home = RealUserHome::resolve()?;
+    if (headless_mode || system_mode) && !is_alert_email_verified_in_paths(paths) {
+        let suggested = crate::cli_alerts::probe_suggested_box_email(paths, api_base_url).await;
+        let suggest_note = suggested
+            .as_deref()
+            .map(|e| format!(" Suggested recipient from your Box account: {e}."))
+            .unwrap_or_default();
+        bail!(
+            "Headless/server setup requires a verified alert email before completing initialization so unattended sync failures never go unnoticed.{suggest_note} Configure and verify an alert email first:\n  1. openboxsync alerts setup --to <EMAIL> --transport <smtp|http|sendmail> ... --send-code\n  2. openboxsync alerts verify <6-DIGIT-CODE>"
+        );
+    }
     let default_root = args
         .default_root
         .clone()
@@ -1161,6 +1202,8 @@ pub async fn run_setup_command(
             log_format: LogFormat::Compact,
             max_upload_kbps: (rt.max_upload_kbps > 0).then_some(rt.max_upload_kbps),
             max_download_kbps: (rt.max_download_kbps > 0).then_some(rt.max_download_kbps),
+            enable_watchdog: false,
+            watchdog_interval_secs: DEFAULT_WATCHDOG_INTERVAL_SECS,
         };
         service_status = Some(install_systemd_user_service(
             &store,
@@ -2388,6 +2431,14 @@ pub struct ServiceInstallArgs {
     #[arg(long)]
     pub start: bool,
 
+    /// Also install companion systemd watchdog timer + `OnFailure=` unit running `status --check --email-on-failure`
+    #[arg(long)]
+    pub with_watchdog: bool,
+
+    /// Watchdog timer interval in seconds when `--with-watchdog` is passed (default `300`)
+    #[arg(long, default_value_t = DEFAULT_WATCHDOG_INTERVAL_SECS)]
+    pub watchdog_interval_secs: u64,
+
     #[arg(long)]
     pub json: bool,
 }
@@ -2445,6 +2496,8 @@ pub fn run_service_command(
                 log_format,
                 max_upload_kbps: eff_up,
                 max_download_kbps: eff_down,
+                enable_watchdog: inst.with_watchdog,
+                watchdog_interval_secs: inst.watchdog_interval_secs,
             };
 
             if inst.print_only {
@@ -2454,6 +2507,19 @@ pub fn run_service_command(
                     render_user_service_unit(&spec)
                 };
                 print!("{rendered}");
+                if inst.with_watchdog {
+                    if system_mode {
+                        println!("\n# --- {SYSTEM_WATCHDOG_SERVICE_UNIT_NAME} ---");
+                        print!("{}", render_system_watchdog_service_unit(&spec));
+                        println!("\n# --- {SYSTEM_WATCHDOG_TIMER_UNIT_NAME} ---");
+                        print!("{}", render_system_watchdog_timer_unit(&spec));
+                    } else {
+                        println!("\n# --- openboxsync-watchdog.service ---");
+                        print!("{}", render_user_watchdog_service_unit(&spec));
+                        println!("\n# --- openboxsync-watchdog.timer ---");
+                        print!("{}", render_user_watchdog_timer_unit(&spec));
+                    }
+                }
                 return Ok(());
             }
 
@@ -2463,6 +2529,22 @@ pub fn run_service_command(
                 });
                 let rendered = render_system_backup_service_unit(&spec);
                 write_file_atomic_preserve_dir(&unit_path, rendered.as_bytes(), 0o644)?;
+                if inst.with_watchdog {
+                    if let Some(dir) = unit_path.parent() {
+                        let wd_svc = dir.join(SYSTEM_WATCHDOG_SERVICE_UNIT_NAME);
+                        let wd_tmr = dir.join(SYSTEM_WATCHDOG_TIMER_UNIT_NAME);
+                        write_file_atomic_preserve_dir(
+                            &wd_svc,
+                            render_system_watchdog_service_unit(&spec).as_bytes(),
+                            0o644,
+                        )?;
+                        write_file_atomic_preserve_dir(
+                            &wd_tmr,
+                            render_system_watchdog_timer_unit(&spec).as_bytes(),
+                            0o644,
+                        )?;
+                    }
+                }
                 let dto = ServiceStatusDto {
                     scope: "system".to_string(),
                     unit_path: unit_path.display().to_string(),
@@ -2470,7 +2552,11 @@ pub fn run_service_command(
                     enabled_in_state_db: true,
                     systemctl_active: None,
                     systemctl_enabled: None,
-                    linger_hint: "Ensure dedicated service user `openboxsync` exists (`sudo useradd --system --home-dir /var/lib/openboxsync --create-home --shell /usr/sbin/nologin openboxsync`), then run `sudo systemctl daemon-reload && sudo systemctl enable --now openboxsync-system.service`.".to_string(),
+                    linger_hint: if inst.with_watchdog {
+                        "Ensure dedicated service user `openboxsync` exists, then run `sudo systemctl daemon-reload && sudo systemctl enable --now openboxsync-system.service openboxsync-system-watchdog.timer`.".to_string()
+                    } else {
+                        "Ensure dedicated service user `openboxsync` exists (`sudo useradd --system --home-dir /var/lib/openboxsync --create-home --shell /usr/sbin/nologin openboxsync`), then run `sudo systemctl daemon-reload && sudo systemctl enable --now openboxsync-system.service`.".to_string()
+                    },
                 };
                 print_service_status(&dto, inst.json)?;
                 return Ok(());
@@ -2509,6 +2595,17 @@ pub fn run_service_command(
                 });
                 if unit_path.exists() {
                     std::fs::remove_file(&unit_path)?;
+                }
+                if let Some(dir) = unit_path.parent() {
+                    for extra in [
+                        SYSTEM_WATCHDOG_SERVICE_UNIT_NAME,
+                        SYSTEM_WATCHDOG_TIMER_UNIT_NAME,
+                    ] {
+                        let p = dir.join(extra);
+                        if p.exists() {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
                 }
                 let dto = ServiceStatusDto {
                     scope: "system".to_string(),

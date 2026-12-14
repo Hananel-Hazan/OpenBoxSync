@@ -1083,6 +1083,126 @@ impl OpenBoxSyncUiApp {
                     self.state.system_backup_status_in_flight = false;
                     self.state.system_backup_status_cache = Some((Instant::now(), status_opt));
                 }
+                UiEvent::AlertEmailStatusLoaded(res) => {
+                    self.state.alert_email_ui.loading = false;
+                    self.state.alert_email_ui.loaded_once = true;
+                    match res {
+                        Ok(dto) => {
+                            self.state.alert_email_ui.apply_loaded_status(*dto, false);
+                        }
+                        Err(err) => {
+                            self.state.alert_email_ui.feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::AlertEmailConfigured {
+                    send_code_after,
+                    result,
+                } => match result {
+                    Ok(dto) => {
+                        let verified = dto.verified;
+                        self.state.alert_email_ui.smtp_password.clear();
+                        self.state.alert_email_ui.http_api_key.clear();
+                        self.state.alert_email_ui.http_auth_header_value.clear();
+                        self.state.alert_email_ui.apply_loaded_status(*dto, true);
+                        if send_code_after && !verified {
+                            self.bridge.send_alert_verification_code(None);
+                        } else {
+                            self.state.alert_email_ui.busy = false;
+                            let msg = if verified {
+                                "Alert email settings saved (already verified).".to_string()
+                            } else {
+                                "Alert email settings saved. Send and confirm a 6-digit code to activate alerts."
+                                    .to_string()
+                            };
+                            self.state.alert_email_ui.feedback = Some((true, msg));
+                            self.bridge.refresh_status();
+                        }
+                    }
+                    Err(err) => {
+                        self.state.alert_email_ui.busy = false;
+                        self.state.alert_email_ui.feedback = Some((
+                            false,
+                            friendly_action_error(None, &err, self.state.show_technical()),
+                        ));
+                    }
+                },
+                UiEvent::AlertVerificationSent(res) => {
+                    self.state.alert_email_ui.busy = false;
+                    match res {
+                        Ok(msg) => {
+                            self.state.alert_email_ui.feedback = Some((true, msg));
+                            self.bridge.refresh_alert_email_status();
+                        }
+                        Err(err) => {
+                            self.state.alert_email_ui.feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::AlertCodeVerified(res) => {
+                    self.state.alert_email_ui.busy = false;
+                    match res {
+                        Ok(dto) => {
+                            let all_ok = dto.verified;
+                            self.state.alert_email_ui.verify_code_input.clear();
+                            self.state.alert_email_ui.apply_loaded_status(*dto, true);
+                            let msg = if all_ok {
+                                "Email verified! OpenBoxSync will email you on persistent sync errors and repeat daily until resolved."
+                                    .to_string()
+                            } else {
+                                "Recipient verified. Enter the 6-digit code for any remaining recipient(s)."
+                                    .to_string()
+                            };
+                            self.state.alert_email_ui.feedback = Some((true, msg));
+                            self.bridge.refresh_status();
+                        }
+                        Err(err) => {
+                            self.state.alert_email_ui.feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::AlertTestEmailSent(res) => {
+                    self.state.alert_email_ui.busy = false;
+                    match res {
+                        Ok(msg) => {
+                            self.state.alert_email_ui.feedback = Some((true, msg));
+                            self.bridge.refresh_alert_email_status();
+                        }
+                        Err(err) => {
+                            self.state.alert_email_ui.feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::AlertIncidentsLoaded(res) => {
+                    if let Ok(list) = res {
+                        self.state.alert_email_ui.incidents = list;
+                    }
+                }
+                UiEvent::AlertIncidentAcked(res) => match res {
+                    Ok((_inc, msg)) => {
+                        self.state.alert_email_ui.feedback = Some((true, msg));
+                        self.bridge.list_alert_incidents(false, 50);
+                        self.bridge.refresh_alert_email_status();
+                    }
+                    Err(err) => {
+                        self.state.alert_email_ui.feedback = Some((
+                            false,
+                            friendly_action_error(None, &err, self.state.show_technical()),
+                        ));
+                    }
+                },
             }
         }
     }

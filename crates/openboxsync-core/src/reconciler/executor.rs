@@ -3857,6 +3857,14 @@ pub(super) fn log_skipped_transient_upload_error(
         },
         _ => (ActivityLevel::Warn, "transient local file error"),
     };
+    let is_changing_live_file = matches!(err, TransferError::LocalFileChangedDuringTransfer { .. })
+        || matches!(
+            err,
+            TransferError::Io(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof
+        );
+    if is_changing_live_file {
+        let _ = store.record_live_file_skip_pass(root_id, rel_path, Utc::now());
+    }
     let msg = format!("Skipped uploading '{rel_path}': {reason_desc} ({err})");
     if level == ActivityLevel::Warn {
         tracing::warn!(root_id, rel_path, error = %err, "{msg}");

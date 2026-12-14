@@ -299,6 +299,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             circuit_breaker_deletes: None,
             circuit_breaker_limit: None,
             pause_reason: None,
+            alert_email_verified: prev_pub.as_ref().and_then(|p| p.alert_email_verified),
+            open_alert_incidents: prev_pub.as_ref().map_or(0, |p| p.open_alert_incidents),
             last_sync_at: prev_pub.and_then(|p| p.last_sync_at),
             updated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         };
@@ -544,6 +546,9 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     let initial_last_sync_at = store.load_persisted_last_sync_at().ok().flatten();
     let ops = Arc::new(OperationCoordinator::new(Arc::clone(&store)));
+    let enforce_headless_alert_email_on_setup = config
+        .enforce_headless_alert_email_on_setup
+        .unwrap_or(config.headless_mode || config.system_mode);
     let controller = Arc::new(DaemonController {
         paths: config.paths.clone(),
         env: config.startup_env.clone(),
@@ -598,6 +603,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         adoption_job_seq: AtomicU64::new(0),
         badge_query_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BADGE_QUERIES)),
         ignore_mutation_lock: Arc::new(Mutex::new(())),
+        alert_wake: Arc::new(Notify::new()),
+        alert_transport_override: config.alert_transport_override.clone(),
+        enforce_headless_alert_email_on_setup,
+        last_box_user_login: Arc::new(StdMutex::new(None)),
     });
 
     let mut tasks = Vec::new();
@@ -1004,6 +1013,58 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                             _ = updates_shutdown.wait_for(|v| *v) => break,
                             _ = ctrl_for_updates.run_periodic_update_check_if_due() => {}
                         }
+                    }
+                }
+            }
+        }));
+    }
+
+    // 10. Verified Alert Email & Daily Error Reminder Dispatcher (`0.0%` idle CPU via lock-free
+    //     `store.may_have_pending_alert_work()` fast-path). Resolve any prior `daemon_unreachable`
+    //     watchdog incident on clean boot and reconcile startup health state.
+    {
+        let store_boot = Arc::clone(&controller.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store_boot.resolve_alert_incident(
+                &AlertIncidentKind::DaemonUnreachable.global_key(),
+                Utc::now(),
+            );
+        })
+        .await;
+    }
+    controller.reconcile_alert_incidents().await;
+    {
+        let ctrl_for_alerts = Arc::clone(&controller);
+        let mut alerts_shutdown = shutdown_rx.clone();
+        let dispatch_tick = config
+            .alert_dispatch_interval
+            .max(Duration::from_millis(25));
+        let sla_check_every = if dispatch_tick < Duration::from_secs(2) {
+            dispatch_tick
+        } else {
+            Duration::from_secs(300)
+        };
+        tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(dispatch_tick);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            let mut last_sla_check = Instant::now();
+            loop {
+                tokio::select! {
+                    _ = alerts_shutdown.changed() => {
+                        if *alerts_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ctrl_for_alerts.alert_wake.notified() => {
+                        ctrl_for_alerts.run_alert_dispatch_tick().await;
+                    }
+                    _ = interval.tick() => {
+                        if last_sla_check.elapsed() >= sla_check_every {
+                            last_sla_check = Instant::now();
+                            ctrl_for_alerts.check_backup_sla_overdue().await;
+                        }
+                        ctrl_for_alerts.run_alert_dispatch_tick().await;
                     }
                 }
             }
@@ -1692,6 +1753,7 @@ impl DaemonController {
         let fallback_notif_mode = self.notifier.mode();
         let system_mode = self.system_mode;
         let headless_mode = self.headless_mode;
+        let enforce_headless_alert = self.enforce_headless_alert_email_on_setup;
         let uptime_secs = self.started_at.elapsed().as_secs();
 
         if let Ok(status) = tokio::task::spawn_blocking(move || {
@@ -1785,6 +1847,31 @@ impl DaemonController {
                 (None, mem_opt) => mem_opt,
             };
 
+            let (open_alert_incidents, _) = store
+                .count_open_alert_incidents(Utc::now())
+                .unwrap_or((0, 0));
+            let alert_email_summary = match load_alert_email_config(&paths).ok().flatten() {
+                Some(cfg) => Some(cfg.to_summary_dto(open_alert_incidents)),
+                None => Some(openboxsync_core::alerts::AlertEmailSummaryDto {
+                    configured: false,
+                    enabled: false,
+                    verified: false,
+                    recipient_count: 0,
+                    transport_kind: None,
+                    open_incidents_count: open_alert_incidents,
+                }),
+            };
+            if enforce_headless_alert
+                && store.is_initialized().unwrap_or(false)
+                && !alert_email_summary
+                    .as_ref()
+                    .is_some_and(|a| a.enabled && a.verified)
+            {
+                warnings.push(
+                    "[Alert Email] Headless/server error alert email is not verified yet. Run `openboxsync alerts setup` and `openboxsync alerts verify <CODE>` so unresolved errors email you daily."
+                        .to_string(),
+                );
+            }
             let status = DaemonStatus {
                 pid: std::process::id(),
                 version: Some(current_version),
@@ -1817,6 +1904,7 @@ impl DaemonController {
                 update_status,
                 transfer_settings,
                 api_telemetry,
+                alert_email: alert_email_summary,
                 last_sync_at: effective_last_sync_at,
                 last_error,
             };
@@ -1876,6 +1964,7 @@ impl DaemonController {
             update_status: None,
             transfer_settings: None,
             api_telemetry: None,
+            alert_email: None,
             last_sync_at: None,
             last_error: Some("status worker interrupted".to_string()),
         }
@@ -2117,12 +2206,21 @@ impl DaemonController {
         let probe_res =
             probe_box_api_with_as_user(&effective_api_url, &token, provider.as_user_id()).await;
         let (user_name, user_login, enterprise, auth_health) = match probe_res {
-            Ok(rep) => (
-                Some(rep.user.name),
-                Some(rep.user.login),
-                rep.user.enterprise.map(|e| e.name),
-                AuthHealth::Healthy,
-            ),
+            Ok(rep) => {
+                if !rep.user.login.trim().is_empty() {
+                    let mut login_guard = self
+                        .last_box_user_login
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *login_guard = Some(rep.user.login.clone());
+                }
+                (
+                    Some(rep.user.name),
+                    Some(rep.user.login),
+                    rep.user.enterprise.map(|e| e.name),
+                    AuthHealth::Healthy,
+                )
+            }
             Err(err) => (None, None, None, AuthHealth::NeedsReauth(err.to_string())),
         };
 
@@ -2147,6 +2245,7 @@ impl DaemonController {
             tracing::warn!(error = %err, "failed syncing OnlineOnly mounts after auth reload");
         }
         self.refresh_tray().await;
+        self.reconcile_alert_incidents().await;
         let status = self.build_status().await;
 
         if let AuthHealth::NeedsReauth(msg) = auth_health {
@@ -2177,6 +2276,21 @@ impl DaemonController {
                     "Sync folder {} cannot be inside state directory {}",
                     target.display(),
                     self.paths.root().display()
+                ),
+            ));
+        }
+
+        if self.enforce_headless_alert_email_on_setup
+            && !is_alert_email_verified_in_paths(&self.paths)
+        {
+            let suggestion = self
+                .suggested_alert_recipient_email()
+                .map(|email| format!(" Suggested recipient from your Box account: {email}."))
+                .unwrap_or_default();
+            return Err((
+                "alert_email_required",
+                format!(
+                    "Headless/server setup requires a verified alert email before initializing syncing so unattended errors never go unnoticed.{suggestion} Configure and verify one first with `openboxsync alerts setup ... --send-code` followed by `openboxsync alerts verify <6-DIGIT-CODE>`."
                 ),
             ));
         }

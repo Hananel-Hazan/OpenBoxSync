@@ -1,4 +1,5 @@
 pub mod adopt;
+pub mod alert_email;
 pub mod conflicts;
 pub mod dir_picker;
 pub mod folders;

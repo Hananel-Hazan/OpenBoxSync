@@ -1,7 +1,9 @@
+mod cli_alerts;
 mod cli_headless;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use cli_alerts::{run_alerts_command, AlertsCommandArgs};
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -190,6 +192,8 @@ enum Commands {
     Recovery(RecoveryCommandArgs),
     /// Install, uninstall, or inspect the `systemd --user` (or `--system`) background service unit
     Service(ServiceCommandArgs),
+    /// Configure, verify, test, and inspect Box-independent error alert emails and daily reminders
+    Alerts(AlertsCommandArgs),
     /// View or set upload/download bandwidth limits and low-frequency scan interval
     #[command(visible_alias = "throttle")]
     Bandwidth(BandwidthCommandArgs),
@@ -976,6 +980,9 @@ async fn async_main() -> Result<()> {
             cli.max_download_kbps,
             args,
         ),
+        Some(Commands::Alerts(args)) => {
+            run_alerts_command(&paths, system_mode, headless_mode, &cli.api_base_url, args).await
+        }
         Some(Commands::Bandwidth(args)) => run_bandwidth_command(&paths, system_mode, args).await,
         Some(Commands::HealthCheck) => {
             paths.ensure_dirs_for_mode(system_mode)?;
@@ -1368,6 +1375,27 @@ fn print_status(status: &DaemonStatus) {
     );
     println!("  Auth Configured:  {}", status.auth_configured);
     println!("  Auth Health:      {:?}", status.auth_health);
+    if let Some(ref alert) = status.alert_email {
+        let state_txt = if alert.enabled && alert.verified {
+            format!(
+                "Verified ({} recipient(s), transport={}, open_incidents={})",
+                alert.recipient_count,
+                alert.transport_kind.as_deref().unwrap_or("?"),
+                alert.open_incidents_count
+            )
+        } else if alert.configured {
+            format!(
+                "Pending verification / disabled (open_incidents={})",
+                alert.open_incidents_count
+            )
+        } else {
+            format!(
+                "Not configured (open_incidents={})",
+                alert.open_incidents_count
+            )
+        };
+        println!("  Alert Email:      {state_txt}");
+    }
     println!("  Autostart:        {}", status.autostart_enabled);
     println!("  Desktop Shortcut: {}", status.desktop_shortcut_enabled);
     println!("  File Mgr Badges:  {}", status.badges_enabled);

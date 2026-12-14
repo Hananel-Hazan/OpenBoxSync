@@ -17,6 +17,11 @@ use std::process::{Command, Stdio};
 
 pub const USER_SERVICE_UNIT_NAME: &str = "openboxsync.service";
 pub const SYSTEM_SERVICE_UNIT_NAME: &str = "openboxsync-system.service";
+pub const USER_WATCHDOG_SERVICE_UNIT_NAME: &str = "openboxsync-watchdog.service";
+pub const USER_WATCHDOG_TIMER_UNIT_NAME: &str = "openboxsync-watchdog.timer";
+pub const SYSTEM_WATCHDOG_SERVICE_UNIT_NAME: &str = "openboxsync-system-watchdog.service";
+pub const SYSTEM_WATCHDOG_TIMER_UNIT_NAME: &str = "openboxsync-system-watchdog.timer";
+pub const DEFAULT_WATCHDOG_INTERVAL_SECS: u64 = 300;
 
 /// Exit code `0`: Daemon is running and healthy (`Idle`, `Syncing`, or manually `Paused` with no safety issues).
 pub const HEALTH_EXIT_OK: i32 = 0;
@@ -193,6 +198,8 @@ pub struct SystemdServiceSpec {
     pub log_format: LogFormat,
     pub max_upload_kbps: Option<u64>,
     pub max_download_kbps: Option<u64>,
+    pub enable_watchdog: bool,
+    pub watchdog_interval_secs: u64,
 }
 
 /// Renders a clean `systemd --user` service unit (`~/.config/systemd/user/openboxsync.service`).
@@ -214,6 +221,11 @@ pub fn render_user_service_unit(spec: &SystemdServiceSpec) -> String {
         exec_parts.push(down.to_string());
     }
     let exec_line = exec_parts.join(" ");
+    let on_failure_line = if spec.enable_watchdog {
+        format!("OnFailure={USER_WATCHDOG_SERVICE_UNIT_NAME}\n")
+    } else {
+        String::new()
+    };
 
     format!(
         "# Managed by OpenBoxSync (`openboxsync service install`).\n\
@@ -223,6 +235,7 @@ pub fn render_user_service_unit(spec: &SystemdServiceSpec) -> String {
          Documentation=https://github.com/Hananel-Hazan/OpenBoxSync\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         {on_failure_line}\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -235,6 +248,48 @@ pub fn render_user_service_unit(spec: &SystemdServiceSpec) -> String {
          \n\
          [Install]\n\
          WantedBy=default.target\n"
+    )
+}
+
+/// Renders a companion `systemd --user` oneshot watchdog service unit that checks daemon health
+/// and emails verified recipients via `<state_root>/auth/alert_email.json` if the daemon is down.
+pub fn render_user_watchdog_service_unit(spec: &SystemdServiceSpec) -> String {
+    let exec_line = format!(
+        "{} --home {} --headless status --check --email-on-failure",
+        escape_systemd_exec_arg(&spec.exec_path.to_string_lossy()),
+        escape_systemd_exec_arg(&spec.state_root.to_string_lossy()),
+    );
+    format!(
+        "# Managed by OpenBoxSync (`openboxsync service install --with-watchdog`).\n\
+         # Unofficial — not affiliated with Box, Inc. Provided AS IS without warranty (AGPL-3.0-or-later).\n\
+         [Unit]\n\
+         Description=OpenBoxSync Health & Crash Alert Email Watchdog (Unofficial)\n\
+         Documentation=https://github.com/Hananel-Hazan/OpenBoxSync\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         ExecStart=-{exec_line}\n\
+         NoNewPrivileges=true\n"
+    )
+}
+
+/// Renders the companion `systemd --user` timer unit driving [`USER_WATCHDOG_SERVICE_UNIT_NAME`].
+pub fn render_user_watchdog_timer_unit(spec: &SystemdServiceSpec) -> String {
+    let secs = spec.watchdog_interval_secs.max(60);
+    format!(
+        "# Managed by OpenBoxSync (`openboxsync service install --with-watchdog`).\n\
+         [Unit]\n\
+         Description=Periodic OpenBoxSync Watchdog Health Check Timer\n\
+         \n\
+         [Timer]\n\
+         OnBootSec=2min\n\
+         OnUnitActiveSec={secs}s\n\
+         Unit={USER_WATCHDOG_SERVICE_UNIT_NAME}\n\
+         Persistent=true\n\
+         \n\
+         [Install]\n\
+         WantedBy=timers.target\n"
     )
 }
 
@@ -261,6 +316,11 @@ pub fn render_system_backup_service_unit(spec: &SystemdServiceSpec) -> String {
     }
     let exec_line = exec_parts.join(" ");
     let rw_state = escape_systemd_path_directive(&spec.state_root);
+    let on_failure_line = if spec.enable_watchdog {
+        format!("OnFailure={SYSTEM_WATCHDOG_SERVICE_UNIT_NAME}\n")
+    } else {
+        String::new()
+    };
 
     format!(
         "# Managed by OpenBoxSync (`openboxsync service install --system`).\n\
@@ -271,6 +331,7 @@ pub fn render_system_backup_service_unit(spec: &SystemdServiceSpec) -> String {
          Documentation=https://github.com/Hananel-Hazan/OpenBoxSync\n\
          After=network-online.target local-fs.target\n\
          Wants=network-online.target\n\
+         {on_failure_line}\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -299,6 +360,52 @@ pub fn render_system_backup_service_unit(spec: &SystemdServiceSpec) -> String {
     )
 }
 
+/// Renders the companion `--system` watchdog service unit (`openboxsync-system-watchdog.service`).
+pub fn render_system_watchdog_service_unit(spec: &SystemdServiceSpec) -> String {
+    let exec_line = format!(
+        "{} --system --home {} --headless status --check --email-on-failure",
+        escape_systemd_exec_arg(&spec.exec_path.to_string_lossy()),
+        escape_systemd_exec_arg(&spec.state_root.to_string_lossy()),
+    );
+    let rw_state = escape_systemd_path_directive(&spec.state_root);
+    format!(
+        "# Managed by OpenBoxSync (`openboxsync service install --system --with-watchdog`).\n\
+         [Unit]\n\
+         Description=OpenBoxSync System Backup Watchdog & Crash Email Alert (Unofficial)\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         User=openboxsync\n\
+         Group=openboxsync\n\
+         ExecStart=-{exec_line}\n\
+         NoNewPrivileges=true\n\
+         ProtectSystem=strict\n\
+         ProtectHome=read-only\n\
+         PrivateTmp=true\n\
+         ReadWritePaths={rw_state}\n"
+    )
+}
+
+/// Renders the companion `--system` watchdog timer unit (`openboxsync-system-watchdog.timer`).
+pub fn render_system_watchdog_timer_unit(spec: &SystemdServiceSpec) -> String {
+    let secs = spec.watchdog_interval_secs.max(60);
+    format!(
+        "# Managed by OpenBoxSync (`openboxsync service install --system --with-watchdog`).\n\
+         [Unit]\n\
+         Description=Periodic OpenBoxSync System Backup Watchdog Timer\n\
+         \n\
+         [Timer]\n\
+         OnBootSec=2min\n\
+         OnUnitActiveSec={secs}s\n\
+         Unit={SYSTEM_WATCHDOG_SERVICE_UNIT_NAME}\n\
+         Persistent=true\n\
+         \n\
+         [Install]\n\
+         WantedBy=timers.target\n"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceStatusDto {
     pub scope: String,
@@ -324,6 +431,15 @@ pub fn install_systemd_user_service(
     write_file_atomic_preserve_dir(&unit_path, content.as_bytes(), 0o644)?;
     let _ = store.set_systemd_service_enabled_meta(true);
 
+    let wd_service_path = real_home.systemd_user_watchdog_service_path();
+    let wd_timer_path = real_home.systemd_user_watchdog_timer_path();
+    if spec.enable_watchdog {
+        let wd_svc = render_user_watchdog_service_unit(spec);
+        let wd_tmr = render_user_watchdog_timer_unit(spec);
+        write_file_atomic_preserve_dir(&wd_service_path, wd_svc.as_bytes(), 0o644)?;
+        write_file_atomic_preserve_dir(&wd_timer_path, wd_tmr.as_bytes(), 0o644)?;
+    }
+
     if run_systemctl {
         let _ = run_user_systemctl(real_home, Some(&spec.state_root), &["daemon-reload"]);
         if start_now {
@@ -332,12 +448,26 @@ pub fn install_systemd_user_service(
                 Some(&spec.state_root),
                 &["enable", "--now", USER_SERVICE_UNIT_NAME],
             );
+            if spec.enable_watchdog {
+                let _ = run_user_systemctl(
+                    real_home,
+                    Some(&spec.state_root),
+                    &["enable", "--now", USER_WATCHDOG_TIMER_UNIT_NAME],
+                );
+            }
         } else {
             let _ = run_user_systemctl(
                 real_home,
                 Some(&spec.state_root),
                 &["enable", USER_SERVICE_UNIT_NAME],
             );
+            if spec.enable_watchdog {
+                let _ = run_user_systemctl(
+                    real_home,
+                    Some(&spec.state_root),
+                    &["enable", USER_WATCHDOG_TIMER_UNIT_NAME],
+                );
+            }
         }
     }
 
@@ -361,6 +491,11 @@ pub fn uninstall_systemd_user_service(
         let _ = run_user_systemctl(
             real_home,
             state_root,
+            &["disable", "--now", USER_WATCHDOG_TIMER_UNIT_NAME],
+        );
+        let _ = run_user_systemctl(
+            real_home,
+            state_root,
             &["disable", "--now", USER_SERVICE_UNIT_NAME],
         );
     }
@@ -368,6 +503,14 @@ pub fn uninstall_systemd_user_service(
     let unit_path = real_home.systemd_user_service_path();
     if unit_path.exists() {
         fs::remove_file(&unit_path)?;
+    }
+    let wd_service_path = real_home.systemd_user_watchdog_service_path();
+    if wd_service_path.exists() {
+        fs::remove_file(&wd_service_path)?;
+    }
+    let wd_timer_path = real_home.systemd_user_watchdog_timer_path();
+    if wd_timer_path.exists() {
+        fs::remove_file(&wd_timer_path)?;
     }
 
     // Prune empty `~/.config/systemd/user`, `~/.config/systemd`, and `~/.config` if empty.
@@ -416,12 +559,15 @@ pub fn heal_systemd_user_service_if_enabled(
         LogFormat::Compact
     };
     let settings = store.transfer_runtime_settings().unwrap_or_default();
+    let watchdog_installed = real_home.systemd_user_watchdog_timer_path().is_file();
     let spec = SystemdServiceSpec {
         exec_path: exec_path.to_path_buf(),
         state_root: state_root.to_path_buf(),
         log_format: preserved_log_format,
         max_upload_kbps: (settings.max_upload_kbps > 0).then_some(settings.max_upload_kbps),
         max_download_kbps: (settings.max_download_kbps > 0).then_some(settings.max_download_kbps),
+        enable_watchdog: watchdog_installed,
+        watchdog_interval_secs: DEFAULT_WATCHDOG_INTERVAL_SECS,
     };
     let desired = render_user_service_unit(&spec);
     if existing == desired {
@@ -546,6 +692,10 @@ pub struct SystemBackupPublicStatus {
     pub circuit_breaker_limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_email_verified: Option<bool>,
+    #[serde(default)]
+    pub open_alert_incidents: usize,
     pub last_sync_at: Option<String>,
     pub updated_at: String,
 }
@@ -696,6 +846,12 @@ impl SystemBackupPublicStatus {
             circuit_breaker_deletes,
             circuit_breaker_limit,
             pause_reason,
+            alert_email_verified: status.alert_email.as_ref().map(|a| a.verified),
+            open_alert_incidents: status
+                .alert_email
+                .as_ref()
+                .map(|a| a.open_incidents_count)
+                .unwrap_or(0),
             last_sync_at: status.last_sync_at.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         }
@@ -851,6 +1007,8 @@ mod tests {
             log_format: LogFormat::Json,
             max_upload_kbps: Some(2048),
             max_download_kbps: Some(4096),
+            enable_watchdog: false,
+            watchdog_interval_secs: DEFAULT_WATCHDOG_INTERVAL_SECS,
         };
         let installed =
             install_systemd_user_service(&store, &fake_real_home, &spec, false, false).unwrap();
@@ -925,6 +1083,7 @@ mod tests {
             update_status: None,
             transfer_settings: None,
             api_telemetry: None,
+            alert_email: None,
             last_sync_at: None,
             last_error: None,
         };
@@ -1024,6 +1183,7 @@ mod tests {
                 rate_limited_total: 2,
                 retries_total: 4,
             }),
+            alert_email: None,
             last_sync_at: None,
             last_error: Some("/home/alice/super_secret".to_string()),
         };
@@ -1127,6 +1287,8 @@ mod tests {
             circuit_breaker_deletes: None,
             circuit_breaker_limit: None,
             pause_reason: None,
+            alert_email_verified: None,
+            open_alert_incidents: 0,
             last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
             updated_at: "2026-12-13T20:00:00Z".to_string(),
         };

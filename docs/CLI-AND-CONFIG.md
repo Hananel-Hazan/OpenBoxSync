@@ -45,7 +45,15 @@ Append `--json` to any command for machine-readable scripting output:
 
 ```bash
 # Status & monitoring exit codes (0=OK, 2=unreachable, 3=setup/auth, 4=recovery, 5=conflicts)
-./OpenBoxSync-x86_64.AppImage status [--check] [--alert-cmd <CMD>] [--json]
+./OpenBoxSync-x86_64.AppImage status [--check] [--email-on-failure] [--alert-cmd <CMD>] [--json]
+
+# Verified error-alert emails & persistent daily reminders (SMTP over TLS, HTTPS Email API, or sendmail)
+./OpenBoxSync-x86_64.AppImage alerts setup --to <EMAIL[,EMAIL2]> --transport <smtp|http|sendmail> [--preset gmail|microsoft365|icloud|fastmail|local-relay|custom] [--send-code] [--json]
+./OpenBoxSync-x86_64.AppImage alerts verify <6-DIGIT-CODE> [--recipient <EMAIL>] [--resend] [--json]
+./OpenBoxSync-x86_64.AppImage alerts status [--json]
+./OpenBoxSync-x86_64.AppImage alerts test [--json]
+./OpenBoxSync-x86_64.AppImage alerts incidents [--all] [--limit 50] [--json]
+./OpenBoxSync-x86_64.AppImage alerts ack <INCIDENT_KEY> [--for 7d] [--json]
 
 # Non-interactive setup & remote Box directory listing
 ./OpenBoxSync-x86_64.AppImage setup [--default-root <DIR>] [--sync-box-folder-id <ID>] [--mode <MODE>]
@@ -67,7 +75,7 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage resume
 ./OpenBoxSync-x86_64.AppImage bandwidth status [--json]
 ./OpenBoxSync-x86_64.AppImage bandwidth set [--max-upload-kbps <N>] [--max-download-kbps <N>] [--low-freq-interval-secs <S>] [--unlimited]
-./OpenBoxSync-x86_64.AppImage service install [--start] [--print-only] [--no-systemctl]
+./OpenBoxSync-x86_64.AppImage service install [--start] [--with-watchdog] [--watchdog-interval-secs 300] [--print-only] [--no-systemctl]
 ./OpenBoxSync-x86_64.AppImage service status [--json]
 ./OpenBoxSync-x86_64.AppImage service uninstall [--no-systemctl]
 

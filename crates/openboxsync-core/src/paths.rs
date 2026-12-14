@@ -173,6 +173,16 @@ impl RealUserHome {
     pub fn systemd_user_service_path(&self) -> PathBuf {
         self.systemd_user_dir().join("openboxsync.service")
     }
+
+    /// Real user's companion `systemd --user` watchdog service unit (`openboxsync-watchdog.service`).
+    pub fn systemd_user_watchdog_service_path(&self) -> PathBuf {
+        self.systemd_user_dir().join("openboxsync-watchdog.service")
+    }
+
+    /// Real user's companion `systemd --user` watchdog timer unit (`openboxsync-watchdog.timer`).
+    pub fn systemd_user_watchdog_timer_path(&self) -> PathBuf {
+        self.systemd_user_dir().join("openboxsync-watchdog.timer")
+    }
 }
 
 /// Resolved state paths strictly isolated inside the configured state root
@@ -345,6 +355,12 @@ impl AppPaths {
 
     pub fn auth_mode_path(&self) -> PathBuf {
         self.auth_dir().join("auth_mode.json")
+    }
+
+    /// Protected alert-email configuration and transport credentials (`<state_root>/auth/alert_email.json`).
+    /// Always stored with `0600` permissions on Unix (owner-only NTFS ACL + optional DPAPI on Windows).
+    pub fn alert_email_config_path(&self) -> PathBuf {
+        self.auth_dir().join("alert_email.json")
     }
 
     pub fn logs_dir(&self) -> PathBuf {

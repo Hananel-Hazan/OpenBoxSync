@@ -388,7 +388,53 @@ async fn test_headless_cli_lifecycle_ccg_as_user_service_and_monitoring_exit_cod
         );
     }
 
-    // 4. Run headless `setup` to initialize sync root and mark setup completed.
+    // 4a. Headless first-run `setup` must refuse before alert email is verified.
+    let out_setup_refused = headless_cli_cmd(&state_dir, &mock_uri)
+        .args([
+            "setup",
+            "--default-root",
+            &sync_dir.to_string_lossy(),
+            "--sync-box-folder-id",
+            "0",
+            "--mode",
+            "active-two-way",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !out_setup_refused.status.success(),
+        "headless setup must refuse until alert email is verified"
+    );
+
+    // 4b. Persist a verified alert email config in `<state_root>/auth/alert_email.json`,
+    //     then complete headless `setup`.
+    {
+        let now = chrono::Utc::now();
+        let mut alert_cfg = openboxsync_core::alerts::AlertEmailConfigureRequest {
+            enabled: true,
+            recipients: vec!["server-ops@example.com".to_string()],
+            from_address: "alerts@example.com".to_string(),
+            from_name: Some("OpenBoxSync".to_string()),
+            transport: openboxsync_core::alerts::AlertTransportConfig::Sendmail(
+                openboxsync_core::alerts::SendmailConfig::default(),
+            ),
+            reminder_interval_secs: openboxsync_core::alerts::DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+            preferred_digest_hour_local: None,
+            send_resolved_emails: true,
+        }
+        .into_merged_config(None)
+        .unwrap();
+        let code = alert_cfg
+            .issue_verification_challenge("server-ops@example.com", now)
+            .unwrap();
+        alert_cfg
+            .verify_code(Some("server-ops@example.com"), &code, now)
+            .unwrap();
+        openboxsync_core::alerts::save_alert_email_config(&paths, &alert_cfg).unwrap();
+    }
+
     let out_setup = headless_cli_cmd(&state_dir, &mock_uri)
         .args([
             "setup",
@@ -1744,6 +1790,8 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
         circuit_breaker_deletes: None,
         circuit_breaker_limit: None,
         pause_reason: None,
+        alert_email_verified: None,
+        open_alert_incidents: 0,
         last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
         updated_at: "2026-12-13T20:00:00Z".to_string(),
     };

@@ -903,6 +903,8 @@ impl DaemonController {
                 CoordinatedOutcome::BackgroundCompleted => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    self.clear_persistent_sync_failure(op.sync_root_id).await;
+                    self.reconcile_alert_incidents().await;
                 }
                 CoordinatedOutcome::BackgroundYieldedAtCheckpoint => {
                     let _ = self.store.rotate_pending_operation_to_tail(op.id);
@@ -935,6 +937,15 @@ impl DaemonController {
                 CoordinatedOutcome::BackgroundTransientError(err_msg) => {
                     let _ = self.ops.finish_active(op.id);
                     self.record_sync_error(err_msg.clone()).await;
+                    if op.attempts >= 3 {
+                        self.record_persistent_sync_failure(
+                            op.sync_root_id,
+                            &op.label,
+                            op.attempts,
+                            &err_msg,
+                        )
+                        .await;
+                    }
                     if op.attempts < MAX_BACKGROUND_OP_ATTEMPTS {
                         let nb = OperationCoordinator::compute_retry_not_before(op.attempts);
                         let _ = self

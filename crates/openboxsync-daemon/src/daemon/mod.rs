@@ -25,6 +25,13 @@ use openboxsync_core::adopt::{
     AdoptionJobPhase, AdoptionJobProgress, AdoptionPlan, AdoptionPreview, AdoptionReport,
     AdoptionScanOptions, AdoptionScanner, CancelSignal,
 };
+use openboxsync_core::alerts::{
+    build_alert_email_status_dto, configure_alert_email_in_paths, dispatch_due_alert_emails,
+    is_alert_email_verified_in_paths, list_alert_incidents_dto, load_alert_email_config,
+    local_hostname_label, send_alert_verification_codes_in_paths, send_test_alert_email_in_paths,
+    verify_alert_email_code_in_paths, AlertEmailTransport, AlertIncidentDto, AlertIncidentKind,
+    AlertIncidentUpdate, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
     resolve_compile_time_default_credentials, NativeOAuth2Provider, OAuth2ClientConfig,
@@ -112,7 +119,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch, Mutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 pub(super) const MAX_CONCURRENT_BADGE_QUERIES: usize = 4;
@@ -178,6 +185,14 @@ pub struct DaemonConfig {
     pub appimage_path_override: Option<PathBuf>,
     pub spawn_relaunch_after_shutdown: bool,
     pub external_shutdown_rx: Option<watch::Receiver<bool>>,
+    /// Poll interval for the background verified-alert email dispatcher (`15s` default;
+    /// zero SQLite queries when `store.may_have_pending_alert_work()` is `false`).
+    pub alert_dispatch_interval: Duration,
+    /// Optional custom alert email transport override (primarily for chaos/mock tests).
+    pub alert_transport_override: Option<Arc<dyn AlertEmailTransport>>,
+    /// When `true` (default in `--headless` and `--system` modes), `CompleteSetup` requires a
+    /// verified alert email configuration before finishing first-run initialization.
+    pub enforce_headless_alert_email_on_setup: Option<bool>,
 }
 
 impl DaemonConfig {
@@ -214,6 +229,9 @@ impl DaemonConfig {
             appimage_path_override: None,
             spawn_relaunch_after_shutdown: true,
             external_shutdown_rx: None,
+            alert_dispatch_interval: Duration::from_secs(15),
+            alert_transport_override: None,
+            enforce_headless_alert_email_on_setup: None,
         }
     }
 }
@@ -373,6 +391,10 @@ pub struct DaemonController {
     pub(super) adoption_job: Arc<Mutex<Option<ActiveAdoptionJob>>>,
     pub(super) adoption_job_seq: AtomicU64,
     pub(super) badge_query_sem: Arc<Semaphore>,
+    pub(super) alert_wake: Arc<Notify>,
+    pub(super) alert_transport_override: Option<Arc<dyn AlertEmailTransport>>,
+    pub(super) enforce_headless_alert_email_on_setup: bool,
+    pub(super) last_box_user_login: Arc<StdMutex<Option<String>>>,
 }
 
 pub struct DaemonHandle {

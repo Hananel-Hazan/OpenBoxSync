@@ -1668,6 +1668,10 @@ impl SyncEngine {
             .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
             if !scan_out.unreadable_prefixes.is_empty() {
                 log_unreadable_scan_prefixes(&self.store, root.id, &scan_out.unreadable_prefixes);
+            } else {
+                let _ = self
+                    .store
+                    .clear_unreadable_scan_dirs_for_root(root.id, Utc::now());
             }
             let existing_rejected = self.store.list_rejected_uploads_for_root(root.id)?;
             let skipped = self.sync_scan_warnings(
@@ -3809,6 +3813,10 @@ impl SyncEngine {
             )?;
             if !scan_out.unreadable_prefixes.is_empty() {
                 log_unreadable_scan_prefixes(&self.store, root.id, &scan_out.unreadable_prefixes);
+            } else {
+                let _ = self
+                    .store
+                    .clear_unreadable_scan_dirs_for_root(root.id, Utc::now());
             }
             let existing_rejected = self
                 .store

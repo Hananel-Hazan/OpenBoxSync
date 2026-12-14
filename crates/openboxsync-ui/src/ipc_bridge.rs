@@ -254,6 +254,16 @@ pub enum UiEvent {
         non_empty: bool,
     },
     SystemBackupStatusLoaded(Option<openboxsync_core::service::SystemBackupPublicStatus>),
+    AlertEmailStatusLoaded(Result<Box<openboxsync_core::alerts::AlertEmailStatusDto>, String>),
+    AlertEmailConfigured {
+        send_code_after: bool,
+        result: Result<Box<openboxsync_core::alerts::AlertEmailStatusDto>, String>,
+    },
+    AlertVerificationSent(Result<String, String>),
+    AlertCodeVerified(Result<Box<openboxsync_core::alerts::AlertEmailStatusDto>, String>),
+    AlertTestEmailSent(Result<String, String>),
+    AlertIncidentsLoaded(Result<Vec<openboxsync_core::alerts::AlertIncidentDto>, String>),
+    AlertIncidentAcked(Result<(openboxsync_core::alerts::AlertIncidentDto, String), String>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -2163,6 +2173,200 @@ impl IpcBridge {
             }
         });
     }
+
+    pub fn refresh_alert_email_status(&self) {
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(&sock, &IpcRequest::GetAlertEmailStatus).await {
+                Ok(IpcResponse::Ok(IpcPayload::AlertEmailStatus(dto))) => Ok(dto),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(_) => {
+                    // Offline fallback when daemon is briefly restarting.
+                    tokio::task::spawn_blocking(move || {
+                        let store = openboxsync_core::db::StateStore::open_in_app_paths(&paths)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Box::new(
+                            openboxsync_core::alerts::build_alert_email_status_dto(
+                                &paths,
+                                &store,
+                                false,
+                                None,
+                                chrono::Utc::now(),
+                            ),
+                        ))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                }
+            };
+            let _ = tx.send(UiEvent::AlertEmailStatusLoaded(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn configure_alert_email(
+        &self,
+        config: openboxsync_core::alerts::AlertEmailConfigureRequest,
+        send_code_after: bool,
+    ) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send_with_timeout(
+                &sock,
+                &IpcRequest::ConfigureAlertEmail {
+                    config: Box::new(config),
+                },
+                LONG_IPC_TIMEOUT,
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::AlertEmailStatus(dto))) => Ok(dto),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::AlertEmailConfigured {
+                send_code_after,
+                result: res,
+            });
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn send_alert_verification_code(&self, recipient: Option<String>) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send_with_timeout(
+                &sock,
+                &IpcRequest::SendAlertVerificationCode { recipient },
+                LONG_IPC_TIMEOUT,
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::AlertVerificationSent { message, .. })) => {
+                    Ok(message)
+                }
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::AlertVerificationSent(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn verify_alert_email_code(&self, recipient: Option<String>, code: String) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res =
+                match IpcClient::send(&sock, &IpcRequest::VerifyAlertEmailCode { recipient, code })
+                    .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::AlertEmailStatus(dto))) => Ok(dto),
+                    Ok(IpcResponse::Error { message, .. }) => Err(message),
+                    Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                    Err(e) => Err(e.to_string()),
+                };
+            let _ = tx.send(UiEvent::AlertCodeVerified(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn send_test_alert_email(&self) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send_with_timeout(
+                &sock,
+                &IpcRequest::SendTestAlertEmail,
+                LONG_IPC_TIMEOUT,
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::Ack { message, .. })) => Ok(message),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::AlertTestEmailSent(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn list_alert_incidents(&self, include_resolved: bool, limit: usize) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(
+                &sock,
+                &IpcRequest::ListAlertIncidents {
+                    include_resolved,
+                    limit,
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::AlertIncidents(list))) => Ok(list),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::AlertIncidentsLoaded(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn ack_alert_incident(&self, incident_key: String, snooze_secs: u64) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(
+                &sock,
+                &IpcRequest::AckAlertIncident {
+                    incident_key,
+                    snooze_secs: Some(snooze_secs),
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::AlertIncidentUpdated { incident, message })) => {
+                    Ok((incident, message))
+                }
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::AlertIncidentAcked(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
 }
 
 async fn run_mutation_queue_worker(
@@ -3024,6 +3228,7 @@ sleep 60
                                     update_status: None,
                                     transfer_settings: None,
                                     api_telemetry: None,
+                                    alert_email: None,
                                     last_sync_at: None,
                                     last_error: None,
                                 },

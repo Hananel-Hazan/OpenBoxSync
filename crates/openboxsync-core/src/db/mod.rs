@@ -675,6 +675,7 @@ pub struct StateStore {
     pub(super) may_have_dirty_staging: AtomicTableNonEmptyHint,
     pub(super) may_have_pending_operations: AtomicTableNonEmptyHint,
     pub(super) may_have_transfer_sessions: AtomicTableNonEmptyHint,
+    pub(super) may_have_open_alert_incidents: AtomicTableNonEmptyHint,
 }
 
 impl StateStore {
@@ -714,6 +715,7 @@ impl StateStore {
             may_have_dirty_staging: AtomicTableNonEmptyHint::new(false),
             may_have_pending_operations: AtomicTableNonEmptyHint::new(false),
             may_have_transfer_sessions: AtomicTableNonEmptyHint::new(false),
+            may_have_open_alert_incidents: AtomicTableNonEmptyHint::new(false),
         };
         store.set_meta("schema_version", "3")?;
         Ok(store)
@@ -782,6 +784,18 @@ impl StateStore {
                 |r| r.get(0),
             )
             .unwrap_or(true);
+        let has_pending_alerts: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM alert_incidents
+                    WHERE status = 'open'
+                       OR (status = 'resolved' AND initial_notified_at IS NOT NULL AND resolved_notified_at IS NULL)
+                    LIMIT 1
+                );",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
 
         let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut read_conns = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
@@ -805,6 +819,7 @@ impl StateStore {
             may_have_dirty_staging: AtomicTableNonEmptyHint::new(true),
             may_have_pending_operations: AtomicTableNonEmptyHint::new(true),
             may_have_transfer_sessions: AtomicTableNonEmptyHint::new(has_transfer_sessions),
+            may_have_open_alert_incidents: AtomicTableNonEmptyHint::new(has_pending_alerts),
         };
         if store.get_meta("schema_version")?.as_deref() != Some("3") {
             store.set_meta("schema_version", "3")?;

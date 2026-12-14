@@ -6,6 +6,11 @@ use openboxsync_core::adopt::{
     AdoptionPlan, AdoptionPolicyPreset, AdoptionPreview, AdoptionReport, AdoptionScanOptions,
     RecommendationReason,
 };
+use openboxsync_core::alerts::{
+    AlertEmailConfigureRequest, AlertEmailStatusDto, AlertIncidentDto, AlertTransportConfig,
+    HttpEmailConfig, HttpEmailProvider, SendmailConfig, SmtpConfig, SmtpProviderPreset,
+    SmtpSecurityMode, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+};
 use openboxsync_core::auth::box_cli::BoxCliVersionInfo;
 use openboxsync_core::auth::oauth2::{
     resolve_compile_time_default_credentials, sanitize_oauth_input, OAuth2ClientConfig,
@@ -1723,6 +1728,253 @@ impl StatusActionQueue {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlertTransportUiTab {
+    #[default]
+    Smtp,
+    HttpApi,
+    Sendmail,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlertEmailUiState {
+    pub status: Option<AlertEmailStatusDto>,
+    pub incidents: Vec<AlertIncidentDto>,
+    pub loading: bool,
+    pub loaded_once: bool,
+    pub busy: bool,
+    pub expanded_in_setup: bool,
+    pub form_initialized: bool,
+    pub enabled: bool,
+    pub recipients_input: String,
+    pub from_address_input: String,
+    pub from_name_input: String,
+    pub transport_tab: AlertTransportUiTab,
+    pub smtp_preset: SmtpProviderPreset,
+    pub smtp_host: String,
+    pub smtp_port: String,
+    pub smtp_security: SmtpSecurityMode,
+    pub smtp_username: String,
+    pub smtp_password: String,
+    pub http_provider: HttpEmailProvider,
+    pub http_endpoint_url: String,
+    pub http_api_key: String,
+    pub http_auth_header_name: String,
+    pub http_auth_header_value: String,
+    pub sendmail_binary_path: String,
+    pub reminder_hours_input: String,
+    pub digest_hour_input: String,
+    pub send_resolved_emails: bool,
+    pub verify_code_input: String,
+    pub feedback: Option<(bool, String)>,
+}
+
+impl Default for AlertEmailUiState {
+    fn default() -> Self {
+        let (def_host, def_port, def_sec) = SmtpProviderPreset::Gmail.default_host_port_security();
+        Self {
+            status: None,
+            incidents: Vec::new(),
+            loading: false,
+            loaded_once: false,
+            busy: false,
+            expanded_in_setup: false,
+            form_initialized: false,
+            enabled: true,
+            recipients_input: String::new(),
+            from_address_input: String::new(),
+            from_name_input: "OpenBoxSync Alerts".to_string(),
+            transport_tab: AlertTransportUiTab::Smtp,
+            smtp_preset: SmtpProviderPreset::Gmail,
+            smtp_host: def_host.to_string(),
+            smtp_port: def_port.to_string(),
+            smtp_security: def_sec,
+            smtp_username: String::new(),
+            smtp_password: String::new(),
+            http_provider: HttpEmailProvider::Resend,
+            http_endpoint_url: String::new(),
+            http_api_key: String::new(),
+            http_auth_header_name: String::new(),
+            http_auth_header_value: String::new(),
+            sendmail_binary_path: String::new(),
+            reminder_hours_input: "24".to_string(),
+            digest_hour_input: String::new(),
+            send_resolved_emails: true,
+            verify_code_input: String::new(),
+            feedback: None,
+        }
+    }
+}
+
+impl AlertEmailUiState {
+    pub fn apply_loaded_status(&mut self, dto: AlertEmailStatusDto, force_sync_form: bool) {
+        let should_fill = force_sync_form || !self.form_initialized;
+        if should_fill {
+            self.form_initialized = true;
+            if dto.configured {
+                self.enabled = dto.enabled;
+                self.recipients_input = dto.recipients.join(", ");
+                self.from_address_input = dto.from_address.clone().unwrap_or_default();
+                self.from_name_input = dto
+                    .from_name
+                    .clone()
+                    .unwrap_or_else(|| "OpenBoxSync Alerts".to_string());
+                match dto.transport_kind.as_deref() {
+                    Some("http_api") => {
+                        self.transport_tab = AlertTransportUiTab::HttpApi;
+                        if let Some(p) = dto.http_provider {
+                            self.http_provider = p;
+                        }
+                        self.http_endpoint_url = dto.http_endpoint_url.clone().unwrap_or_default();
+                        self.http_auth_header_name =
+                            dto.http_auth_header_name.clone().unwrap_or_default();
+                    }
+                    Some("sendmail") => {
+                        self.transport_tab = AlertTransportUiTab::Sendmail;
+                        self.sendmail_binary_path =
+                            dto.sendmail_binary_path.clone().unwrap_or_default();
+                    }
+                    _ => {
+                        self.transport_tab = AlertTransportUiTab::Smtp;
+                        if let Some(p) = dto.smtp_preset {
+                            self.smtp_preset = p;
+                        }
+                        if let Some(ref h) = dto.smtp_host {
+                            self.smtp_host = h.clone();
+                        }
+                        if let Some(port) = dto.smtp_port {
+                            self.smtp_port = port.to_string();
+                        }
+                        if let Some(sec) = dto.smtp_security {
+                            self.smtp_security = sec;
+                        }
+                        self.smtp_username = dto.smtp_username.clone().unwrap_or_default();
+                    }
+                }
+                let hours = (dto.reminder_interval_secs / 3600).max(1);
+                self.reminder_hours_input = hours.to_string();
+                self.digest_hour_input = dto
+                    .preferred_digest_hour_local
+                    .map(|h| h.to_string())
+                    .unwrap_or_default();
+                self.send_resolved_emails = dto.send_resolved_emails;
+            } else if self.recipients_input.trim().is_empty() {
+                if let Some(ref suggested) = dto.suggested_recipient_email {
+                    self.recipients_input = suggested.clone();
+                    if self.from_address_input.trim().is_empty() {
+                        self.from_address_input = suggested.clone();
+                    }
+                    if self.smtp_username.trim().is_empty() {
+                        self.smtp_username = suggested.clone();
+                    }
+                }
+            }
+        }
+        self.status = Some(dto);
+    }
+
+    pub fn apply_smtp_preset(&mut self, preset: SmtpProviderPreset) {
+        self.smtp_preset = preset;
+        let (host, port, sec) = preset.default_host_port_security();
+        if !host.is_empty() {
+            self.smtp_host = host.to_string();
+        }
+        self.smtp_port = port.to_string();
+        self.smtp_security = sec;
+        if preset == SmtpProviderPreset::LocalRelay {
+            self.smtp_username.clear();
+            self.smtp_password.clear();
+        }
+    }
+
+    pub fn build_configure_request(&self) -> Result<AlertEmailConfigureRequest, String> {
+        let recipients: Vec<String> = self
+            .recipients_input
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if recipients.is_empty() {
+            return Err("Enter at least one recipient email address.".to_string());
+        }
+        let from_address = if self.from_address_input.trim().is_empty() {
+            if !self.smtp_username.trim().is_empty() && self.smtp_username.contains('@') {
+                self.smtp_username.trim().to_string()
+            } else {
+                recipients[0].clone()
+            }
+        } else {
+            self.from_address_input.trim().to_string()
+        };
+        let reminder_hours = self
+            .reminder_hours_input
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(24)
+            .clamp(1, 168);
+        let reminder_interval_secs = reminder_hours
+            .checked_mul(3600)
+            .unwrap_or(DEFAULT_ALERT_REMINDER_INTERVAL_SECS);
+        let preferred_digest_hour_local = if self.digest_hour_input.trim().is_empty() {
+            None
+        } else {
+            let h =
+                self.digest_hour_input.trim().parse::<u8>().map_err(|_| {
+                    "Preferred local digest hour must be a number 0..23.".to_string()
+                })?;
+            if h > 23 {
+                return Err("Preferred local digest hour must be between 0 and 23.".to_string());
+            }
+            Some(h)
+        };
+
+        let transport = match self.transport_tab {
+            AlertTransportUiTab::Smtp => {
+                let port = self.smtp_port.trim().parse::<u16>().map_err(|_| {
+                    "Enter a valid SMTP port (for example 465, 587, or 25).".to_string()
+                })?;
+                AlertTransportConfig::Smtp(SmtpConfig {
+                    host: self.smtp_host.trim().to_string(),
+                    port,
+                    security: self.smtp_security,
+                    preset: self.smtp_preset,
+                    username: (!self.smtp_username.trim().is_empty())
+                        .then(|| self.smtp_username.trim().to_string()),
+                    password: (!self.smtp_password.is_empty()).then(|| self.smtp_password.clone()),
+                })
+            }
+            AlertTransportUiTab::HttpApi => AlertTransportConfig::HttpApi(HttpEmailConfig {
+                provider: self.http_provider,
+                endpoint_url: (!self.http_endpoint_url.trim().is_empty())
+                    .then(|| self.http_endpoint_url.trim().to_string()),
+                api_key: (!self.http_api_key.trim().is_empty())
+                    .then(|| self.http_api_key.trim().to_string()),
+                auth_header_name: (!self.http_auth_header_name.trim().is_empty())
+                    .then(|| self.http_auth_header_name.trim().to_string()),
+                auth_header_value: (!self.http_auth_header_value.is_empty())
+                    .then(|| self.http_auth_header_value.clone()),
+            }),
+            AlertTransportUiTab::Sendmail => AlertTransportConfig::Sendmail(SendmailConfig {
+                binary_path: (!self.sendmail_binary_path.trim().is_empty())
+                    .then(|| self.sendmail_binary_path.trim().to_string()),
+            }),
+        };
+
+        Ok(AlertEmailConfigureRequest {
+            enabled: self.enabled,
+            recipients,
+            from_address,
+            from_name: (!self.from_name_input.trim().is_empty())
+                .then(|| self.from_name_input.trim().to_string()),
+            transport,
+            reminder_interval_secs,
+            preferred_digest_hour_local,
+            send_resolved_emails: self.send_resolved_emails,
+        })
+    }
+}
+
 pub struct UiAppState {
     pub paths: AppPaths,
     pub active_tab: ActiveTab,
@@ -1733,6 +1985,7 @@ pub struct UiAppState {
     pub hydration_status: Option<HydrationStatusDto>,
     pub hydration_form: HydrationUiForm,
     pub ignore_ui: IgnoreRulesUiState,
+    pub alert_email_ui: AlertEmailUiState,
     pub badges_status: Option<BadgesStatusDto>,
     pub path_badges: HashMap<String, PathBadgeEntry>,
     pub conflicts: Vec<ConflictSummary>,
@@ -1831,6 +2084,7 @@ impl UiAppState {
             hydration_status: None,
             hydration_form,
             ignore_ui: IgnoreRulesUiState::default(),
+            alert_email_ui: AlertEmailUiState::default(),
             badges_status: None,
             path_badges: HashMap::new(),
             conflicts: Vec::new(),
@@ -3244,6 +3498,7 @@ mod tests {
             update_status: None,
             transfer_settings: None,
             api_telemetry: None,
+            alert_email: None,
             last_sync_at: None,
             last_error: None,
         });
@@ -4064,6 +4319,7 @@ mod tests {
             update_status: None,
             transfer_settings: None,
             api_telemetry: None,
+            alert_email: None,
             last_sync_at: None,
             last_error: None,
         });
@@ -4382,6 +4638,7 @@ mod tests {
             update_status: None,
             transfer_settings: None,
             api_telemetry: None,
+            alert_email: None,
             last_sync_at: None,
             last_error: None,
             active_transfers: Vec::new(),
@@ -4701,5 +4958,33 @@ mod tests {
             tech_err.contains("run.sock"),
             "friendly_action_error must retain diagnostic socket path when show_technical is true: {tech_err}"
         );
+    }
+
+    #[test]
+    fn test_alert_email_ui_state_presets_suggestion_and_validation() {
+        let mut ui_state = AlertEmailUiState::default();
+        let dto = AlertEmailStatusDto::unconfigured(
+            0,
+            0,
+            false,
+            Some("researcher@example.edu".to_string()),
+        );
+        ui_state.apply_loaded_status(dto, false);
+        assert_eq!(ui_state.recipients_input, "researcher@example.edu");
+        assert_eq!(ui_state.from_address_input, "researcher@example.edu");
+
+        ui_state.apply_smtp_preset(SmtpProviderPreset::Microsoft365);
+        assert_eq!(ui_state.smtp_host, "smtp.office365.com");
+        assert_eq!(ui_state.smtp_port, "587");
+        assert_eq!(ui_state.smtp_security, SmtpSecurityMode::StartTls);
+
+        ui_state.digest_hour_input = "25".to_string();
+        assert!(ui_state.build_configure_request().is_err());
+
+        ui_state.digest_hour_input = "8".to_string();
+        ui_state.smtp_password = "app-password-1234".to_string();
+        let req = ui_state.build_configure_request().unwrap();
+        assert_eq!(req.preferred_digest_hour_local, Some(8));
+        assert_eq!(req.recipients, vec!["researcher@example.edu"]);
     }
 }

@@ -938,6 +938,9 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
         }
     });
 
+    ui.add_space(density.section_gap());
+    crate::views::alert_email::render_setup_alert_email_optional_card(ui, state, bridge);
+
     let path_validation =
         validate_sync_path_not_in_state_root(&state.setup.default_root_path, state.paths.root());
     ui.add_space(density.section_gap());

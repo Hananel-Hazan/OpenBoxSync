@@ -1,0 +1,1072 @@
+use super::config::AlertEmailConfig;
+use super::transport::{
+    build_transport, AlertDeliveryError, AlertEmailMessage, AlertEmailTransport,
+};
+use super::{redact_sensitive_text, sanitize_single_line};
+use crate::db::StateStore;
+use chrono::{DateTime, Duration, Local, NaiveTime, SecondsFormat, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Coalesce delay for critical daemon blockers (`10s`) so simultaneous faults bundle into one email.
+pub const CRITICAL_COALESCE_SECS: u64 = 10;
+/// Coalesce delay for batch/non-critical issues (`60s`) so 500 file rejections emit one summary email.
+pub const BATCH_COALESCE_SECS: u64 = 60;
+/// Hourly flood protection safety cap (max successful alert emails per rolling 3600s window).
+pub const MAX_ALERT_EMAILS_PER_HOUR: usize = 6;
+/// Maximum resolved incident rows retained in SQLite `alert_incidents`.
+pub const ALERT_INCIDENTS_MAX_RESOLVED_ROWS: usize = 200;
+/// Maximum delivery audit rows retained in SQLite `alert_delivery_log` (ring-buffered trigger).
+pub const ALERT_DELIVERY_LOG_MAX_ROWS: usize = 100;
+
+/// Retry backoff schedule on transient email transport failures: `5m -> 15m -> 1h`.
+pub fn delivery_retry_backoff_secs(retry_count: u32) -> u64 {
+    match retry_count {
+        0 => 5 * 60,
+        1 => 15 * 60,
+        _ => 60 * 60,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertIncidentKind {
+    AuthRequired,
+    PausedNeedsRecovery,
+    CircuitBreakerTripped,
+    WaitingForDrive,
+    DaemonError,
+    ConflictPendingUser,
+    RejectedUploads,
+    OnlineOnlyDirtyUploadFailed,
+    SyncFailurePersistent,
+    BackupSlaOverdue,
+    UnreadableScanDirs,
+    ChronicSkippedLiveFiles,
+    DaemonUnreachable,
+}
+
+impl AlertIncidentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthRequired => "auth_required",
+            Self::PausedNeedsRecovery => "paused_needs_recovery",
+            Self::CircuitBreakerTripped => "circuit_breaker_tripped",
+            Self::WaitingForDrive => "waiting_for_drive",
+            Self::DaemonError => "daemon_error",
+            Self::ConflictPendingUser => "conflict_pending_user",
+            Self::RejectedUploads => "rejected_uploads",
+            Self::OnlineOnlyDirtyUploadFailed => "online_only_dirty_upload_failed",
+            Self::SyncFailurePersistent => "sync_failure_persistent",
+            Self::BackupSlaOverdue => "backup_sla_overdue",
+            Self::UnreadableScanDirs => "unreadable_scan_dirs",
+            Self::ChronicSkippedLiveFiles => "chronic_skipped_live_files",
+            Self::DaemonUnreachable => "daemon_unreachable",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "auth_required" => Some(Self::AuthRequired),
+            "paused_needs_recovery" => Some(Self::PausedNeedsRecovery),
+            "circuit_breaker_tripped" => Some(Self::CircuitBreakerTripped),
+            "waiting_for_drive" => Some(Self::WaitingForDrive),
+            "daemon_error" => Some(Self::DaemonError),
+            "conflict_pending_user" => Some(Self::ConflictPendingUser),
+            "rejected_uploads" => Some(Self::RejectedUploads),
+            "online_only_dirty_upload_failed" => Some(Self::OnlineOnlyDirtyUploadFailed),
+            "sync_failure_persistent" => Some(Self::SyncFailurePersistent),
+            "backup_sla_overdue" => Some(Self::BackupSlaOverdue),
+            "unreadable_scan_dirs" => Some(Self::UnreadableScanDirs),
+            "chronic_skipped_live_files" => Some(Self::ChronicSkippedLiveFiles),
+            "daemon_unreachable" => Some(Self::DaemonUnreachable),
+            _ => None,
+        }
+    }
+
+    pub fn default_severity(self) -> AlertIncidentSeverity {
+        match self {
+            Self::AuthRequired
+            | Self::PausedNeedsRecovery
+            | Self::CircuitBreakerTripped
+            | Self::WaitingForDrive
+            | Self::DaemonError
+            | Self::DaemonUnreachable => AlertIncidentSeverity::Critical,
+            Self::ConflictPendingUser
+            | Self::RejectedUploads
+            | Self::OnlineOnlyDirtyUploadFailed
+            | Self::SyncFailurePersistent
+            | Self::BackupSlaOverdue
+            | Self::UnreadableScanDirs
+            | Self::ChronicSkippedLiveFiles => AlertIncidentSeverity::Warning,
+        }
+    }
+
+    pub fn coalesce_secs(self) -> u64 {
+        match self.default_severity() {
+            AlertIncidentSeverity::Critical => CRITICAL_COALESCE_SECS,
+            AlertIncidentSeverity::Warning => BATCH_COALESCE_SECS,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::AuthRequired => "Box Sign-In / Re-Authentication Required",
+            Self::PausedNeedsRecovery => "Syncing Paused — Safety Recovery Required",
+            Self::CircuitBreakerTripped => "Mass Deletion Safety Guard Triggered",
+            Self::WaitingForDrive => "Sync Folder Drive / Mount Missing",
+            Self::DaemonError => "Sync Daemon Error",
+            Self::ConflictPendingUser => "Large File Conflict Waiting for Choice",
+            Self::RejectedUploads => "Files Rejected by Box",
+            Self::OnlineOnlyDirtyUploadFailed => "Online-Only Local Edit Upload Failed",
+            Self::SyncFailurePersistent => "Repeated Sync Failures",
+            Self::BackupSlaOverdue => "Scheduled Backup Overdue",
+            Self::UnreadableScanDirs => "Unreadable Local Directories During Scan",
+            Self::ChronicSkippedLiveFiles => "Live Files Repeatedly Skipped While Changing",
+            Self::DaemonUnreachable => "OpenBoxSync Daemon Down / Unreachable",
+        }
+    }
+
+    pub fn global_key(self) -> String {
+        self.as_str().to_string()
+    }
+
+    pub fn root_key(self, root_id: i64) -> String {
+        format!("{}:root:{root_id}", self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertIncidentSeverity {
+    Warning,
+    Critical,
+}
+
+impl AlertIncidentSeverity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "warning" => Some(Self::Warning),
+            "critical" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::Warning => "WARNING",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertIncidentStatus {
+    Open,
+    Resolved,
+}
+
+impl AlertIncidentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Resolved => "resolved",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "open" => Some(Self::Open),
+            "resolved" => Some(Self::Resolved),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent SQLite record in `alert_incidents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertIncident {
+    pub incident_key: String,
+    pub kind: AlertIncidentKind,
+    pub severity: AlertIncidentSeverity,
+    pub status: AlertIncidentStatus,
+    pub sync_root_id: Option<i64>,
+    pub summary: String,
+    pub details: String,
+    pub occurrence_count: i64,
+    pub first_opened_at: String,
+    pub last_seen_at: String,
+    pub initial_notified_at: Option<String>,
+    pub last_notified_at: Option<String>,
+    pub next_notify_at: Option<String>,
+    pub retry_count: i64,
+    pub last_delivery_error: Option<String>,
+    pub snoozed_until: Option<String>,
+    pub resolved_at: Option<String>,
+    pub resolved_notified_at: Option<String>,
+    pub updated_at: String,
+}
+
+impl AlertIncident {
+    pub fn is_snoozed_at(&self, now: DateTime<Utc>) -> bool {
+        self.snoozed_until
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|until| now < until.with_timezone(&Utc))
+    }
+
+    pub fn is_due_at(&self, now: DateTime<Utc>) -> bool {
+        if self.status != AlertIncidentStatus::Open || self.is_snoozed_at(now) {
+            return false;
+        }
+        match self.next_notify_at.as_deref() {
+            Some(ts) => DateTime::parse_from_rfc3339(ts)
+                .ok()
+                .is_none_or(|due| now >= due.with_timezone(&Utc)),
+            None => true,
+        }
+    }
+}
+
+/// Public/IPC DTO mirror of [`AlertIncident`] with precomputed `snoozed` helper boolean.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertIncidentDto {
+    pub incident_key: String,
+    pub kind: AlertIncidentKind,
+    pub title: String,
+    pub severity: AlertIncidentSeverity,
+    pub status: AlertIncidentStatus,
+    pub sync_root_id: Option<i64>,
+    pub summary: String,
+    pub details: String,
+    pub occurrence_count: i64,
+    pub first_opened_at: String,
+    pub last_seen_at: String,
+    pub initial_notified_at: Option<String>,
+    pub last_notified_at: Option<String>,
+    pub next_notify_at: Option<String>,
+    pub retry_count: i64,
+    pub last_delivery_error: Option<String>,
+    pub snoozed_until: Option<String>,
+    pub snoozed: bool,
+    pub resolved_at: Option<String>,
+}
+
+impl AlertIncidentDto {
+    pub fn from_incident(inc: AlertIncident, now: DateTime<Utc>) -> Self {
+        let snoozed = inc.is_snoozed_at(now);
+        Self {
+            title: inc.kind.title().to_string(),
+            incident_key: inc.incident_key,
+            kind: inc.kind,
+            severity: inc.severity,
+            status: inc.status,
+            sync_root_id: inc.sync_root_id,
+            summary: inc.summary,
+            details: inc.details,
+            occurrence_count: inc.occurrence_count,
+            first_opened_at: inc.first_opened_at,
+            last_seen_at: inc.last_seen_at,
+            initial_notified_at: inc.initial_notified_at,
+            last_notified_at: inc.last_notified_at,
+            next_notify_at: inc.next_notify_at,
+            retry_count: inc.retry_count,
+            last_delivery_error: inc.last_delivery_error,
+            snoozed_until: inc.snoozed_until,
+            snoozed,
+            resolved_at: inc.resolved_at,
+        }
+    }
+}
+
+/// Input payload for opening or updating an active incident.
+#[derive(Debug, Clone)]
+pub struct AlertIncidentUpdate {
+    pub incident_key: String,
+    pub kind: AlertIncidentKind,
+    pub severity: AlertIncidentSeverity,
+    pub sync_root_id: Option<i64>,
+    pub summary: String,
+    pub details: String,
+    /// Optional coalesce window override (defaults to `kind.coalesce_secs()`).
+    pub coalesce_secs_override: Option<u64>,
+}
+
+impl AlertIncidentUpdate {
+    pub fn new(
+        incident_key: impl Into<String>,
+        kind: AlertIncidentKind,
+        sync_root_id: Option<i64>,
+        summary: impl Into<String>,
+        details: impl Into<String>,
+    ) -> Self {
+        Self {
+            incident_key: incident_key.into(),
+            kind,
+            severity: kind.default_severity(),
+            sync_root_id,
+            summary: redact_sensitive_text(&sanitize_single_line(&summary.into(), 320)),
+            details: redact_sensitive_text(&crate::truncate_utf8(&details.into(), 2048)),
+            coalesce_secs_override: None,
+        }
+    }
+
+    pub fn effective_coalesce_secs(&self) -> u64 {
+        self.coalesce_secs_override
+            .unwrap_or_else(|| self.kind.coalesce_secs())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertDeliveryRecord {
+    pub id: i64,
+    pub sent_at: String,
+    pub kind: String,
+    pub transport: String,
+    pub recipients: String,
+    pub incident_keys: Vec<String>,
+    pub succeeded: bool,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Pure dispatch decision produced by [`evaluate_alert_dispatch_plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertDispatchPlan {
+    /// Nothing is due right now.
+    NothingDue,
+    /// Send one consolidated email covering all active unsnoozed incidents (triggered because
+    /// at least one unsnoozed open incident is due).
+    SendOpenDigest {
+        incidents: Vec<AlertIncident>,
+        is_reminder: bool,
+        overflow_note: Option<String>,
+    },
+    /// All previously notified incidents have resolved; send one concise "All Clear" notice.
+    SendResolvedAllClear {
+        resolved_incidents: Vec<AlertIncident>,
+    },
+    /// Hourly flood cap (`MAX_ALERT_EMAILS_PER_HOUR`) reached; hold until the next window opens.
+    DeferredByHourlyCap { recent_sent_last_hour: usize },
+}
+
+/// Pure, deterministic evaluator deciding whether an alert email or "All Clear" email should be
+/// dispatched right now, enforcing burst coalescing, snooze windows, daily consolidation, and
+/// the rolling hourly flood safety cap (`MAX_ALERT_EMAILS_PER_HOUR`).
+pub fn evaluate_alert_dispatch_plan(
+    open_incidents: &[AlertIncident],
+    pending_resolved_notified: &[AlertIncident],
+    recent_successful_last_hour: usize,
+    config: &AlertEmailConfig,
+    now: DateTime<Utc>,
+) -> AlertDispatchPlan {
+    if !config.is_verified_and_active() {
+        return AlertDispatchPlan::NothingDue;
+    }
+
+    let active_unsnoozed: Vec<AlertIncident> = open_incidents
+        .iter()
+        .filter(|i| i.status == AlertIncidentStatus::Open && !i.is_snoozed_at(now))
+        .cloned()
+        .collect();
+
+    let any_due = active_unsnoozed.iter().any(|i| i.is_due_at(now));
+
+    if any_due {
+        if recent_successful_last_hour >= MAX_ALERT_EMAILS_PER_HOUR {
+            return AlertDispatchPlan::DeferredByHourlyCap {
+                recent_sent_last_hour: recent_successful_last_hour,
+            };
+        }
+        // Sort critical before warning, then oldest-first.
+        let mut consolidated = active_unsnoozed;
+        consolidated.sort_by(|a, b| {
+            b.severity
+                .cmp(&a.severity)
+                .then_with(|| a.first_opened_at.cmp(&b.first_opened_at))
+                .then_with(|| a.incident_key.cmp(&b.incident_key))
+        });
+        let is_reminder = consolidated.iter().all(|i| i.initial_notified_at.is_some());
+        let overflow_note = (recent_successful_last_hour + 1 >= MAX_ALERT_EMAILS_PER_HOUR).then(|| {
+            format!(
+                "Hourly alert cap ({MAX_ALERT_EMAILS_PER_HOUR} emails/hour) reached; further immediate updates will be batched into the next window or daily reminder."
+            )
+        });
+        return AlertDispatchPlan::SendOpenDigest {
+            incidents: consolidated,
+            is_reminder,
+            overflow_note,
+        };
+    }
+
+    // Only send "Resolved / All Clear" when NO unsnoozed open incidents remain AND at least one
+    // previously-emailed incident resolved without a resolution email yet.
+    if active_unsnoozed.is_empty()
+        && config.send_resolved_emails
+        && !pending_resolved_notified.is_empty()
+    {
+        if recent_successful_last_hour >= MAX_ALERT_EMAILS_PER_HOUR {
+            return AlertDispatchPlan::DeferredByHourlyCap {
+                recent_sent_last_hour: recent_successful_last_hour,
+            };
+        }
+        return AlertDispatchPlan::SendResolvedAllClear {
+            resolved_incidents: pending_resolved_notified.to_vec(),
+        };
+    }
+
+    AlertDispatchPlan::NothingDue
+}
+
+/// Computes the next scheduled reminder timestamp in UTC, honoring an optional preferred local
+/// digest hour (e.g. `08:00`) while guaranteeing at least `reminder_interval_secs / 2` spacing.
+pub fn compute_next_reminder_at(
+    now: DateTime<Utc>,
+    reminder_interval_secs: u64,
+    preferred_digest_hour_local: Option<u8>,
+) -> DateTime<Utc> {
+    let base_secs = reminder_interval_secs.max(super::config::MIN_ALERT_REMINDER_INTERVAL_SECS);
+    let default_next = now + Duration::seconds(base_secs as i64);
+
+    let Some(hour) = preferred_digest_hour_local.filter(|&h| h <= 23) else {
+        return default_next;
+    };
+    let Some(target_time) = NaiveTime::from_hms_opt(u32::from(hour), 0, 0) else {
+        return default_next;
+    };
+
+    let min_next = now + Duration::seconds((base_secs / 2).max(60) as i64);
+    let local_min = min_next.with_timezone(&Local);
+    let mut candidate_date = local_min.date_naive();
+    for _ in 0..3 {
+        let naive = candidate_date.and_time(target_time);
+        if let Some(local_dt) = Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&naive).latest())
+        {
+            let utc_dt = local_dt.with_timezone(&Utc);
+            if utc_dt >= min_next {
+                return utc_dt;
+            }
+        }
+        if let Some(next_day) = candidate_date.succ_opt() {
+            candidate_date = next_day;
+        } else {
+            break;
+        }
+    }
+    default_next
+}
+
+/// Parses human-friendly snooze durations (`30m`, `12h`, `7d`, `1w`, or raw seconds).
+pub fn parse_snooze_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("snooze duration cannot be empty".to_string());
+    }
+    let (num_part, mult) = if let Some(n) = s.strip_suffix('w') {
+        (n, 7 * 24 * 3600u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 24 * 3600u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1u64)
+    } else {
+        (s.as_str(), 1u64)
+    };
+    let val: u64 = num_part
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid duration `{raw}` (examples: `2h`, `24h`, `7d`, `30d`)"))?;
+    if val == 0 {
+        return Err("snooze duration must be greater than zero".to_string());
+    }
+    let secs = val
+        .checked_mul(mult)
+        .ok_or_else(|| format!("snooze duration `{raw}` is too large"))?;
+    // Cap at 365 days so timestamps stay sane.
+    Ok(secs.min(365 * 24 * 3600))
+}
+
+pub fn format_duration_brief(secs: i64) -> String {
+    let s = secs.max(0);
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        let h = s / 3600;
+        let m = (s % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else {
+        let d = s / 86_400;
+        let h = (s % 86_400) / 3600;
+        if h == 0 {
+            format!("{d}d")
+        } else {
+            format!("{d}d {h}h")
+        }
+    }
+}
+
+pub fn compose_verification_email_message(
+    config: &AlertEmailConfig,
+    recipient: &str,
+    code: &str,
+    host: &str,
+) -> AlertEmailMessage {
+    let subject = format!("[OpenBoxSync] Verification code {code} for {host}");
+    let body = format!(
+        "OpenBoxSync Alert Email Verification\n\
+         =====================================\n\n\
+         Host:      {host}\n\
+         Recipient: {recipient}\n\
+         Code:      {code}\n\n\
+         Enter this 6-digit code in OpenBoxSync to confirm alert emails reach your inbox:\n\
+           openboxsync alerts verify {code}\n\n\
+         This code expires in 15 minutes (max 5 attempts).\n\
+         If you did not request this code, you can ignore this message.\n\n\
+         --\n\
+         {}\n",
+        crate::UNOFFICIAL_NOTICE
+    );
+    AlertEmailMessage::new(
+        config.from_address.clone(),
+        config.from_name.clone(),
+        vec![recipient.to_string()],
+        subject,
+        body,
+    )
+}
+
+pub fn compose_test_alert_email_message(
+    config: &AlertEmailConfig,
+    host: &str,
+) -> AlertEmailMessage {
+    let now_str = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let subject = format!("[OpenBoxSync] Test alert email from {host}");
+    let body = format!(
+        "OpenBoxSync Test Alert\n\
+         ======================\n\n\
+         This is a test alert from OpenBoxSync v{} on host `{host}`.\n\
+         Time (UTC): {now_str}\n\
+         Transport:  {}\n\
+         Reminders:  Every {}\n\n\
+         Your verified alert email is working properly. If syncing ever encounters a persistent\n\
+         error, auth expiration, missing drive, or overdue backup, OpenBoxSync will email you\n\
+         and repeat a consolidated reminder until the issue is fixed.\n\n\
+         --\n\
+         {}\n",
+        crate::APP_VERSION,
+        config.transport.redacted_summary(),
+        format_duration_brief(config.reminder_interval_secs as i64),
+        crate::UNOFFICIAL_NOTICE
+    );
+    AlertEmailMessage::new(
+        config.from_address.clone(),
+        config.from_name.clone(),
+        config.recipients.clone(),
+        subject,
+        body,
+    )
+}
+
+pub fn compose_alert_email_message(
+    config: &AlertEmailConfig,
+    host: &str,
+    incidents: &[AlertIncident],
+    is_reminder: bool,
+    overflow_note: Option<&str>,
+    now: DateTime<Utc>,
+) -> AlertEmailMessage {
+    let has_critical = incidents
+        .iter()
+        .any(|i| i.severity == AlertIncidentSeverity::Critical);
+    let prefix = if is_reminder {
+        "Daily Reminder"
+    } else if has_critical {
+        "ACTION REQUIRED"
+    } else {
+        "Warning"
+    };
+    let subject = if incidents.len() == 1 {
+        format!(
+            "[OpenBoxSync][{prefix}] {host}: {}",
+            incidents[0].kind.title()
+        )
+    } else {
+        format!(
+            "[OpenBoxSync][{prefix}] {host}: {} unresolved sync issue(s)",
+            incidents.len()
+        )
+    };
+
+    let now_str = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut body = format!(
+        "OpenBoxSync Alert Summary ({prefix})\n\
+         ========================================\n\
+         Host:       {host}\n\
+         Version:    v{}\n\
+         Time (UTC): {now_str}\n\
+         Open Count: {}\n\n",
+        crate::APP_VERSION,
+        incidents.len()
+    );
+
+    for (idx, inc) in incidents.iter().enumerate() {
+        let open_for = DateTime::parse_from_rfc3339(&inc.first_opened_at)
+            .ok()
+            .map(|t| {
+                format_duration_brief(
+                    now.signed_duration_since(t.with_timezone(&Utc))
+                        .num_seconds(),
+                )
+            })
+            .unwrap_or_else(|| "recently".to_string());
+        body.push_str(&format!(
+            "{}. [{}] {}\n\
+                Key:         {}\n\
+                Open For:    {} (seen {} time(s))\n\
+                Summary:     {}\n",
+            idx + 1,
+            inc.severity.badge(),
+            inc.kind.title(),
+            inc.incident_key,
+            open_for,
+            inc.occurrence_count.max(1),
+            redact_sensitive_text(&inc.summary),
+        ));
+        if !inc.details.trim().is_empty() {
+            body.push_str(&format!(
+                "   Details:     {}\n",
+                redact_sensitive_text(inc.details.trim())
+            ));
+        }
+        body.push('\n');
+    }
+
+    if let Some(note) = overflow_note {
+        body.push_str(&format!("Note: {note}\n\n"));
+    }
+
+    body.push_str(&format!(
+        "Recommended next steps:\n\
+         - Inspect live sync health:   openboxsync status\n\
+         - List active alert issues:   openboxsync alerts incidents\n\
+         - Snooze a known issue:       openboxsync alerts ack <KEY> --for 7d\n\n\
+         OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved.\n\n\
+         --\n\
+         {}\n",
+        format_duration_brief(config.reminder_interval_secs as i64),
+        crate::UNOFFICIAL_NOTICE
+    ));
+
+    AlertEmailMessage::new(
+        config.from_address.clone(),
+        config.from_name.clone(),
+        config.recipients.clone(),
+        subject,
+        body,
+    )
+}
+
+pub fn compose_resolved_email_message(
+    config: &AlertEmailConfig,
+    host: &str,
+    resolved_incidents: &[AlertIncident],
+    now: DateTime<Utc>,
+) -> AlertEmailMessage {
+    let now_str = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let subject = format!("[OpenBoxSync][Resolved] {host}: All clear");
+    let mut body = format!(
+        "OpenBoxSync Resolved / All Clear\n\
+         ================================\n\
+         Host:       {host}\n\
+         Version:    v{}\n\
+         Time (UTC): {now_str}\n\n\
+         The following previously alerted issue(s) are now resolved and daily reminders have stopped:\n\n",
+        crate::APP_VERSION
+    );
+    for (idx, inc) in resolved_incidents.iter().enumerate() {
+        body.push_str(&format!(
+            "{}. {} ({})\n   Last summary: {}\n",
+            idx + 1,
+            inc.kind.title(),
+            inc.incident_key,
+            redact_sensitive_text(&inc.summary)
+        ));
+    }
+    body.push_str(&format!("\n--\n{}\n", crate::UNOFFICIAL_NOTICE));
+
+    AlertEmailMessage::new(
+        config.from_address.clone(),
+        config.from_name.clone(),
+        config.recipients.clone(),
+        subject,
+        body,
+    )
+}
+
+/// Result of running one [`dispatch_due_alert_emails`] evaluation & delivery cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertDispatchOutcome {
+    NothingDue,
+    DeferredByHourlyCap {
+        recent_sent_last_hour: usize,
+    },
+    SentOpenDigest {
+        incident_keys: Vec<String>,
+        is_reminder: bool,
+    },
+    SentResolvedAllClear {
+        incident_keys: Vec<String>,
+    },
+    DeliveryFailed {
+        incident_keys: Vec<String>,
+        error: String,
+    },
+}
+
+/// Shared end-to-end alert dispatch transaction used identically by the live daemon background
+/// loop and offline `openboxsync status --check --email-on-failure` watchdog invocations.
+///
+/// Guarantees:
+/// - `0` SQLite queries when `store.may_have_pending_alert_work()` is `false`.
+/// - Advances reminder timestamps ONLY after transport delivery returns `Ok(())`.
+/// - Persists durable backoff (`5m -> 15m -> 1h`) on transport failure so outages never drop alerts.
+/// - Records every attempt in ring-buffered `alert_delivery_log`.
+pub async fn dispatch_due_alert_emails(
+    store: &StateStore,
+    config: &AlertEmailConfig,
+    host: &str,
+    transport_override: Option<Arc<dyn AlertEmailTransport>>,
+    now: DateTime<Utc>,
+) -> Result<AlertDispatchOutcome, AlertDeliveryError> {
+    if !config.is_verified_and_active() || !store.may_have_pending_alert_work() {
+        return Ok(AlertDispatchOutcome::NothingDue);
+    }
+
+    let open_incidents = store.list_open_alert_incidents().unwrap_or_default();
+    let pending_resolved = store
+        .list_pending_resolved_alert_notifications()
+        .unwrap_or_default();
+
+    // If user disabled resolved emails, silently clear pending resolved flags so the lock-free
+    // hint returns to `false` once no open incidents remain.
+    if open_incidents.is_empty() && !config.send_resolved_emails && !pending_resolved.is_empty() {
+        let keys: Vec<String> = pending_resolved
+            .iter()
+            .map(|i| i.incident_key.clone())
+            .collect();
+        let _ = store.mark_alert_incidents_resolved_notified(&keys, now);
+        return Ok(AlertDispatchOutcome::NothingDue);
+    }
+
+    let recent_sent = store
+        .count_successful_alert_deliveries_since(now - Duration::hours(1))
+        .unwrap_or(0);
+
+    let plan =
+        evaluate_alert_dispatch_plan(&open_incidents, &pending_resolved, recent_sent, config, now);
+
+    match plan {
+        AlertDispatchPlan::NothingDue => Ok(AlertDispatchOutcome::NothingDue),
+        AlertDispatchPlan::DeferredByHourlyCap {
+            recent_sent_last_hour,
+        } => Ok(AlertDispatchOutcome::DeferredByHourlyCap {
+            recent_sent_last_hour,
+        }),
+        AlertDispatchPlan::SendOpenDigest {
+            incidents,
+            is_reminder,
+            overflow_note,
+        } => {
+            let transport = match transport_override {
+                Some(t) => t,
+                None => build_transport(&config.transport)?,
+            };
+            let keys: Vec<String> = incidents.iter().map(|i| i.incident_key.clone()).collect();
+            let delivery_kind = if is_reminder { "reminder" } else { "alert" };
+            let msg = compose_alert_email_message(
+                config,
+                host,
+                &incidents,
+                is_reminder,
+                overflow_note.as_deref(),
+                now,
+            );
+            match transport.send_email(&msg).await {
+                Ok(()) => {
+                    let next_at = compute_next_reminder_at(
+                        now,
+                        config.reminder_interval_secs,
+                        config.preferred_digest_hour_local,
+                    );
+                    let _ = store.mark_alert_incidents_delivered(&keys, next_at, now);
+                    let _ = store.record_alert_delivery(
+                        delivery_kind,
+                        transport.kind_label(),
+                        &config.recipients,
+                        &keys,
+                        true,
+                        None,
+                        None,
+                        now,
+                    );
+                    Ok(AlertDispatchOutcome::SentOpenDigest {
+                        incident_keys: keys,
+                        is_reminder,
+                    })
+                }
+                Err(err) => {
+                    let summary = err.friendly_summary();
+                    let _ = store.mark_alert_incidents_delivery_failed(&keys, &summary, now);
+                    let _ = store.record_alert_delivery(
+                        delivery_kind,
+                        transport.kind_label(),
+                        &config.recipients,
+                        &keys,
+                        false,
+                        Some(err.kind.as_str()),
+                        Some(&summary),
+                        now,
+                    );
+                    Ok(AlertDispatchOutcome::DeliveryFailed {
+                        incident_keys: keys,
+                        error: summary,
+                    })
+                }
+            }
+        }
+        AlertDispatchPlan::SendResolvedAllClear { resolved_incidents } => {
+            let transport = match transport_override {
+                Some(t) => t,
+                None => build_transport(&config.transport)?,
+            };
+            let keys: Vec<String> = resolved_incidents
+                .iter()
+                .map(|i| i.incident_key.clone())
+                .collect();
+            let msg = compose_resolved_email_message(config, host, &resolved_incidents, now);
+            match transport.send_email(&msg).await {
+                Ok(()) => {
+                    let _ = store.mark_alert_incidents_resolved_notified(&keys, now);
+                    let _ = store.record_alert_delivery(
+                        "resolved",
+                        transport.kind_label(),
+                        &config.recipients,
+                        &keys,
+                        true,
+                        None,
+                        None,
+                        now,
+                    );
+                    Ok(AlertDispatchOutcome::SentResolvedAllClear {
+                        incident_keys: keys,
+                    })
+                }
+                Err(err) => {
+                    let summary = err.friendly_summary();
+                    let _ = store.record_alert_delivery(
+                        "resolved",
+                        transport.kind_label(),
+                        &config.recipients,
+                        &keys,
+                        false,
+                        Some(err.kind.as_str()),
+                        Some(&summary),
+                        now,
+                    );
+                    Ok(AlertDispatchOutcome::DeliveryFailed {
+                        incident_keys: keys,
+                        error: summary,
+                    })
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::config::{
+        AlertEmailConfigureRequest, AlertTransportConfig, SendmailConfig,
+        DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    };
+
+    fn verified_cfg() -> AlertEmailConfig {
+        let now = Utc::now();
+        let mut cfg = AlertEmailConfigureRequest {
+            enabled: true,
+            recipients: vec!["admin@example.com".to_string()],
+            from_address: "alerts@example.com".to_string(),
+            from_name: None,
+            transport: AlertTransportConfig::Sendmail(SendmailConfig::default()),
+            reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+            preferred_digest_hour_local: None,
+            send_resolved_emails: true,
+        }
+        .into_merged_config(None)
+        .unwrap();
+        let code = cfg
+            .issue_verification_challenge("admin@example.com", now)
+            .unwrap();
+        cfg.verify_code(Some("admin@example.com"), &code, now)
+            .unwrap();
+        cfg
+    }
+
+    fn make_incident(
+        key: &str,
+        kind: AlertIncidentKind,
+        now: DateTime<Utc>,
+        due_offset_secs: i64,
+        notified: bool,
+    ) -> AlertIncident {
+        let ts = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let due =
+            (now + Duration::seconds(due_offset_secs)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        AlertIncident {
+            incident_key: key.to_string(),
+            kind,
+            severity: kind.default_severity(),
+            status: AlertIncidentStatus::Open,
+            sync_root_id: None,
+            summary: format!("Summary for {key}"),
+            details: String::new(),
+            occurrence_count: 1,
+            first_opened_at: ts.clone(),
+            last_seen_at: ts.clone(),
+            initial_notified_at: notified.then(|| ts.clone()),
+            last_notified_at: notified.then(|| ts.clone()),
+            next_notify_at: Some(due),
+            retry_count: 0,
+            last_delivery_error: None,
+            snoozed_until: None,
+            resolved_at: None,
+            resolved_notified_at: None,
+            updated_at: ts,
+        }
+    }
+
+    #[test]
+    fn test_dispatch_plan_coalesce_snooze_hourly_cap_and_all_clear() {
+        let now = Utc::now();
+        let cfg = verified_cfg();
+
+        // Not due yet (still inside coalesce window).
+        let inc1 = make_incident(
+            "auth_required",
+            AlertIncidentKind::AuthRequired,
+            now,
+            10,
+            false,
+        );
+        assert_eq!(
+            evaluate_alert_dispatch_plan(std::slice::from_ref(&inc1), &[], 0, &cfg, now),
+            AlertDispatchPlan::NothingDue
+        );
+
+        // Once due, consolidates with any other active unsnoozed incident.
+        let inc_due = make_incident(
+            "auth_required",
+            AlertIncidentKind::AuthRequired,
+            now,
+            -1,
+            false,
+        );
+        let inc_warn = make_incident(
+            "rejected_uploads:root:1",
+            AlertIncidentKind::RejectedUploads,
+            now,
+            30,
+            false,
+        );
+        match evaluate_alert_dispatch_plan(&[inc_warn, inc_due], &[], 0, &cfg, now) {
+            AlertDispatchPlan::SendOpenDigest {
+                incidents,
+                is_reminder,
+                ..
+            } => {
+                assert_eq!(incidents.len(), 2);
+                assert_eq!(incidents[0].severity, AlertIncidentSeverity::Critical);
+                assert!(!is_reminder);
+            }
+            other => panic!("expected SendOpenDigest, got {other:?}"),
+        }
+
+        // Snoozed incident suppresses reminder.
+        let mut snoozed = make_incident(
+            "auth_required",
+            AlertIncidentKind::AuthRequired,
+            now,
+            -1,
+            true,
+        );
+        snoozed.snoozed_until =
+            Some((now + Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Secs, true));
+        assert_eq!(
+            evaluate_alert_dispatch_plan(&[snoozed], &[], 0, &cfg, now),
+            AlertDispatchPlan::NothingDue
+        );
+
+        // Hourly flood cap defers delivery.
+        let inc_due2 = make_incident(
+            "daemon_error",
+            AlertIncidentKind::DaemonError,
+            now,
+            -1,
+            false,
+        );
+        assert_eq!(
+            evaluate_alert_dispatch_plan(&[inc_due2], &[], MAX_ALERT_EMAILS_PER_HOUR, &cfg, now),
+            AlertDispatchPlan::DeferredByHourlyCap {
+                recent_sent_last_hour: MAX_ALERT_EMAILS_PER_HOUR
+            }
+        );
+
+        // Resolved previously-notified incident with zero open incidents emits All Clear.
+        let mut resolved = make_incident(
+            "auth_required",
+            AlertIncidentKind::AuthRequired,
+            now,
+            -1,
+            true,
+        );
+        resolved.status = AlertIncidentStatus::Resolved;
+        resolved.resolved_at = Some(now.to_rfc3339_opts(SecondsFormat::Secs, true));
+        match evaluate_alert_dispatch_plan(&[], &[resolved], 0, &cfg, now) {
+            AlertDispatchPlan::SendResolvedAllClear { resolved_incidents } => {
+                assert_eq!(resolved_incidents.len(), 1);
+            }
+            other => panic!("expected SendResolvedAllClear, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_snooze_duration_secs() {
+        assert_eq!(parse_snooze_duration_secs("30m").unwrap(), 1800);
+        assert_eq!(parse_snooze_duration_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_snooze_duration_secs("7d").unwrap(), 7 * 86_400);
+        assert_eq!(parse_snooze_duration_secs("2w").unwrap(), 14 * 86_400);
+        assert!(parse_snooze_duration_secs("0d").is_err());
+        assert!(parse_snooze_duration_secs("abc").is_err());
+    }
+}

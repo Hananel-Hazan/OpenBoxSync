@@ -222,7 +222,12 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
             ui.add_space(density.section_gap());
 
-            // 5. Box Account & App Info
+            // 5. Verified Error Email Alerts & Daily Reminders
+            crate::views::alert_email::render_settings_alert_email_card(ui, state, bridge);
+
+            ui.add_space(density.section_gap());
+
+            // 6. Box Account & App Info
             card_frame(palette, density).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {

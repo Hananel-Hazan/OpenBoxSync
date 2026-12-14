@@ -682,6 +682,7 @@ pub(super) fn log_unreadable_scan_prefixes(store: &StateStore, root_id: i64, pre
             details_json: None,
         });
     }
+    let _ = store.record_unreadable_scan_dirs_pass(root_id, prefixes, Utc::now());
 }
 
 pub(super) fn format_tagged_filename(

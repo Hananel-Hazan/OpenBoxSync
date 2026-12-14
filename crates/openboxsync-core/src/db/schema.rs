@@ -472,4 +472,52 @@ CREATE TABLE IF NOT EXISTS global_ignore_presets (
     enabled    INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS alert_incidents (
+    incident_key         TEXT PRIMARY KEY NOT NULL,
+    kind                 TEXT NOT NULL,
+    severity             TEXT NOT NULL CHECK (severity IN ('critical', 'warning')),
+    status               TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+    sync_root_id         INTEGER REFERENCES sync_roots(id) ON DELETE SET NULL,
+    summary              TEXT NOT NULL,
+    details              TEXT NOT NULL DEFAULT '',
+    occurrence_count     INTEGER NOT NULL DEFAULT 1,
+    first_opened_at      TEXT NOT NULL,
+    last_seen_at         TEXT NOT NULL,
+    initial_notified_at  TEXT,
+    last_notified_at     TEXT,
+    next_notify_at       TEXT,
+    retry_count          INTEGER NOT NULL DEFAULT 0,
+    last_delivery_error  TEXT,
+    snoozed_until        TEXT,
+    resolved_at          TEXT,
+    resolved_notified_at TEXT,
+    updated_at           TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_incidents_status_next
+    ON alert_incidents(status, next_notify_at);
+
+CREATE TABLE IF NOT EXISTS alert_delivery_log (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    sent_at       TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    transport     TEXT NOT NULL,
+    recipients    TEXT NOT NULL,
+    incident_keys TEXT NOT NULL DEFAULT '[]',
+    succeeded     INTEGER NOT NULL CHECK (succeeded IN (0, 1)),
+    error_kind    TEXT,
+    error_message TEXT
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_alert_delivery_log_cap
+AFTER INSERT ON alert_delivery_log
+BEGIN
+    DELETE FROM alert_delivery_log
+    WHERE id IN (
+        SELECT id FROM alert_delivery_log
+        ORDER BY id DESC
+        LIMIT -1 OFFSET 100
+    );
+END;
 ";

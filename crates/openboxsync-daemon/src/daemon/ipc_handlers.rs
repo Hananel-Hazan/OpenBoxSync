@@ -853,6 +853,189 @@ impl DaemonController {
                     message,
                 },
             },
+            IpcRequest::GetAlertEmailStatus => {
+                let paths = self.paths.clone();
+                let store = Arc::clone(&self.store);
+                let required = self.enforce_headless_alert_email_on_setup;
+                let suggested = self.suggested_alert_recipient_email();
+                match tokio::task::spawn_blocking(move || {
+                    build_alert_email_status_dto(&paths, &store, required, suggested, Utc::now())
+                })
+                .await
+                {
+                    Ok(dto) => IpcResponse::Ok(IpcPayload::AlertEmailStatus(Box::new(dto))),
+                    Err(e) => IpcResponse::Error {
+                        code: "internal_error".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::ConfigureAlertEmail { config } => {
+                let paths = self.paths.clone();
+                let store = Arc::clone(&self.store);
+                let required = self.enforce_headless_alert_email_on_setup;
+                let suggested = self.suggested_alert_recipient_email();
+                match tokio::task::spawn_blocking(move || {
+                    configure_alert_email_in_paths(
+                        &paths,
+                        &store,
+                        *config,
+                        required,
+                        suggested,
+                        Utc::now(),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(dto)) => {
+                        self.wake_alert_dispatcher();
+                        self.refresh_tray().await;
+                        IpcResponse::Ok(IpcPayload::AlertEmailStatus(Box::new(dto)))
+                    }
+                    Ok(Err(err)) => IpcResponse::Error {
+                        code: err.error_code().to_string(),
+                        message: err.friendly_message(),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        code: "internal_error".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::SendAlertVerificationCode { recipient } => {
+                match send_alert_verification_codes_in_paths(
+                    &self.paths,
+                    &self.store,
+                    recipient.as_deref(),
+                    self.alert_transport_override.clone(),
+                    Utc::now(),
+                )
+                .await
+                {
+                    Ok((recipients, expires_in_secs, message)) => {
+                        IpcResponse::Ok(IpcPayload::AlertVerificationSent {
+                            recipients,
+                            expires_in_secs,
+                            message,
+                        })
+                    }
+                    Err(err) => IpcResponse::Error {
+                        code: err.error_code().to_string(),
+                        message: err.friendly_message(),
+                    },
+                }
+            }
+            IpcRequest::VerifyAlertEmailCode { recipient, code } => {
+                let paths = self.paths.clone();
+                let store = Arc::clone(&self.store);
+                let required = self.enforce_headless_alert_email_on_setup;
+                let suggested = self.suggested_alert_recipient_email();
+                match tokio::task::spawn_blocking(move || {
+                    verify_alert_email_code_in_paths(
+                        &paths,
+                        &store,
+                        recipient.as_deref(),
+                        &code,
+                        required,
+                        suggested,
+                        Utc::now(),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok((_verified_recip, dto))) => {
+                        self.wake_alert_dispatcher();
+                        self.refresh_tray().await;
+                        IpcResponse::Ok(IpcPayload::AlertEmailStatus(Box::new(dto)))
+                    }
+                    Ok(Err(err)) => IpcResponse::Error {
+                        code: err.error_code().to_string(),
+                        message: err.friendly_message(),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        code: "internal_error".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::SendTestAlertEmail => {
+                match send_test_alert_email_in_paths(
+                    &self.paths,
+                    &self.store,
+                    self.alert_transport_override.clone(),
+                    Utc::now(),
+                )
+                .await
+                {
+                    Ok(message) => {
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack { message, status })
+                    }
+                    Err(err) => IpcResponse::Error {
+                        code: err.error_code().to_string(),
+                        message: err.friendly_message(),
+                    },
+                }
+            }
+            IpcRequest::ListAlertIncidents {
+                include_resolved,
+                limit,
+            } => {
+                let store = Arc::clone(&self.store);
+                match tokio::task::spawn_blocking(move || {
+                    list_alert_incidents_dto(&store, include_resolved, limit, Utc::now())
+                })
+                .await
+                {
+                    Ok(Ok(incidents)) => IpcResponse::Ok(IpcPayload::AlertIncidents(incidents)),
+                    Ok(Err(e)) => IpcResponse::Error {
+                        code: "db_error".to_string(),
+                        message: e.to_string(),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        code: "internal_error".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::AckAlertIncident {
+                incident_key,
+                snooze_secs,
+            } => {
+                let store = Arc::clone(&self.store);
+                let dur_secs = snooze_secs
+                    .unwrap_or(DEFAULT_ALERT_REMINDER_INTERVAL_SECS)
+                    .clamp(60, 365 * 24 * 3600);
+                match tokio::task::spawn_blocking(move || {
+                    let now = Utc::now();
+                    let inc = store.snooze_alert_incident(&incident_key, dur_secs, now)?;
+                    Ok::<_, openboxsync_core::db::DbError>(AlertIncidentDto::from_incident(
+                        inc, now,
+                    ))
+                })
+                .await
+                {
+                    Ok(Ok(dto)) => {
+                        let msg = format!(
+                            "Snoozed alert incident '{}' until {}.",
+                            dto.incident_key,
+                            dto.snoozed_until.as_deref().unwrap_or("later")
+                        );
+                        IpcResponse::Ok(IpcPayload::AlertIncidentUpdated {
+                            incident: dto,
+                            message: msg,
+                        })
+                    }
+                    Ok(Err(e)) => IpcResponse::Error {
+                        code: "not_found".to_string(),
+                        message: e.to_string(),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        code: "internal_error".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
             IpcRequest::Quit => {
                 let status = self.build_status().await;
                 self.ops.cancel_active_for_shutdown();
