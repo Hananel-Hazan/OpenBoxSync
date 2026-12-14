@@ -868,12 +868,15 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(daemon_tokio_worker_threads())
         .max_blocking_threads(16)
+        .thread_stack_size(4 * 1024 * 1024)
         .thread_keep_alive(Duration::from_secs(10))
         .on_thread_park(maybe_trim_mimalloc_on_worker_park)
         .enable_all()
         .build()
         .context("failed to build Tokio runtime")?;
-    rt.block_on(async_main())
+    // Heap-allocate the top-level future so Windows' 1 MiB default main-thread stack never
+    // carries large async state machines in unoptimized debug builds.
+    rt.block_on(Box::pin(async_main()))
 }
 
 async fn async_main() -> Result<()> {
@@ -900,7 +903,7 @@ async fn async_main() -> Result<()> {
         if system_mode {
             bail!("`--ui` cannot be combined with `--system`; open `--ui` as your regular desktop user to view read-only system backup status");
         }
-        return exec_ui_helper(&paths, &cli).await;
+        return Box::pin(exec_ui_helper(&paths, &cli)).await;
     }
     if cli.command.is_none() && !cli.ui_targets.is_empty() {
         use clap::CommandFactory;
@@ -912,14 +915,22 @@ async fn async_main() -> Result<()> {
             .exit();
     }
 
+    // Box every subcommand future so `async_main`'s own state machine stays tiny (< 32 KiB)
+    // instead of summing every subcommand's unoptimized debug future onto the main thread stack.
     match cli.command {
         Some(Commands::AuthTest(args)) => {
             init_stderr_tracing();
-            run_auth_test_command(&paths, system_mode, headless_mode, args).await
+            Box::pin(run_auth_test_command(
+                &paths,
+                system_mode,
+                headless_mode,
+                args,
+            ))
+            .await
         }
         Some(Commands::Setup(args)) => {
             init_stderr_tracing();
-            run_setup_command(
+            Box::pin(run_setup_command(
                 &paths,
                 system_mode,
                 headless_mode,
@@ -929,61 +940,63 @@ async fn async_main() -> Result<()> {
                 cli.max_download_kbps,
                 cli.low_freq_interval_secs,
                 args,
-            )
+            ))
             .await
         }
         Some(Commands::Ls(args)) => {
-            run_ls_command(
+            Box::pin(run_ls_command(
                 &paths,
                 system_mode,
                 &cli.api_base_url,
                 &cli.upload_base_url,
                 args,
-            )
+            ))
             .await
         }
         Some(Commands::Roots(args)) => {
-            run_roots_command(
+            Box::pin(run_roots_command(
                 &paths,
                 system_mode,
                 &cli.api_base_url,
                 &cli.upload_base_url,
                 args,
-            )
+            ))
             .await
         }
         Some(Commands::Restore(args)) => {
-            run_restore_command(
+            Box::pin(run_restore_command(
                 &paths,
                 system_mode,
                 &cli.api_base_url,
                 &cli.upload_base_url,
                 cli.max_download_kbps,
                 args,
-            )
+            ))
             .await
         }
         Some(Commands::DeselectSubtree(args)) => {
-            run_deselect_subtree_command(
+            Box::pin(run_deselect_subtree_command(
                 &paths,
                 system_mode,
                 &cli.api_base_url,
                 &cli.upload_base_url,
                 args,
-            )
+            ))
             .await
         }
         Some(Commands::Conflicts(args)) => {
-            run_conflicts_command(
+            Box::pin(run_conflicts_command(
                 &paths,
                 system_mode,
                 &cli.api_base_url,
                 &cli.upload_base_url,
                 args,
-            )
+            ))
             .await
         }
-        Some(Commands::Recovery(args)) => run_recovery_command(&paths, system_mode, args).await,
+        Some(Commands::Recovery(args)) => {
+            Box::pin(run_recovery_command(&paths, system_mode, args)).await
+        }
         Some(Commands::Service(args)) => run_service_command(
             &paths,
             system_mode,
@@ -993,18 +1006,31 @@ async fn async_main() -> Result<()> {
             args,
         ),
         Some(Commands::Alerts(args)) => {
-            run_alerts_command(&paths, system_mode, headless_mode, &cli.api_base_url, args).await
+            Box::pin(run_alerts_command(
+                &paths,
+                system_mode,
+                headless_mode,
+                &cli.api_base_url,
+                args,
+            ))
+            .await
         }
-        Some(Commands::Config(args)) => run_config_command(&paths, system_mode, args).await,
+        Some(Commands::Config(args)) => {
+            Box::pin(run_config_command(&paths, system_mode, args)).await
+        }
         Some(Commands::Diagnostics(args)) => {
-            run_diagnostics_command(&paths, system_mode, args).await
+            Box::pin(run_diagnostics_command(&paths, system_mode, args)).await
         }
-        Some(Commands::Activity(args)) => run_activity_command(&paths, system_mode, args).await,
-        Some(Commands::Bandwidth(args)) => run_bandwidth_command(&paths, system_mode, args).await,
+        Some(Commands::Activity(args)) => {
+            Box::pin(run_activity_command(&paths, system_mode, args)).await
+        }
+        Some(Commands::Bandwidth(args)) => {
+            Box::pin(run_bandwidth_command(&paths, system_mode, args)).await
+        }
         Some(Commands::HealthCheck) => {
             paths.ensure_dirs_for_mode(system_mode)?;
             init_daemon_logging_with_format(&paths, true, log_format)?;
-            run_health_check(&paths).await
+            Box::pin(run_health_check(&paths)).await
         }
         Some(Commands::Status(args)) => {
             let allow_default_sys_fallback = cli.home.is_none()
@@ -1012,63 +1038,126 @@ async fn async_main() -> Result<()> {
                 && !paths.root().extension().is_some_and(|e| e == "home")
                 && std::env::var_os("OPENBOXSYNC_HOME").is_none()
                 && std::env::var_os("BOXSYNC_HOME").is_none();
-            run_status_command(
+            Box::pin(run_status_command(
                 &paths,
                 system_mode,
                 allow_default_sys_fallback,
                 args,
                 print_status,
-            )
+            ))
             .await
         }
         Some(Commands::Sync(args)) => {
-            run_sync_command(&paths, args, cli.no_notifications, headless_mode).await
+            Box::pin(run_sync_command(
+                &paths,
+                args,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
         }
         Some(Commands::Scan(args)) => {
-            run_ipc_command(
+            Box::pin(run_ipc_command(
                 &paths,
                 IpcRequest::Scan {
                     root_id: args.root_id,
                 },
                 args.json,
-            )
+            ))
             .await
         }
-        Some(Commands::Pause(args)) => run_ipc_command(&paths, IpcRequest::Pause, args.json).await,
-        Some(Commands::Resume(args)) => {
-            run_ipc_command(&paths, IpcRequest::Resume, args.json).await
+        Some(Commands::Pause(args)) => {
+            Box::pin(run_ipc_command(&paths, IpcRequest::Pause, args.json)).await
         }
-        Some(Commands::Cache(args)) => run_cache_command(&paths, args).await,
+        Some(Commands::Resume(args)) => {
+            Box::pin(run_ipc_command(&paths, IpcRequest::Resume, args.json)).await
+        }
+        Some(Commands::Cache(args)) => Box::pin(run_cache_command(&paths, args)).await,
         Some(Commands::Pin(args)) => {
-            run_pin_command(&paths, args, true, cli.no_notifications, headless_mode).await
+            Box::pin(run_pin_command(
+                &paths,
+                args,
+                true,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
         }
         Some(Commands::Unpin(args)) => {
-            run_pin_command(&paths, args, false, cli.no_notifications, headless_mode).await
+            Box::pin(run_pin_command(
+                &paths,
+                args,
+                false,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
         }
         Some(Commands::Unsync(args)) => {
-            run_unsync_command(&paths, args, cli.no_notifications, headless_mode).await
+            Box::pin(run_unsync_command(
+                &paths,
+                args,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
         }
-        Some(Commands::CloudHere(args)) => run_cloud_here_command(&paths, args).await,
+        Some(Commands::CloudHere(args)) => Box::pin(run_cloud_here_command(&paths, args)).await,
         Some(Commands::Refresh(args)) => {
-            run_refresh_command(&paths, args, cli.no_notifications, headless_mode).await
+            Box::pin(run_refresh_command(
+                &paths,
+                args,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
         }
-        Some(Commands::QueryBadges(args)) => run_query_badges_command(&paths, args).await,
-        Some(Commands::Badges(args)) => run_badges_command(&paths, args).await,
-        Some(Commands::Adopt(args)) => run_adopt_command(&paths, args).await,
+        Some(Commands::QueryBadges(args)) => Box::pin(run_query_badges_command(&paths, args)).await,
+        Some(Commands::Badges(args)) => Box::pin(run_badges_command(&paths, args)).await,
+        Some(Commands::Adopt(args)) => Box::pin(run_adopt_command(&paths, args)).await,
         Some(Commands::MakeOnlineOnly(args)) => {
-            run_make_online_only_command(&paths, args, cli.no_notifications, headless_mode).await
+            Box::pin(run_make_online_only_command(
+                &paths,
+                args,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
         }
         Some(Commands::RestoreLocal(args)) => {
-            run_restore_local_command(&paths, args, cli.no_notifications, headless_mode).await
+            Box::pin(run_restore_local_command(
+                &paths,
+                args,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
         }
-        Some(Commands::IncludeSubtree(args)) => run_include_subtree_command(&paths, args).await,
-        Some(Commands::RenameRoot(args)) => run_rename_root_command(&paths, args).await,
-        Some(Commands::CircuitBreaker(args)) => run_circuit_breaker_command(&paths, args).await,
-        Some(Commands::Ignore(args)) => run_ignore_command(&paths, system_mode, args).await,
-        Some(Commands::AnalyzeRoot(args)) => run_analyze_root_command(&paths, args).await,
-        Some(Commands::Update(args)) => run_update_command(&paths, args).await,
-        Some(Commands::Quit(args)) => run_ipc_command(&paths, IpcRequest::Quit, args.json).await,
-        None => run_daemon_entrypoint(paths, &cli, system_mode, headless_mode, log_format).await,
+        Some(Commands::IncludeSubtree(args)) => {
+            Box::pin(run_include_subtree_command(&paths, args)).await
+        }
+        Some(Commands::RenameRoot(args)) => Box::pin(run_rename_root_command(&paths, args)).await,
+        Some(Commands::CircuitBreaker(args)) => {
+            Box::pin(run_circuit_breaker_command(&paths, args)).await
+        }
+        Some(Commands::Ignore(args)) => {
+            Box::pin(run_ignore_command(&paths, system_mode, args)).await
+        }
+        Some(Commands::AnalyzeRoot(args)) => Box::pin(run_analyze_root_command(&paths, args)).await,
+        Some(Commands::Update(args)) => Box::pin(run_update_command(&paths, args)).await,
+        Some(Commands::Quit(args)) => {
+            Box::pin(run_ipc_command(&paths, IpcRequest::Quit, args.json)).await
+        }
+        None => {
+            Box::pin(run_daemon_entrypoint(
+                paths,
+                &cli,
+                system_mode,
+                headless_mode,
+                log_format,
+            ))
+            .await
+        }
     }
 }
 
@@ -5318,6 +5407,16 @@ mod tests {
         assert_eq!(
             p_ui_cloud.effective_ui_target_raw(),
             Some("file:///tmp/Box/Team%20Docs")
+        );
+    }
+
+    #[test]
+    fn test_async_main_future_fits_comfortably_within_windows_1mib_stack() {
+        let fut = async_main();
+        let fut_bytes = std::mem::size_of_val(&fut);
+        assert!(
+            fut_bytes < 32 * 1024,
+            "async_main() future grew to {fut_bytes} bytes (>= 32 KiB); keep subcommand futures boxed via Box::pin to prevent Windows 1 MiB stack overflows"
         );
     }
 }
