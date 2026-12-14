@@ -7,6 +7,15 @@
 
 ---
 
+## [0.5.17] — 2026-12-13
+
+### Highlights
+- **Offline & Restart-Resilient Ignore Rules + Plain-English Daemon Restart Feedback (`openboxsync-ui`):** Unified offline ignore-rule mutations (`apply_offline_ignore_mutation`) across the CLI and GUI so toggling presets, adding/removing global or per-folder ignore patterns, previewing drafts, testing paths, or running the Noisy Folder Advisor while the background daemon is restarting retries automatically and falls back directly to SQLite (`StateStore`) without losing changes or exposing raw `run.sock` socket errors.
+- **Automatic Stale-UI Detection & Seamless Relaunch Across Background/CLI Self-Updates:** Background and CLI self-updates (`ApplySelfUpdate` and offline `openboxsync update`) now detect any open `openboxsync-ui` window (`ui-instance.lock`), signal it to close cleanly before the binary swap, persist UI relaunch intent across `systemd --user` restarts (`openboxsync.service` and `openboxsync-desktop.service`), and automatically reopen any older UI window that reconnects to a newer daemon version (with strict `/proc/self/cgroup` unit matching so isolated `--home` runs never disturb a running user service).
+- **Core Engine Modularization, Shared Cross-Platform `VirtualFsCore`, `AppConfigSnapshot` & SQLite-Accelerated Folder Advisor:** Decomposed `db`, `daemon`, and `reconciler` into focused submodules, extracted the platform-neutral `VirtualFsCore` (`virtual_fs/{meta_cache,overlay_index,policy,progress}`, unifying directory/metadata caching, zero-SQLite overlay indexing, Linux `/proc` + Windows Defender/Search anti-storm classifiers, `.Trash` short-circuiting, and trailer-seek-safe hydration progress tracking for Linux `/dev/fuse` and Windows `CfApi`), introduced a versioned non-secret `AppConfigSnapshot`, and pushed `analyze_noisy_folders` file grouping into indexed SQLite C (`GROUP BY`).
+
+---
+
 ## [0.5.16] — 2026-12-13
 
 ### Highlights
