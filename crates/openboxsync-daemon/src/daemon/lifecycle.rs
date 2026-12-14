@@ -189,6 +189,53 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     let socket_path = config.paths.socket_path();
     let listener = bind_ipc_listener(&socket_path).await?;
 
+    // Publish an immediate boot `public-status.json` snapshot carrying the new PID as soon as we
+    // hold the exclusive daemon socket so non-root `openboxsync status` calls right after
+    // `systemctl restart` never observe the previous exited PID while SQLite & Box auth initialize.
+    if config.system_mode {
+        let boot_ver = config
+            .current_version_override
+            .clone()
+            .unwrap_or_else(|| openboxsync_core::APP_VERSION.to_string());
+        let prev_pub = SystemBackupPublicStatus::load_from_path(&config.paths.public_status_path());
+        let boot_pub = SystemBackupPublicStatus {
+            version: Some(boot_ver),
+            pid: std::process::id(),
+            uptime_secs: 0,
+            phase: DaemonPhase::Idle,
+            paused: false,
+            roots: prev_pub
+                .as_ref()
+                .map(|p| p.roots.clone())
+                .unwrap_or_default(),
+            fast_in_flight: 0,
+            heavy_in_flight: 0,
+            pending_conflicts: prev_pub.as_ref().map_or(0, |p| p.pending_conflicts),
+            rejected_uploads_count: prev_pub.as_ref().map_or(0, |p| p.rejected_uploads_count),
+            warnings_count: 0,
+            active_root: None,
+            active_stage: Some("starting".to_string()),
+            progress_done: None,
+            progress_total: None,
+            active_unit_completed: None,
+            active_unit_total: None,
+            rejected_uploads_by_reason: prev_pub
+                .as_ref()
+                .and_then(|p| p.rejected_uploads_by_reason.clone()),
+            queued_operations_count: 0,
+            api_requests_total: Some(0),
+            api_rate_limited_total: Some(0),
+            api_retries_total: Some(0),
+            circuit_breaker_root: None,
+            circuit_breaker_deletes: None,
+            circuit_breaker_limit: None,
+            pause_reason: None,
+            last_sync_at: prev_pub.and_then(|p| p.last_sync_at),
+            updated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        };
+        let _ = boot_pub.write_to_app_paths(&config.paths);
+    }
+
     let store = Arc::new(StateStore::open_in_app_paths_for_mode(
         &config.paths,
         config.system_mode,

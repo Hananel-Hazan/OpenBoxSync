@@ -7,6 +7,15 @@
 
 ---
 
+## [0.5.19] — 2026-12-13
+
+### Highlights
+- **Expanded Desktop IDE Extension & Electron/Chromium Cache Ignores (`ignore.rs`, `docs/CLI-AND-CONFIG.md`):** Expanded the opt-in `env_and_system_caches` preset (`CURRENT_IGNORE_PRESET_GENERATION = "v4"`, triggering a one-time checkpoint untrack sweep on upgrade) to skip reinstallable desktop IDE extension binary installs (`**/.vscode/extensions/`, `**/.vscode-insiders/extensions/`, `**/.cursor/extensions/`, `**/.windsurf/extensions/`, `**/.antigravity/extensions/`) and `.config` editor/browser caches (`Code`, `Cursor`, `cef_user_data`, `chromium`, `google-chrome` `Cache`/`CachedData`/`CachedExtensionVSIXs`/`Code Cache`/`GPUCache`/`ShaderCache`/`Safe Browsing`/`component_crx_cache`/`logs`), while preserving project `.vscode/*.json` workspace configs, `Code/User/` and `Cursor/User/` settings, and browser bookmarks/profiles.
+- **Tighter Flat-Folder Rolling Windows & Post-Window Cooperative Turn Yielding (`reconciler/backup_chunked.rs`):** Capped flat-directory rolling upload windows at `1,024` entries (`MAX_BACKUP_FLAT_DIR_WINDOW_ENTRIES`, matching coalesced small-subtree batches) and added a `BackupYieldProbe` boundary check immediately after single-window split directories complete so flat folders with `1,000–4,096` files yield punctually at 45-minute multi-root rotation boundaries.
+- **Live Checkpoint `Last Sync` Refresh, Zero-Gap System Service Restart Status & Atomic-Save `FUSE_RELEASE` Race Fix (`reconciler/backup_chunked.rs`, `daemon/lifecycle.rs`, `cli_headless.rs`, `main.rs`, `fuse_mount/ops.rs`):** Checkpointed backup uploads now refresh persisted `last_sync_at` continuously mid-turn (`30s` throttle), `--system` daemons write an immediate boot `public-status.json` carrying the new PID as soon as `run.sock` binds (prior to multi-second SQLite/Box startup validation), `openboxsync status` / `openboxsync --system status [--check]` waits gracefully across active `systemctl restart` PID handoffs, CLI `openboxsync ignore` mutations use `LONG_IPC_TIMEOUT` with transient-restart retry/fallback, and `OnlineOnly` `/dev/fuse` seals newly-created temporary writers synchronously in `FUSE_FLUSH` (while tracking flushed `LocalScratch` descriptors) so immediate `close() -> rename()` atomic editor saves never race asynchronous kernel `FUSE_RELEASE` delivery.
+
+---
+
 ## [0.5.18] — 2026-12-13
 
 ### Highlights

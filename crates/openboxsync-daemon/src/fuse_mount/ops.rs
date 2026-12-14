@@ -47,7 +47,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex};
@@ -93,6 +93,7 @@ pub(crate) enum OpenFileHandle {
     LocalScratch {
         ino: u64,
         file: Arc<StdMutex<fs::File>>,
+        flushed: Arc<AtomicBool>,
     },
 }
 
@@ -1607,6 +1608,7 @@ impl OnlineOnlyFs {
                 OpenFileHandle::LocalScratch {
                     ino,
                     file: Arc::new(StdMutex::new(f)),
+                    flushed: Arc::new(AtomicBool::new(false)),
                 }
             }
             NodeBacking::LocalDirtyOnlyFile { parent_box_id } => {
@@ -1799,6 +1801,7 @@ impl OnlineOnlyFs {
                 OpenFileHandle::LocalScratch {
                     ino,
                     file: Arc::new(StdMutex::new(file)),
+                    flushed: Arc::new(AtomicBool::new(false)),
                 },
             );
 
@@ -2334,7 +2337,8 @@ impl OnlineOnlyFs {
                     padding: 0,
                 })
             }
-            OpenFileHandle::LocalScratch { ino, file } => {
+            OpenFileHandle::LocalScratch { ino, file, flushed } => {
+                flushed.store(false, Ordering::SeqCst);
                 let new_len = {
                     let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
                     f.seek(SeekFrom::Start(offset)).map_err(io_err_to_errno)?;
@@ -2422,7 +2426,8 @@ impl OnlineOnlyFs {
                             handled_via_fh = true;
                         }
                     }
-                    Some(OpenFileHandle::LocalScratch { file, .. }) => {
+                    Some(OpenFileHandle::LocalScratch { file, flushed, .. }) => {
+                        flushed.store(false, Ordering::SeqCst);
                         let f = file.lock().unwrap_or_else(|e| e.into_inner());
                         f.set_len(new_size).map_err(io_err_to_errno)?;
                         handled_via_fh = true;
@@ -2615,21 +2620,20 @@ impl OnlineOnlyFs {
                 writer,
                 is_new_unlinked_box_id,
             } => {
-                // `FUSE_FLUSH` fires synchronously on every `close(fd)`:
-                // - When `open_cnt > 1` (`dup()`/`fork()`) or `is_new_unlinked_box_id` (newly
-                //   created temp file awaiting `120 ms` atomic-rename coalescing), only `sync_data()`
-                //   locally so we never trigger premature uploads.
-                // - On the final descriptor of an existing file (`open_cnt <= 1`), seal the staging
-                //   writer and run up to `FAST_INLINE_FLUSH_BUDGET` (`250 ms`) so fast saves and
-                //   read-only `403` preservation finish before `close()` returns while multi-second
-                //   uploads continue asynchronously without freezing desktop editors.
+                // `FUSE_FLUSH` fires synchronously on every `close(fd)` (whereas Linux VFS queues
+                // `FUSE_RELEASE` asynchronously after `close(fd)` returns):
+                // - When `open_cnt > 1` or `is_unlinked`, only `sync_data()` locally.
+                // - On the final descriptor (`open_cnt <= 1`), seal the staging writer synchronously
+                //   before `close(fd)` returns so an immediate `rename(tmp, target)` never races an
+                //   in-flight `FUSE_RELEASE`: newly-created temp files enter the `120 ms` atomic
+                //   rename coalescer, while existing files flush up to `FAST_INLINE_FLUSH_BUDGET`.
                 let (open_cnt, is_unlinked) = {
                     let meta = self.meta.lock().await;
                     meta.get(ino)
                         .map(|r| (r.open_handles, r.unlinked))
                         .unwrap_or((0, true))
                 };
-                if open_cnt > 1 || is_new_unlinked_box_id || is_unlinked {
+                if open_cnt > 1 || is_unlinked {
                     let guard = writer.lock().await;
                     if let Some(ref w) = *guard {
                         w.sync_data().map_err(hydration_err_to_errno)?;
@@ -2645,9 +2649,13 @@ impl OnlineOnlyFs {
                     };
                     if let Some(rel) = closed_rel {
                         self.refresh_overlay();
-                        let _ = self
-                            .run_flush_with_fast_budget(&rel, FAST_INLINE_FLUSH_BUDGET)
-                            .await;
+                        if is_new_unlinked_box_id {
+                            self.schedule_coalesced_new_file_flush(rel);
+                        } else {
+                            let _ = self
+                                .run_flush_with_fast_budget(&rel, FAST_INLINE_FLUSH_BUDGET)
+                                .await;
+                        }
                     }
                 }
             }
@@ -2659,9 +2667,10 @@ impl OnlineOnlyFs {
                     w.sync_data().map_err(hydration_err_to_errno)?;
                 }
             }
-            OpenFileHandle::LocalScratch { file, .. } => {
+            OpenFileHandle::LocalScratch { file, flushed, .. } => {
                 let f = file.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = f.sync_data();
+                flushed.store(true, Ordering::SeqCst);
             }
             _ => {}
         }
@@ -3652,9 +3661,11 @@ impl OnlineOnlyFs {
                 return Ok(());
             }
 
-            // If an open scratch handle (`QSaveFile`) is still open during `rename()`, flush its
-            // buffered writes and copy a scratch replica if needed before adopting into staging.
-            let adopt_src_path = if src_rec.open_handles > 0 {
+            // Distinguish a still-open scratch handle (`QSaveFile`, which renames before `close()`)
+            // from an already-`FUSE_FLUSH`ed handle whose asynchronous kernel `FUSE_RELEASE` is
+            // merely still in flight after `close()` returned (`GIO` `.goutputstream-*`).
+            let has_active_open_scratch = self.has_unflushed_open_scratch_handle(src_rec.ino).await;
+            let adopt_src_path = if has_active_open_scratch {
                 let copy_path = self
                     .hydration
                     .create_scratch_file(self.root.id)
@@ -3679,7 +3690,7 @@ impl OnlineOnlyFs {
                 .map_err(hydration_err_to_errno)?;
             self.refresh_overlay();
 
-            let (new_ino, had_open_handles) = {
+            let (new_ino, prev_open) = {
                 let mut meta = self.meta.lock().await;
                 let prev_open = meta.get(src_rec.ino).map(|r| r.open_handles).unwrap_or(0);
                 let backing = if let Some(ref spec) = dst_target_spec {
@@ -3704,10 +3715,10 @@ impl OnlineOnlyFs {
                     dst_rel.clone(),
                     backing,
                 );
-                (up_ino, prev_open > 0)
+                (up_ino, prev_open)
             };
 
-            if had_open_handles {
+            if has_active_open_scratch {
                 let _ = fs::remove_file(scratch_path);
                 self.promote_open_scratch_handles_to_staging(
                     src_rec.ino,
@@ -3718,6 +3729,15 @@ impl OnlineOnlyFs {
                 )
                 .await;
             } else {
+                if prev_open > 0 {
+                    self.retarget_open_handle_inos_and_paths(
+                        src_rec.ino,
+                        new_ino,
+                        &src_rec.rel_path,
+                        &dst_rel,
+                    )
+                    .await;
+                }
                 let _ = self
                     .run_flush_with_fast_budget(&dst_rel, FAST_INLINE_FLUSH_BUDGET)
                     .await;
@@ -4005,6 +4025,17 @@ impl OnlineOnlyFs {
         }
 
         Err(libc::EINVAL)
+    }
+
+    async fn has_unflushed_open_scratch_handle(&self, target_ino: u64) -> bool {
+        let handles = self.file_handles.lock().await;
+        handles.values().any(|h| {
+            matches!(
+                h,
+                OpenFileHandle::LocalScratch { ino, flushed, .. }
+                    if *ino == target_ino && !flushed.load(Ordering::SeqCst)
+            )
+        })
     }
 
     async fn promote_open_scratch_handles_to_staging(

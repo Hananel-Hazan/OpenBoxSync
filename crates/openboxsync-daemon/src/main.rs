@@ -4169,10 +4169,39 @@ async fn run_ignore_mutation(
     as_json: bool,
 ) -> Result<()> {
     let out = if daemon_live {
-        match IpcClient::send(sock, &IpcRequest::UpdateIgnoreRules { mutation }).await? {
-            IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(res)) => *res,
-            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
-            other => bail!("unexpected IPC response: {other:?}"),
+        let req = IpcRequest::UpdateIgnoreRules {
+            mutation: mutation.clone(),
+        };
+        let mut ipc_res = IpcClient::send_with_timeout(sock, &req, LONG_IPC_TIMEOUT).await;
+        if matches!(
+            ipc_res,
+            Err(openboxsync_core::ipc::IpcError::Connect { .. }
+                | openboxsync_core::ipc::IpcError::UnexpectedEof)
+        ) {
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                ipc_res = IpcClient::send_with_timeout(sock, &req, LONG_IPC_TIMEOUT).await;
+                if !matches!(
+                    ipc_res,
+                    Err(openboxsync_core::ipc::IpcError::Connect { .. }
+                        | openboxsync_core::ipc::IpcError::UnexpectedEof)
+                ) {
+                    break;
+                }
+            }
+        }
+        match ipc_res {
+            Ok(IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(res))) => *res,
+            Ok(IpcResponse::Error { code, message }) => bail!("daemon error [{code}]: {message}"),
+            Ok(other) => bail!("unexpected IPC response: {other:?}"),
+            Err(openboxsync_core::ipc::IpcError::Connect { .. })
+                if !is_socket_alive(sock).await =>
+            {
+                paths.ensure_dirs_for_mode(system_mode)?;
+                let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+                apply_offline_ignore_mutation(&store, mutation).map_err(|e| anyhow::anyhow!(e))?
+            }
+            Err(err) => return Err(err.into()),
         }
     } else {
         paths.ensure_dirs_for_mode(system_mode)?;
@@ -4226,12 +4255,13 @@ async fn run_analyze_root_command(paths: &AppPaths, args: AnalyzeRootArgs) -> Re
     };
 
     let dto = if daemon_live {
-        match IpcClient::send(
+        match IpcClient::send_with_timeout(
             &sock,
             &IpcRequest::AnalyzeNoisyFolders {
                 root_id: target_root_id,
                 limit: args.limit,
             },
+            LONG_IPC_TIMEOUT,
         )
         .await?
         {

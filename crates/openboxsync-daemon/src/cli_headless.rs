@@ -286,9 +286,42 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
     }
 }
 
-fn load_live_public_status(path: &Path) -> Option<SystemBackupPublicStatus> {
-    let pub_status = SystemBackupPublicStatus::load_from_path(path)?;
-    is_process_pid_alive(pub_status.pid).then_some(pub_status)
+const PUBLIC_STATUS_RESTART_RECENT_WINDOW_SECS: i64 = 45;
+const PUBLIC_STATUS_RESTART_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(250);
+const PUBLIC_STATUS_RESTART_MAX_POLLS: usize = 16;
+
+fn is_public_status_recently_updated(
+    pub_status: &SystemBackupPublicStatus,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&pub_status.updated_at)
+        .ok()
+        .is_some_and(|ts| {
+            let age_secs = (now - ts.with_timezone(&chrono::Utc)).num_seconds();
+            (-5..=PUBLIC_STATUS_RESTART_RECENT_WINDOW_SECS).contains(&age_secs)
+        })
+}
+
+async fn load_live_public_status_with_restart_grace(
+    path: &Path,
+) -> Option<SystemBackupPublicStatus> {
+    let initial = SystemBackupPublicStatus::load_from_path(path)?;
+    if is_process_pid_alive(initial.pid) {
+        return Some(initial);
+    }
+    if !is_public_status_recently_updated(&initial, chrono::Utc::now()) {
+        return None;
+    }
+    for _ in 0..PUBLIC_STATUS_RESTART_MAX_POLLS {
+        tokio::time::sleep(PUBLIC_STATUS_RESTART_POLL_INTERVAL).await;
+        if let Some(fresh) = SystemBackupPublicStatus::load_from_path(path) {
+            if is_process_pid_alive(fresh.pid) {
+                return Some(fresh);
+            }
+        }
+    }
+    None
 }
 
 pub async fn run_status_command<F>(
@@ -329,8 +362,11 @@ where
             Err(ipc_err) => {
                 // 1. Same-profile public status fallback (e.g. non-root user running
                 //    `openboxsync --system status [--json]` when `/var/lib/openboxsync/run.sock`
-                //    is `0700` owned by the `openboxsync` service user).
-                if let Some(pub_status) = load_live_public_status(&paths.public_status_path()) {
+                //    is `0700` owned by the `openboxsync` service user, including brief
+                //    `systemctl restart` startup handoff windows).
+                if let Some(pub_status) =
+                    load_live_public_status_with_restart_grace(&paths.public_status_path()).await
+                {
                     if args.json {
                         println!("{}", serde_json::to_string_pretty(&pub_status)?);
                     } else {
@@ -346,7 +382,9 @@ where
                     let default_sys_pub =
                         openboxsync_core::platform::default_system_state_root_path()
                             .join(openboxsync_core::paths::PUBLIC_SYSTEM_STATUS_FILENAME);
-                    if let Some(pub_status) = load_live_public_status(&default_sys_pub) {
+                    if let Some(pub_status) =
+                        load_live_public_status_with_restart_grace(&default_sys_pub).await
+                    {
                         if !paths.db_path().exists() {
                             print_public_system_status(
                                 &pub_status,
@@ -397,20 +435,13 @@ where
             None,
         ),
         Err(err) => {
-            if let Some(pub_status) =
-                SystemBackupPublicStatus::load_from_path(&paths.public_status_path())
-            {
-                let alive = is_process_pid_alive(pub_status.pid);
-                if alive {
-                    let v = evaluate_public_status_health_check(&pub_status, true);
-                    public_status_opt = Some(pub_status);
-                    (v, None)
-                } else {
-                    (
-                        evaluate_public_status_health_check(&pub_status, false),
-                        None,
-                    )
-                }
+            let pub_path = paths.public_status_path();
+            if let Some(live_pub) = load_live_public_status_with_restart_grace(&pub_path).await {
+                let v = evaluate_public_status_health_check(&live_pub, true);
+                public_status_opt = Some(live_pub);
+                (v, None)
+            } else if let Some(stale_pub) = SystemBackupPublicStatus::load_from_path(&pub_path) {
+                (evaluate_public_status_health_check(&stale_pub, false), None)
             } else {
                 (
                     HealthCheckVerdict {

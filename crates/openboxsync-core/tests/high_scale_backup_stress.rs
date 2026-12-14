@@ -2648,6 +2648,20 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
     fs::write(root1_dir.join("alice/.nimby/pkgs/p1"), "nim\n").unwrap();
     fs::create_dir_all(root1_dir.join("alice/.cellpose/models")).unwrap();
     fs::write(root1_dir.join("alice/.cellpose/models/cyto3"), "weights\n").unwrap();
+    fs::create_dir_all(root1_dir.join("alice/.vscode/extensions/ms-python.python")).unwrap();
+    fs::write(
+        root1_dir.join("alice/.vscode/extensions/ms-python.python/ext.js"),
+        "module.exports={};\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root1_dir.join("alice/.config/Code/Cache")).unwrap();
+    fs::write(root1_dir.join("alice/.config/Code/Cache/data_0"), "cache\n").unwrap();
+    fs::create_dir_all(root1_dir.join("alice/.config/Code/User")).unwrap();
+    fs::write(
+        root1_dir.join("alice/.config/Code/User/settings.json"),
+        "{\"editor.fontSize\":14}\n",
+    )
+    .unwrap();
 
     let now_str = format_utc(Utc::now());
     let seed_tracked = |box_id: &str, rel: &str, item_type: ItemType| {
@@ -2704,6 +2718,21 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
     );
     seed_tracked("b_nimby", "alice/.nimby/pkgs/p1", ItemType::File);
     seed_tracked("b_cell", "alice/.cellpose/models/cyto3", ItemType::File);
+    seed_tracked(
+        "b_vsext",
+        "alice/.vscode/extensions/ms-python.python/ext.js",
+        ItemType::File,
+    );
+    seed_tracked(
+        "b_codecache",
+        "alice/.config/Code/Cache/data_0",
+        ItemType::File,
+    );
+    seed_tracked(
+        "b_codeuser",
+        "alice/.config/Code/User/settings.json",
+        ItemType::File,
+    );
 
     let ckpt_key = backup_checkpoint_meta_key(root1.id);
     store
@@ -2718,7 +2747,7 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
         )
         .unwrap();
     store
-        .set_meta(&format!("ignore_preset_gen:{}", root1.id), "v2")
+        .set_meta(&format!("ignore_preset_gen:{}", root1.id), "v3")
         .unwrap();
 
     // 2. Build streaming unit `calcium` with slow heavy files in `dir_01` and fast small files in
@@ -2756,8 +2785,13 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
         )
         .unwrap();
     }
-    fs::create_dir_all(root1_dir.join("zeta")).unwrap();
-    fs::write(root1_dir.join("zeta/final.txt"), b"zeta-ok").unwrap();
+    fs::create_dir_all(root1_dir.join("zeta/split_a/sub")).unwrap();
+    fs::write(root1_dir.join("zeta/split_a/f1.txt"), b"z-a1").unwrap();
+    fs::write(root1_dir.join("zeta/split_a/f2.txt"), b"z-a2").unwrap();
+    fs::write(root1_dir.join("zeta/split_a/sub/s1.txt"), b"z-sub1").unwrap();
+    fs::write(root1_dir.join("zeta/split_a/sub/s2.txt"), b"z-sub2").unwrap();
+    fs::create_dir_all(root1_dir.join("zeta/split_b")).unwrap();
+    fs::write(root1_dir.join("zeta/split_b/final.txt"), b"zeta-ok").unwrap();
 
     fs::write(root2_dir.join("notes.md"), b"home-fast").unwrap();
 
@@ -2887,6 +2921,7 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
             && root1_id > 0
     });
 
+    assert!(store.load_persisted_last_sync_at().unwrap().is_none());
     let rep_slice1 = engine
         .reconcile_local_full_disk_diff_with_yield_hooks(&root1, Some(&yield_probe), None, None)
         .await
@@ -2895,6 +2930,10 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
     assert!(
         yield_probe.did_yield(),
         "expected BackupYieldProbe to yield cleanly after checkpointing calcium"
+    );
+    assert!(
+        store.load_persisted_last_sync_at().unwrap().is_some(),
+        "checkpointed backup progress must refresh persisted last_sync_at mid-root before root completion"
     );
     assert!(
         fast_finished_while_heavy_active.load(Ordering::SeqCst),
@@ -2912,6 +2951,8 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
         "alice/dhh_env/env/conda-meta/history",
         "alice/.nimby/pkgs/p1",
         "alice/.cellpose/models/cyto3",
+        "alice/.vscode/extensions/ms-python.python/ext.js",
+        "alice/.config/Code/Cache/data_0",
         "calcium/dir_02/custom_uv",
         "calcium/dir_02/custom_uv/pyvenv.cfg",
     ] {
@@ -2923,6 +2964,10 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
             "expected `{untracked_rel}` to be skipped/untracked"
         );
     }
+    assert!(store
+        .get_tracked_item_by_rel_path(root1.id, "alice/.config/Code/User/settings.json")
+        .unwrap()
+        .is_some());
     assert!(store
         .get_tracked_item_by_rel_path(root1.id, "alice/project_alpha/train.py")
         .unwrap()
@@ -2950,19 +2995,53 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
     ));
     store.complete_pending_operation(op2.id).unwrap();
 
-    // Now claim rotated `op1` and finish `zeta`, clearing the checkpoint cleanly!
+    // Now claim rotated `op1`: first verify single-window split-directory yield inside `zeta`
+    // (`zeta/split_a` has 2 direct files <= window_size 3, so it runs in a single final window
+    // and must still yield promptly after `planned_ckpt = post_dir_files_ckpt`), then finish `zeta`!
     let claimed_resumed = store
         .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
         .unwrap()
         .unwrap();
     assert_eq!(claimed_resumed.sync_root_id, Some(root1.id));
+    let store_for_split_yield = Arc::clone(&store);
+    let ckpt_key_for_split = ckpt_key.clone();
+    let split_dir_yield_probe = BackupYieldProbe::new(move || {
+        store_for_split_yield
+            .get_meta(&ckpt_key_for_split)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|v| v["active_unit_dir_cursor"].as_str() == Some("zeta/split_a"))
+    });
+    let rep_split_yield = engine
+        .reconcile_local_full_disk_diff_with_yield_hooks(
+            &root1,
+            Some(&split_dir_yield_probe),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_split_yield,
+        SyncRunReport::Completed { uploads: 2, .. }
+    ));
+    assert!(
+        split_dir_yield_probe.did_yield(),
+        "single-window split directory must check BackupYieldProbe right after its final window"
+    );
+    assert!(store
+        .get_tracked_item_by_rel_path(root1.id, "zeta/split_b/final.txt")
+        .unwrap()
+        .is_none());
+
     let rep_finish = engine
         .reconcile_local_full_disk_diff_with_hooks(&root1, None, None)
         .await
         .unwrap();
     assert!(matches!(
         rep_finish,
-        SyncRunReport::Completed { uploads: 1, .. }
+        SyncRunReport::Completed { uploads: 3, .. }
     ));
     assert!(store.get_meta(&ckpt_key).unwrap().is_none());
     store

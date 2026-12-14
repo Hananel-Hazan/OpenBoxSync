@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v3";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v4";
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -125,7 +125,7 @@ impl IgnorePresetId {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
             }
             Self::EnvAndSystemCaches => {
-                "Skips reinstallable Conda/Mamba/toolchain installs, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, remote IDE servers (.vscode-server/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), browser/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
+                "Skips reinstallable Conda/Mamba/toolchain installs, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
             }
         }
     }
@@ -203,6 +203,42 @@ impl IgnorePresetId {
                 "**/.m2/repository/",
                 "**/.var/app/*/cache/",
                 "**/.mozilla/firefox/*/cache2/",
+                "**/.vscode/extensions/",
+                "**/.vscode-insiders/extensions/",
+                "**/.cursor/extensions/",
+                "**/.windsurf/extensions/",
+                "**/.antigravity/extensions/",
+                "**/.config/Code/Cache/",
+                "**/.config/Code/CachedData/",
+                "**/.config/Code/CachedExtensionVSIXs/",
+                "**/.config/Code/CachedProfilesData/",
+                "**/.config/Code/Code Cache/",
+                "**/.config/Code/GPUCache/",
+                "**/.config/Code/logs/",
+                "**/.config/Cursor/Cache/",
+                "**/.config/Cursor/CachedData/",
+                "**/.config/Cursor/CachedExtensionVSIXs/",
+                "**/.config/Cursor/CachedProfilesData/",
+                "**/.config/Cursor/Code Cache/",
+                "**/.config/Cursor/GPUCache/",
+                "**/.config/Cursor/logs/",
+                "**/.config/cef_user_data/Cache/",
+                "**/.config/cef_user_data/Code Cache/",
+                "**/.config/cef_user_data/GPUCache/",
+                "**/.config/chromium/*/Cache/",
+                "**/.config/chromium/*/Code Cache/",
+                "**/.config/chromium/*/GPUCache/",
+                "**/.config/chromium/component_crx_cache/",
+                "**/.config/chromium/Safe Browsing/",
+                "**/.config/chromium/ShaderCache/",
+                "**/.config/chromium/GrShaderCache/",
+                "**/.config/google-chrome/*/Cache/",
+                "**/.config/google-chrome/*/Code Cache/",
+                "**/.config/google-chrome/*/GPUCache/",
+                "**/.config/google-chrome/component_crx_cache/",
+                "**/.config/google-chrome/Safe Browsing/",
+                "**/.config/google-chrome/ShaderCache/",
+                "**/.config/google-chrome/GrShaderCache/",
                 "**/.claude/cache/",
                 "**/.claude/file-history/",
                 "**/.claude/backups/",
@@ -1509,6 +1545,37 @@ build/
                 "alice/.mozilla/firefox/abcd.default/cache2/entries/01",
                 false,
             ),
+            (".vscode/extensions/ms-python.python/dist/ext.js", false),
+            (
+                "alice/.vscode/extensions/ms-python.python/dist/ext.js",
+                false,
+            ),
+            ("alice/.cursor/extensions/anysphere.pyright/ext.js", false),
+            ("alice/.antigravity/extensions/lang/server.js", false),
+            (".config/Code/Cache/Cache_Data/data_0", false),
+            ("alice/.config/Code/Cache/Cache_Data/data_0", false),
+            (
+                "alice/.config/Code/CachedExtensionVSIXs/pylance.vsix",
+                false,
+            ),
+            ("alice/.config/Code/Code Cache/js/index", false),
+            (
+                "alice/.config/Code/logs/20261213/window1/exthost.log",
+                false,
+            ),
+            ("alice/.config/Cursor/CachedData/abc/bundle.js", false),
+            ("alice/.config/cef_user_data/GPUCache/data_1", false),
+            ("alice/.config/chromium/Default/Cache/f_0001", false),
+            (
+                "alice/.config/chromium/Safe Browsing/UrlSoceng.store",
+                false,
+            ),
+            ("alice/.config/chromium/component_crx_cache/item.crx", false),
+            (
+                "alice/.config/google-chrome/Profile 1/Code Cache/js/0",
+                false,
+            ),
+            ("alice/.config/google-chrome/ShaderCache/data_0", false),
         ] {
             assert!(
                 filter.should_ignore_local(path, is_dir),
@@ -1520,6 +1587,14 @@ build/
             ("bob/project/train.py", false),
             ("bob/environment.yml", false),
             ("data/experiment_01/results.csv", false),
+            ("alice/my_project/.vscode/settings.json", false),
+            ("alice/my_project/.vscode/launch.json", false),
+            (".vscode/tasks.json", false),
+            ("alice/.config/Code/User/settings.json", false),
+            ("alice/.config/Code/User/keybindings.json", false),
+            ("alice/.config/Cursor/User/settings.json", false),
+            ("alice/.config/chromium/Default/Bookmarks", false),
+            ("alice/.config/google-chrome/Default/Preferences", false),
             ("alice/.claude/CLAUDE.md", false),
             ("alice/.claude/settings.json", false),
             ("alice/.claude/skills/custom/SKILL.md", false),

@@ -1777,6 +1777,58 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
         let check_json: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
         assert_eq!(check_json["healthy"], true);
         assert_eq!(check_json["exit_code"], 0);
+
+        // 2. Old dead PID (`updated_at` hours ago) fails immediately without waiting 4s.
+        let dead_pid = u32::MAX - 1;
+        let mut stale_old = pub_snap.clone();
+        stale_old.pid = dead_pid;
+        stale_old.updated_at = "2026-12-12T00:00:00Z".to_string();
+        stale_old.write_to_app_paths(&paths).unwrap();
+        let t_old = std::time::Instant::now();
+        let old_out = headless_cli_cmd(&state_dir, "http://127.0.0.1:9")
+            .args(["--system", "status"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!old_out.status.success());
+        assert!(
+            t_old.elapsed() < Duration::from_secs(2),
+            "old stopped public-status.json must fail without restart grace delay"
+        );
+
+        // 3. Recent dead PID (`updated_at` = now, during `systemctl restart`) waits gracefully for
+        //    the restarted service PID to write its boot snapshot and succeeds cleanly!
+        let mut restarting_snap = pub_snap.clone();
+        restarting_snap.pid = dead_pid;
+        restarting_snap.updated_at =
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        restarting_snap.write_to_app_paths(&paths).unwrap();
+
+        let paths_bg = paths.clone();
+        let mut booted_snap = pub_snap.clone();
+        booted_snap.version = Some("0.5.19".to_string());
+        booted_snap.pid = std::process::id();
+        booted_snap.active_stage = Some("starting".to_string());
+        let writer_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            booted_snap.updated_at =
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            booted_snap.write_to_app_paths(&paths_bg).unwrap();
+        });
+
+        let grace_out = headless_cli_cmd(&state_dir, "http://127.0.0.1:9")
+            .args(["--system", "status"])
+            .output()
+            .await
+            .unwrap();
+        writer_task.await.unwrap();
+        assert!(
+            grace_out.status.success(),
+            "restart grace status failed: {}",
+            String::from_utf8_lossy(&grace_out.stderr)
+        );
+        let grace_txt = String::from_utf8_lossy(&grace_out.stdout);
+        assert!(grace_txt.contains("v0.5.19"));
     }
 
     let _ = fs::set_permissions(paths.socket_path(), fs::Permissions::from_mode(0o600));
