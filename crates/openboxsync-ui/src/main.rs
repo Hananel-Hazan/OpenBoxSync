@@ -1203,6 +1203,136 @@ impl OpenBoxSyncUiApp {
                         ));
                     }
                 },
+                UiEvent::ConfigProfileExported(res) => {
+                    self.state.ops_tools_ui.profile_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            self.state.ops_tools_ui.profile_feedback = Some((true, msg));
+                        }
+                        Err(err) => {
+                            self.state.ops_tools_ui.profile_feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::ConfigProfileDryRunReady {
+                    source_path,
+                    result,
+                } => {
+                    self.state.ops_tools_ui.profile_busy = false;
+                    match result {
+                        Ok((snap, rep)) => {
+                            let ok = rep.valid;
+                            let summary = if ok {
+                                format!(
+                                    "Validation passed: {} preference change(s), {} folder(s) planned.",
+                                    rep.preferences_changed.len(),
+                                    rep.root_plans.len()
+                                )
+                            } else {
+                                format!(
+                                    "Validation found {} error(s); no settings were changed.",
+                                    rep.error_count()
+                                )
+                            };
+                            self.state.ops_tools_ui.profile_dry_run_preview =
+                                Some((source_path, *snap, *rep));
+                            self.state.ops_tools_ui.profile_feedback = Some((ok, summary));
+                        }
+                        Err(err) => {
+                            self.state.ops_tools_ui.profile_dry_run_preview = None;
+                            self.state.ops_tools_ui.profile_feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::ConfigProfileImported(res) => {
+                    self.state.ops_tools_ui.profile_busy = false;
+                    match res {
+                        Ok(rep) => {
+                            let msg = format!(
+                                "Applied profile: {} preference change(s), {} folder(s) created, {} updated.",
+                                rep.preferences_changed.len(),
+                                rep.roots_created,
+                                rep.roots_updated
+                            );
+                            self.state.ops_tools_ui.profile_dry_run_preview = None;
+                            self.state.ops_tools_ui.profile_feedback = Some((true, msg));
+                            self.bridge.refresh_status();
+                            self.bridge.refresh_hydration_status();
+                            self.bridge.refresh_ignore_rules();
+                        }
+                        Err(err) => {
+                            self.state.ops_tools_ui.profile_feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::DiagnosticBundleExported(res) => {
+                    self.state.ops_tools_ui.diag_busy = false;
+                    match res {
+                        Ok(rep) => {
+                            self.state.ops_tools_ui.diag_feedback = Some((
+                                true,
+                                format!(
+                                    "Saved privacy-safe report ({} file(s), {}) to {}",
+                                    rep.included_files.len(),
+                                    crate::state::format_bytes(rep.bytes_written as i64),
+                                    rep.output_path
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            self.state.ops_tools_ui.diag_feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::ActivityHistoryLoaded(res) => {
+                    self.state.activity_dashboard_ui.loading = false;
+                    self.state.activity_dashboard_ui.loaded_once = true;
+                    match res {
+                        Ok(snap) => {
+                            self.state.activity_dashboard_ui.snapshot = Some(*snap);
+                        }
+                        Err(err) => {
+                            self.state.activity_dashboard_ui.feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::RetryFailedItemsCompleted(res) => {
+                    self.state.activity_dashboard_ui.retrying = false;
+                    match res {
+                        Ok((_retried, _roots, msg)) => {
+                            self.state.activity_dashboard_ui.feedback = Some((true, msg));
+                            let filter = self.state.activity_dashboard_ui.filter;
+                            let search = self.state.activity_dashboard_ui.search.trim().to_string();
+                            self.bridge.query_activity_history(
+                                filter,
+                                (!search.is_empty()).then_some(search),
+                                250,
+                            );
+                            self.bridge.refresh_status();
+                        }
+                        Err(err) => {
+                            self.state.activity_dashboard_ui.feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
             }
         }
     }

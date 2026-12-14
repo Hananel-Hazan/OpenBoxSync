@@ -18,12 +18,13 @@ use openboxsync_core::box_api::DEFAULT_BOX_UPLOAD_BASE_URL;
 use openboxsync_core::db::{ActivityEntry, StateStore, SyncMode};
 use openboxsync_core::ipc::{
     apply_offline_ignore_mutation, build_ignore_rules_snapshot, evaluate_ignore_path_test,
-    AdoptionJobState, BadgesStatusDto, BoxFolderListing, ConflictResolutionDto, ConflictSummary,
-    DaemonStatus, DeselectDirtyPolicyDto, HydrationStatusDto, IgnorePathTestResultDto,
-    IgnoreRuleMutation, IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload,
-    IpcRequest, IpcResponse, NoisyFolderAdvisorDto, NotificationMode, PathBadgeEntry,
-    RecoveryAction, RootStatusSummary, SystemCheckInfo, UnsyncedRemoteFolderEntryDto,
-    UnsyncedRemoteFoldersDto, UpdateStatusDto,
+    ActivityHistoryFilter, ActivityHistorySnapshotDto, AdoptionJobState, AppConfigSnapshot,
+    BadgesStatusDto, BoxFolderListing, ConfigImportDryRunReport, ConflictResolutionDto,
+    ConflictSummary, DaemonStatus, DeselectDirtyPolicyDto, DiagnosticBundleReport,
+    HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation, IgnoreRulesSnapshotDto,
+    IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
+    NoisyFolderAdvisorDto, NotificationMode, PathBadgeEntry, RecoveryAction, RootStatusSummary,
+    SystemCheckInfo, UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto, UpdateStatusDto,
 };
 pub use openboxsync_core::ipc::{
     send_ui_activation_signal, UiActivationSignal, UI_ACTIVATE_FILENAME, UI_INSTANCE_LOCK_FILENAME,
@@ -264,6 +265,15 @@ pub enum UiEvent {
     AlertTestEmailSent(Result<String, String>),
     AlertIncidentsLoaded(Result<Vec<openboxsync_core::alerts::AlertIncidentDto>, String>),
     AlertIncidentAcked(Result<(openboxsync_core::alerts::AlertIncidentDto, String), String>),
+    ConfigProfileExported(Result<String, String>),
+    ConfigProfileDryRunReady {
+        source_path: String,
+        result: Result<(Box<AppConfigSnapshot>, Box<ConfigImportDryRunReport>), String>,
+    },
+    ConfigProfileImported(Result<Box<ConfigImportDryRunReport>, String>),
+    DiagnosticBundleExported(Result<DiagnosticBundleReport, String>),
+    ActivityHistoryLoaded(Result<Box<ActivityHistorySnapshotDto>, String>),
+    RetryFailedItemsCompleted(Result<(usize, usize, String), String>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -2362,6 +2372,268 @@ impl IpcBridge {
                 Err(e) => Err(e.to_string()),
             };
             let _ = tx.send(UiEvent::AlertIncidentAcked(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn export_config_profile(&self, dest_path: PathBuf) {
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let snap_res: Result<AppConfigSnapshot, String> =
+                match IpcClient::send(&sock, &IpcRequest::ExportConfigSnapshot).await {
+                    Ok(IpcResponse::Ok(IpcPayload::ConfigSnapshot(snap))) => Ok(*snap),
+                    Ok(IpcResponse::Error { message, .. }) => Err(message),
+                    Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                    Err(_) => tokio::task::spawn_blocking(move || {
+                        let store =
+                            StateStore::open_in_app_paths(&paths).map_err(|e| e.to_string())?;
+                        store
+                            .export_config_snapshot(&paths)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string())),
+                };
+            let res = match snap_res {
+                Ok(snap) => {
+                    let dest_clone = dest_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let json = serde_json::to_vec_pretty(&snap).map_err(|e| e.to_string())?;
+                        openboxsync_core::paths::write_file_atomic_preserve_dir(
+                            &dest_clone,
+                            &json,
+                            0o600,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        Ok::<_, String>(format!(
+                            "Exported non-secret profile ({} folder(s)) to {}",
+                            snap.roots.len(),
+                            dest_clone.display()
+                        ))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(UiEvent::ConfigProfileExported(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn dry_run_import_config_profile(&self, source_path: PathBuf, include_roots: bool) {
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        let src_str = source_path.display().to_string();
+        self.rt.spawn(async move {
+            let parsed = tokio::task::spawn_blocking(move || {
+                let raw = std::fs::read_to_string(&source_path)
+                    .map_err(|e| format!("Could not read profile file: {e}"))?;
+                serde_json::from_str::<AppConfigSnapshot>(&raw)
+                    .map_err(|e| format!("Invalid profile JSON: {e}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+
+            let result = match parsed {
+                Ok(snap) => {
+                    let req_snap = snap.clone();
+                    let rep_res = match IpcClient::send(
+                        &sock,
+                        &IpcRequest::ImportConfigSnapshot {
+                            snapshot: Box::new(req_snap),
+                            dry_run: true,
+                            include_roots,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(IpcResponse::Ok(IpcPayload::ConfigImportReport(rep))) => Ok(rep),
+                        Ok(IpcResponse::Error { message, .. }) => Err(message),
+                        Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                        Err(_) => {
+                            let snap_off = snap.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let store = StateStore::open_in_app_paths(&paths)
+                                    .map_err(|e| e.to_string())?;
+                                store
+                                    .validate_and_import_config_snapshot(
+                                        &paths,
+                                        &snap_off,
+                                        true,
+                                        include_roots,
+                                    )
+                                    .map(Box::new)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        }
+                    };
+                    rep_res.map(|rep| (Box::new(snap), rep))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(UiEvent::ConfigProfileDryRunReady {
+                source_path: src_str,
+                result,
+            });
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn apply_imported_config_profile(&self, snapshot: AppConfigSnapshot, include_roots: bool) {
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(
+                &sock,
+                &IpcRequest::ImportConfigSnapshot {
+                    snapshot: Box::new(snapshot.clone()),
+                    dry_run: false,
+                    include_roots,
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::ConfigImportReport(rep))) => Ok(rep),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(_) => tokio::task::spawn_blocking(move || {
+                    let store = StateStore::open_in_app_paths(&paths).map_err(|e| e.to_string())?;
+                    store
+                        .validate_and_import_config_snapshot(
+                            &paths,
+                            &snapshot,
+                            false,
+                            include_roots,
+                        )
+                        .map(Box::new)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string())),
+            };
+            let _ = tx.send(UiEvent::ConfigProfileImported(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn export_diagnostic_bundle(&self, output_path: PathBuf, include_perf: bool) {
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send_with_timeout(
+                &sock,
+                &IpcRequest::ExportDiagnosticBundle {
+                    output_path: output_path.display().to_string(),
+                    include_perf,
+                },
+                LONG_IPC_TIMEOUT,
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::DiagnosticBundleExported(rep))) => Ok(rep),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(_) => tokio::task::spawn_blocking(move || {
+                    let store = StateStore::open_in_app_paths(&paths).map_err(|e| e.to_string())?;
+                    openboxsync_core::diagnostics::export_diagnostic_bundle_zip(
+                        &paths,
+                        &store,
+                        None,
+                        &output_path,
+                        &openboxsync_core::diagnostics::DiagnosticBundleOptions { include_perf },
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string())),
+            };
+            let _ = tx.send(UiEvent::DiagnosticBundleExported(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn query_activity_history(
+        &self,
+        filter: ActivityHistoryFilter,
+        search: Option<String>,
+        limit: usize,
+    ) {
+        let sock = self.paths.socket_path();
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(
+                &sock,
+                &IpcRequest::QueryActivityHistory {
+                    filter,
+                    search: search.clone(),
+                    limit,
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::ActivityHistory(snap))) => Ok(snap),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(_) => tokio::task::spawn_blocking(move || {
+                    let store = StateStore::open_in_app_paths(&paths).map_err(|e| e.to_string())?;
+                    store
+                        .query_activity_history(filter, search.as_deref(), limit)
+                        .map(Box::new)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string())),
+            };
+            let _ = tx.send(UiEvent::ActivityHistoryLoaded(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn retry_failed_items(&self, root_id: Option<i64>, rel_paths: Vec<String>) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res =
+                match IpcClient::send(&sock, &IpcRequest::RetryFailedItems { root_id, rel_paths })
+                    .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::RetryFailedItemsResult {
+                        retried_items,
+                        roots_queued,
+                        message,
+                    })) => Ok((retried_items, roots_queued, message)),
+                    Ok(IpcResponse::Error { message, .. }) => Err(message),
+                    Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                    Err(e) => Err(e.to_string()),
+                };
+            let _ = tx.send(UiEvent::RetryFailedItemsCompleted(res));
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
             }

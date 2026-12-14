@@ -7,6 +7,16 @@
 
 ---
 
+## [0.5.25] — 2026-12-14
+
+### Highlights
+- **Cross-Platform Self-Update for Headless Linux & Windows + Automatic Post-Start Rollback (`archive.rs`, `updater.rs`, `daemon/{mod,lifecycle,ipc_handlers}.rs`, `main.rs`):** Extended SHA-256-verified in-place self-updating beyond Linux `.AppImage` to standalone headless Linux archives (`openboxsync-headless-{x86_64,aarch64}.tar.gz`, ELF64-verified) and Windows portable installs (`OpenBoxSync-windows-x86_64.zip`, PE32+-verified with running-executable rename-aside swap) using a pure-Rust zero-C-dependency `.tar.gz`/`.zip` module (`flate2` + `crc32fast`, preserving the 4-lib `glibc`-only daemon link gate). Added a `--binary-path` alias for `--appimage-path`, post-relaunch IPC health verification (`verify_post_swap_or_rollback` + daemon relaunch monitor), automatic restoration from sibling `.<name>.prev` backups if a newly swapped binary crashes on startup, and automatic startup cleanup of stale `.prev`/`.new`/`.dl`/`.broken` artifacts across all install types.
+- **Versioned Non-Secret Settings Export & Dry-Run Validated Import (`db/config_snapshot.rs`, `ipc.rs`, `daemon/ops_tools.rs`, `cli_ops.rs`, `views/settings_ops.rs`):** Added `openboxsync config export <FILE> [--json]`, `openboxsync config import <FILE> [--dry-run] [--no-roots] [--json]`, live IPC (`ExportConfigSnapshot` / `ImportConfigSnapshot`), and GUI **Settings → Export / Import Profile** directly on `AppConfigSnapshot`. Strictly excludes OAuth/CCG/JWT tokens, client secrets, private keys, alert passwords, and machine/root UUID markers; validates schema version, ignore patterns, custom hydration cache overlap, root path overlaps, and missing parent directories during `--dry-run` with zero SQLite writes on validation failure, and applies runtime preferences live to the running daemon.
+- **One-Click Privacy-Safe Diagnostic `.zip` Bundle (`diagnostics.rs`, `ipc.rs`, `daemon/ops_tools.rs`, `cli_ops.rs`, `views/settings_ops.rs`):** Added `openboxsync diagnostics export <ZIP> [--include-perf] [--json]` and GUI **Settings → Export Diagnostic Report** packaging `manifest.json`, `system_info.json`, scrubbed `daemon_status.json`, `sqlite_stats.json` (`PRAGMA quick_check`, journal/page metrics, file sizes, bounded table row counts), `alert_health.json`, scrubbed rotating logs (`logs/openboxsync.log` & `.1`), and opt-in strictly path-free `perf_telemetry.json`. Automatically scrubs OAuth/CCG/JWT tokens, SMTP/API credentials, signed Box download URLs, email addresses, OS user home paths, sync root paths, and private filenames across every entry.
+- **Searchable Activity & Error History Dashboard + Targeted Scoped Retry (`db/alerts.rs`, `ipc.rs`, `daemon/ops_tools.rs`, `cli_ops.rs`, `views/activity.rs`):** Added `openboxsync activity [--filter all|uploads|downloads|errors|skipped] [--search <TEXT>] [--limit N] [--retry-failed] [--root-id ID] [--json]` and upgraded the desktop **Activity & Errors** view with live bucket counters, case-insensitive search across bounded `activity_log` + `rejected_uploads` + open `alert_incidents`, per-row retry buttons, and 1-click **Retry Failed Items** that clears matching rejections/dirty errors and queues strictly scoped `LocalWatchSync` / `FlushOnlineDirty` retries without ever triggering a full-root recrawl.
+
+---
+
 ## [0.5.24] — 2026-12-14
 
 ### Highlights

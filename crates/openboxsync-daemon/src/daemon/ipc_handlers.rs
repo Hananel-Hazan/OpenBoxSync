@@ -664,11 +664,13 @@ impl DaemonController {
                 }
             }
             IpcRequest::CheckForUpdates { ignore_skipped } => {
-                match check_for_updates(
+                let install_kind = self.effective_update_install_kind(None);
+                match check_for_updates_for_kind(
                     &self.store,
                     &self.updater_config,
                     &self.current_version,
                     self.appimage_path_override.as_deref(),
+                    install_kind,
                     ignore_skipped,
                 )
                 .await
@@ -704,10 +706,11 @@ impl DaemonController {
                     }
                 }
                 self.refresh_tray().await;
-                let dto = load_cached_update_status(
+                let dto = load_cached_update_status_for_target(
                     &self.store,
                     &self.current_version,
                     self.appimage_path_override.as_deref(),
+                    self.allow_standalone_self_update(),
                 );
                 IpcResponse::Ok(IpcPayload::UpdateStatus(dto))
             }
@@ -1035,6 +1038,33 @@ impl DaemonController {
                         message: e.to_string(),
                     },
                 }
+            }
+            IpcRequest::ExportConfigSnapshot => self.handle_export_config_snapshot().await,
+            IpcRequest::ImportConfigSnapshot {
+                snapshot,
+                dry_run,
+                include_roots,
+            } => {
+                self.handle_import_config_snapshot(snapshot, dry_run, include_roots)
+                    .await
+            }
+            IpcRequest::ExportDiagnosticBundle {
+                output_path,
+                include_perf,
+            } => {
+                self.handle_export_diagnostic_bundle(output_path, include_perf)
+                    .await
+            }
+            IpcRequest::QueryActivityHistory {
+                filter,
+                search,
+                limit,
+            } => {
+                self.handle_query_activity_history(filter, search, limit)
+                    .await
+            }
+            IpcRequest::RetryFailedItems { root_id, rel_paths } => {
+                self.handle_retry_failed_items(root_id, rel_paths).await
             }
             IpcRequest::Quit => {
                 let status = self.build_status().await;

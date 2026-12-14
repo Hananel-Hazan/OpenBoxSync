@@ -1,13 +1,16 @@
 use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
+#[cfg(test)]
+use crate::state::ActivityFilter;
 use crate::state::{
     describe_recovery_issue, format_bytes, validate_sync_path_not_in_state_root, ActiveTab,
-    ActivityFilter, UiAppState,
+    UiAppState,
 };
 use crate::theme::{
-    callout_frame, card_frame, format_friendly_timestamp, muted_text, primary_button,
-    section_title, status_pill, throttled_activity_indicator, Tone,
+    callout_frame, card_frame, muted_text, primary_button, section_title, status_pill,
+    throttled_activity_indicator, Tone,
 };
+#[cfg(test)]
 use openboxsync_core::db::{ActivityEntry, ActivityLevel};
 use openboxsync_core::ipc::{CircuitBreakerReport, DaemonPhase, RecoveryAction};
 use openboxsync_core::startup::RecoveryIssue;
@@ -77,7 +80,6 @@ pub fn render_safety_and_log(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
 fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
     let palette = state.palette();
     let density = state.density();
-    let show_tech = state.show_technical();
 
     let status_opt = state.daemon_status.clone();
 
@@ -269,177 +271,8 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
 
     ui.add_space(density.section_gap());
 
-    // 2. Filterable & Searchable Activity Log Card
-    card_frame(palette, density).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            section_title(ui, density, "Activity History");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("↻ Refresh").clicked() {
-                    bridge.refresh_activity();
-                }
-            });
-        });
-        ui.add_space(density.row_gap());
-
-        // Filter pills + search input
-        ui.horizontal_wrapped(|ui| {
-            for f in [
-                ActivityFilter::All,
-                ActivityFilter::Transfers,
-                ActivityFilter::Warnings,
-            ] {
-                ui.selectable_value(&mut state.activity_filter, f, f.label());
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut state.activity_search)
-                    .hint_text("🔍 Search history...")
-                    .desired_width(210.0),
-            );
-            if !state.activity_search.is_empty() && ui.small_button("Clear").clicked() {
-                state.activity_search.clear();
-            }
-        });
-
-        ui.add_space(density.row_gap());
-        ui.separator();
-        ui.add_space(4.0);
-
-        let search_lower = state.activity_search.trim().to_lowercase();
-        let filtered: Vec<&ActivityEntry> = state
-            .activity
-            .iter()
-            .filter(|e| activity_matches_filter(e, state.activity_filter, &search_lower))
-            .collect();
-
-        if filtered.is_empty() {
-            let empty_msg = if state.activity.is_empty() {
-                "No activity recorded yet."
-            } else {
-                "No activity entries match your filter."
-            };
-            muted_text(ui, palette, empty_msg);
-        } else {
-            let max_h = (ui.available_height() - 20.0).clamp(180.0, 340.0);
-            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(24.0);
-            let mut toggled_detail_id: Option<i64> = None;
-            let selected_detail_id = state.selected_activity_detail_id;
-
-            egui::ScrollArea::vertical()
-                .id_salt("activity_log_inner_scroll")
-                .max_height(max_h)
-                .auto_shrink([false, false])
-                .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
-                    for entry in &filtered[row_range] {
-                        let (badge_lbl, tone) = match entry.level {
-                            ActivityLevel::Debug => ("Debug", Tone::Neutral),
-                            ActivityLevel::Info => {
-                                (friendly_category(&entry.category, show_tech), Tone::Info)
-                            }
-                            ActivityLevel::Warn => ("Warning", Tone::Warning),
-                            ActivityLevel::Error => ("Error", Tone::Danger),
-                        };
-                        let has_details = entry.details_json.is_some()
-                            && (entry.category == "circuit_breaker" || show_tech);
-                        let is_selected = selected_detail_id == Some(entry.id);
-
-                        ui.horizontal(|ui| {
-                            status_pill(ui, palette, tone, badge_lbl);
-                            if has_details {
-                                let lbl = if is_selected { "Hide" } else { "Details" };
-                                if ui.small_button(lbl).clicked() {
-                                    toggled_detail_id = Some(entry.id);
-                                }
-                            }
-                            let msg_cached = bidi_cached(&entry.message);
-                            ui.add(egui::Label::new(msg_cached.as_ref()).truncate())
-                                .on_hover_text(msg_cached.as_ref());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let time_display = if show_tech {
-                                        entry.created_at.clone()
-                                    } else {
-                                        format_friendly_timestamp(&entry.created_at)
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(time_display)
-                                            .color(palette.text_muted)
-                                            .small(),
-                                    )
-                                    .on_hover_text(&entry.created_at);
-                                },
-                            );
-                        });
-                    }
-                });
-
-            if let Some(tid) = toggled_detail_id {
-                state.selected_activity_detail_id =
-                    if state.selected_activity_detail_id == Some(tid) {
-                        None
-                    } else {
-                        Some(tid)
-                    };
-            }
-
-            if let Some(detail_entry) = state
-                .selected_activity_detail_id
-                .and_then(|id| filtered.iter().copied().find(|e| e.id == id))
-            {
-                if let Some(ref details) = detail_entry.details_json {
-                    ui.add_space(6.0);
-                    callout_frame(palette, density, Tone::Neutral).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.strong(bidi_cached(&detail_entry.message).as_ref());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("Close Details").clicked() {
-                                        state.selected_activity_detail_id = None;
-                                    }
-                                },
-                            );
-                        });
-                        if let Ok(cb) = serde_json::from_str::<CircuitBreakerReport>(details) {
-                            for grp in cb.folder_summaries.iter().take(15) {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "• {} — {} files ({})",
-                                        bidi_cached(&grp.folder_path),
-                                        grp.file_count,
-                                        format_bytes(grp.total_bytes as i64)
-                                    ))
-                                    .small(),
-                                );
-                            }
-                            if !cb.sample_paths.is_empty() {
-                                ui.add_space(4.0);
-                                for p in cb.sample_paths.iter().take(15) {
-                                    ui.label(
-                                        egui::RichText::new(format!("  - {}", bidi_cached(p)))
-                                            .color(palette.text_muted)
-                                            .small(),
-                                    );
-                                }
-                            }
-                        } else if let Ok(paths) = serde_json::from_str::<Vec<String>>(details) {
-                            for p in paths.iter().take(30) {
-                                ui.label(
-                                    egui::RichText::new(format!("• {}", bidi_cached(p)))
-                                        .color(palette.text_muted)
-                                        .small(),
-                                );
-                            }
-                        } else if show_tech {
-                            ui.monospace(details);
-                        }
-                    });
-                }
-            }
-        }
-    });
+    // 2. Upgraded Searchable & Filterable Activity & Errors Dashboard Card
+    crate::views::activity::render_activity_history_card(ui, state, bridge);
 }
 
 fn render_circuit_breaker_panel(
@@ -657,6 +490,7 @@ fn render_circuit_breaker_panel(
     });
 }
 
+#[cfg(test)]
 pub fn activity_matches_filter(
     entry: &ActivityEntry,
     filter: ActivityFilter,
@@ -680,20 +514,4 @@ pub fn activity_matches_filter(
     }
     entry.message.to_lowercase().contains(search_lower)
         || entry.category.to_lowercase().contains(search_lower)
-}
-
-fn friendly_category(category: &str, show_tech: bool) -> &str {
-    if show_tech {
-        return category;
-    }
-    match category {
-        "file_uploaded" => "⬆ Uploaded",
-        "file_downloaded" => "⬇ Downloaded",
-        "sync" => "Sync",
-        "adoption" => "Folder Link",
-        "recovery" | "startup" => "Safety",
-        "auth" => "Account",
-        "fuse" | "hydration" => "Online-Only",
-        _ => "Info",
-    }
 }

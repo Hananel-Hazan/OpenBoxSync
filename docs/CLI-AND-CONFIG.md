@@ -86,9 +86,15 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage recovery apply <accept-new-machine-id|relink-root|recreate-root-marker|disable-root|revalidate|clear-circuit-breaker> [--root-id <ID>] [--new-path <DIR>]
 ./OpenBoxSync-x86_64.AppImage circuit-breaker <approve|restore|skip> [--root-id <ID>]
 
-# Self-update & shutdown
+# Settings portability, privacy-safe diagnostics & searchable activity history
+./OpenBoxSync-x86_64.AppImage config export <PROFILE.json> [--json]
+./OpenBoxSync-x86_64.AppImage config import <PROFILE.json> [--dry-run] [--no-roots] [--json]
+./OpenBoxSync-x86_64.AppImage diagnostics export <REPORT.zip> [--include-perf] [--json]
+./OpenBoxSync-x86_64.AppImage activity [--filter all|uploads|downloads|errors|skipped] [--search <TEXT>] [--limit 100] [--retry-failed] [--root-id <ID>] [--json]
+
+# Cross-platform self-update (AppImage, standalone Linux headless .tar.gz, Windows .zip) & shutdown
 ./OpenBoxSync-x86_64.AppImage update --check          # Check GitHub Releases without downloading
-./OpenBoxSync-x86_64.AppImage update [--yes] [--appimage-path <FILE>]
+./OpenBoxSync-x86_64.AppImage update [--yes] [--binary-path <FILE> | --appimage-path <FILE>]
 ./OpenBoxSync-x86_64.AppImage update [--enable-auto-check | --disable-auto-check]
 ./OpenBoxSync-x86_64.AppImage update [--skip-version <VER> | --clear-skip-version]
 ./OpenBoxSync-x86_64.AppImage quit

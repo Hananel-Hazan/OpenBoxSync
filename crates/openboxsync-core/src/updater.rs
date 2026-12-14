@@ -96,6 +96,50 @@ pub enum UpdateError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum UpdateInstallKind {
+    LinuxAppImage,
+    LinuxHeadlessTarball,
+    WindowsPortableZip,
+}
+
+impl UpdateInstallKind {
+    /// Infers the release packaging format from an explicit or detected target binary path.
+    /// When no path is supplied, defaults to `WindowsPortableZip` on Windows and `LinuxAppImage`
+    /// on Unix/Linux (preserving existing AppImage defaults).
+    pub fn for_target_path(path: Option<&Path>) -> Self {
+        if let Some(p) = path {
+            if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                if ext.eq_ignore_ascii_case("appimage") {
+                    return Self::LinuxAppImage;
+                }
+                if ext.eq_ignore_ascii_case("exe") {
+                    return Self::WindowsPortableZip;
+                }
+            }
+            return if cfg!(windows) {
+                Self::WindowsPortableZip
+            } else {
+                Self::LinuxHeadlessTarball
+            };
+        }
+        if cfg!(windows) {
+            Self::WindowsPortableZip
+        } else {
+            Self::LinuxAppImage
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::LinuxAppImage => "Linux AppImage",
+            Self::LinuxHeadlessTarball => "Linux Headless Tarball",
+            Self::WindowsPortableZip => "Windows Portable Zip",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TargetArch {
     X86_64,
     Aarch64,
@@ -115,9 +159,25 @@ impl TargetArch {
     }
 
     pub fn expected_asset_name(self) -> &'static str {
-        match self {
-            Self::X86_64 => "OpenBoxSync-x86_64.AppImage",
-            Self::Aarch64 => "OpenBoxSync-aarch64.AppImage",
+        self.expected_asset_name_for_kind(UpdateInstallKind::LinuxAppImage)
+    }
+
+    pub fn expected_asset_name_for_kind(self, kind: UpdateInstallKind) -> &'static str {
+        match (self, kind) {
+            (Self::X86_64, UpdateInstallKind::LinuxAppImage) => "OpenBoxSync-x86_64.AppImage",
+            (Self::Aarch64, UpdateInstallKind::LinuxAppImage) => "OpenBoxSync-aarch64.AppImage",
+            (Self::X86_64, UpdateInstallKind::LinuxHeadlessTarball) => {
+                "openboxsync-headless-x86_64.tar.gz"
+            }
+            (Self::Aarch64, UpdateInstallKind::LinuxHeadlessTarball) => {
+                "openboxsync-headless-aarch64.tar.gz"
+            }
+            (Self::X86_64, UpdateInstallKind::WindowsPortableZip) => {
+                "OpenBoxSync-windows-x86_64.zip"
+            }
+            (Self::Aarch64, UpdateInstallKind::WindowsPortableZip) => {
+                "OpenBoxSync-windows-aarch64.zip"
+            }
         }
     }
 
@@ -125,6 +185,13 @@ impl TargetArch {
         match self {
             Self::X86_64 => 0x003E,  // EM_X86_64
             Self::Aarch64 => 0x00B7, // EM_AARCH64
+        }
+    }
+
+    pub fn pe_machine(self) -> u16 {
+        match self {
+            Self::X86_64 => 0x8664,  // IMAGE_FILE_MACHINE_AMD64
+            Self::Aarch64 => 0xAA64, // IMAGE_FILE_MACHINE_ARM64
         }
     }
 }
@@ -269,6 +336,8 @@ pub struct UpdateStatusDto {
     pub last_checked_at: Option<String>,
     pub skipped_version: Option<String>,
     pub appimage_path: Option<String>,
+    #[serde(default)]
+    pub install_kind: Option<UpdateInstallKind>,
     pub can_self_update_in_place: bool,
     pub update_available: bool,
     pub available_release: Option<ReleaseInfo>,
@@ -368,6 +437,42 @@ pub fn resolve_installed_appimage_path(override_path: Option<&Path>) -> Option<P
     }
 }
 
+/// Resolves the target binary path and packaging kind for cross-platform self-update:
+/// 1. Explicit `--appimage-path` / `--binary-path` override (if it exists on disk),
+/// 2. `$APPIMAGE` environment variable (Linux AppImage),
+/// 3. Current executable (`std::env::current_exe()`) when `allow_standalone_current_exe` is true
+///    (Linux standalone headless installs and Windows portable `.exe` installs).
+pub fn resolve_self_update_target(
+    override_path: Option<&Path>,
+    allow_standalone_current_exe: bool,
+) -> Option<(PathBuf, UpdateInstallKind)> {
+    if let Some(explicit) = override_path.filter(|p| !p.as_os_str().is_empty()) {
+        if explicit.is_file() {
+            let resolved = canonicalize_if_symlink(explicit);
+            let kind = UpdateInstallKind::for_target_path(Some(&resolved));
+            return Some((resolved, kind));
+        }
+    }
+    if let Some(from_env) = env::var_os("APPIMAGE").map(PathBuf::from) {
+        if !from_env.as_os_str().is_empty() && from_env.is_file() {
+            let resolved = canonicalize_if_symlink(&from_env);
+            return Some((resolved, UpdateInstallKind::LinuxAppImage));
+        }
+    }
+    if allow_standalone_current_exe {
+        if let Ok(exe) = env::current_exe() {
+            if exe.is_file() {
+                let resolved = crate::platform::strip_windows_extended_prefix_path(
+                    &canonicalize_if_symlink(&exe),
+                );
+                let kind = UpdateInstallKind::for_target_path(Some(&resolved));
+                return Some((resolved, kind));
+            }
+        }
+    }
+    None
+}
+
 /// Returns `true` when both `appimage_path` and its parent directory are writable by the current
 /// user (false for root-owned system installs such as `/opt` or `/usr/local/bin`).
 pub fn is_appimage_target_writable(appimage_path: &Path) -> bool {
@@ -413,29 +518,116 @@ pub fn sibling_prev_appimage_path(target_appimage_path: &Path) -> PathBuf {
     parent_dir.join(format!(".{base_name}.prev"))
 }
 
-/// Atomically restores `<parent>/.<filename>.prev` over `target_appimage_path` if a pre-handoff
-/// relaunch of the newly swapped AppImage fails.
-pub fn rollback_from_prev_appimage(target_appimage_path: &Path) -> io::Result<bool> {
-    let prev = sibling_prev_appimage_path(target_appimage_path);
+/// Atomically restores `<parent>/.<filename>.prev` over `target_binary_path` if a pre-handoff
+/// relaunch or post-swap startup health check fails.
+///
+/// Works on both Unix (atomic `rename(2)` over target) and Windows (moves broken target aside to
+/// `.<filename>.broken.<pid>.<rand>`, renames `.prev` into place, then best-effort unlinks the
+/// broken binary).
+pub fn rollback_from_prev_binary(target_binary_path: &Path) -> io::Result<bool> {
+    let target_resolved = canonicalize_if_symlink(target_binary_path);
+    let target_binary_path = target_resolved.as_path();
+    let prev = sibling_prev_appimage_path(target_binary_path);
     if !prev.is_file() {
         return Ok(false);
     }
-    fs::rename(&prev, target_appimage_path)?;
-    Ok(true)
+
+    #[cfg(unix)]
+    {
+        fs::rename(&prev, target_binary_path)?;
+        if let Some(parent) = target_binary_path.parent() {
+            if let Ok(dir_file) = File::open(parent) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let parent_dir = target_binary_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let base_name = target_binary_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("openboxsync.exe");
+        let broken_tmp = parent_dir.join(format!(
+            ".{base_name}.broken.{}.{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let moved_target = if target_binary_path.exists() {
+            fs::rename(target_binary_path, &broken_tmp)?;
+            true
+        } else {
+            false
+        };
+        if let Err(err) = fs::rename(&prev, target_binary_path) {
+            if moved_target {
+                let _ = fs::rename(&broken_tmp, target_binary_path);
+            }
+            return Err(err);
+        }
+        if moved_target {
+            let _ = fs::remove_file(&broken_tmp);
+        }
+        Ok(true)
+    }
 }
 
-/// Sweeps any leftover `.<filename>.prev` rollback backup and orphan `.<filename>.new.<dead_pid>.*`
-/// staging files next to `target_appimage_path` once the upgraded daemon has started healthy.
-pub fn sweep_stale_appimage_update_artifacts(target_appimage_path: &Path) {
-    let parent_dir = target_appimage_path
+/// Alias kept for existing AppImage callers and tests.
+pub fn rollback_from_prev_appimage(target_appimage_path: &Path) -> io::Result<bool> {
+    rollback_from_prev_binary(target_appimage_path)
+}
+
+/// Runs a caller-supplied post-swap health verification against `target_binary_path`.
+/// If the probe fails, automatically restores `.<filename>.prev`, sweeps orphan staging files,
+/// and returns an `UpdateError::SmokeCheckFailed` explaining whether rollback succeeded.
+pub fn verify_post_swap_or_rollback<F>(
+    target_binary_path: &Path,
+    health_probe: F,
+) -> Result<(), UpdateError>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    match health_probe(target_binary_path) {
+        Ok(()) => {
+            sweep_stale_appimage_update_artifacts(target_binary_path);
+            Ok(())
+        }
+        Err(reason) => {
+            let rolled_back = rollback_from_prev_binary(target_binary_path).unwrap_or(false);
+            sweep_stale_non_prev_update_artifacts(target_binary_path);
+            let suffix = if rolled_back {
+                "automatically rolled back to previous working binary"
+            } else {
+                "rollback backup was unavailable or could not be restored"
+            };
+            Err(UpdateError::SmokeCheckFailed(format!(
+                "post-swap health check failed ({reason}); {suffix}"
+            )))
+        }
+    }
+}
+
+fn sweep_stale_non_prev_update_artifacts(target_binary_path: &Path) {
+    let parent_dir = target_binary_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let Some(base_name) = target_appimage_path.file_name().and_then(|s| s.to_str()) else {
+    let Some(base_name) = target_binary_path.file_name().and_then(|s| s.to_str()) else {
         return;
     };
-    let prev_name = format!(".{base_name}.prev");
+    let stem = target_binary_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(base_name);
     let new_prefix = format!(".{base_name}.new.");
+    let stem_new_prefix = format!(".{stem}.new.");
+    let dl_prefix = format!(".{base_name}.dl.");
+    let broken_prefix = format!(".{base_name}.broken.");
     let my_pid = std::process::id();
 
     let Ok(rd) = fs::read_dir(parent_dir) else {
@@ -446,9 +638,12 @@ pub fn sweep_stale_appimage_update_artifacts(target_appimage_path: &Path) {
         let Some(name_str) = fname.to_str() else {
             continue;
         };
-        if name_str == prev_name {
-            let _ = fs::remove_file(entry.path());
-        } else if let Some(rest) = name_str.strip_prefix(&new_prefix) {
+        let rest_opt = name_str
+            .strip_prefix(&new_prefix)
+            .or_else(|| name_str.strip_prefix(&stem_new_prefix))
+            .or_else(|| name_str.strip_prefix(&dl_prefix))
+            .or_else(|| name_str.strip_prefix(&broken_prefix));
+        if let Some(rest) = rest_opt {
             let pid_alive = rest
                 .split('.')
                 .next()
@@ -461,7 +656,19 @@ pub fn sweep_stale_appimage_update_artifacts(target_appimage_path: &Path) {
     }
 }
 
-fn is_pid_currently_alive(pid: u32) -> bool {
+/// Sweeps any leftover `.<filename>.prev` rollback backup and orphan staging/download/broken
+/// files next to `target_appimage_path` once the upgraded daemon has started healthy.
+pub fn sweep_stale_appimage_update_artifacts(target_appimage_path: &Path) {
+    let prev = sibling_prev_appimage_path(target_appimage_path);
+    if prev.is_file() {
+        let _ = fs::remove_file(&prev);
+    }
+    sweep_stale_non_prev_update_artifacts(target_appimage_path);
+}
+
+/// Cross-platform helper indicating whether a process PID is currently alive (best-effort on
+/// Windows, exact via `kill(pid, 0)` on Unix).
+pub fn is_pid_currently_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         if pid == 0 {
@@ -543,12 +750,27 @@ pub fn load_cached_update_status(
     current_version: &str,
     override_appimage_path: Option<&Path>,
 ) -> UpdateStatusDto {
+    load_cached_update_status_for_target(store, current_version, override_appimage_path, false)
+}
+
+/// Builds a non-blocking `UpdateStatusDto` snapshot with optional standalone executable detection
+/// (Linux headless binary or Windows portable `.exe`) when `$APPIMAGE` is not set.
+pub fn load_cached_update_status_for_target(
+    store: &StateStore,
+    current_version: &str,
+    override_binary_path: Option<&Path>,
+    allow_standalone_current_exe: bool,
+) -> UpdateStatusDto {
     let auto_check_enabled = is_auto_update_check_enabled(store).unwrap_or(true);
     let last_checked_at = store.get_meta(META_UPDATE_LAST_CHECKED_AT).ok().flatten();
     let skipped_version = skipped_update_version(store).ok().flatten();
-    let appimage = resolve_installed_appimage_path(override_appimage_path);
-    let can_self_update_in_place = appimage.as_deref().is_some_and(is_appimage_target_writable);
-    let appimage_path = appimage.map(|p| p.display().to_string());
+    let resolved_target =
+        resolve_self_update_target(override_binary_path, allow_standalone_current_exe);
+    let can_self_update_in_place = resolved_target
+        .as_ref()
+        .is_some_and(|(p, _)| is_appimage_target_writable(p));
+    let install_kind = resolved_target.as_ref().map(|(_, k)| *k);
+    let appimage_path = resolved_target.map(|(p, _)| p.display().to_string());
 
     let cached_release: Option<ReleaseInfo> = store
         .get_meta(META_UPDATE_CACHED_RELEASE_JSON)
@@ -583,6 +805,7 @@ pub fn load_cached_update_status(
         last_checked_at,
         skipped_version,
         appimage_path,
+        install_kind,
         can_self_update_in_place,
         update_available,
         available_release,
@@ -600,6 +823,28 @@ pub async fn check_for_updates(
     config: &UpdaterConfig,
     current_version: &str,
     override_appimage_path: Option<&Path>,
+    ignore_skipped: bool,
+) -> Result<UpdateStatusDto, UpdateError> {
+    let install_kind = UpdateInstallKind::for_target_path(override_appimage_path);
+    check_for_updates_for_kind(
+        store,
+        config,
+        current_version,
+        override_appimage_path,
+        install_kind,
+        ignore_skipped,
+    )
+    .await
+}
+
+/// Cross-platform variant of `check_for_updates` that explicitly selects the expected release asset
+/// for `install_kind` (`LinuxAppImage`, `LinuxHeadlessTarball`, or `WindowsPortableZip`).
+pub async fn check_for_updates_for_kind(
+    store: &StateStore,
+    config: &UpdaterConfig,
+    current_version: &str,
+    override_binary_path: Option<&Path>,
+    install_kind: UpdateInstallKind,
     ignore_skipped: bool,
 ) -> Result<UpdateStatusDto, UpdateError> {
     let arch = config
@@ -627,17 +872,20 @@ pub async fn check_for_updates(
     let now_str = format_utc(Utc::now());
     store.set_meta(META_UPDATE_LAST_CHECKED_AT, &now_str)?;
 
+    let allow_standalone = install_kind != UpdateInstallKind::LinuxAppImage;
+
     if gh.draft || gh.prerelease {
         let _ = store.delete_meta(META_UPDATE_CACHED_RELEASE_JSON);
-        return Ok(load_cached_update_status(
+        return Ok(load_cached_update_status_for_target(
             store,
             current_version,
-            override_appimage_path,
+            override_binary_path,
+            allow_standalone,
         ));
     }
 
     let rel_sem = SemVer::parse(&gh.tag_name)?;
-    let expected_asset = arch.expected_asset_name();
+    let expected_asset = arch.expected_asset_name_for_kind(install_kind);
     let Some(app_asset) = gh
         .assets
         .iter()
@@ -688,7 +936,15 @@ pub async fn check_for_updates(
         store.set_meta(META_UPDATE_CACHED_RELEASE_JSON, &json)?;
     }
 
-    let mut status = load_cached_update_status(store, current_version, override_appimage_path);
+    let mut status = load_cached_update_status_for_target(
+        store,
+        current_version,
+        override_binary_path,
+        allow_standalone,
+    );
+    if status.install_kind.is_none() {
+        status.install_kind = Some(install_kind);
+    }
     if ignore_skipped {
         if let (Ok(cur), Ok(rel)) = (
             SemVer::parse(current_version),
@@ -702,55 +958,78 @@ pub async fn check_for_updates(
     Ok(status)
 }
 
-/// Downloads the target architecture `.AppImage` and its `SHA-256` checksum to a sibling temporary
-/// file (`<dir>/.<filename>.new.<pid>`), cryptographically verifies both the `SHA-256` digest and
-/// the ELF64 / AppImage v2 header BEFORE touching `target_appimage_path`, sets `0755` permissions,
-/// and atomically swaps it in place via `rename(2)`.
+/// Downloads the target architecture `.AppImage` (or inferred binary package) and its `SHA-256`
+/// checksum, cryptographically verifies the digest and binary header, runs `--smoke-check`, saves
+/// a sibling `.<filename>.prev` rollback backup, and swaps the binary into place.
 pub async fn download_verify_and_swap_appimage(
     config: &UpdaterConfig,
     release: &ReleaseInfo,
     current_version: &str,
     target_appimage_path: &Path,
 ) -> Result<SwappedUpdateOutcome, UpdateError> {
+    let kind = infer_install_kind_for_swap(release, target_appimage_path);
+    download_verify_and_swap_binary(config, release, current_version, target_appimage_path, kind)
+        .await
+}
+
+fn infer_install_kind_for_swap(
+    release: &ReleaseInfo,
+    target_binary_path: &Path,
+) -> UpdateInstallKind {
+    let lower_asset = release.asset_name.to_ascii_lowercase();
+    if lower_asset.ends_with(".tar.gz") || lower_asset.ends_with(".tgz") {
+        UpdateInstallKind::LinuxHeadlessTarball
+    } else if lower_asset.ends_with(".zip") {
+        UpdateInstallKind::WindowsPortableZip
+    } else if lower_asset.ends_with(".appimage") {
+        UpdateInstallKind::LinuxAppImage
+    } else {
+        UpdateInstallKind::for_target_path(Some(target_binary_path))
+    }
+}
+
+/// Cross-platform in-place binary updater supporting:
+/// - `LinuxAppImage` (direct ELF64 + `AI\x02` Type-2 AppImage swap),
+/// - `LinuxHeadlessTarball` (`.tar.gz` extraction of `openboxsync` + ELF64 verification),
+/// - `WindowsPortableZip` (`.zip` extraction of `openboxsync.exe` + PE32+ verification +
+///   rename-aside swap safe for running Windows executables).
+///
+/// Always keeps a sibling `.<filename>.prev` backup until post-start health checks clear it,
+/// and removes all temporary download/staging artifacts automatically on any failure.
+pub async fn download_verify_and_swap_binary(
+    config: &UpdaterConfig,
+    release: &ReleaseInfo,
+    current_version: &str,
+    target_binary_path: &Path,
+    install_kind: UpdateInstallKind,
+) -> Result<SwappedUpdateOutcome, UpdateError> {
     let arch = config
         .arch
         .ok_or_else(|| UpdateError::UnsupportedArch(env::consts::ARCH.to_string()))?;
 
-    let target_resolved = canonicalize_if_symlink(target_appimage_path);
-    let target_appimage_path = target_resolved.as_path();
+    let target_resolved = canonicalize_if_symlink(target_binary_path);
+    let target_binary_path = target_resolved.as_path();
 
-    let parent_dir = target_appimage_path
+    let parent_dir = target_binary_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     if !parent_dir.is_dir() {
         return Err(UpdateError::TargetNotWritable {
-            path: target_appimage_path.display().to_string(),
+            path: target_binary_path.display().to_string(),
             detail: format!("parent directory '{}' does not exist", parent_dir.display()),
         });
     }
-    if target_appimage_path.exists() && !is_appimage_target_writable(target_appimage_path) {
+    if target_binary_path.exists() && !is_appimage_target_writable(target_binary_path) {
         return Err(UpdateError::TargetNotWritable {
-            path: target_appimage_path.display().to_string(),
-            detail: "install directory or AppImage file is read-only for the current user"
+            path: target_binary_path.display().to_string(),
+            detail: "install directory or target binary is read-only for the current user"
                 .to_string(),
         });
     }
 
-    // 1. Fetch & parse authoritative SHA-256 checksum BEFORE or alongside downloading the binary.
+    // 1. Fetch & parse authoritative SHA-256 checksum BEFORE touching the filesystem.
     let expected_sha256 = resolve_expected_sha256(config, release).await?;
-
-    // 2. Create sibling temporary file `<parent_dir>/.<file>.new.<pid>` so `rename(2)` is guaranteed
-    //    to be on the exact same filesystem and never touches `target_appimage_path` until verified.
-    let base_name = target_appimage_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("OpenBoxSync.AppImage");
-    let temp_path = parent_dir.join(format!(
-        ".{base_name}.new.{}.{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
 
     struct TempCleanupGuard {
         path: PathBuf,
@@ -764,17 +1043,32 @@ pub async fn download_verify_and_swap_appimage(
         }
     }
 
-    let mut tmp_file =
-        create_private_temp_file(&temp_path).map_err(|e| UpdateError::TargetNotWritable {
-            path: target_appimage_path.display().to_string(),
+    let base_name = target_binary_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("OpenBoxSync.AppImage");
+    let pid = std::process::id();
+    let nonce: u32 = rand::random();
+
+    // 2. Stream download to a sibling temp file while computing SHA-256 on the fly.
+    let download_path = match install_kind {
+        UpdateInstallKind::LinuxAppImage => {
+            parent_dir.join(format!(".{base_name}.new.{pid}.{nonce}"))
+        }
+        UpdateInstallKind::LinuxHeadlessTarball | UpdateInstallKind::WindowsPortableZip => {
+            parent_dir.join(format!(".{base_name}.dl.{pid}.{nonce}"))
+        }
+    };
+    let mut dl_file =
+        create_private_temp_file(&download_path).map_err(|e| UpdateError::TargetNotWritable {
+            path: target_binary_path.display().to_string(),
             detail: e.to_string(),
         })?;
-    let mut guard = TempCleanupGuard {
-        path: temp_path.clone(),
+    let mut dl_guard = TempCleanupGuard {
+        path: download_path.clone(),
         armed: true,
     };
 
-    // 3. Stream download while computing SHA-256 on the fly.
     let dl_client = build_updater_http_client(config.download_timeout)?;
     let resp = dl_client.get(&release.appimage_download_url).send().await?;
     let status_code = resp.status();
@@ -798,13 +1092,13 @@ pub async fn download_verify_and_swap_appimage(
             });
         }
         hasher.update(&chunk);
-        tmp_file.write_all(&chunk)?;
+        dl_file.write_all(&chunk)?;
     }
-    tmp_file.flush()?;
-    tmp_file.sync_all()?;
-    drop(tmp_file);
+    dl_file.flush()?;
+    dl_file.sync_all()?;
+    drop(dl_file);
 
-    // 4. Mandatory SHA-256 verification (temp file is auto-deleted by `guard` on mismatch).
+    // 3. Mandatory SHA-256 verification of the downloaded release asset.
     let actual_sha256 = hex::encode(hasher.finalize());
     if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
         return Err(UpdateError::ChecksumMismatch {
@@ -814,14 +1108,131 @@ pub async fn download_verify_and_swap_appimage(
         });
     }
 
-    // 5. Mandatory ELF64 + CPU architecture + Type-2 AppImage header verification.
-    verify_appimage_elf_header(&temp_path, arch, config.require_appimage_magic)?;
+    // 4. Extract candidate executable if packaged inside `.tar.gz` or `.zip`, then verify header.
+    let mut extracted_guard: Option<TempCleanupGuard> = None;
+    let candidate_path = match install_kind {
+        UpdateInstallKind::LinuxAppImage => {
+            verify_appimage_elf_header(&download_path, arch, config.require_appimage_magic)?;
+            download_path.clone()
+        }
+        UpdateInstallKind::LinuxHeadlessTarball => {
+            let archive_bytes = fs::read(&download_path)?;
+            let max_bytes = MAX_APPIMAGE_BYTES as usize;
+            let extracted =
+                crate::archive::extract_file_from_tar_gz(&archive_bytes, base_name, max_bytes)
+                    .or_else(|_| {
+                        crate::archive::extract_file_from_tar_gz(
+                            &archive_bytes,
+                            "openboxsync",
+                            max_bytes,
+                        )
+                    })
+                    .or_else(|_| {
+                        crate::archive::extract_file_from_tar_gz(
+                            &archive_bytes,
+                            "openboxsync-daemon",
+                            max_bytes,
+                        )
+                    })
+                    .map_err(|e| {
+                        UpdateError::InvalidAppImageHeader(format!(
+                            "failed to extract headless binary from tar.gz archive: {e}"
+                        ))
+                    })?;
+            let staged_path = parent_dir.join(format!(".{base_name}.new.{pid}.{nonce}"));
+            let mut staged_file = create_private_temp_file(&staged_path).map_err(|e| {
+                UpdateError::TargetNotWritable {
+                    path: target_binary_path.display().to_string(),
+                    detail: e.to_string(),
+                }
+            })?;
+            extracted_guard = Some(TempCleanupGuard {
+                path: staged_path.clone(),
+                armed: true,
+            });
+            staged_file.write_all(&extracted)?;
+            staged_file.flush()?;
+            staged_file.sync_all()?;
+            drop(staged_file);
+            // Drop the downloaded `.tar.gz` right away once extraction succeeds.
+            let _ = fs::remove_file(&download_path);
+            dl_guard.armed = false;
 
-    // 6. Set `0755` executable permissions (tolerating non-POSIX `exFAT`/`NTFS` `chmod` errors),
-    //    run `<AppImage>.new --smoke-check` to prove host `glibc` & mount execution before touching
-    //    the installed binary, save a `.<filename>.prev` rollback backup, and atomically `rename(2)`.
+            verify_appimage_elf_header(&staged_path, arch, false)?;
+            staged_path
+        }
+        UpdateInstallKind::WindowsPortableZip => {
+            let archive_bytes = fs::read(&download_path)?;
+            let entries =
+                crate::archive::read_zip_entries(&archive_bytes, MAX_APPIMAGE_BYTES as usize)
+                    .map_err(|e| {
+                        UpdateError::InvalidAppImageHeader(format!(
+                            "failed to read Windows zip archive: {e}"
+                        ))
+                    })?;
+            let target_lower = base_name.to_ascii_lowercase();
+            let chosen = entries
+                .iter()
+                .find(|(name, _)| {
+                    Path::new(name)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&target_lower))
+                })
+                .or_else(|| {
+                    entries.iter().find(|(name, _)| {
+                        Path::new(name)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|leaf| {
+                                leaf.eq_ignore_ascii_case("openboxsync.exe")
+                                    || leaf.eq_ignore_ascii_case("openboxsync-daemon.exe")
+                            })
+                    })
+                })
+                .ok_or_else(|| {
+                    UpdateError::InvalidAppImageHeader(format!(
+                        "Windows zip archive did not contain `{base_name}` or `openboxsync.exe`"
+                    ))
+                })?;
+
+            // Keep `.exe` extension on Windows so `CreateProcessW` can execute `--smoke-check`.
+            let stem = target_binary_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("openboxsync");
+            let staged_path = if base_name.to_ascii_lowercase().ends_with(".exe") {
+                parent_dir.join(format!(".{stem}.new.{pid}.{nonce}.exe"))
+            } else {
+                parent_dir.join(format!(".{base_name}.new.{pid}.{nonce}"))
+            };
+            let mut staged_file = create_private_temp_file(&staged_path).map_err(|e| {
+                UpdateError::TargetNotWritable {
+                    path: target_binary_path.display().to_string(),
+                    detail: e.to_string(),
+                }
+            })?;
+            extracted_guard = Some(TempCleanupGuard {
+                path: staged_path.clone(),
+                armed: true,
+            });
+            staged_file.write_all(&chosen.1)?;
+            staged_file.flush()?;
+            staged_file.sync_all()?;
+            drop(staged_file);
+            let _ = fs::remove_file(&download_path);
+            dl_guard.armed = false;
+
+            verify_pe_header(&staged_path, arch)?;
+            staged_path
+        }
+    };
+
+    // 5. Set `0755` executable permissions on Unix (tolerating non-POSIX `exFAT`/`NTFS` errors),
+    //    then execute `<candidate> --smoke-check` BEFORE touching the installed binary.
     #[cfg(unix)]
-    if let Err(chmod_err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)) {
+    if let Err(chmod_err) = fs::set_permissions(&candidate_path, fs::Permissions::from_mode(0o755))
+    {
         let non_posix_perm_err = matches!(
             chmod_err.raw_os_error(),
             Some(libc::EPERM | libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
@@ -832,25 +1243,56 @@ pub async fn download_verify_and_swap_appimage(
     }
 
     if config.run_smoke_check_before_swap {
-        let smoke_target = temp_path.clone();
-        tokio::task::spawn_blocking(move || run_appimage_smoke_check(&smoke_target))
+        let smoke_target = candidate_path.clone();
+        let is_appimage = install_kind == UpdateInstallKind::LinuxAppImage;
+        tokio::task::spawn_blocking(move || run_binary_smoke_check(&smoke_target, is_appimage))
             .await
             .map_err(|e| UpdateError::SmokeCheckFailed(format!("smoke-check join error: {e}")))??;
     }
 
-    let prev_backup_path = if target_appimage_path.is_file() {
-        let prev = sibling_prev_appimage_path(target_appimage_path);
-        let _ = fs::remove_file(&prev);
-        let backed_up = fs::hard_link(target_appimage_path, &prev)
-            .or_else(|_| fs::copy(target_appimage_path, &prev).map(|_| ()))
-            .is_ok();
-        backed_up.then_some(prev)
-    } else {
-        None
+    // 6. Save sibling `.<filename>.prev` rollback backup and swap into place.
+    //    On Unix, hardlink/copy `.prev` then atomic `rename(candidate, target)`.
+    //    On Windows, running executables cannot be overwritten directly, so rename `target -> .prev`
+    //    first, then `rename(candidate, target)` (with immediate rollback if the second rename fails).
+    let prev = sibling_prev_appimage_path(target_binary_path);
+    let prev_backup_path = {
+        #[cfg(unix)]
+        {
+            let backed = if target_binary_path.is_file() {
+                let _ = fs::remove_file(&prev);
+                let ok = fs::hard_link(target_binary_path, &prev)
+                    .or_else(|_| fs::copy(target_binary_path, &prev).map(|_| ()))
+                    .is_ok();
+                ok.then_some(prev)
+            } else {
+                None
+            };
+            fs::rename(&candidate_path, target_binary_path)?;
+            backed
+        }
+        #[cfg(not(unix))]
+        {
+            let moved_old = if target_binary_path.is_file() {
+                let _ = fs::remove_file(&prev);
+                fs::rename(target_binary_path, &prev)?;
+                true
+            } else {
+                false
+            };
+            if let Err(rename_err) = fs::rename(&candidate_path, target_binary_path) {
+                if moved_old {
+                    let _ = fs::rename(&prev, target_binary_path);
+                }
+                return Err(UpdateError::Io(rename_err));
+            }
+            moved_old.then_some(prev)
+        }
     };
 
-    fs::rename(&temp_path, target_appimage_path)?;
-    guard.armed = false;
+    dl_guard.armed = false;
+    if let Some(ref mut eg) = extracted_guard {
+        eg.armed = false;
+    }
 
     if let Ok(dir_file) = File::open(parent_dir) {
         let _ = dir_file.sync_all();
@@ -861,23 +1303,25 @@ pub async fn download_verify_and_swap_appimage(
             .map(|v| v.normalized_string())
             .unwrap_or_else(|_| current_version.to_string()),
         new_version: release.version.clone(),
-        appimage_path: target_appimage_path.to_path_buf(),
+        appimage_path: target_binary_path.to_path_buf(),
         sha256_hex: actual_sha256,
         bytes_written,
         prev_backup_path,
     })
 }
 
-fn run_appimage_smoke_check(candidate_path: &Path) -> Result<(), UpdateError> {
+fn run_binary_smoke_check(candidate_path: &Path, is_appimage: bool) -> Result<(), UpdateError> {
     let mut cmd = Command::new(candidate_path);
     if let Ok(rh) = RealUserHome::resolve() {
         sanitize_host_command_env(&mut cmd, &rh, None);
     }
     cmd.arg("--smoke-check")
-        .env("APPIMAGE_EXTRACT_AND_RUN", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if is_appimage {
+        cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
 
     let mut child = cmd.spawn().map_err(|e| {
         UpdateError::SmokeCheckFailed(format!(
@@ -1066,6 +1510,50 @@ pub fn verify_appimage_elf_header(
         )));
     }
 
+    Ok(())
+}
+
+/// Verifies that `path` begins with a valid Windows PE executable (`MZ` DOS header -> `PE\0\0`
+/// signature -> `COFF` machine matching `arch.pe_machine()`).
+pub fn verify_pe_header(path: &Path, arch: TargetArch) -> Result<(), UpdateError> {
+    use std::io::Seek;
+
+    let mut f = File::open(path)?;
+    let mut dos = [0u8; 64];
+    f.read_exact(&mut dos).map_err(|_| {
+        UpdateError::InvalidAppImageHeader("file truncated (< 64-byte DOS/PE header)".to_string())
+    })?;
+    if &dos[0..2] != b"MZ" {
+        return Err(UpdateError::InvalidAppImageHeader(
+            "missing Windows PE DOS magic (MZ)".to_string(),
+        ));
+    }
+    let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if !(64..=64 * 1024).contains(&pe_offset) {
+        return Err(UpdateError::InvalidAppImageHeader(format!(
+            "invalid PE header offset ({pe_offset})"
+        )));
+    }
+    f.seek(io::SeekFrom::Start(pe_offset)).map_err(|e| {
+        UpdateError::InvalidAppImageHeader(format!("failed to seek to PE header: {e}"))
+    })?;
+    let mut pe_sig = [0u8; 6];
+    f.read_exact(&mut pe_sig).map_err(|_| {
+        UpdateError::InvalidAppImageHeader("truncated PE signature/COFF header".to_string())
+    })?;
+    if &pe_sig[0..4] != b"PE\0\0" {
+        return Err(UpdateError::InvalidAppImageHeader(
+            "missing PE\\0\\0 signature".to_string(),
+        ));
+    }
+    let machine = u16::from_le_bytes([pe_sig[4], pe_sig[5]]);
+    let expected = arch.pe_machine();
+    if machine != expected {
+        return Err(UpdateError::InvalidAppImageHeader(format!(
+            "PE CPU architecture mismatch (found 0x{machine:04x}, expected 0x{expected:04x} for {:?})",
+            arch
+        )));
+    }
     Ok(())
 }
 

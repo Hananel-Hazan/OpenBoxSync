@@ -25,7 +25,8 @@ use openboxsync_core::db::{
 };
 use openboxsync_core::ignore::is_builtin_local_ignored_name;
 use openboxsync_core::ipc::{
-    BadgesStatusDto, BoxFolderItemDto, BoxFolderListing, ConflictSummary, DaemonStatus,
+    ActivityHistoryFilter, ActivityHistorySnapshotDto, AppConfigSnapshot, BadgesStatusDto,
+    BoxFolderItemDto, BoxFolderListing, ConfigImportDryRunReport, ConflictSummary, DaemonStatus,
     HydrationStatusDto, IgnorePathTestResultDto, IgnoreRulesSnapshotDto, NoisyFolderAdvisorDto,
     PathBadgeEntry, RootStatusSummary, SystemCheckInfo, UnsyncedRemoteFoldersDto,
     MAX_BADGE_QUERY_PATHS,
@@ -74,22 +75,13 @@ pub enum MountTreeFilter {
     Skipped,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActivityFilter {
     #[default]
     All,
     Transfers,
     Warnings,
-}
-
-impl ActivityFilter {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Transfers => "Uploads & Downloads",
-            Self::Warnings => "Warnings & Errors",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1975,6 +1967,60 @@ impl AlertEmailUiState {
     }
 }
 
+/// UI state for Settings → Export / Import Profile & Export Diagnostic Report cards.
+#[derive(Debug, Clone)]
+pub struct OpsToolsUiState {
+    pub profile_export_path: String,
+    pub profile_import_path: String,
+    pub profile_import_include_roots: bool,
+    pub profile_busy: bool,
+    pub profile_dry_run_preview: Option<(String, AppConfigSnapshot, ConfigImportDryRunReport)>,
+    pub profile_feedback: Option<(bool, String)>,
+    pub diag_export_path: String,
+    pub diag_include_perf: bool,
+    pub diag_busy: bool,
+    pub diag_feedback: Option<(bool, String)>,
+}
+
+impl OpsToolsUiState {
+    pub fn with_default_dir(base_dir: Option<&Path>) -> Self {
+        let dir = base_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let default_profile = dir.join("openboxsync-profile.json").display().to_string();
+        let default_diag = dir
+            .join("openboxsync-diagnostics.zip")
+            .display()
+            .to_string();
+        Self {
+            profile_export_path: default_profile.clone(),
+            profile_import_path: default_profile,
+            profile_import_include_roots: true,
+            profile_busy: false,
+            profile_dry_run_preview: None,
+            profile_feedback: None,
+            diag_export_path: default_diag,
+            diag_include_perf: false,
+            diag_busy: false,
+            diag_feedback: None,
+        }
+    }
+}
+
+/// UI state for the upgraded searchable Activity & Errors dashboard.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityDashboardUiState {
+    pub filter: ActivityHistoryFilter,
+    pub search: String,
+    pub snapshot: Option<ActivityHistorySnapshotDto>,
+    pub loading: bool,
+    pub loaded_once: bool,
+    pub retrying: bool,
+    pub feedback: Option<(bool, String)>,
+    pub last_queried_filter: ActivityHistoryFilter,
+    pub last_queried_search: String,
+}
+
 pub struct UiAppState {
     pub paths: AppPaths,
     pub active_tab: ActiveTab,
@@ -1986,6 +2032,8 @@ pub struct UiAppState {
     pub hydration_form: HydrationUiForm,
     pub ignore_ui: IgnoreRulesUiState,
     pub alert_email_ui: AlertEmailUiState,
+    pub ops_tools_ui: OpsToolsUiState,
+    pub activity_dashboard_ui: ActivityDashboardUiState,
     pub badges_status: Option<BadgesStatusDto>,
     pub path_badges: HashMap<String, PathBadgeEntry>,
     pub conflicts: Vec<ConflictSummary>,
@@ -1998,8 +2046,6 @@ pub struct UiAppState {
     pub mount_tree_searches: HashMap<i64, String>,
     pub add_mount_modal_open: bool,
     pub add_mount_search: String,
-    pub activity_filter: ActivityFilter,
-    pub activity_search: String,
     pub relink_inputs: HashMap<i64, String>,
     pub dirty_modal: Option<DirtyDeselectModal>,
     pub dirty_modal_queue: VecDeque<DirtyDeselectModal>,
@@ -2085,6 +2131,13 @@ impl UiAppState {
             hydration_form,
             ignore_ui: IgnoreRulesUiState::default(),
             alert_email_ui: AlertEmailUiState::default(),
+            ops_tools_ui: OpsToolsUiState::with_default_dir(
+                openboxsync_core::paths::RealUserHome::resolve()
+                    .ok()
+                    .map(|rh| rh.path().to_path_buf())
+                    .as_deref(),
+            ),
+            activity_dashboard_ui: ActivityDashboardUiState::default(),
             badges_status: None,
             path_badges: HashMap::new(),
             conflicts: Vec::new(),
@@ -2097,8 +2150,6 @@ impl UiAppState {
             mount_tree_searches: HashMap::new(),
             add_mount_modal_open: false,
             add_mount_search: String::new(),
-            activity_filter: ActivityFilter::All,
-            activity_search: String::new(),
             relink_inputs: HashMap::new(),
             dirty_modal: None,
             dirty_modal_queue: VecDeque::new(),

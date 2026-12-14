@@ -3,6 +3,7 @@ pub mod badges;
 pub mod events;
 pub mod ipc_handlers;
 pub mod lifecycle;
+pub mod ops_tools;
 pub mod scheduler;
 
 pub use self::lifecycle::{resolve_auth_provider, resolve_ui_binary_path, start_daemon};
@@ -69,15 +70,15 @@ use openboxsync_core::ipc::{
     build_ignore_rules_snapshot, clear_circuit_breaker_report, collect_active_and_recent_transfers,
     collect_undismissed_move_rejections, dismiss_move_rejection, evaluate_ignore_path_test,
     evaluate_persisted_circuit_breaker, find_move_rejection_by_activity_id,
-    is_move_rejection_activity_entry, is_ui_instance_running, load_circuit_breaker_report,
-    send_ui_activation_signal, AdoptionJobState, BadgesStatusDto, BoxFolderItemDto,
-    BoxFolderListing, CircuitBreakerValidity, ConflictSummary, DaemonPhase, DaemonStatus,
-    HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation, IgnoreRulesSnapshotDto,
-    IgnoreRulesUpdateResultDto, IpcPayload, IpcRequest, IpcResponse, NoisyFolderAdvisorDto,
-    PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction, RootStatusSummary,
-    SystemCheckInfo, TransferSettingsDto, UiActivationSignal, UnsyncPathResultDto,
-    UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto, MAX_BADGE_QUERY_PATHS,
-    MAX_IPC_MESSAGE_BYTES,
+    is_move_rejection_activity_entry, is_socket_alive, is_ui_instance_running,
+    load_circuit_breaker_report, send_ui_activation_signal, AdoptionJobState, BadgesStatusDto,
+    BoxFolderItemDto, BoxFolderListing, CircuitBreakerValidity, ConflictSummary, DaemonPhase,
+    DaemonStatus, HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation,
+    IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcPayload, IpcRequest, IpcResponse,
+    NoisyFolderAdvisorDto, PathBadgeEntry, PathBadgeStatus, QueueMetricsDto, RecoveryAction,
+    RootStatusSummary, SystemCheckInfo, TransferSettingsDto, UiActivationSignal,
+    UnsyncPathResultDto, UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto,
+    MAX_BADGE_QUERY_PATHS, MAX_IPC_MESSAGE_BYTES,
 };
 use openboxsync_core::paths::{
     open_url_on_host, spawn_detached_daemon_with_options, write_file_atomic_preserve_dir, AppPaths,
@@ -105,10 +106,10 @@ use openboxsync_core::startup::{
 };
 use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
 use openboxsync_core::updater::{
-    check_for_updates, download_verify_and_swap_appimage, is_periodic_update_check_due,
-    load_cached_update_status, resolve_installed_appimage_path, rollback_from_prev_appimage,
+    check_for_updates_for_kind, download_verify_and_swap_binary, is_periodic_update_check_due,
+    load_cached_update_status_for_target, resolve_self_update_target, rollback_from_prev_binary,
     set_auto_update_check_enabled, set_skipped_update_version, skipped_update_version,
-    sweep_stale_appimage_update_artifacts, SemVer, UpdaterConfig,
+    sweep_stale_appimage_update_artifacts, SemVer, UpdateInstallKind, UpdaterConfig,
     META_PENDING_UPGRADE_COMPLETE_NOTICE, META_PENDING_UPGRADE_RELAUNCH_UI,
     META_UPDATE_LAST_NOTIFIED_VERSION,
 };
@@ -344,6 +345,7 @@ pub(super) enum CoordinatedOutcome {
 #[derive(Debug, Clone)]
 pub(super) struct PendingSelfUpdateRelaunch {
     pub(super) appimage_path: PathBuf,
+    pub(super) install_kind: UpdateInstallKind,
     pub(super) relaunch_ui: bool,
 }
 

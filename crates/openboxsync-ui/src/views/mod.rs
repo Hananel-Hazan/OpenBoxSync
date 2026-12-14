@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod adopt;
 pub mod alert_email;
 pub mod conflicts;
@@ -6,4 +7,5 @@ pub mod folders;
 pub mod overview;
 pub mod recovery;
 pub mod settings;
+pub mod settings_ops;
 pub mod setup;

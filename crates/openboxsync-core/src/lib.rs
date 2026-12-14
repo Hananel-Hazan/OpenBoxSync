@@ -1,10 +1,12 @@
 pub mod adopt;
 pub mod alerts;
+pub mod archive;
 pub mod auth;
 pub mod badges;
 pub mod box_api;
 pub mod db;
 pub mod desktop_args;
+pub mod diagnostics;
 pub mod hydration;
 pub mod ignore;
 pub mod ipc;

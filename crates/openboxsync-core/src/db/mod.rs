@@ -6,11 +6,14 @@ pub mod schema;
 pub mod tracked;
 
 pub use self::alerts::{
-    format_rejection_signature, ActivityEntry, NewActivityEntry, NewRejectedUpload, RejectedUpload,
+    format_rejection_signature, ActivityEntry, ActivityHistoryFilter, ActivityHistoryItemDto,
+    ActivityHistorySnapshotDto, ActivityHistorySource, NewActivityEntry, NewRejectedUpload,
+    RejectedUpload, RetryableItemTarget, SqliteDiagnosticStats,
 };
 pub use self::config_snapshot::{
-    AppConfigSnapshot, HydrationConfigSnapshot, RootConfigSnapshot, RootExclusionRuleSnapshot,
-    APP_CONFIG_SNAPSHOT_VERSION,
+    AppConfigSnapshot, ConfigImportDryRunReport, ConfigImportIssueSeverity, ConfigImportRootAction,
+    ConfigImportRootPlan, ConfigImportValidationIssue, HydrationConfigSnapshot, RootConfigSnapshot,
+    RootExclusionRuleSnapshot, APP_CONFIG_SNAPSHOT_VERSION,
 };
 pub use self::hydration::{
     DirtyStagingFile, DirtyStagingState, HydrationSettings, NewDirtyStagingFile, NewPinnedItem,

@@ -301,7 +301,10 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
             // 5. Software Updates
             render_updates_card(ui, state, bridge);
 
-            // 6. Optional Read-Only System Backup Service Status Card (shown only when present)
+            // 6. Settings Profile Portability & Privacy-Safe Diagnostic Bundle
+            crate::views::settings_ops::render_settings_ops_cards(ui, state, bridge);
+
+            // 7. Optional Read-Only System Backup Service Status Card (shown only when present)
             render_system_backup_status_card_if_present(ui, state, bridge);
         });
 }

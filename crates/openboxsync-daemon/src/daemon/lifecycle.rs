@@ -212,7 +212,7 @@ impl DaemonHandle {
             if let Some(relaunch) = pending_relaunch {
                 let target = DaemonLaunchExecutable {
                     program: relaunch.appimage_path.clone(),
-                    is_appimage: true,
+                    is_appimage: relaunch.install_kind == UpdateInstallKind::LinuxAppImage,
                 };
                 let launch = DetachedDaemonLaunch {
                     state_root: self.controller.paths.root().to_path_buf(),
@@ -221,6 +221,8 @@ impl DaemonHandle {
                     no_tray: !self.controller.enable_tray,
                     no_notifications: !self.controller.enable_notifications,
                 };
+                let mut needs_rollback = false;
+                let mut failure_reason = String::new();
                 match spawn_detached_daemon_with_options(
                     &target,
                     &launch,
@@ -228,21 +230,81 @@ impl DaemonHandle {
                     &self.controller.relaunch_extra_cli_args,
                 ) {
                     Ok(new_pid) => {
-                        tracing::info!(
-                            new_pid,
-                            appimage = %relaunch.appimage_path.display(),
-                            relaunch_ui = relaunch.relaunch_ui,
-                            "relaunched upgraded OpenBoxSync daemon after clean shutdown"
-                        );
+                        // Brief post-start health check: confirm the upgraded binary binds IPC
+                        // without crashing immediately. If it exits early or never binds, roll
+                        // back automatically to `.prev` and relaunch the known-good binary.
+                        let mut healthy = false;
+                        #[cfg_attr(not(unix), allow(unused_variables))]
+                        for attempt in 0..40u32 {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            if is_socket_alive(&self.socket_path).await {
+                                healthy = true;
+                                break;
+                            }
+                            #[cfg(unix)]
+                            if attempt >= 2
+                                && !openboxsync_core::updater::is_pid_currently_alive(new_pid)
+                            {
+                                failure_reason = format!(
+                                    "upgraded daemon (pid {new_pid}) exited immediately before binding IPC"
+                                );
+                                break;
+                            }
+                        }
+                        if healthy {
+                            tracing::info!(
+                                new_pid,
+                                target = %relaunch.appimage_path.display(),
+                                install_kind = ?relaunch.install_kind,
+                                relaunch_ui = relaunch.relaunch_ui,
+                                "relaunched upgraded OpenBoxSync daemon and verified post-start IPC health"
+                            );
+                        } else {
+                            needs_rollback = true;
+                            if failure_reason.is_empty() {
+                                failure_reason = format!(
+                                    "upgraded daemon (pid {new_pid}) did not answer IPC health check within 4s"
+                                );
+                            }
+                        }
                     }
                     Err(err) => {
-                        let rolled_back =
-                            rollback_from_prev_appimage(&relaunch.appimage_path).unwrap_or(false);
-                        tracing::error!(
-                            error = %err,
-                            appimage = %relaunch.appimage_path.display(),
-                            rolled_back,
-                            "failed to relaunch upgraded OpenBoxSync AppImage after shutdown"
+                        needs_rollback = true;
+                        failure_reason = err.to_string();
+                    }
+                }
+
+                if needs_rollback {
+                    let rolled_back =
+                        rollback_from_prev_binary(&relaunch.appimage_path).unwrap_or(false);
+                    let _ = self.controller.store.log_activity(&NewActivityEntry {
+                        level: ActivityLevel::Warn,
+                        category: "self_update_rolled_back".to_string(),
+                        sync_root_id: None,
+                        box_id: None,
+                        rel_path: None,
+                        message: format!(
+                            "Upgraded binary failed post-start health check ({failure_reason}); {}",
+                            if rolled_back {
+                                "automatically rolled back to previous working binary"
+                            } else {
+                                "rollback backup was unavailable"
+                            }
+                        ),
+                        details_json: None,
+                    });
+                    tracing::error!(
+                        reason = %failure_reason,
+                        target = %relaunch.appimage_path.display(),
+                        rolled_back,
+                        "upgraded OpenBoxSync binary failed post-start check"
+                    );
+                    if rolled_back {
+                        let _ = spawn_detached_daemon_with_options(
+                            &target,
+                            &launch,
+                            relaunch.relaunch_ui,
+                            &self.controller.relaunch_extra_cli_args,
                         );
                     }
                 }
@@ -739,10 +801,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     // Sweep any leftover `.prev` rollback backup or dead `.new.<pid>` staging artifacts now that
     // the upgraded daemon has passed startup validation, and emit any pending upgrade-complete notice.
-    if let Some(appimage_file) =
-        resolve_installed_appimage_path(controller.appimage_path_override.as_deref())
+    if let Some((binary_file, _)) =
+        resolve_self_update_target(controller.appimage_path_override.as_deref(), true)
     {
-        sweep_stale_appimage_update_artifacts(&appimage_file);
+        sweep_stale_appimage_update_artifacts(&binary_file);
     }
     if let Ok(Some(pending_notice)) = controller
         .store
@@ -1753,6 +1815,7 @@ impl DaemonController {
         let fallback_notif_mode = self.notifier.mode();
         let system_mode = self.system_mode;
         let headless_mode = self.headless_mode;
+        let allow_standalone = self.allow_standalone_self_update();
         let enforce_headless_alert = self.enforce_headless_alert_email_on_setup;
         let uptime_secs = self.started_at.elapsed().as_secs();
 
@@ -1831,10 +1894,11 @@ impl DaemonController {
             let (active_transfers, recent_transfers) =
                 collect_active_and_recent_transfers(&store, &roots, Utc::now(), 15);
             let move_rejections = collect_undismissed_move_rejections(&store, &roots, 10);
-            let update_status = Some(load_cached_update_status(
+            let update_status = Some(load_cached_update_status_for_target(
                 &store,
                 &current_version,
                 appimage_override.as_deref(),
+                allow_standalone,
             ));
             let circuit_breaker = load_circuit_breaker_report(&store);
 
@@ -2924,6 +2988,20 @@ impl DaemonController {
         Ok(msg)
     }
 
+    pub(super) fn allow_standalone_self_update(&self) -> bool {
+        self.system_mode || cfg!(windows) || !self.enable_tray
+    }
+
+    pub(super) fn effective_update_install_kind(
+        &self,
+        explicit_override: Option<&Path>,
+    ) -> UpdateInstallKind {
+        let override_path = explicit_override.or(self.appimage_path_override.as_deref());
+        resolve_self_update_target(override_path, self.allow_standalone_self_update())
+            .map(|(_, kind)| kind)
+            .unwrap_or_else(|| UpdateInstallKind::for_target_path(override_path))
+    }
+
     pub(super) async fn run_periodic_update_check_if_due(&self) {
         if !is_periodic_update_check_due(
             &self.store,
@@ -2932,11 +3010,13 @@ impl DaemonController {
         ) {
             return;
         }
-        match check_for_updates(
+        let install_kind = self.effective_update_install_kind(None);
+        match check_for_updates_for_kind(
             &self.store,
             &self.updater_config,
             &self.current_version,
             self.appimage_path_override.as_deref(),
+            install_kind,
             false,
         )
         .await
@@ -2982,11 +3062,13 @@ impl DaemonController {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| self.appimage_path_override.clone());
-        let Some(target_appimage) = resolve_installed_appimage_path(explicit_override.as_deref())
-        else {
+        let Some((target_binary, install_kind)) = resolve_self_update_target(
+            explicit_override.as_deref(),
+            self.allow_standalone_self_update(),
+        ) else {
             return Err((
                 "appimage_not_found",
-                "Could not locate an installed .AppImage binary to update in place. Launch OpenBoxSync from an AppImage or pass --appimage-path <FILE>.".to_string(),
+                "Could not locate an installed OpenBoxSync binary to update in place. Launch from an AppImage/portable install or pass --binary-path <FILE>.".to_string(),
             ));
         };
 
@@ -3047,11 +3129,12 @@ impl DaemonController {
             ));
         }
 
-        let status = check_for_updates(
+        let status = check_for_updates_for_kind(
             &self.store,
             &self.updater_config,
             &self.current_version,
-            Some(&target_appimage),
+            Some(&target_binary),
+            install_kind,
             true,
         )
         .await
@@ -3076,11 +3159,12 @@ impl DaemonController {
             ));
         }
 
-        let outcome = download_verify_and_swap_appimage(
+        let outcome = download_verify_and_swap_binary(
             &self.updater_config,
             &release,
             &self.current_version,
-            &target_appimage,
+            &target_binary,
+            install_kind,
         )
         .await
         .map_err(|e| ("update_failed", e.to_string()))?;
@@ -3137,6 +3221,7 @@ impl DaemonController {
                 .unwrap_or_else(|e| e.into_inner());
             *guard = Some(PendingSelfUpdateRelaunch {
                 appimage_path: outcome.appimage_path.clone(),
+                install_kind,
                 relaunch_ui: effective_relaunch_ui,
             });
         }

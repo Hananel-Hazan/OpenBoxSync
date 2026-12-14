@@ -10,6 +10,12 @@ use crate::db::{
     TrackedIgnorePreview, TransferDirection, OP_PRIORITY_HEAVY_BACKGROUND,
     OP_PRIORITY_INCREMENTAL_SYNC,
 };
+pub use crate::db::{
+    ActivityHistoryFilter, ActivityHistoryItemDto, ActivityHistorySnapshotDto,
+    ActivityHistorySource, AppConfigSnapshot, ConfigImportDryRunReport, ConfigImportIssueSeverity,
+    ConfigImportRootAction, ConfigImportRootPlan, ConfigImportValidationIssue, RetryableItemTarget,
+};
+pub use crate::diagnostics::{DiagnosticBundleOptions, DiagnosticBundleReport};
 use crate::ignore::{
     classify_boxignore_diff, normalize_rel_path, validate_user_ignore_pattern, BoxignoreDiffKind,
     GlobalIgnoreRule, IgnoreFilter, IgnorePathEvaluation, IgnorePresetId, BOXIGNORE_FILENAME,
@@ -2054,11 +2060,46 @@ pub enum IpcRequest {
         #[serde(default)]
         snooze_secs: Option<u64>,
     },
+    ExportConfigSnapshot,
+    ImportConfigSnapshot {
+        snapshot: Box<AppConfigSnapshot>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default = "default_true_ipc")]
+        include_roots: bool,
+    },
+    ExportDiagnosticBundle {
+        output_path: String,
+        #[serde(default)]
+        include_perf: bool,
+    },
+    QueryActivityHistory {
+        #[serde(default)]
+        filter: ActivityHistoryFilter,
+        #[serde(default)]
+        search: Option<String>,
+        #[serde(default = "default_activity_history_limit")]
+        limit: usize,
+    },
+    RetryFailedItems {
+        #[serde(default)]
+        root_id: Option<i64>,
+        #[serde(default)]
+        rel_paths: Vec<String>,
+    },
     Quit,
 }
 
 fn default_alert_incidents_limit() -> usize {
     100
+}
+
+fn default_activity_history_limit() -> usize {
+    200
+}
+
+fn default_true_ipc() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2190,6 +2231,15 @@ pub enum IpcPayload {
     AlertIncidents(Vec<AlertIncidentDto>),
     AlertIncidentUpdated {
         incident: AlertIncidentDto,
+        message: String,
+    },
+    ConfigSnapshot(Box<AppConfigSnapshot>),
+    ConfigImportReport(Box<ConfigImportDryRunReport>),
+    DiagnosticBundleExported(DiagnosticBundleReport),
+    ActivityHistory(Box<ActivityHistorySnapshotDto>),
+    RetryFailedItemsResult {
+        retried_items: usize,
+        roots_queued: usize,
         message: String,
     },
 }

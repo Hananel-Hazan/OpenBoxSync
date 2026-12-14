@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.24"
+version = "0.5.25"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Unofficial, lightweight, portable Rust sync client for Box on Linux with 0 B Online-Only FUSE mounts, delta transfers, and data-safety guardrails."
@@ -61,6 +61,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 wiremock = "0.6"
 base64 = "0.22"
 bytes = "1"
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 globset = "0.4"
 hex = "0.4"

@@ -1,9 +1,14 @@
 mod cli_alerts;
 mod cli_headless;
+mod cli_ops;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cli_alerts::{run_alerts_command, AlertsCommandArgs};
+use cli_ops::{
+    run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
+    ConfigCommandArgs, DiagnosticsCommandArgs,
+};
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -48,9 +53,10 @@ use openboxsync_core::startup::{
 };
 use openboxsync_core::transfers::format_human_bytes;
 use openboxsync_core::updater::{
-    check_for_updates, download_verify_and_swap_appimage, load_cached_update_status,
-    resolve_installed_appimage_path, set_auto_update_check_enabled, set_skipped_update_version,
-    UpdateStatusDto, UpdaterConfig,
+    check_for_updates_for_kind, download_verify_and_swap_binary,
+    load_cached_update_status_for_target, resolve_self_update_target,
+    set_auto_update_check_enabled, set_skipped_update_version,
+    sweep_stale_appimage_update_artifacts, UpdateInstallKind, UpdateStatusDto, UpdaterConfig,
 };
 use openboxsync_core::UNOFFICIAL_NOTICE;
 use openboxsync_daemon::daemon::{resolve_ui_binary_path, start_daemon, DaemonConfig};
@@ -194,6 +200,12 @@ enum Commands {
     Service(ServiceCommandArgs),
     /// Configure, verify, test, and inspect Box-independent error alert emails and daily reminders
     Alerts(AlertsCommandArgs),
+    /// Export or validate/import a versioned non-secret settings profile JSON
+    Config(ConfigCommandArgs),
+    /// Export a privacy-scrubbed diagnostic `.zip` bundle for troubleshooting
+    Diagnostics(DiagnosticsCommandArgs),
+    /// Search and filter sync activity, uploads, downloads, skipped files, and errors (or retry failed items)
+    Activity(ActivityCommandArgs),
     /// View or set upload/download bandwidth limits and low-frequency scan interval
     #[command(visible_alias = "throttle")]
     Bandwidth(BandwidthCommandArgs),
@@ -373,8 +385,8 @@ struct UpdateCommandArgs {
     #[arg(short = 'y', long)]
     yes: bool,
 
-    /// Explicit path to the installed `.AppImage` file to update (defaults to `$APPIMAGE`)
-    #[arg(long)]
+    /// Explicit path to the installed binary or `.AppImage` to update (defaults to `$APPIMAGE` or current binary)
+    #[arg(long, alias = "binary-path")]
     appimage_path: Option<PathBuf>,
 
     /// Enable periodic background GitHub Release checks (every 48h)
@@ -983,6 +995,11 @@ async fn async_main() -> Result<()> {
         Some(Commands::Alerts(args)) => {
             run_alerts_command(&paths, system_mode, headless_mode, &cli.api_base_url, args).await
         }
+        Some(Commands::Config(args)) => run_config_command(&paths, system_mode, args).await,
+        Some(Commands::Diagnostics(args)) => {
+            run_diagnostics_command(&paths, system_mode, args).await
+        }
+        Some(Commands::Activity(args)) => run_activity_command(&paths, system_mode, args).await,
         Some(Commands::Bandwidth(args)) => run_bandwidth_command(&paths, system_mode, args).await,
         Some(Commands::HealthCheck) => {
             paths.ensure_dirs_for_mode(system_mode)?;
@@ -3780,7 +3797,11 @@ fn print_update_status(dto: &UpdateStatusDto) {
         println!("Skipped Version:   v{skipped}");
     }
     if let Some(ref appimage) = dto.appimage_path {
-        println!("AppImage Target:   {appimage}");
+        let label = dto
+            .install_kind
+            .map(UpdateInstallKind::display_label)
+            .unwrap_or("Binary");
+        println!("Update Target:     {appimage} ({label})");
     }
     if let Some(ref rel) = dto.available_release {
         println!(
@@ -3852,10 +3873,11 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
             if let Some(sk) = skip_opt {
                 set_skipped_update_version(&store, sk.as_deref())?;
             }
-            load_cached_update_status(
+            load_cached_update_status_for_target(
                 &store,
                 openboxsync_core::APP_VERSION,
                 args.appimage_path.as_deref(),
+                true,
             )
         };
 
@@ -3894,11 +3916,15 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
         paths.ensure_dirs()?;
         let store = StateStore::open_in_app_paths(paths)?;
         let cfg = UpdaterConfig::default();
-        check_for_updates(
+        let resolved_kind = resolve_self_update_target(args.appimage_path.as_deref(), true)
+            .map(|(_, k)| k)
+            .unwrap_or_else(|| UpdateInstallKind::for_target_path(args.appimage_path.as_deref()));
+        check_for_updates_for_kind(
             &store,
             &cfg,
             openboxsync_core::APP_VERSION,
             args.appimage_path.as_deref(),
+            resolved_kind,
             true,
         )
         .await?
@@ -3928,14 +3954,23 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
     let Some(ref release) = status_dto.available_release else {
         bail!("update reported available without release metadata");
     };
-    let target_appimage = resolve_installed_appimage_path(args.appimage_path.as_deref())
-        .or_else(|| status_dto.appimage_path.as_deref().map(PathBuf::from))
+    let resolved_target = resolve_self_update_target(args.appimage_path.as_deref(), true)
+        .or_else(|| {
+            status_dto.appimage_path.as_deref().map(|p| {
+                let pb = PathBuf::from(p);
+                let kind = status_dto
+                    .install_kind
+                    .unwrap_or_else(|| UpdateInstallKind::for_target_path(Some(&pb)));
+                (pb, kind)
+            })
+        })
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "Could not locate an installed .AppImage binary to update in place. \
-                 Run from an AppImage or pass --appimage-path <FILE>."
+                "Could not locate an installed OpenBoxSync binary to update in place. \
+                 Run from an AppImage/portable install or pass --binary-path <FILE>."
             )
         })?;
+    let (target_appimage, target_install_kind) = resolved_target;
 
     if !args.yes {
         if !std::io::stdin().is_terminal() {
@@ -4023,13 +4058,16 @@ async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result
         }
     } else {
         let cfg = UpdaterConfig::default();
-        let outcome = download_verify_and_swap_appimage(
+        let outcome = download_verify_and_swap_binary(
             &cfg,
             release,
             openboxsync_core::APP_VERSION,
             &target_appimage,
+            target_install_kind,
         )
         .await?;
+        // Offline swap already ran pre-swap `--smoke-check`; sweep `.prev` once replacement succeeds.
+        sweep_stale_appimage_update_artifacts(&outcome.appimage_path);
         if is_ui_instance_running(paths.root()) {
             let _ = send_ui_activation_signal(
                 paths.root(),
