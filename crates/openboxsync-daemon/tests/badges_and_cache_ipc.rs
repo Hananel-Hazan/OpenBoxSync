@@ -1926,3 +1926,233 @@ assert cache.get("/box/new.txt") is None, "daemon-down failure must not negative
         String::from_utf8_lossy(&out.stderr),
     );
 }
+
+#[tokio::test]
+async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_active_writes() {
+    let tmp = TempDir::new().unwrap();
+    let state_root = tmp.path().join("OpenBoxSync.AppImage.home");
+    let real_home = tmp.path().join("real-home");
+    let disk_root = real_home.join("Box200k");
+    fs::create_dir_all(disk_root.join("Folder_000")).unwrap();
+    fs::create_dir_all(disk_root.join("Folder_100")).unwrap();
+    fs::create_dir_all(disk_root.join("Folder_199")).unwrap();
+    fs::write(disk_root.join("Folder_000/file_000000.dat"), b"seed").unwrap();
+    fs::write(disk_root.join("Folder_100/file_100000.dat"), b"seed").unwrap();
+    fs::write(disk_root.join("Folder_199/file_199999.dat"), b"seed").unwrap();
+
+    let paths = AppPaths::from_root(state_root);
+    paths.ensure_dirs().unwrap();
+    let host_mt = MountTable::from_proc_mountinfo()
+        .unwrap_or_else(|_| MountTable::from_mount_points([tmp.path().to_path_buf()]));
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-badge-200k").unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &host_mt,
+        "0",
+        "Box200k",
+        SyncMode::ActiveTwoWay,
+        &disk_root,
+        None,
+    )
+    .unwrap();
+    store
+        .update_sync_root_last_full_scan(root.id, chrono::Utc::now())
+        .unwrap();
+
+    // Seed 200,000 tracked items via batched `StateStore::bulk_upsert_tracked_items` transactions
+    // so the real SQLite B-tree indexes and count triggers have 200K-scale depth before timing.
+    let now_s = openboxsync_core::db::format_utc(chrono::Utc::now());
+    {
+        let mut folders = Vec::with_capacity(200);
+        for folder_idx in 0..200usize {
+            let fid = format!("fld_{folder_idx:03}");
+            let frel = format!("Folder_{folder_idx:03}");
+            folders.push(TrackedItem {
+                box_id: fid,
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: frel.clone(),
+                name: frel,
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+            });
+        }
+        store.bulk_upsert_tracked_items(&folders).unwrap();
+
+        let sha1_stub = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+        let etag_stub = Some("1".to_string());
+        for chunk_start in (0..200_000usize).step_by(10_000) {
+            let mut batch = Vec::with_capacity(10_000);
+            for i in chunk_start..(chunk_start + 10_000) {
+                let folder_idx = i / 1_000;
+                let fid = format!("fld_{folder_idx:03}");
+                let bid = format!("f_{i:06}");
+                let name = format!("file_{i:06}.dat");
+                let rel = format!("Folder_{folder_idx:03}/{name}");
+                batch.push(TrackedItem {
+                    box_id: bid,
+                    sync_root_id: root.id,
+                    parent_box_id: Some(fid),
+                    item_type: ItemType::File,
+                    rel_path: rel,
+                    name,
+                    size: 4096,
+                    sha1: sha1_stub.clone(),
+                    etag: etag_stub.clone(),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state: SyncState::Synced,
+                    last_synced_at: None,
+                    updated_at: now_s.clone(),
+                });
+            }
+            store.bulk_upsert_tracked_items(&batch).unwrap();
+        }
+    }
+    assert!(store.count_tracked_items_for_root(root.id).unwrap() >= 200_000);
+    drop(store);
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": "cursor-200k",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+
+    let env = StartupEnvironment {
+        app_paths: paths.clone(),
+        real_user_home: RealUserHome::from_path(real_home.clone()),
+        machine_id: "machine-badge-200k".to_string(),
+        mount_table: host_mt,
+        current_exec: Some(tmp.path().join("openboxsync")),
+        now: chrono::Utc::now(),
+        now_system: SystemTime::now(),
+        stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+    };
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // Concurrently hammer the daemon's SQLite write connection with metadata writes while
+    // measuring badge IPC round-trips to prove dedicated read-only WAL connections never stall.
+    let stop_writer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_w_c = Arc::clone(&stop_writer);
+    let paths_w = paths.clone();
+    let writer_handle = tokio::task::spawn_blocking(move || {
+        let writer_store = StateStore::open_in_app_paths(&paths_w).unwrap();
+        let mut seq = 0u64;
+        while !stop_w_c.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = writer_store.set_meta("perf_probe_seq", &seq.to_string());
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    let probe_paths = vec![
+        disk_root
+            .join("Folder_000/file_000000.dat")
+            .display()
+            .to_string(),
+        disk_root
+            .join("Folder_100/file_100000.dat")
+            .display()
+            .to_string(),
+        disk_root
+            .join("Folder_199/file_199999.dat")
+            .display()
+            .to_string(),
+        disk_root.join("Folder_100").display().to_string(),
+        real_home
+            .join("outside_untracked.txt")
+            .display()
+            .to_string(),
+    ];
+
+    // Warm up 2 queries before collecting P99 latency samples.
+    for _ in 0..2 {
+        let _ = IpcClient::send(
+            &sock,
+            &IpcRequest::QueryPathBadges {
+                paths: probe_paths.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut samples_us: Vec<u128> = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let t0 = std::time::Instant::now();
+        let resp = IpcClient::send(
+            &sock,
+            &IpcRequest::QueryPathBadges {
+                paths: probe_paths.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let elapsed_us = t0.elapsed().as_micros();
+        samples_us.push(elapsed_us);
+        let IpcResponse::Ok(IpcPayload::PathBadges(entries)) = resp else {
+            panic!("expected PathBadges, got {resp:?}");
+        };
+        assert_eq!(entries.len(), probe_paths.len());
+        assert_eq!(entries[0].status, PathBadgeStatus::Offline);
+        assert_eq!(entries[1].status, PathBadgeStatus::Offline);
+        assert_eq!(entries[2].status, PathBadgeStatus::Offline);
+        assert_eq!(entries[3].status, PathBadgeStatus::Offline);
+        assert_eq!(entries[4].status, PathBadgeStatus::Untracked);
+    }
+
+    stop_writer.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = writer_handle.await;
+
+    samples_us.sort_unstable();
+    let p50_ms = samples_us[samples_us.len() / 2] as f64 / 1000.0;
+    let p99_idx = ((samples_us.len() * 99) / 100).min(samples_us.len() - 1);
+    let p99_ms = samples_us[p99_idx] as f64 / 1000.0;
+
+    // Standing badge P99 latency budget across 200K tracked items under concurrent WAL writes
+    // (catches any O(N) table scan or reader-behind-writer lock regression immediately).
+    let max_p99_ms = if cfg!(windows) && cfg!(debug_assertions) {
+        120.0
+    } else if cfg!(debug_assertions) {
+        60.0
+    } else {
+        15.0
+    };
+    assert!(
+        p99_ms < max_p99_ms,
+        "200K-item QueryPathBadges P99 latency {p99_ms:.2} ms (P50={p50_ms:.2} ms) exceeded standing budget (< {max_p99_ms:.1} ms)"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

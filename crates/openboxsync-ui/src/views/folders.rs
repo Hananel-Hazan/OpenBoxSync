@@ -1,16 +1,15 @@
-use crate::fonts::bidi_display;
+use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
-    box_action_key, child_online_only_roots, dir_has_non_ignored_entries,
-    find_enclosing_disk_root_summary, format_bytes, path_action_key, relative_display_in_parent,
-    top_level_sync_roots, validate_sync_path_no_root_overlap_for_mode,
-    validate_sync_path_not_in_state_root, ActiveTab, AdoptionModalState, ConfirmStopSyncModal,
-    CustomSelectModal, FolderChildrenState, MountTreeFilter, MoveRootModal, RenameOnlineOnlyModal,
-    StatusActionState, UiAppState,
+    box_action_key, child_online_only_roots, find_enclosing_disk_root_summary, format_bytes,
+    path_action_key, relative_display_in_parent, top_level_sync_roots,
+    validate_sync_path_no_root_overlap_for_mode, validate_sync_path_not_in_state_root, ActiveTab,
+    AdoptionModalState, ConfirmStopSyncModal, CustomSelectModal, FolderChildrenState,
+    MountTreeFilter, MoveRootModal, RenameOnlineOnlyModal, StatusActionState, UiAppState,
 };
 use crate::theme::{
     callout_frame, card_frame, friendly_sync_mode_label, friendly_sync_mode_tooltip, muted_text,
-    primary_button, section_title, status_pill, ThemePalette, Tone,
+    primary_button, section_title, status_pill, throttled_activity_indicator, ThemePalette, Tone,
 };
 use crate::views::overview::format_with_commas;
 use openboxsync_core::db::SyncMode;
@@ -20,6 +19,7 @@ use openboxsync_core::ipc::{
 };
 use openboxsync_core::paths::open_url_on_host;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 struct EnclosingRootCtx<'a> {
@@ -31,6 +31,103 @@ struct EnclosingRootCtx<'a> {
     excluded_rel_paths: &'a [String],
     excluded_box_ids: &'a [String],
     ancestor_excluded: bool,
+}
+
+#[derive(Clone)]
+struct RootScopeBase {
+    root_id: i64,
+    root_name: String,
+    effective_root_path: String,
+    sync_mode: SyncMode,
+    excluded_rel_paths: Vec<String>,
+    excluded_box_ids: Vec<String>,
+}
+
+impl RootScopeBase {
+    fn from_summary(root: &RootStatusSummary) -> Rc<Self> {
+        Rc::new(Self {
+            root_id: root.id,
+            root_name: root.name.clone(),
+            effective_root_path: root.effective_path.clone(),
+            sync_mode: root.sync_mode,
+            excluded_rel_paths: root.excluded_rel_paths.clone(),
+            excluded_box_ids: root.excluded_box_ids.clone(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct OwnedEnclosingRootCtx {
+    base: Rc<RootScopeBase>,
+    rel_prefix: String,
+    ancestor_excluded: bool,
+}
+
+impl OwnedEnclosingRootCtx {
+    fn from_summary(root: &RootStatusSummary) -> Self {
+        Self {
+            base: RootScopeBase::from_summary(root),
+            rel_prefix: String::new(),
+            ancestor_excluded: false,
+        }
+    }
+
+    fn as_ctx(&self) -> EnclosingRootCtx<'_> {
+        EnclosingRootCtx {
+            root_id: self.base.root_id,
+            root_name: self.base.root_name.as_str(),
+            effective_root_path: self.base.effective_root_path.as_str(),
+            sync_mode: self.base.sync_mode,
+            rel_prefix: self.rel_prefix.as_str(),
+            excluded_rel_paths: self.base.excluded_rel_paths.as_slice(),
+            excluded_box_ids: self.base.excluded_box_ids.as_slice(),
+            ancestor_excluded: self.ancestor_excluded,
+        }
+    }
+}
+
+enum FlatFolderTreeRow {
+    RootNode {
+        folder_id: String,
+        label: String,
+        enclosing_root: Option<OwnedEnclosingRootCtx>,
+        depth: usize,
+    },
+    Folder {
+        entry: BoxFolderItemDto,
+        default_local_root: String,
+        enclosing_root: Option<OwnedEnclosingRootCtx>,
+        depth: usize,
+    },
+    File {
+        entry: BoxFolderItemDto,
+        enclosing_root: Option<OwnedEnclosingRootCtx>,
+        depth: usize,
+    },
+    Loading {
+        depth: usize,
+        label: &'static str,
+    },
+    Error {
+        folder_id: String,
+        message: String,
+        depth: usize,
+    },
+    Empty {
+        message: &'static str,
+        depth: usize,
+    },
+    LoadMoreError {
+        message: String,
+        depth: usize,
+    },
+    LoadMore {
+        folder_id: String,
+        marker: String,
+        loaded_count: usize,
+        total_count: Option<u64>,
+        depth: usize,
+    },
 }
 
 /// Renders any active (`Queued` / `Running`) or latest-issue (`NeedsDecision` / `Failed`) status
@@ -905,18 +1002,19 @@ fn render_mount_online_only_list(
         return;
     }
 
+    let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(26.0);
     egui::ScrollArea::vertical()
         .id_salt(("mount_online_only_scroll", parent.id))
         .max_height(max_height)
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for child in filtered {
+        .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
+            for child in &filtered[row_range] {
                 let rel_display = relative_display_in_parent(parent, child);
                 let child_key = path_action_key(&child.effective_path);
                 let badge_opt = state.badge_for_path(&child.effective_path).cloned();
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("☁ {}", bidi_display(&rel_display)));
+                ui.horizontal(|ui| {
+                    ui.label(format!("☁ {}", bidi_cached(&rel_display)));
                     let row_busy =
                         render_row_action_indicator(ui, state, bridge, palette, &child_key);
                     if !row_busy {
@@ -1050,19 +1148,20 @@ fn render_mount_skipped_list(
         return;
     }
 
+    let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(26.0);
     egui::ScrollArea::vertical()
         .id_salt(("mount_skipped_scroll", root.id))
         .max_height(max_height)
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for rel in filtered {
+        .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
+            for rel in &filtered[row_range] {
                 let target_sub = Path::new(&root.effective_path)
                     .join(rel)
                     .display()
                     .to_string();
                 let sub_key = path_action_key(&target_sub);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("📁 {}", bidi_display(rel)));
+                ui.horizontal(|ui| {
+                    ui.label(format!("📁 {}", bidi_cached(rel)));
                     let sub_busy =
                         render_row_action_indicator(ui, state, bridge, palette, &sub_key);
                     if !sub_busy {
@@ -1083,7 +1182,7 @@ fn render_mount_skipped_list(
                                 state.enqueue_status_action(
                                     bridge,
                                     sub_key.clone(),
-                                    rel.clone(),
+                                    (*rel).clone(),
                                     "Make Online-Only",
                                     "Online-Only",
                                     StatusActionSpec::MakeSubtreeOnlineOnly {
@@ -1101,12 +1200,12 @@ fn render_mount_skipped_list(
                                 state.enqueue_status_action(
                                     bridge,
                                     sub_key.clone(),
-                                    rel.clone(),
+                                    (*rel).clone(),
                                     "Sync Locally",
                                     "Syncing locally",
                                     StatusActionSpec::IncludeSubtree {
                                         root_id: root.id,
-                                        rel_path_prefix: rel.clone(),
+                                        rel_path_prefix: (*rel).clone(),
                                         box_item_id: None,
                                         hydrate: root.sync_mode != SyncMode::OnlineOnly,
                                     },
@@ -1115,6 +1214,375 @@ fn render_mount_skipped_list(
                         });
                     }
                 });
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_folder_children(
+    state: &UiAppState,
+    folder_id: &str,
+    default_local_root: &str,
+    enclosing_root: Option<OwnedEnclosingRootCtx>,
+    filter: MountTreeFilter,
+    search_lower: &str,
+    depth: usize,
+    out: &mut Vec<FlatFolderTreeRow>,
+) {
+    match state.folder_cache.state_for(folder_id) {
+        FolderChildrenState::NotLoaded => {}
+        FolderChildrenState::Loading => {
+            out.push(FlatFolderTreeRow::Loading {
+                depth,
+                label: if depth == 0 {
+                    "Loading folders from Box..."
+                } else {
+                    "Loading..."
+                },
+            });
+        }
+        FolderChildrenState::Error(err) => {
+            out.push(FlatFolderTreeRow::Error {
+                folder_id: folder_id.to_string(),
+                message: err.clone(),
+                depth,
+            });
+        }
+        FolderChildrenState::Loaded {
+            entries,
+            next_marker,
+            total_count,
+        } => {
+            let enc_ref = enclosing_root.as_ref().map(OwnedEnclosingRootCtx::as_ctx);
+            let mut pushed_any = false;
+            for entry in entries {
+                if !folder_item_matches_search(state, entry, search_lower) {
+                    continue;
+                }
+                if filter == MountTreeFilter::LocalOnly
+                    && !entry_matches_local_only_filter(state, entry, enc_ref)
+                {
+                    continue;
+                }
+                pushed_any = true;
+                if entry.item_type == "folder" {
+                    out.push(FlatFolderTreeRow::Folder {
+                        entry: entry.clone(),
+                        default_local_root: default_local_root.to_string(),
+                        enclosing_root: enclosing_root.clone(),
+                        depth,
+                    });
+                    if state.expanded_folders.contains(&entry.id) {
+                        let child_base = Path::new(default_local_root)
+                            .join(&entry.name)
+                            .display()
+                            .to_string();
+                        let matched_selected_root = entry.selected_root_id.and_then(|rid| {
+                            state
+                                .daemon_status
+                                .as_ref()
+                                .and_then(|s| s.roots.iter().find(|r| r.id == rid))
+                        });
+                        let next_enclosing = if let Some(sel_root) = matched_selected_root {
+                            Some(OwnedEnclosingRootCtx::from_summary(sel_root))
+                        } else if let Some(ref enc) = enclosing_root {
+                            let child_rel = if enc.rel_prefix.is_empty() {
+                                entry.name.clone()
+                            } else {
+                                format!("{}/{}", enc.rel_prefix, entry.name)
+                            };
+                            let directly_excluded =
+                                enc.base.excluded_box_ids.iter().any(|id| id == &entry.id)
+                                    || enc.base.excluded_rel_paths.iter().any(|p| p == &child_rel);
+                            Some(OwnedEnclosingRootCtx {
+                                base: Rc::clone(&enc.base),
+                                rel_prefix: child_rel,
+                                ancestor_excluded: enc.ancestor_excluded || directly_excluded,
+                            })
+                        } else {
+                            None
+                        };
+                        flatten_folder_children(
+                            state,
+                            &entry.id,
+                            &child_base,
+                            next_enclosing,
+                            filter,
+                            search_lower,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                } else {
+                    out.push(FlatFolderTreeRow::File {
+                        entry: entry.clone(),
+                        enclosing_root: enclosing_root.clone(),
+                        depth,
+                    });
+                }
+            }
+
+            if !pushed_any {
+                let empty_msg = if !search_lower.is_empty() {
+                    "No loaded items match your filter."
+                } else if filter == MountTreeFilter::LocalOnly {
+                    if enclosing_root
+                        .as_ref()
+                        .is_some_and(|e| e.base.sync_mode == SyncMode::OnlineOnly)
+                    {
+                        "No loaded items are pinned offline."
+                    } else {
+                        "No locally synced items at this level."
+                    }
+                } else {
+                    "(empty folder)"
+                };
+                out.push(FlatFolderTreeRow::Empty {
+                    message: empty_msg,
+                    depth,
+                });
+            }
+
+            if let Some(marker) = next_marker {
+                if let Some(err) = state.folder_cache.append_error_for(folder_id) {
+                    out.push(FlatFolderTreeRow::LoadMoreError {
+                        message: err.to_string(),
+                        depth,
+                    });
+                }
+                out.push(FlatFolderTreeRow::LoadMore {
+                    folder_id: folder_id.to_string(),
+                    marker: marker.clone(),
+                    loaded_count: entries.len(),
+                    total_count: *total_count,
+                    depth,
+                });
+            }
+        }
+    }
+}
+
+fn flatten_mount_inline_rows(
+    state: &UiAppState,
+    root: &RootStatusSummary,
+    filter: MountTreeFilter,
+    search_lower: &str,
+) -> Vec<FlatFolderTreeRow> {
+    let mut rows = Vec::new();
+    let root_ctx = OwnedEnclosingRootCtx::from_summary(root);
+    flatten_folder_children(
+        state,
+        &root.box_folder_id,
+        &root.effective_path,
+        Some(root_ctx),
+        filter,
+        search_lower,
+        0,
+        &mut rows,
+    );
+    rows
+}
+
+fn flatten_cloud_picker_rows(
+    state: &UiAppState,
+    start_folder_id: &str,
+    start_label: &str,
+    default_local_root: &str,
+    root_zero_owned: Option<&RootStatusSummary>,
+    search_lower: &str,
+) -> Vec<FlatFolderTreeRow> {
+    let mut rows = Vec::new();
+    let root_ctx = root_zero_owned.map(OwnedEnclosingRootCtx::from_summary);
+    rows.push(FlatFolderTreeRow::RootNode {
+        folder_id: start_folder_id.to_string(),
+        label: start_label.to_string(),
+        enclosing_root: root_ctx.clone(),
+        depth: 0,
+    });
+    if state.expanded_folders.contains(start_folder_id) {
+        flatten_folder_children(
+            state,
+            start_folder_id,
+            default_local_root,
+            root_ctx,
+            MountTreeFilter::All,
+            search_lower,
+            1,
+            &mut rows,
+        );
+    }
+    rows
+}
+
+fn render_flat_tree_rows(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    rows: &[FlatFolderTreeRow],
+    fuse_available: bool,
+    scroll_id: impl std::hash::Hash,
+    max_height: f32,
+) {
+    let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(26.0);
+    egui::ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .max_height(max_height)
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, rows.len(), |ui, row_range| {
+            let palette = state.palette();
+            for row in &rows[row_range] {
+                match row {
+                    FlatFolderTreeRow::RootNode {
+                        folder_id,
+                        label,
+                        enclosing_root,
+                        depth,
+                    } => {
+                        let is_expanded = state.expanded_folders.contains(folder_id);
+                        ui.horizontal(|ui| {
+                            ui.add_space((*depth * 18) as f32);
+                            let arrow = if is_expanded { "v" } else { "▶" };
+                            if ui.small_button(arrow).clicked() {
+                                if is_expanded {
+                                    state.expanded_folders.remove(folder_id);
+                                } else {
+                                    state.expanded_folders.insert(folder_id.clone());
+                                    if matches!(
+                                        state.folder_cache.state_for(folder_id),
+                                        FolderChildrenState::NotLoaded
+                                    ) {
+                                        state.folder_cache.set_loading(folder_id);
+                                        bridge.load_box_folder(folder_id.clone(), None, false);
+                                    } else {
+                                        let visible = state.collect_visible_badge_query_paths();
+                                        if !visible.is_empty() {
+                                            bridge.query_path_badges(visible);
+                                        }
+                                    }
+                                }
+                            }
+                            ui.strong(format!("☁ {}", bidi_cached(label)));
+                            if state.show_technical() {
+                                ui.label(
+                                    egui::RichText::new(format!("#{folder_id}"))
+                                        .color(palette.text_muted)
+                                        .small()
+                                        .monospace(),
+                                );
+                            }
+                            if let Some(ref enc) = enclosing_root {
+                                if enc.rel_prefix.is_empty() {
+                                    if let Some(b) =
+                                        state.badge_for_path(&enc.base.effective_root_path).cloned()
+                                    {
+                                        render_inline_badge_pill(ui, palette, &b);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "💻 {}",
+                                            bidi_cached(&enc.base.effective_root_path)
+                                        ))
+                                        .color(palette.text_muted)
+                                        .small(),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    FlatFolderTreeRow::Folder {
+                        entry,
+                        default_local_root,
+                        enclosing_root,
+                        depth,
+                    } => {
+                        let enc_ref = enclosing_root.as_ref().map(OwnedEnclosingRootCtx::as_ctx);
+                        render_child_folder_row(
+                            ui,
+                            state,
+                            bridge,
+                            entry,
+                            default_local_root,
+                            enc_ref,
+                            fuse_available,
+                            *depth,
+                        );
+                    }
+                    FlatFolderTreeRow::File {
+                        entry,
+                        enclosing_root,
+                        depth,
+                    } => {
+                        let enc_ref = enclosing_root.as_ref().map(OwnedEnclosingRootCtx::as_ctx);
+                        render_file_row(ui, state, bridge, entry, enc_ref, *depth);
+                    }
+                    FlatFolderTreeRow::Loading { depth, label } => {
+                        ui.horizontal(|ui| {
+                            ui.add_space((*depth * 18) as f32);
+                            throttled_activity_indicator(ui, palette);
+                            muted_text(ui, palette, *label);
+                        });
+                    }
+                    FlatFolderTreeRow::Error {
+                        folder_id,
+                        message,
+                        depth,
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.add_space((*depth * 18) as f32);
+                            ui.colored_label(palette.danger, message);
+                            if ui.small_button("Retry").clicked() {
+                                state.folder_cache.set_loading(folder_id);
+                                bridge.load_box_folder(folder_id.clone(), None, false);
+                            }
+                        });
+                    }
+                    FlatFolderTreeRow::Empty { message, depth } => {
+                        ui.horizontal(|ui| {
+                            ui.add_space((*depth * 18) as f32);
+                            muted_text(ui, palette, *message);
+                        });
+                    }
+                    FlatFolderTreeRow::LoadMoreError { message, depth } => {
+                        ui.horizontal(|ui| {
+                            ui.add_space((*depth * 18) as f32);
+                            ui.colored_label(
+                                palette.danger,
+                                format!("Load more failed: {message}"),
+                            );
+                        });
+                    }
+                    FlatFolderTreeRow::LoadMore {
+                        folder_id,
+                        marker,
+                        loaded_count,
+                        total_count,
+                        depth,
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.add_space((*depth * 18) as f32);
+                            let loading_more = state.folder_cache.is_append_loading(folder_id);
+                            let total_hint = total_count
+                                .map(|t| format!(" ({loaded_count} of {t})"))
+                                .unwrap_or_default();
+                            let btn_txt = if loading_more {
+                                "Loading more...".to_string()
+                            } else {
+                                format!("Load More...{total_hint}")
+                            };
+                            if ui
+                                .add_enabled(!loading_more, egui::Button::new(btn_txt))
+                                .clicked()
+                            {
+                                state.folder_cache.set_append_loading(folder_id);
+                                bridge.load_box_folder(
+                                    folder_id.clone(),
+                                    Some(marker.clone()),
+                                    true,
+                                );
+                            }
+                        });
+                    }
+                }
             }
         });
 }
@@ -1130,7 +1598,6 @@ fn render_mount_inline_tree(
     search_lower: &str,
     max_height: f32,
 ) {
-    let palette = state.palette();
     state.expanded_folders.insert(root.box_folder_id.clone());
 
     if matches!(
@@ -1141,118 +1608,16 @@ fn render_mount_inline_tree(
         bridge.load_box_folder(root.box_folder_id.clone(), None, false);
     }
 
-    let root_ctx = EnclosingRootCtx {
-        root_id: root.id,
-        root_name: root.name.as_str(),
-        effective_root_path: root.effective_path.as_str(),
-        sync_mode: root.sync_mode,
-        rel_prefix: "",
-        excluded_rel_paths: root.excluded_rel_paths.as_slice(),
-        excluded_box_ids: root.excluded_box_ids.as_slice(),
-        ancestor_excluded: false,
-    };
-
-    egui::ScrollArea::vertical()
-        .id_salt(("mount_inline_tree_scroll", root.id))
-        .max_height(max_height)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let node_state = state.folder_cache.state_for(&root.box_folder_id).clone();
-            match node_state {
-                FolderChildrenState::NotLoaded => {}
-                FolderChildrenState::Loading => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        muted_text(ui, palette, "Loading folders from Box...");
-                    });
-                }
-                FolderChildrenState::Error(err) => {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(palette.danger, &err);
-                        if ui.small_button("Retry").clicked() {
-                            state.folder_cache.set_loading(&root.box_folder_id);
-                            bridge.load_box_folder(root.box_folder_id.clone(), None, false);
-                        }
-                    });
-                }
-                FolderChildrenState::Loaded {
-                    entries,
-                    next_marker,
-                    total_count,
-                } => {
-                    let mut rendered_any = false;
-                    for entry in &entries {
-                        if !folder_item_matches_search(state, entry, search_lower) {
-                            continue;
-                        }
-                        if filter == MountTreeFilter::LocalOnly
-                            && !entry_matches_local_only_filter(state, entry, Some(root_ctx))
-                        {
-                            continue;
-                        }
-                        rendered_any = true;
-                        if entry.item_type == "folder" {
-                            render_child_folder_row(
-                                ui,
-                                state,
-                                bridge,
-                                entry,
-                                &root.effective_path,
-                                Some(root_ctx),
-                                fuse_available,
-                                filter,
-                                search_lower,
-                                0,
-                            );
-                        } else {
-                            render_file_row(ui, state, bridge, entry, Some(root_ctx), 0);
-                        }
-                    }
-
-                    if !rendered_any {
-                        let empty_msg = if !search_lower.is_empty() {
-                            "No loaded items match your filter."
-                        } else if filter == MountTreeFilter::LocalOnly {
-                            if root.sync_mode == SyncMode::OnlineOnly {
-                                "No loaded items are pinned offline."
-                            } else {
-                                "No locally synced items at this level."
-                            }
-                        } else {
-                            "(empty folder)"
-                        };
-                        muted_text(ui, palette, empty_msg);
-                    }
-
-                    if let Some(marker) = next_marker {
-                        if let Some(err) = state
-                            .folder_cache
-                            .append_error_for(&root.box_folder_id)
-                            .map(str::to_string)
-                        {
-                            ui.colored_label(palette.danger, format!("Load more failed: {err}"));
-                        }
-                        let loading_more =
-                            state.folder_cache.is_append_loading(&root.box_folder_id);
-                        let total_hint = total_count
-                            .map(|t| format!(" ({} of {t})", entries.len()))
-                            .unwrap_or_default();
-                        let btn_txt = if loading_more {
-                            "Loading more...".to_string()
-                        } else {
-                            format!("Load More...{total_hint}")
-                        };
-                        if ui
-                            .add_enabled(!loading_more, egui::Button::new(btn_txt))
-                            .clicked()
-                        {
-                            state.folder_cache.set_append_loading(&root.box_folder_id);
-                            bridge.load_box_folder(root.box_folder_id.clone(), Some(marker), true);
-                        }
-                    }
-                }
-            }
-        });
+    let rows = flatten_mount_inline_rows(state, root, filter, search_lower);
+    render_flat_tree_rows(
+        ui,
+        state,
+        bridge,
+        &rows,
+        fuse_available,
+        ("mount_inline_tree_scroll", root.id),
+        max_height,
+    );
 }
 
 fn entry_matches_local_only_filter(
@@ -1503,34 +1868,23 @@ fn render_cloud_picker_tree(
         .map(|s| s.fuse_available)
         .unwrap_or(true);
 
-    egui::ScrollArea::vertical()
-        .id_salt(("box_cloud_picker_tree_scroll", start_folder_id))
-        .max_height(max_height)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let root_ctx = root_zero_owned.as_ref().map(|r| EnclosingRootCtx {
-                root_id: r.id,
-                root_name: r.name.as_str(),
-                effective_root_path: r.effective_path.as_str(),
-                sync_mode: r.sync_mode,
-                rel_prefix: "",
-                excluded_rel_paths: r.excluded_rel_paths.as_slice(),
-                excluded_box_ids: r.excluded_box_ids.as_slice(),
-                ancestor_excluded: false,
-            });
-            render_folder_node(
-                ui,
-                state,
-                bridge,
-                start_folder_id,
-                start_label,
-                &default_root,
-                root_ctx,
-                fuse_available,
-                search_lower,
-                0,
-            );
-        });
+    let rows = flatten_cloud_picker_rows(
+        state,
+        start_folder_id,
+        start_label,
+        &default_root,
+        root_zero_owned.as_ref(),
+        search_lower,
+    );
+    render_flat_tree_rows(
+        ui,
+        state,
+        bridge,
+        &rows,
+        fuse_available,
+        ("box_cloud_picker_tree_scroll", start_folder_id),
+        max_height,
+    );
 }
 
 /// Returns true if `entry` (or any already-loaded descendant of `entry`) matches `search_lower`.
@@ -1554,166 +1908,6 @@ pub fn folder_item_matches_search(
         }
     }
     false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_folder_node(
-    ui: &mut egui::Ui,
-    state: &mut UiAppState,
-    bridge: &IpcBridge,
-    folder_id: &str,
-    label: &str,
-    default_local_root: &str,
-    enclosing_root: Option<EnclosingRootCtx<'_>>,
-    fuse_available: bool,
-    search_lower: &str,
-    depth: usize,
-) {
-    let palette = state.palette();
-    let is_expanded = state.expanded_folders.contains(folder_id);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_space((depth * 18) as f32);
-        let arrow = if is_expanded { "v" } else { "▶" };
-        if ui.small_button(arrow).clicked() {
-            if is_expanded {
-                state.expanded_folders.remove(folder_id);
-            } else {
-                state.expanded_folders.insert(folder_id.to_string());
-                if matches!(
-                    state.folder_cache.state_for(folder_id),
-                    FolderChildrenState::NotLoaded
-                ) {
-                    state.folder_cache.set_loading(folder_id);
-                    bridge.load_box_folder(folder_id.to_string(), None, false);
-                } else {
-                    let visible = state.collect_visible_badge_query_paths();
-                    if !visible.is_empty() {
-                        bridge.query_path_badges(visible);
-                    }
-                }
-            }
-        }
-        ui.strong(format!("☁ {}", bidi_display(label)));
-        if state.show_technical() {
-            ui.label(
-                egui::RichText::new(format!("#{folder_id}"))
-                    .color(palette.text_muted)
-                    .small()
-                    .monospace(),
-            );
-        }
-        if let Some(enc) = enclosing_root {
-            if enc.rel_prefix.is_empty() {
-                if let Some(b) = state.badge_for_path(enc.effective_root_path).cloned() {
-                    render_inline_badge_pill(ui, palette, &b);
-                }
-                ui.label(
-                    egui::RichText::new(format!("💻 {}", bidi_display(enc.effective_root_path)))
-                        .color(palette.text_muted)
-                        .small(),
-                );
-            }
-        }
-    });
-
-    if !is_expanded {
-        return;
-    }
-
-    let node_state = state.folder_cache.state_for(folder_id).clone();
-    match node_state {
-        FolderChildrenState::NotLoaded => {}
-        FolderChildrenState::Loading => {
-            ui.horizontal(|ui| {
-                ui.add_space(((depth + 1) * 18) as f32);
-                ui.spinner();
-                muted_text(ui, palette, "Loading folders from Box...");
-            });
-        }
-        FolderChildrenState::Error(err) => {
-            ui.horizontal(|ui| {
-                ui.add_space(((depth + 1) * 18) as f32);
-                ui.colored_label(palette.danger, &err);
-                if ui.small_button("Retry").clicked() {
-                    state.folder_cache.set_loading(folder_id);
-                    bridge.load_box_folder(folder_id.to_string(), None, false);
-                }
-            });
-        }
-        FolderChildrenState::Loaded {
-            entries,
-            next_marker,
-            total_count,
-        } => {
-            let mut rendered_any = false;
-            for entry in &entries {
-                if !folder_item_matches_search(state, entry, search_lower) {
-                    continue;
-                }
-                rendered_any = true;
-                if entry.item_type == "folder" {
-                    render_child_folder_row(
-                        ui,
-                        state,
-                        bridge,
-                        entry,
-                        default_local_root,
-                        enclosing_root,
-                        fuse_available,
-                        MountTreeFilter::All,
-                        search_lower,
-                        depth + 1,
-                    );
-                } else {
-                    render_file_row(ui, state, bridge, entry, enclosing_root, depth + 1);
-                }
-            }
-
-            if !rendered_any {
-                ui.horizontal(|ui| {
-                    ui.add_space(((depth + 1) * 18) as f32);
-                    let empty_msg = if search_lower.is_empty() {
-                        "(empty folder)"
-                    } else {
-                        "No loaded items match your search."
-                    };
-                    muted_text(ui, palette, empty_msg);
-                });
-            }
-
-            if let Some(marker) = next_marker {
-                if let Some(err) = state
-                    .folder_cache
-                    .append_error_for(folder_id)
-                    .map(str::to_string)
-                {
-                    ui.horizontal(|ui| {
-                        ui.add_space(((depth + 1) * 18) as f32);
-                        ui.colored_label(palette.danger, format!("Load more failed: {err}"));
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.add_space(((depth + 1) * 18) as f32);
-                    let loading_more = state.folder_cache.is_append_loading(folder_id);
-                    let total_hint = total_count
-                        .map(|t| format!(" ({} of {t})", entries.len()))
-                        .unwrap_or_default();
-                    let btn_txt = if loading_more {
-                        "Loading more...".to_string()
-                    } else {
-                        format!("Load More...{total_hint}")
-                    };
-                    if ui
-                        .add_enabled(!loading_more, egui::Button::new(btn_txt))
-                        .clicked()
-                    {
-                        state.folder_cache.set_append_loading(folder_id);
-                        bridge.load_box_folder(folder_id.to_string(), Some(marker), true);
-                    }
-                });
-            }
-        }
-    }
 }
 
 fn render_file_row(
@@ -1761,9 +1955,9 @@ fn render_file_row(
         .map(path_action_key)
         .unwrap_or_else(|| box_action_key(&entry.id));
 
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.add_space((depth * 18 + 24) as f32);
-        ui.label(format!("📄 {}", bidi_display(&entry.name)));
+        ui.label(format!("📄 {}", bidi_cached(&entry.name)));
         if let Some(sz) = entry.size {
             ui.label(
                 egui::RichText::new(format_bytes(sz))
@@ -1884,8 +2078,6 @@ fn render_child_folder_row(
     default_local_root: &str,
     enclosing_root: Option<EnclosingRootCtx<'_>>,
     fuse_available: bool,
-    filter: MountTreeFilter,
-    search_lower: &str,
     depth: usize,
 ) {
     let palette = state.palette();
@@ -1946,7 +2138,7 @@ fn render_child_folder_row(
         .map(path_action_key)
         .unwrap_or_else(|| box_action_key(&entry.id));
 
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.add_space((depth * 18) as f32);
         let arrow = if is_expanded { "v" } else { "▶" };
         if ui.small_button(arrow).clicked() {
@@ -1969,7 +2161,7 @@ fn render_child_folder_row(
             }
         }
 
-        ui.label(format!("📁 {}", bidi_display(&entry.name)));
+        ui.label(format!("📁 {}", bidi_cached(&entry.name)));
         if state.show_technical() {
             ui.label(
                 egui::RichText::new(format!("#{}", entry.id))
@@ -2000,7 +2192,7 @@ fn render_child_folder_row(
                         ui.label(
                             egui::RichText::new(format!(
                                 "💻 {}",
-                                bidi_display(&sel_root.effective_path)
+                                bidi_cached(&sel_root.effective_path)
                             ))
                             .color(palette.text_muted)
                             .small(),
@@ -2223,7 +2415,7 @@ fn render_child_folder_row(
                             if badge_opt.is_none() {
                                 render_fallback_enclosing_sync_pill(ui, palette, enc.sync_mode);
                             }
-                            muted_text(ui, palette, format!("(in {})", bidi_display(enc.root_name)));
+                            muted_text(ui, palette, format!("(in {})", bidi_cached(enc.root_name)));
 
                             if enc.sync_mode == SyncMode::OnlineOnly {
                                 if let Some(ref dir_path) = folder_local_path {
@@ -2449,134 +2641,6 @@ fn render_child_folder_row(
             }
         }
     });
-
-    if is_expanded {
-        let nested_state = state.folder_cache.state_for(&entry.id).clone();
-        match nested_state {
-            FolderChildrenState::NotLoaded => {}
-            FolderChildrenState::Loading => {
-                ui.horizontal(|ui| {
-                    ui.add_space(((depth + 1) * 18) as f32);
-                    ui.spinner();
-                    muted_text(ui, palette, "Loading...");
-                });
-            }
-            FolderChildrenState::Error(err) => {
-                ui.horizontal(|ui| {
-                    ui.add_space(((depth + 1) * 18) as f32);
-                    ui.colored_label(palette.danger, &err);
-                    if ui.small_button("Retry").clicked() {
-                        state.folder_cache.set_loading(&entry.id);
-                        bridge.load_box_folder(entry.id.clone(), None, false);
-                    }
-                });
-            }
-            FolderChildrenState::Loaded {
-                entries,
-                next_marker,
-                ..
-            } => {
-                let child_base = Path::new(default_local_root)
-                    .join(&entry.name)
-                    .display()
-                    .to_string();
-                let next_enclosing = if let Some(ref sel_root) = matched_selected_root {
-                    Some(EnclosingRootCtx {
-                        root_id: sel_root.id,
-                        root_name: sel_root.name.as_str(),
-                        effective_root_path: sel_root.effective_path.as_str(),
-                        sync_mode: sel_root.sync_mode,
-                        rel_prefix: "",
-                        excluded_rel_paths: sel_root.excluded_rel_paths.as_slice(),
-                        excluded_box_ids: sel_root.excluded_box_ids.as_slice(),
-                        ancestor_excluded: false,
-                    })
-                } else if let (Some(enc), Some(ref rel_pfx)) = (enclosing_root, &child_rel_prefix) {
-                    Some(EnclosingRootCtx {
-                        root_id: enc.root_id,
-                        root_name: enc.root_name,
-                        effective_root_path: enc.effective_root_path,
-                        sync_mode: enc.sync_mode,
-                        rel_prefix: rel_pfx.as_str(),
-                        excluded_rel_paths: enc.excluded_rel_paths,
-                        excluded_box_ids: enc.excluded_box_ids,
-                        ancestor_excluded: enc.ancestor_excluded || directly_excluded,
-                    })
-                } else {
-                    None
-                };
-
-                let mut rendered_any = false;
-                for sub in &entries {
-                    if !folder_item_matches_search(state, sub, search_lower) {
-                        continue;
-                    }
-                    if filter == MountTreeFilter::LocalOnly
-                        && !entry_matches_local_only_filter(state, sub, next_enclosing)
-                    {
-                        continue;
-                    }
-                    rendered_any = true;
-                    if sub.item_type == "folder" {
-                        render_child_folder_row(
-                            ui,
-                            state,
-                            bridge,
-                            sub,
-                            &child_base,
-                            next_enclosing,
-                            fuse_available,
-                            filter,
-                            search_lower,
-                            depth + 1,
-                        );
-                    } else {
-                        render_file_row(ui, state, bridge, sub, next_enclosing, depth + 1);
-                    }
-                }
-                if !rendered_any {
-                    ui.horizontal(|ui| {
-                        ui.add_space(((depth + 1) * 18) as f32);
-                        let empty_msg =
-                            if !search_lower.is_empty() || filter == MountTreeFilter::LocalOnly {
-                                "No loaded items match your filter."
-                            } else {
-                                "(empty folder)"
-                            };
-                        muted_text(ui, palette, empty_msg);
-                    });
-                }
-                if let Some(m) = next_marker {
-                    if let Some(err) = state
-                        .folder_cache
-                        .append_error_for(&entry.id)
-                        .map(str::to_string)
-                    {
-                        ui.horizontal(|ui| {
-                            ui.add_space(((depth + 1) * 18) as f32);
-                            ui.colored_label(palette.danger, format!("Load more failed: {err}"));
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.add_space(((depth + 1) * 18) as f32);
-                        let loading_more = state.folder_cache.is_append_loading(&entry.id);
-                        let btn_txt = if loading_more {
-                            "Loading more..."
-                        } else {
-                            "Load More..."
-                        };
-                        if ui
-                            .add_enabled(!loading_more, egui::Button::new(btn_txt))
-                            .clicked()
-                        {
-                            state.folder_cache.set_append_loading(&entry.id);
-                            bridge.load_box_folder(entry.id.clone(), Some(m), true);
-                        }
-                    });
-                }
-            }
-        }
-    }
 }
 
 fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBridge) {
@@ -2638,7 +2702,7 @@ fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
             ui.colored_label(palette.danger, err);
         } else if modal.sync_mode != SyncMode::OnlineOnly
             && Path::new(expanded_new_path.trim()) != Path::new(modal.current_path.trim())
-            && dir_has_non_ignored_entries(Path::new(expanded_new_path.trim()))
+            && state.is_dir_non_empty_cached(bridge, Path::new(expanded_new_path.trim()))
         {
             ui.add_space(4.0);
             callout_frame(palette, density, Tone::Warning).show(ui, |ui| {
@@ -2768,7 +2832,7 @@ fn render_custom_select_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
         if let Err(ref err) = check {
             ui.colored_label(palette.danger, err);
         } else if modal.sync_mode != SyncMode::OnlineOnly
-            && dir_has_non_ignored_entries(Path::new(expanded_override.trim()))
+            && state.is_dir_non_empty_cached(bridge, Path::new(expanded_override.trim()))
         {
             ui.add_space(4.0);
             callout_frame(palette, density, Tone::Info).show(ui, |ui| {
@@ -2875,12 +2939,14 @@ fn render_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcB
                 if modal.dirty_paths.len() == 1 { "" } else { "s" }
             ));
             ui.add_space(4.0);
+            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
             egui::ScrollArea::vertical()
                 .id_salt("dirty_deselect_paths_scroll")
                 .max_height(150.0)
-                .show(ui, |ui| {
-                    for p in modal.dirty_paths.iter().take(50) {
-                        ui.label(format!("📄 {}", bidi_display(p)));
+                .auto_shrink([false, true])
+                .show_rows(ui, row_h, modal.dirty_paths.len(), |ui, row_range| {
+                    for p in &modal.dirty_paths[row_range] {
+                        ui.label(format!("📄 {}", bidi_cached(p)));
                     }
                 });
             if remaining_queued > 0 {
@@ -3147,7 +3213,7 @@ fn render_unsynced_here_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
 
             if modal_snapshot.loading {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    throttled_activity_indicator(ui, palette);
                     ui.label("Checking Box for cloud folders not yet on this PC...");
                 });
             } else if let Some(ref err) = modal_snapshot.error {
@@ -3171,88 +3237,100 @@ fn render_unsynced_here_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
                         );
                     });
                 } else {
+                    let card_row_h =
+                        (ui.text_style_height(&egui::TextStyle::Body) * 2.0 + 34.0).max(66.0);
                     egui::ScrollArea::vertical()
                         .id_salt("unsynced_here_entries_scroll")
                         .max_height(340.0)
-                        .show(ui, |ui| {
-                            for entry in &dto.unsynced_folders {
-                                let row_busy = modal_snapshot
-                                    .action_in_flight_ids
-                                    .contains(&entry.box_id);
-                                card_frame(palette, density).show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "☁ {}",
-                                                bidi_display(&entry.name)
-                                            ))
-                                            .strong(),
-                                        );
-                                        status_pill(ui, palette, Tone::Neutral, "Not on this PC");
-                                        if let Some(ref m) = entry.modified_at {
-                                            muted_text(ui, palette, format!("• Modified {m}"));
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add_enabled_ui(!row_busy, |ui| {
-                                            if ui
-                                                .add(primary_button(
-                                                    palette,
-                                                    if row_busy {
-                                                        "Adding..."
-                                                    } else {
-                                                        "Keep on This PC (Offline)"
-                                                    },
+                        .auto_shrink([false, true])
+                        .show_rows(
+                            ui,
+                            card_row_h,
+                            dto.unsynced_folders.len(),
+                            |ui, row_range| {
+                                for entry in &dto.unsynced_folders[row_range] {
+                                    let row_busy = modal_snapshot
+                                        .action_in_flight_ids
+                                        .contains(&entry.box_id);
+                                    card_frame(palette, density).show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "☁ {}",
+                                                    bidi_cached(&entry.name)
                                                 ))
-                                                .on_hover_text(
-                                                    "Sync and download this folder onto your drive for full offline access.",
-                                                )
-                                                .clicked()
-                                            {
-                                                pending_include = Some((
-                                                    dto.target_dir.clone(),
-                                                    dto.sync_root_id,
-                                                    dto.sync_mode,
-                                                    entry.clone(),
-                                                    true,
-                                                ));
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    fuse_available,
-                                                    egui::Button::new("Keep Online-Only (0 B)"),
-                                                )
-                                                .on_hover_text(
-                                                    "Show this folder on demand at 0 B local disk space.",
-                                                )
-                                                .clicked()
-                                            {
-                                                pending_include = Some((
-                                                    dto.target_dir.clone(),
-                                                    dto.sync_root_id,
-                                                    dto.sync_mode,
-                                                    entry.clone(),
-                                                    false,
-                                                ));
-                                            }
-                                            if ui
-                                                .button("Open on Box Web")
-                                                .on_hover_text(&entry.web_url)
-                                                .clicked()
-                                            {
-                                                let _ = open_url_on_host(
-                                                    &entry.web_url,
-                                                    Some(state.paths.root()),
-                                                );
+                                                .strong(),
+                                            );
+                                            status_pill(
+                                                ui,
+                                                palette,
+                                                Tone::Neutral,
+                                                "Not on this PC",
+                                            );
+                                            if let Some(ref m) = entry.modified_at {
+                                                muted_text(ui, palette, format!("• Modified {m}"));
                                             }
                                         });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_enabled_ui(!row_busy, |ui| {
+                                                if ui
+                                                    .add(primary_button(
+                                                        palette,
+                                                        if row_busy {
+                                                            "Adding..."
+                                                        } else {
+                                                            "Keep on This PC (Offline)"
+                                                        },
+                                                    ))
+                                                    .on_hover_text(
+                                                        "Sync and download this folder onto your drive for full offline access.",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pending_include = Some((
+                                                        dto.target_dir.clone(),
+                                                        dto.sync_root_id,
+                                                        dto.sync_mode,
+                                                        entry.clone(),
+                                                        true,
+                                                    ));
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        fuse_available,
+                                                        egui::Button::new("Keep Online-Only (0 B)"),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Show this folder on demand at 0 B local disk space.",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pending_include = Some((
+                                                        dto.target_dir.clone(),
+                                                        dto.sync_root_id,
+                                                        dto.sync_mode,
+                                                        entry.clone(),
+                                                        false,
+                                                    ));
+                                                }
+                                                if ui
+                                                    .button("Open on Box Web")
+                                                    .on_hover_text(&entry.web_url)
+                                                    .clicked()
+                                                {
+                                                    let _ = open_url_on_host(
+                                                        &entry.web_url,
+                                                        Some(state.paths.root()),
+                                                    );
+                                                }
+                                            });
+                                        });
                                     });
-                                });
-                                ui.add_space(4.0);
-                            }
-                        });
+                                }
+                            },
+                        );
                 }
             }
 
@@ -3395,6 +3473,63 @@ mod tests {
         assert_eq!(
             describe_fallback_enclosing_sync_pill(SyncMode::OnlineOnly).0,
             "☁ Online-Only"
+        );
+    }
+
+    #[test]
+    fn test_flatten_mount_inline_rows_handles_2000_entries_quickly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = openboxsync_core::paths::AppPaths::from_root(tmp.path().join("state"));
+        let mut state = UiAppState::new(paths, crate::state::ActiveTab::Folders);
+        let root = RootStatusSummary {
+            id: 1,
+            box_folder_id: "100".to_string(),
+            name: "HugeRoot".to_string(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            effective_path: tmp.path().join("Box/HugeRoot").display().to_string(),
+            enabled: true,
+            watched_by_inotify: true,
+            tracked_items: 2_000,
+            last_full_scan_at: None,
+            excluded_rel_paths: vec!["ExcludedFolder".to_string()],
+            excluded_box_ids: Vec::new(),
+        };
+
+        let mut entries = Vec::with_capacity(2_000);
+        for i in 0..2_000usize {
+            entries.push(BoxFolderItemDto {
+                id: format!("f_{i}"),
+                item_type: if i % 20 == 0 {
+                    "folder".to_string()
+                } else {
+                    "file".to_string()
+                },
+                name: format!("item_{i:04}.dat"),
+                size: Some(1024),
+                modified_at: None,
+                selected_root_id: None,
+                sync_mode: None,
+            });
+        }
+        state.folder_cache.apply_listing(
+            openboxsync_core::ipc::BoxFolderListing {
+                folder_id: "100".to_string(),
+                entries,
+                next_marker: None,
+                total_count: Some(2_000),
+            },
+            false,
+        );
+        state.expanded_folders.insert("100".to_string());
+
+        let started = std::time::Instant::now();
+        let rows = flatten_mount_inline_rows(&state, &root, MountTreeFilter::All, "");
+        let elapsed = started.elapsed();
+
+        assert_eq!(rows.len(), 2_000);
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "flattening 2,000 rows took {elapsed:?}, exceeding 100ms budget"
         );
     }
 }

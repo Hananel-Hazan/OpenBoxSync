@@ -260,4 +260,31 @@ mod tests {
         assert_eq!(encode_xattr_reply(b"false", 4), Err(libc::ERANGE));
         assert_eq!(encode_xattr_reply(b"false", 16).unwrap(), b"false");
     }
+
+    #[test]
+    fn test_multi_mount_metadata_budget_scales_under_100k_cap_and_preserves_custom_caps() {
+        assert_eq!(
+            manager::effective_per_mount_metadata_budget(DEFAULT_MAX_METADATA_ENTRIES, 1),
+            DEFAULT_MAX_METADATA_ENTRIES
+        );
+        assert_eq!(
+            manager::effective_per_mount_metadata_budget(DEFAULT_MAX_METADATA_ENTRIES, 2),
+            DEFAULT_MAX_METADATA_ENTRIES
+        );
+        assert_eq!(
+            manager::effective_per_mount_metadata_budget(DEFAULT_MAX_METADATA_ENTRIES, 10),
+            10_000
+        );
+        assert_eq!(
+            manager::effective_per_mount_metadata_budget(DEFAULT_MAX_METADATA_ENTRIES, 50),
+            2_000
+        );
+        // Never drops below minimum per-mount floor even at 100 mounts
+        assert_eq!(
+            manager::effective_per_mount_metadata_budget(DEFAULT_MAX_METADATA_ENTRIES, 100),
+            manager::MIN_PER_MOUNT_METADATA_ENTRIES
+        );
+        // Explicit custom/test caps are respected verbatim
+        assert_eq!(manager::effective_per_mount_metadata_budget(64, 50), 64);
+    }
 }

@@ -598,6 +598,13 @@ impl MetadataTable {
         Vec::new()
     }
 
+    /// Dynamically adjusts the in-memory inode cap (e.g. when sharing a daemon-wide metadata
+    /// budget across 50+ concurrent `OnlineOnly` mounts) and evicts excess clean entries.
+    pub fn set_max_entries(&mut self, max_entries: usize) -> Vec<(u64, String)> {
+        self.max_entries = max_entries.max(16);
+        self.evict_excess_if_needed()
+    }
+
     pub fn evict_excess_if_needed(&mut self) -> Vec<(u64, String)> {
         if self.inodes.len() <= self.max_entries {
             return Vec::new();

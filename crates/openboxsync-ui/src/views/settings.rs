@@ -1,4 +1,4 @@
-use crate::fonts::bidi_display;
+use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
     format_bytes, path_action_key, validate_hydration_cache_ui_path, ActiveTab,
@@ -297,7 +297,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
             render_updates_card(ui, state, bridge);
 
             // 6. Optional Read-Only System Backup Service Status Card (shown only when present)
-            render_system_backup_status_card_if_present(ui, state);
+            render_system_backup_status_card_if_present(ui, state, bridge);
         });
 }
 
@@ -912,56 +912,70 @@ fn render_ignore_rules_and_advisor_card(
             state.ignore_ui.draft_preview_error = None;
         }
 
-        // 3. Active Custom Rules List
-        let total_root_rules: usize = snap.per_root_rules.iter().map(|r| r.glob_rules.len()).sum();
-        if !snap.global_rules.is_empty() || total_root_rules > 0 {
+        // 3. Active Custom Rules List (virtualized so hundreds of rules render in O(visible))
+        let mut active_rules: Vec<(Option<i64>, String, String, String)> =
+            Vec::with_capacity(snap.global_rules.len() + snap.per_root_rules.len() * 2);
+        for gr in &snap.global_rules {
+            active_rules.push((None, "Global".to_string(), gr.id.to_string(), gr.pattern.clone()));
+        }
+        for root_dto in &snap.per_root_rules {
+            for rr in &root_dto.glob_rules {
+                active_rules.push((
+                    Some(root_dto.root_id),
+                    bidi_cached(&root_dto.root_name).as_ref().to_string(),
+                    rr.id.to_string(),
+                    rr.pattern.clone(),
+                ));
+            }
+        }
+        if !active_rules.is_empty() {
             ui.add_space(density.row_gap());
-            ui.strong("Active Custom Rules");
+            ui.strong(format!("Active Custom Rules ({})", active_rules.len()));
             ui.add_space(2.0);
-            for gr in &snap.global_rules {
-                ui.horizontal_wrapped(|ui| {
-                    status_pill(ui, palette, Tone::Neutral, "Global");
-                    ui.monospace(&gr.pattern);
-                    if ui
-                        .add_enabled(
-                            daemon_connected && !state.ignore_ui.busy,
-                            egui::Button::new("Remove").small(),
-                        )
-                        .clicked()
-                    {
-                        state.ignore_ui.busy = true;
-                        bridge.update_ignore_rules(IgnoreRuleMutation::RemoveGlobalRule {
-                            id_or_pattern: gr.id.to_string(),
+            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 8.0).max(24.0);
+            egui::ScrollArea::vertical()
+                .id_salt("settings_active_rules_scroll")
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, row_h, active_rules.len(), |ui, row_range| {
+                    for (root_opt, scope_lbl, rule_id, pattern) in &active_rules[row_range] {
+                        ui.horizontal(|ui| {
+                            let tone = if root_opt.is_none() {
+                                Tone::Neutral
+                            } else {
+                                Tone::Info
+                            };
+                            status_pill(ui, palette, tone, scope_lbl.as_str());
+                            ui.monospace(pattern);
+                            if ui
+                                .add_enabled(
+                                    daemon_connected && !state.ignore_ui.busy,
+                                    egui::Button::new("Remove").small(),
+                                )
+                                .clicked()
+                            {
+                                state.ignore_ui.busy = true;
+                                match root_opt {
+                                    None => {
+                                        bridge.update_ignore_rules(
+                                            IgnoreRuleMutation::RemoveGlobalRule {
+                                                id_or_pattern: rule_id.clone(),
+                                            },
+                                        );
+                                    }
+                                    Some(rid) => {
+                                        bridge.update_ignore_rules(
+                                            IgnoreRuleMutation::RemoveRootRule {
+                                                root_id: *rid,
+                                                id_or_pattern: rule_id.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         });
                     }
                 });
-            }
-            for root_dto in &snap.per_root_rules {
-                for rr in &root_dto.glob_rules {
-                    ui.horizontal_wrapped(|ui| {
-                        status_pill(
-                            ui,
-                            palette,
-                            Tone::Info,
-                            bidi_display(&root_dto.root_name).as_ref(),
-                        );
-                        ui.monospace(&rr.pattern);
-                        if ui
-                            .add_enabled(
-                                daemon_connected && !state.ignore_ui.busy,
-                                egui::Button::new("Remove").small(),
-                            )
-                            .clicked()
-                        {
-                            state.ignore_ui.busy = true;
-                            bridge.update_ignore_rules(IgnoreRuleMutation::RemoveRootRule {
-                                root_id: root_dto.root_id,
-                                id_or_pattern: rr.id.to_string(),
-                            });
-                        }
-                    });
-                }
-            }
         }
 
         ui.add_space(density.row_gap());
@@ -1158,94 +1172,104 @@ fn render_ignore_rules_and_advisor_card(
                     );
                 });
             } else {
-                for cand in &adv.candidates {
-                    ui.add_space(4.0);
-                    callout_frame(palette, density, Tone::Neutral).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(bidi_display(&cand.rel_path).as_ref());
-                            muted_text(
-                                ui,
-                                palette,
-                                format!(
-                                    "in {} • {} files • {}",
-                                    bidi_display(&cand.root_name),
-                                    cand.file_count,
-                                    format_bytes(cand.total_bytes as i64)
-                                ),
-                            );
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            muted_text(ui, palette, &cand.reason);
-                            if let Some(ref gpat) = cand.suggested_global_pattern {
-                                if ui
-                                    .add_enabled(
-                                        daemon_connected && !state.ignore_ui.busy,
-                                        egui::Button::new(format!("Ignore `{gpat}` Everywhere"))
-                                            .small(),
-                                    )
-                                    .on_hover_text(
-                                        "Stops tracking folders with this name across all synced folders (keeps existing files intact).",
-                                    )
-                                    .clicked()
-                                {
-                                    state.ignore_ui.busy = true;
-                                    bridge.update_ignore_rules(
-                                        IgnoreRuleMutation::AddGlobalRule {
-                                            pattern: gpat.clone(),
-                                        },
+                let card_row_h = (ui.text_style_height(&egui::TextStyle::Body) * 2.0 + 28.0).max(58.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_advisor_candidates_scroll")
+                    .max_height(320.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, card_row_h, adv.candidates.len(), |ui, row_range| {
+                        for cand in &adv.candidates[row_range] {
+                            callout_frame(palette, density, Tone::Neutral).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.strong(bidi_cached(&cand.rel_path).as_ref());
+                                    muted_text(
+                                        ui,
+                                        palette,
+                                        format!(
+                                            "in {} • {} files • {}",
+                                            bidi_cached(&cand.root_name),
+                                            cand.file_count,
+                                            format_bytes(cand.total_bytes as i64)
+                                        ),
                                     );
-                                }
-                            }
-                            if ui
-                                .add_enabled(
-                                    daemon_connected && !state.ignore_ui.busy,
-                                    egui::Button::new("Ignore This Folder").small(),
-                                )
-                                .on_hover_text(
-                                    "Stops tracking only this specific subfolder path without deleting local or cloud files.",
-                                )
-                                .clicked()
-                            {
-                                state.ignore_ui.busy = true;
-                                bridge.update_ignore_rules(IgnoreRuleMutation::AddRootRule {
-                                    root_id: cand.sync_root_id,
-                                    pattern: cand.suggested_root_pattern.clone(),
                                 });
-                            }
-                            if cand.can_make_online_only {
-                                let act_key = path_action_key(&cand.full_local_path);
-                                let already_queued =
-                                    state.action_queue.active_for_target(&act_key).is_some();
-                                let lbl = if already_queued {
-                                    "Switching..."
-                                } else {
-                                    "☁ Make Online-Only (0 B)"
-                                };
-                                if ui
-                                    .add_enabled(
-                                        daemon_connected && !already_queued,
-                                        egui::Button::new(lbl).small(),
-                                    )
-                                    .on_hover_text(
-                                        "Frees local disk space to 0 B while keeping files accessible on demand from Box.",
-                                    )
-                                    .clicked()
-                                {
-                                    state.enqueue_status_action(
-                                        bridge,
-                                        act_key,
-                                        cand.rel_path.clone(),
-                                        "Make Online-Only",
-                                        "Online-Only",
-                                        StatusActionSpec::MakeSubtreeOnlineOnly {
-                                            path: cand.full_local_path.clone(),
-                                        },
-                                    );
-                                }
-                            }
-                        });
+                                ui.horizontal(|ui| {
+                                    muted_text(ui, palette, &cand.reason);
+                                    if let Some(ref gpat) = cand.suggested_global_pattern {
+                                        if ui
+                                            .add_enabled(
+                                                daemon_connected && !state.ignore_ui.busy,
+                                                egui::Button::new(format!(
+                                                    "Ignore `{gpat}` Everywhere"
+                                                ))
+                                                .small(),
+                                            )
+                                            .on_hover_text(
+                                                "Stops tracking folders with this name across all synced folders (keeps existing files intact).",
+                                            )
+                                            .clicked()
+                                        {
+                                            state.ignore_ui.busy = true;
+                                            bridge.update_ignore_rules(
+                                                IgnoreRuleMutation::AddGlobalRule {
+                                                    pattern: gpat.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            daemon_connected && !state.ignore_ui.busy,
+                                            egui::Button::new("Ignore This Folder").small(),
+                                        )
+                                        .on_hover_text(
+                                            "Stops tracking only this specific subfolder path without deleting local or cloud files.",
+                                        )
+                                        .clicked()
+                                    {
+                                        state.ignore_ui.busy = true;
+                                        bridge.update_ignore_rules(
+                                            IgnoreRuleMutation::AddRootRule {
+                                                root_id: cand.sync_root_id,
+                                                pattern: cand.suggested_root_pattern.clone(),
+                                            },
+                                        );
+                                    }
+                                    if cand.can_make_online_only {
+                                        let act_key = path_action_key(&cand.full_local_path);
+                                        let already_queued =
+                                            state.action_queue.active_for_target(&act_key).is_some();
+                                        let lbl = if already_queued {
+                                            "Switching..."
+                                        } else {
+                                            "☁ Make Online-Only (0 B)"
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                daemon_connected && !already_queued,
+                                                egui::Button::new(lbl).small(),
+                                            )
+                                            .on_hover_text(
+                                                "Frees local disk space to 0 B while keeping files accessible on demand from Box.",
+                                            )
+                                            .clicked()
+                                        {
+                                            state.enqueue_status_action(
+                                                bridge,
+                                                act_key,
+                                                cand.rel_path.clone(),
+                                                "Make Online-Only",
+                                                "Online-Only",
+                                                StatusActionSpec::MakeSubtreeOnlineOnly {
+                                                    path: cand.full_local_path.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                        }
                     });
-                }
             }
         }
 
@@ -1352,8 +1376,12 @@ fn render_ignore_rules_and_advisor_card(
     });
 }
 
-fn render_system_backup_status_card_if_present(ui: &mut egui::Ui, state: &mut UiAppState) {
-    let Some(sys_status) = state.system_backup_status(false) else {
+fn render_system_backup_status_card_if_present(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+) {
+    let Some(sys_status) = state.system_backup_status(bridge, false) else {
         return;
     };
     let palette = state.palette();
@@ -1381,7 +1409,7 @@ fn render_system_backup_status_card_if_present(ui: &mut egui::Ui, state: &mut Ui
             status_pill(ui, palette, tone, pill_lbl);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Refresh").clicked() {
-                    let _ = state.system_backup_status(true);
+                    let _ = state.system_backup_status(bridge, true);
                 }
             });
         });

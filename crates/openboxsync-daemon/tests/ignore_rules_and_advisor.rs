@@ -1393,3 +1393,131 @@ async fn test_draft_precedence_sub_boxignore_untrack_nested_advisor_and_cloud_re
     let _ = IpcClient::send(&sock, &IpcRequest::Quit).await;
     daemon.wait().await;
 }
+
+#[tokio::test]
+async fn test_update_ignore_rules_completes_under_500ms_during_active_remote_events_sync() {
+    let tmp = TempDir::new().unwrap();
+    let state_root = tmp.path().join("OpenBoxSync.AppImage.home");
+    let real_home_dir = tmp.path().join("home");
+    let sync_dir = real_home_dir.join("Box/PerfRoot");
+    fs::create_dir_all(&sync_dir).unwrap();
+    fs::write(sync_dir.join("doc.txt"), b"hello").unwrap();
+
+    let paths = AppPaths::from_root(state_root);
+    paths.ensure_dirs().unwrap();
+    let host_mt = MountTable::from_proc_mountinfo()
+        .unwrap_or_else(|_| MountTable::from_mount_points([tmp.path().to_path_buf()]));
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("m-ig-perf").unwrap();
+    store.set_event_stream_position("cursor-perf-1").unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &host_mt,
+        "0",
+        "PerfRoot",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
+        .unwrap();
+    drop(store);
+
+    let server = MockServer::start().await;
+    let events_started = Arc::new(tokio::sync::Notify::new());
+    struct SlowEventsResponder {
+        started: Arc<tokio::sync::Notify>,
+    }
+    impl wiremock::Respond for SlowEventsResponder {
+        fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+            self.started.notify_waiters();
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(2500))
+                .set_body_json(json!({
+                    "chunk_size": 0,
+                    "next_stream_position": "cursor-perf-2",
+                    "entries": []
+                }))
+        }
+    }
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(SlowEventsResponder {
+            started: Arc::clone(&events_started),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let env = StartupEnvironment {
+        app_paths: paths.clone(),
+        real_user_home: RealUserHome::from_path(real_home_dir),
+        machine_id: "m-ig-perf".to_string(),
+        mount_table: host_mt,
+        current_exec: Some(tmp.path().join("openboxsync")),
+        now: Utc::now(),
+        now_system: SystemTime::now(),
+        stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+    };
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.reconcile_policy = make_test_policy();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let _guard = DaemonShutdownGuard(daemon.shutdown_sender());
+    let sock = daemon.socket_path.clone();
+
+    // Trigger a slow 2.5s `SyncNow` (`RemoteEventsSync` inside) in the background.
+    let notified = events_started.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    let sock_sync = sock.clone();
+    let sync_task = tokio::spawn(async move {
+        let _ = IpcClient::send(&sock_sync, &IpcRequest::SyncNow { root_id: None }).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), notified)
+        .await
+        .expect("slow RemoteEventsSync should be actively in flight");
+
+    // Standing latency budget: `UpdateIgnoreRules` must NOT queue behind the 2.5s sync batch!
+    let t0 = std::time::Instant::now();
+    let resp = IpcClient::send(
+        &sock,
+        &IpcRequest::UpdateIgnoreRules {
+            mutation: IgnoreRuleMutation::AddGlobalRule {
+                pattern: "*.perf_budget_tmp".to_string(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(
+        matches!(resp, IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(_))),
+        "expected IgnoreRulesUpdated while sync is active, got {resp:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "UpdateIgnoreRules took {elapsed:?} while a 2.5s RemoteEventsSync was active (standing budget: < 500ms)"
+    );
+
+    let _ = IpcClient::send(&sock, &IpcRequest::Quit).await;
+    let _ = sync_task.await;
+    daemon.wait().await;
+}

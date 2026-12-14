@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedItem {
@@ -179,7 +178,7 @@ impl StateStore {
         upper_bound_inclusive: Option<&str>,
         direct_children_of_dir: Option<&str>,
     ) -> Result<Vec<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut sql = String::from(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -229,12 +228,12 @@ impl StateStore {
     }
 
     pub fn count_tracked_items(&self) -> Result<i64, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM tracked_items;", [], |r| r.get(0))?)
     }
 
     pub fn count_tracked_items_for_root(&self, sync_root_id: i64) -> Result<i64, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT COALESCE(
                  (SELECT item_count FROM tracked_root_counts WHERE sync_root_id = ?1),
@@ -248,7 +247,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -285,7 +284,7 @@ impl StateStore {
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_tracked_items_for_root(sync_root_id);
         };
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         {
             let mut exact_stmt = conn.prepare_cached(
@@ -328,7 +327,7 @@ impl StateStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         query_tracked_items_by_prefix_bounded_conn(&conn, sync_root_id, rel_path_prefix, limit)
     }
 
@@ -359,7 +358,7 @@ impl StateStore {
             .map(|i| format!("?{}", i + 2))
             .collect::<Vec<_>>()
             .join(", ");
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
             let p_exact = states.len() + 2;
             let p_lower = states.len() + 3;
@@ -407,12 +406,13 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<bool, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         has_tracked_file_under_prefix_conn(&conn, sync_root_id, rel_path_prefix)
     }
 
     /// Loads all SQLite metadata needed to evaluate a batch of `QueryPathBadges` paths on
-    /// `sync_root_id` in **one single mutex lock** using cached B-tree index statements.
+    /// `sync_root_id` inside **one dedicated read-only WAL connection** using cached B-tree
+    /// index statements so interactive badge queries never block behind background sync writes.
     pub fn load_disk_root_badge_batch(
         &self,
         sync_root_id: i64,
@@ -422,7 +422,7 @@ impl StateStore {
         small_subtree_limit: usize,
         now: DateTime<Utc>,
     ) -> Result<DiskRootBadgeBatchSnapshot, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut snap = DiskRootBadgeBatchSnapshot::default();
 
         {
@@ -527,7 +527,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -554,7 +554,7 @@ impl StateStore {
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return Ok(Vec::new());
         };
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         {
             let mut exact_stmt = conn.prepare_cached(
@@ -602,7 +602,7 @@ impl StateStore {
         parent_dir_rel: &str,
     ) -> Result<Vec<TrackedItem>, DbError> {
         let trimmed = parent_dir_rel.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         if let Some((_, lower, upper)) = rel_path_prefix_bounds(trimmed) {
             let mut stmt = conn.prepare_cached(
@@ -656,7 +656,7 @@ impl StateStore {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut exact_stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -693,7 +693,7 @@ impl StateStore {
         limit: Option<usize>,
     ) -> Result<Vec<TrackedItem>, DbError> {
         let trimmed = parent_dir_rel.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
         {
@@ -822,7 +822,7 @@ impl StateStore {
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return Ok(0);
         };
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let exact: i64 = conn.query_row(
             "SELECT COUNT(*) FROM tracked_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
             params![sync_root_id, trimmed],
@@ -858,7 +858,7 @@ impl StateStore {
         let Some((_, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return Ok((0, 0, Vec::new()));
         };
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let (file_count, total_bytes): (i64, i64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(size), 0)
              FROM tracked_items
@@ -903,7 +903,7 @@ impl StateStore {
         parent_rel_path: &str,
     ) -> Result<Vec<TrackedItem>, DbError> {
         let trimmed = parent_rel_path.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         {
             let mut stmt = conn.prepare_cached(
@@ -964,7 +964,7 @@ impl StateStore {
     }
 
     pub fn get_tracked_item_by_box_id(&self, box_id: &str) -> Result<Option<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -985,7 +985,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -1007,7 +1007,7 @@ impl StateStore {
         dev: i64,
         ino: i64,
     ) -> Result<Option<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -1031,7 +1031,7 @@ impl StateStore {
         sync_root_id: i64,
         size: i64,
     ) -> Result<Vec<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -1182,7 +1182,7 @@ impl StateStore {
 
             loop {
                 let batch: Vec<(String, String)> = {
-                    let conn = self.lock_conn();
+                    let conn = self.lock_read_conn();
                     let mut rows_out = Vec::new();
                     if !checked_exact {
                         checked_exact = true;
@@ -1492,7 +1492,7 @@ impl StateStore {
         sync_root_id: i64,
         state: SyncState,
     ) -> Result<Vec<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let sql = if state == SyncState::Synced {
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -1520,7 +1520,7 @@ impl StateStore {
     }
 
     pub fn count_tracked_items_by_state(&self, state: SyncState) -> Result<i64, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         if state == SyncState::Synced {
             let total: i64 = conn.query_row(
                 "SELECT COALESCE(SUM(item_count), 0) FROM tracked_root_counts;",
@@ -1548,7 +1548,7 @@ impl StateStore {
         &self,
         state: SyncState,
     ) -> Result<Vec<TrackedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let sql = if state == SyncState::Synced {
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -1578,6 +1578,7 @@ impl StateStore {
 
     pub fn upsert_transfer_session(&self, session: &TransferSession) -> Result<(), DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_transfer_sessions.begin_write_guard();
         conn.execute(
             "INSERT INTO transfer_sessions (
                 session_id, sync_root_id, box_item_id, rel_path, direction,
@@ -1612,17 +1613,15 @@ impl StateStore {
                 session.updated_at,
             ],
         )?;
-        self.may_have_transfer_sessions
-            .store(true, Ordering::Release);
         Ok(())
     }
 
     /// Lists `local_temp_path` entries for transfer sessions that are NOT expired as of `now`.
     pub fn list_active_temp_paths(&self, now: DateTime<Utc>) -> Result<Vec<String>, DbError> {
-        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+        if !self.may_have_transfer_sessions.may_have() {
             return Ok(Vec::new());
         }
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT local_temp_path, expires_at
              FROM transfer_sessions
@@ -1648,10 +1647,11 @@ impl StateStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<TransferSession>, DbError> {
-        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+        if !self.may_have_transfer_sessions.may_have() {
             return Ok(Vec::new());
         }
-        let conn = self.lock_conn();
+        let token = self.may_have_transfer_sessions.begin_read();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
                     local_temp_path, total_size, part_size, completed_parts_json,
@@ -1673,8 +1673,7 @@ impl StateStore {
             }
         }
         if !saw_any {
-            self.may_have_transfer_sessions
-                .store(false, Ordering::Release);
+            self.may_have_transfer_sessions.clear_if_unchanged(token);
         }
         Ok(active)
     }
@@ -1684,7 +1683,7 @@ impl StateStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<TransferSession>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
                     local_temp_path, total_size, part_size, completed_parts_json,
@@ -1708,7 +1707,7 @@ impl StateStore {
     }
 
     pub fn delete_transfer_session(&self, session_id: &str) -> Result<bool, DbError> {
-        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+        if !self.may_have_transfer_sessions.may_have() {
             return Ok(false);
         }
         let conn = self.lock_conn();
@@ -1725,8 +1724,7 @@ impl StateStore {
                 )
                 .unwrap_or(true);
             if !any_left {
-                self.may_have_transfer_sessions
-                    .store(false, Ordering::Release);
+                self.may_have_transfer_sessions.clear_under_writer_lock();
             }
         }
         Ok(changed > 0)
@@ -1736,7 +1734,7 @@ impl StateStore {
         &self,
         session_id: &str,
     ) -> Result<Option<TransferSession>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
                     local_temp_path, total_size, part_size, completed_parts_json,
@@ -1759,10 +1757,10 @@ impl StateStore {
         direction: TransferDirection,
         now: DateTime<Utc>,
     ) -> Result<Option<TransferSession>, DbError> {
-        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+        if !self.may_have_transfer_sessions.may_have() {
             return Ok(None);
         }
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
                     local_temp_path, total_size, part_size, completed_parts_json,
@@ -1792,10 +1790,10 @@ impl StateStore {
         rel_path_prefix: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
-        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+        if !self.may_have_transfer_sessions.may_have() {
             return Ok(false);
         }
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
             {

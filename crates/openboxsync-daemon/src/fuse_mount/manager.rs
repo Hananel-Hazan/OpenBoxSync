@@ -4,12 +4,12 @@ use super::ops::OnlineOnlyFs;
 use super::protocol::{
     read_one_fuse_packet, read_pod_unaligned, FuseInHeader, FUSE_INIT, FUSE_READ_BUF_BYTES,
 };
-use super::{FuseMountError, OnlineOnlyMountConfig};
+use super::{FuseMountError, OnlineOnlyMountConfig, DEFAULT_MAX_METADATA_ENTRIES};
 use crate::notifications::Notifier;
 use openboxsync_core::box_api::{BoxApiClient, BoxEvent};
 use openboxsync_core::db::{StateStore, SyncMode, SyncRoot};
 use openboxsync_core::hydration::HydrationCacheManager;
-use openboxsync_core::ignore::BOXIGNORE_FILENAME;
+use openboxsync_core::ignore::{IgnoreFilter, BOXIGNORE_FILENAME};
 use openboxsync_core::ipc::PathBadgeStatus;
 use openboxsync_core::paths::{sanitize_host_command_env, AppPaths, RealUserHome};
 use openboxsync_core::startup::{
@@ -32,6 +32,32 @@ use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
 const MAX_POOLED_FUSE_READ_BUFFERS: usize = 4;
+/// Daemon-wide total metadata entry budget shared across all active `OnlineOnly` FUSE mounts when
+/// using the default per-mount limit so 50+ mounts stay well under steady-state RSS targets.
+pub const DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET: usize = 100_000;
+/// Minimum per-mount metadata entries floor when sharing [`DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET`].
+pub const MIN_PER_MOUNT_METADATA_ENTRIES: usize = 2_000;
+
+/// Computes the effective per-mount metadata cap. Custom (non-default) configs are preserved
+/// verbatim, while default configs scale smoothly across many concurrent mounts (`<= 100K` total
+/// cached inodes across 50 mounts instead of `50 * 50K = 2.5M`).
+pub(crate) fn effective_per_mount_metadata_budget(
+    configured_per_mount: usize,
+    total_online_mounts: usize,
+) -> usize {
+    if configured_per_mount != DEFAULT_MAX_METADATA_ENTRIES || total_online_mounts <= 2 {
+        return configured_per_mount;
+    }
+    (DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET / total_online_mounts)
+        .clamp(MIN_PER_MOUNT_METADATA_ENTRIES, DEFAULT_MAX_METADATA_ENTRIES)
+}
+
+fn compile_shared_global_ignore(store: &StateStore) -> Option<Arc<IgnoreFilter>> {
+    store
+        .load_global_ignore_config()
+        .ok()
+        .map(|g| Arc::new(IgnoreFilter::from_global_and_exclusion_rules(&g, &[])))
+}
 
 fn shared_fuse_read_buffer_pool() -> &'static StdMutex<Vec<Vec<u8>>> {
     static POOL: OnceLock<StdMutex<Vec<Vec<u8>>>> = OnceLock::new();
@@ -77,6 +103,23 @@ impl OnlineOnlyMountHandle {
         notifier: Arc<dyn Notifier>,
         config: OnlineOnlyMountConfig,
     ) -> Result<Self, FuseMountError> {
+        Self::mount_with_shared_ignore(
+            root, app_paths, store, client, hydration, notifier, config, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn mount_with_shared_ignore(
+        root: SyncRoot,
+        app_paths: AppPaths,
+        store: Arc<StateStore>,
+        client: Arc<BoxApiClient>,
+        hydration: Arc<HydrationCacheManager>,
+        notifier: Arc<dyn Notifier>,
+        config: OnlineOnlyMountConfig,
+        shared_global_ignore: Option<Arc<IgnoreFilter>>,
+    ) -> Result<Self, FuseMountError> {
         if !probe_fuse_available() {
             return Err(FuseMountError::FuseUnavailable);
         }
@@ -112,6 +155,7 @@ impl OnlineOnlyMountHandle {
             config,
             root_marker_bytes,
             initial_root_boxignore,
+            shared_global_ignore,
             shutdown_rx.clone(),
         );
         fs.set_fuse_fd(async_fd.get_ref().as_raw_fd());
@@ -211,7 +255,20 @@ impl OnlineOnlyMountHandle {
     }
 
     pub async fn invalidate_for_ignore_change(&self) {
-        self.fs.invalidate_for_ignore_change_and_notify().await;
+        self.invalidate_for_ignore_change_with_shared(None).await;
+    }
+
+    pub(crate) async fn invalidate_for_ignore_change_with_shared(
+        &self,
+        shared_global_ignore: Option<Arc<IgnoreFilter>>,
+    ) {
+        self.fs
+            .invalidate_for_ignore_change_and_notify_with_shared(shared_global_ignore)
+            .await;
+    }
+
+    pub(crate) async fn update_max_metadata_entries(&self, max_entries: usize) {
+        self.fs.update_max_metadata_entries(max_entries).await;
     }
 
     pub async fn cancel_hydration(&self, box_file_id: &str) -> bool {
@@ -390,8 +447,17 @@ impl OnlineOnlyMountManager {
             return Ok(());
         }
 
+        let total_desired_mounts = desired.len();
+        let per_mount_meta_budget = effective_per_mount_metadata_budget(
+            self.config.max_metadata_entries,
+            total_desired_mounts,
+        );
+
         let already_mounted: HashSet<i64> = {
             let guard = self.mounts.lock().await;
+            for h in guard.values() {
+                h.update_max_metadata_entries(per_mount_meta_budget).await;
+            }
             guard.keys().copied().collect()
         };
         let mut by_depth: std::collections::BTreeMap<usize, Vec<(i64, SyncRoot)>> =
@@ -403,6 +469,15 @@ impl OnlineOnlyMountManager {
             let depth = effective_sync_root_path(&root).components().count();
             by_depth.entry(depth).or_default().push((rid, root));
         }
+
+        let shared_global_ignore = if by_depth.is_empty() {
+            None
+        } else {
+            let store_c = Arc::clone(&self.store);
+            tokio::task::spawn_blocking(move || compile_shared_global_ignore(&store_c))
+                .await
+                .unwrap_or(None)
+        };
 
         let mut first_err: Option<FuseMountError> = None;
         let mut failed_mountpoints: Vec<PathBuf> = Vec::new();
@@ -424,12 +499,14 @@ impl OnlineOnlyMountManager {
                 let client = Arc::clone(&client);
                 let hydration = Arc::clone(&hydration);
                 let notifier = Arc::clone(&self.notifier);
-                let config = self.config.clone();
+                let mut config = self.config.clone();
+                config.max_metadata_entries = per_mount_meta_budget;
+                let shared_ig = shared_global_ignore.clone();
                 let sem_c = Arc::clone(&sem);
                 join_set.spawn(async move {
                     let _permit = sem_c.acquire_owned().await;
-                    let res = OnlineOnlyMountHandle::mount(
-                        root, app_paths, store, client, hydration, notifier, config,
+                    let res = OnlineOnlyMountHandle::mount_with_shared_ignore(
+                        root, app_paths, store, client, hydration, notifier, config, shared_ig,
                     )
                     .await;
                     (rid, mp, res)
@@ -531,10 +608,16 @@ impl OnlineOnlyMountManager {
     }
 
     pub async fn invalidate_for_ignore_change(&self, target_root_id: Option<i64>) {
+        let store_c = Arc::clone(&self.store);
+        let shared_global_ignore =
+            tokio::task::spawn_blocking(move || compile_shared_global_ignore(&store_c))
+                .await
+                .unwrap_or(None);
         let guard = self.mounts.lock().await;
         for (&rid, h) in guard.iter() {
             if target_root_id.is_none_or(|tid| tid == rid) {
-                h.invalidate_for_ignore_change().await;
+                h.invalidate_for_ignore_change_with_shared(shared_global_ignore.clone())
+                    .await;
             }
         }
     }

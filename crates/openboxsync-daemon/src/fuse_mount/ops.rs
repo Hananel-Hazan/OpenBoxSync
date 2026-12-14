@@ -48,9 +48,42 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
+
+const MAX_CONCURRENT_WARM_ROOT_PREFETCHES: usize = 4;
+
+fn shared_warm_root_prefetch_sem() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WARM_ROOT_PREFETCHES)))
+}
+
+/// Reuses a single compiled global [`IgnoreFilter`] across `OnlineOnly` mounts that have no
+/// per-root exclusion rules and no local `.boxignore` file, eliminating duplicate glob DFAs when
+/// 50+ mounts are active simultaneously.
+fn resolve_online_ignore_filter(
+    store: &StateStore,
+    root_id: i64,
+    initial_root_boxignore: Option<&str>,
+    shared_global_ignore: Option<Arc<IgnoreFilter>>,
+) -> Arc<IgnoreFilter> {
+    if initial_root_boxignore.is_none() {
+        if let Some(shared) = shared_global_ignore {
+            if store
+                .list_exclusion_rules(root_id)
+                .is_ok_and(|ex| ex.is_empty())
+            {
+                return shared;
+            }
+        }
+    }
+    Arc::new(
+        store
+            .load_online_root_ignore_filter(root_id, initial_root_boxignore)
+            .unwrap_or_default(),
+    )
+}
 
 const POSITIVE_ENTRY_CACHE_TTL: Duration = Duration::from_secs(4);
 const POSITIVE_DIR_ATTR_TTL: Duration = Duration::from_secs(4);
@@ -181,15 +214,19 @@ impl OnlineOnlyFs {
         config: OnlineOnlyMountConfig,
         root_marker_bytes: Vec<u8>,
         initial_root_boxignore: Option<String>,
+        shared_global_ignore: Option<Arc<IgnoreFilter>>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Arc<Self> {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         let meta = MetadataTable::new(&root.box_folder_id, config.max_metadata_entries);
         let overlay = OnlineOverlayIndex::load_from_store(&store, root.id);
-        let initial_ignore = store
-            .load_online_root_ignore_filter(root.id, initial_root_boxignore.as_deref())
-            .unwrap_or_default();
+        let initial_ignore = resolve_online_ignore_filter(
+            &store,
+            root.id,
+            initial_root_boxignore.as_deref(),
+            shared_global_ignore,
+        );
 
         Arc::new(Self {
             root,
@@ -203,7 +240,7 @@ impl OnlineOnlyFs {
             fuse_fd: AtomicI32::new(-1),
             root_marker_bytes: Arc::new(root_marker_bytes),
             initial_root_boxignore,
-            cached_ignore: StdRwLock::new(Arc::new(initial_ignore)),
+            cached_ignore: StdRwLock::new(initial_ignore),
             overlay,
             meta: Mutex::new(meta),
             dir_fetch_inflight: StdMutex::new(HashMap::new()),
@@ -303,10 +340,31 @@ impl OnlineOnlyFs {
     }
 
     pub(crate) fn spawn_warm_root_prefetch(self: &Arc<Self>) {
+        if self.client.active_rate_limit_cooldown_remaining().is_some() {
+            return;
+        }
         let fs_clone = Arc::clone(self);
         let mut shutdown = self.shutdown_rx.clone();
+        let sem = Arc::clone(shared_warm_root_prefetch_sem());
         let handle = tokio::spawn(async move {
             if *shutdown.borrow() {
+                return;
+            }
+            let permit = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|v| *v) => return,
+                p = sem.acquire_owned() => match p {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                },
+            };
+            if *shutdown.borrow()
+                || fs_clone
+                    .client
+                    .active_rate_limit_cooldown_remaining()
+                    .is_some()
+            {
+                drop(permit);
                 return;
             }
             tokio::select! {
@@ -314,6 +372,7 @@ impl OnlineOnlyFs {
                 _ = shutdown.wait_for(|v| *v) => {}
                 _ = fs_clone.ensure_folder_cached(FUSE_ROOT_ID) => {}
             }
+            drop(permit);
         });
         self.register_background_flush(handle);
     }
@@ -358,14 +417,15 @@ impl OnlineOnlyFs {
         Arc::clone(&*self.cached_ignore.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn reload_ignore_filter(&self) -> Arc<IgnoreFilter> {
-        let loaded = Arc::new(
-            self.store
-                .load_online_root_ignore_filter(
-                    self.root.id,
-                    self.initial_root_boxignore.as_deref(),
-                )
-                .unwrap_or_default(),
+    fn reload_ignore_filter_with_shared(
+        &self,
+        shared_global_ignore: Option<Arc<IgnoreFilter>>,
+    ) -> Arc<IgnoreFilter> {
+        let loaded = resolve_online_ignore_filter(
+            &self.store,
+            self.root.id,
+            self.initial_root_boxignore.as_deref(),
+            shared_global_ignore,
         );
         *self
             .cached_ignore
@@ -374,15 +434,26 @@ impl OnlineOnlyFs {
         loaded
     }
 
-    pub(crate) async fn invalidate_for_ignore_change_and_notify(&self) {
+    pub(crate) async fn invalidate_for_ignore_change_and_notify_with_shared(
+        &self,
+        shared_global_ignore: Option<Arc<IgnoreFilter>>,
+    ) {
         self.refresh_overlay();
-        let ignore = self.reload_ignore_filter();
+        let ignore = self.reload_ignore_filter_with_shared(shared_global_ignore);
         let kernel_invals = {
             let mut meta = self.meta.lock().await;
             meta.invalidate_for_ignore_change(&ignore)
         };
         self.await_kernel_invalidations(kernel_invals, vec![FUSE_ROOT_ID])
             .await;
+    }
+
+    pub(crate) async fn update_max_metadata_entries(&self, max_entries: usize) {
+        let kernel_invals = {
+            let mut meta = self.meta.lock().await;
+            meta.set_max_entries(max_entries)
+        };
+        self.push_kernel_entry_invalidations(kernel_invals);
     }
 
     fn register_background_flush(&self, handle: tokio::task::JoinHandle<()>) {
@@ -3671,7 +3742,10 @@ impl OnlineOnlyFs {
                     .create_scratch_file(self.root.id)
                     .await
                     .map_err(hydration_err_to_errno)?;
-                let _ = fs::copy(scratch_path, &copy_path);
+                let src_for_copy = scratch_path.clone();
+                let dst_for_copy = copy_path.clone();
+                let _ = tokio::task::spawn_blocking(move || fs::copy(&src_for_copy, &dst_for_copy))
+                    .await;
                 copy_path
             } else {
                 scratch_path.clone()
@@ -3719,7 +3793,8 @@ impl OnlineOnlyFs {
             };
 
             if has_active_open_scratch {
-                let _ = fs::remove_file(scratch_path);
+                let rm_path = scratch_path.clone();
+                let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_path)).await;
                 self.promote_open_scratch_handles_to_staging(
                     src_rec.ino,
                     new_ino,
@@ -3754,7 +3829,10 @@ impl OnlineOnlyFs {
                     .await
                     .map_err(hydration_err_to_errno)?;
                 if let Some(src_d) = self.overlay.get_dirty_by_rel(&src_rec.rel_path) {
-                    let _ = fs::copy(&src_d.staging_path, &scr_path);
+                    let src_staging = src_d.staging_path.clone();
+                    let dst_scr = scr_path.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || fs::copy(&src_staging, &dst_scr)).await;
                 }
                 if let Ok(Some(discarded)) = self
                     .hydration
@@ -3769,7 +3847,12 @@ impl OnlineOnlyFs {
                     }
                 }
                 self.refresh_overlay();
-                let scr_len = fs::metadata(&scr_path).map(|m| m.len()).unwrap_or(0);
+                let meta_path = scr_path.clone();
+                let scr_len = tokio::task::spawn_blocking(move || {
+                    fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
                 let mut meta = self.meta.lock().await;
                 meta.rebind_inode_on_rename(
                     src_rec.ino,

@@ -1273,6 +1273,25 @@ impl DaemonController {
                     },
                 }
             }
+            DurableOpPayload::ApplyIgnoreRuleEffects {
+                target_root_id,
+                is_relaxing,
+                concrete_prefix,
+            } => {
+                self.ops
+                    .update_active_detail(op.id, "Applying ignore rules to tracked items...");
+                match self
+                    .apply_deferred_ignore_rule_effects(
+                        target_root_id,
+                        is_relaxing,
+                        concrete_prefix,
+                    )
+                    .await
+                {
+                    Ok(()) => CoordinatedOutcome::BackgroundCompleted,
+                    Err(err) => CoordinatedOutcome::BackgroundTransientError(err),
+                }
+            }
         }
     }
 

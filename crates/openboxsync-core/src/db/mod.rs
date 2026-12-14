@@ -31,12 +31,12 @@ use self::schema::{
 use crate::ignore::IgnoreFilter;
 use crate::paths::{ensure_dir_0700, AppPaths};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use thiserror::Error;
 
@@ -548,13 +548,133 @@ pub struct DeselectReport {
     pub reclaimed_pages: i64,
 }
 
-/// Self-cleaning SQLite state store backed by `WAL` + `auto_vacuum = INCREMENTAL`.
+/// Number of dedicated read-only SQLite WAL connections maintained on file-backed [`StateStore`]s
+/// so UI/badge/advisor reads never block behind background reconciler writes.
+pub const SQLITE_READ_POOL_SIZE: usize = 2;
+
+/// Lock-free, linearizable non-empty table hint safe across concurrent SQLite WAL writer &
+/// read-only reader connections.
+///
+/// Layout: `(write_generation << 1) | may_have_bit`.
+/// - Even `write_generation`: no writer is currently mutating the table.
+/// - Odd `write_generation`: a writer holding `StateStore::conn` is actively mutating the table.
+/// - Readers snapshot `let token = hint.begin_read();` before querying; `clear_if_unchanged(token)`
+///   only clears `may_have_bit` when `(token >> 1)` is even AND unchanged via `SeqCst` CAS, making
+///   it mathematically impossible to drop a concurrent insert across separate WAL connections.
+pub(super) struct AtomicTableNonEmptyHint {
+    state: AtomicU64,
+}
+
+pub(super) struct TableWriteHintGuard<'a> {
+    hint: &'a AtomicTableNonEmptyHint,
+}
+
+impl Drop for TableWriteHintGuard<'_> {
+    fn drop(&mut self) {
+        self.hint.finish_write_non_empty();
+    }
+}
+
+impl AtomicTableNonEmptyHint {
+    pub(super) fn new(may_have: bool) -> Self {
+        Self {
+            state: AtomicU64::new(u64::from(may_have)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn may_have(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & 1) != 0
+    }
+
+    #[inline]
+    fn update_state(&self, mut f: impl FnMut(u64) -> u64) {
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let next = f(cur);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Marks the start of a writer mutation under `StateStore::conn` (advances `write_generation`
+    /// from even to odd and sets `may_have_bit = 1`) and returns an RAII guard that advances
+    /// `write_generation` back to even (keeping `may_have_bit = 1`) once dropped after commit.
+    #[inline]
+    pub(super) fn begin_write_guard(&self) -> TableWriteHintGuard<'_> {
+        self.update_state(|v| {
+            let g = v >> 1;
+            let odd_g = if g & 1 == 0 {
+                g.wrapping_add(1)
+            } else {
+                g.wrapping_add(2)
+            };
+            (odd_g << 1) | 1
+        });
+        TableWriteHintGuard { hint: self }
+    }
+
+    #[inline]
+    fn finish_write_non_empty(&self) {
+        self.update_state(|v| {
+            let g = v >> 1;
+            let even_g = if g & 1 == 1 {
+                g.wrapping_add(1)
+            } else {
+                g.wrapping_add(2)
+            };
+            (even_g << 1) | 1
+        });
+    }
+
+    /// Clears `may_have_bit` while holding the exclusive SQLite writer connection lock (after the
+    /// writer itself confirmed the table has zero rows).
+    #[inline]
+    pub(super) fn clear_under_writer_lock(&self) {
+        self.update_state(|v| {
+            let g = v >> 1;
+            let even_g = if g & 1 == 1 {
+                g.wrapping_add(1)
+            } else {
+                g.wrapping_add(2)
+            };
+            even_g << 1
+        });
+    }
+
+    /// Snapshots `(write_generation, may_have_bit)` immediately before running a read-only `SELECT`.
+    #[inline]
+    pub(super) fn begin_read(&self) -> u64 {
+        self.state.load(Ordering::SeqCst)
+    }
+
+    /// Clears `may_have_bit` iff no writer was active at `begin_read` and no writer began since.
+    #[inline]
+    pub(super) fn clear_if_unchanged(&self, token: u64) {
+        if (token & 1) != 0 && ((token >> 1) & 1) == 0 {
+            let _ =
+                self.state
+                    .compare_exchange(token, token & !1, Ordering::SeqCst, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Self-cleaning SQLite state store backed by `WAL` + `auto_vacuum = INCREMENTAL` with a dedicated
+/// read-only WAL reader pool so interactive queries never stall behind background writes.
 /// Never stores unselected remote Box items or unpinned clean `OnlineOnly` items.
 pub struct StateStore {
     pub(super) conn: Mutex<Connection>,
-    pub(super) may_have_dirty_staging: AtomicBool,
-    pub(super) may_have_pending_operations: AtomicBool,
-    pub(super) may_have_transfer_sessions: AtomicBool,
+    pub(super) read_conns: Vec<Mutex<Connection>>,
+    pub(super) next_read_conn: AtomicUsize,
+    pub(super) db_path: Option<PathBuf>,
+    pub(super) may_have_dirty_staging: AtomicTableNonEmptyHint,
+    pub(super) may_have_pending_operations: AtomicTableNonEmptyHint,
+    pub(super) may_have_transfer_sessions: AtomicTableNonEmptyHint,
 }
 
 impl StateStore {
@@ -588,9 +708,12 @@ impl StateStore {
         conn.execute_batch(SCHEMA_SQL)?;
         let store = Self {
             conn: Mutex::new(conn),
-            may_have_dirty_staging: AtomicBool::new(false),
-            may_have_pending_operations: AtomicBool::new(false),
-            may_have_transfer_sessions: AtomicBool::new(false),
+            read_conns: Vec::new(),
+            next_read_conn: AtomicUsize::new(0),
+            db_path: None,
+            may_have_dirty_staging: AtomicTableNonEmptyHint::new(false),
+            may_have_pending_operations: AtomicTableNonEmptyHint::new(false),
+            may_have_transfer_sessions: AtomicTableNonEmptyHint::new(false),
         };
         store.set_meta("schema_version", "3")?;
         Ok(store)
@@ -659,11 +782,29 @@ impl StateStore {
                 |r| r.get(0),
             )
             .unwrap_or(true);
+
+        let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut read_conns = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
+        for _ in 0..SQLITE_READ_POOL_SIZE {
+            let rconn = Connection::open_with_flags(path, read_flags)?;
+            rconn.execute_batch(
+                "
+                PRAGMA query_only = ON;
+                PRAGMA temp_store = MEMORY;
+                PRAGMA busy_timeout = 5000;
+                ",
+            )?;
+            read_conns.push(Mutex::new(rconn));
+        }
+
         let store = Self {
             conn: Mutex::new(conn),
-            may_have_dirty_staging: AtomicBool::new(true),
-            may_have_pending_operations: AtomicBool::new(true),
-            may_have_transfer_sessions: AtomicBool::new(has_transfer_sessions),
+            read_conns,
+            next_read_conn: AtomicUsize::new(0),
+            db_path: Some(path.to_path_buf()),
+            may_have_dirty_staging: AtomicTableNonEmptyHint::new(true),
+            may_have_pending_operations: AtomicTableNonEmptyHint::new(true),
+            may_have_transfer_sessions: AtomicTableNonEmptyHint::new(has_transfer_sessions),
         };
         if store.get_meta("schema_version")?.as_deref() != Some("3") {
             store.set_meta("schema_version", "3")?;
@@ -690,24 +831,49 @@ impl StateStore {
     /// Lock-free hint returning `false` when `dirty_staging_files` has been verified empty and no
     /// dirty staging mutations have occurred since.
     pub fn may_have_dirty_staging(&self) -> bool {
-        self.may_have_dirty_staging.load(Ordering::Acquire)
+        self.may_have_dirty_staging.may_have()
     }
 
     /// Lock-free hint returning `false` when `pending_operations` has been verified empty and no
     /// operation enqueue/requeue mutations have occurred since.
     pub fn may_have_pending_operations(&self) -> bool {
-        self.may_have_pending_operations.load(Ordering::Acquire)
+        self.may_have_pending_operations.may_have()
+    }
+
+    /// Number of dedicated read-only WAL connections in this store (`0` for ephemeral `:memory:` DBs).
+    pub fn read_pool_size(&self) -> usize {
+        self.read_conns.len()
     }
 
     pub(super) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Acquires a dedicated read-only WAL connection (`SQLITE_OPEN_READ_ONLY`) using non-blocking
+    /// round-robin probing so concurrent UI/badge/advisor reads never wait behind background writes.
+    /// Falls back to the primary connection only on `:memory:` test stores.
+    pub(super) fn lock_read_conn(&self) -> MutexGuard<'_, Connection> {
+        let n = self.read_conns.len();
+        if n == 0 {
+            return self.lock_conn();
+        }
+        let start = self.next_read_conn.fetch_add(1, Ordering::Relaxed) % n;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            if let Ok(guard) = self.read_conns[idx].try_lock() {
+                return guard;
+            }
+        }
+        self.read_conns[start]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Returns the parent directory of the opened SQLite file (`<state_root>`), if file-backed.
     pub fn state_root_dir(&self) -> Option<PathBuf> {
-        self.lock_conn()
-            .path()
-            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf))
+        self.db_path
+            .as_deref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
     }
 
     /// Reads active SQLite PRAGMA settings and page statistics.
@@ -737,7 +903,7 @@ impl StateStore {
 
     /// Runs `PRAGMA quick_check;` and verifies every returned row is `"ok"`.
     pub fn quick_check(&self) -> Result<(), DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare("PRAGMA quick_check;")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut failures = Vec::new();
@@ -757,7 +923,7 @@ impl StateStore {
     /// Returns SQLite `EXPLAIN QUERY PLAN` detail strings for `sql`, enabling regression tests
     /// to assert that hot-path queries always use B-tree index seeks rather than full-table scans.
     pub fn explain_query_plan(&self, sql: &str) -> Result<Vec<String>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
         let mut stmt = conn.prepare(&explain_sql)?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(3))?;
@@ -772,7 +938,7 @@ impl StateStore {
     /// and verifies every returned row is `"ok"`. Used automatically when recovering from an
     /// unclean previous daemon shutdown.
     pub fn integrity_check(&self) -> Result<(), DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare("PRAGMA integrity_check;")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut failures = Vec::new();
@@ -821,7 +987,7 @@ impl StateStore {
     // --- meta ---
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let val = conn
             .query_row("SELECT value FROM meta WHERE key = ?1;", [key], |row| {
                 row.get(0)
@@ -1043,7 +1209,7 @@ impl StateStore {
     }
 
     pub fn get_sync_root(&self, id: i64) -> Result<Option<SyncRoot>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         get_sync_root_conn(&conn, id)
     }
 
@@ -1051,7 +1217,7 @@ impl StateStore {
         &self,
         box_folder_id: &str,
     ) -> Result<Option<SyncRoot>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, box_folder_id, name, sync_mode, local_path, local_override_path,
                     root_marker_uuid, expected_mount_point, expected_device_id, enabled,
@@ -1157,7 +1323,7 @@ impl StateStore {
     }
 
     pub fn list_sync_roots(&self) -> Result<Vec<SyncRoot>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, box_folder_id, name, sync_mode, local_path, local_override_path,
                     root_marker_uuid, expected_mount_point, expected_device_id, enabled,
@@ -1208,6 +1374,7 @@ impl StateStore {
     /// back to `queued` (clearing any retry backoff) so pending work resumes cleanly on startup.
     pub fn reset_interrupted_pending_operations_on_startup(&self) -> Result<usize, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_pending_operations.begin_write_guard();
         let now = format_utc(Utc::now());
         let n = conn.execute(
             "UPDATE pending_operations
@@ -1215,10 +1382,6 @@ impl StateStore {
              WHERE status IN ('running', 'preempted');",
             [&now],
         )?;
-        if n > 0 {
-            self.may_have_pending_operations
-                .store(true, Ordering::Release);
-        }
         Ok(n)
     }
 
@@ -1228,6 +1391,7 @@ impl StateStore {
         op: &NewPendingOperation,
     ) -> Result<PendingOperation, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_pending_operations.begin_write_guard();
         let now = format_utc(Utc::now());
         conn.execute(
             "INSERT INTO pending_operations
@@ -1243,8 +1407,6 @@ impl StateStore {
                 now,
             ],
         )?;
-        self.may_have_pending_operations
-            .store(true, Ordering::Release);
         let id = conn.last_insert_rowid();
         conn.query_row(
             "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
@@ -1267,6 +1429,7 @@ impl StateStore {
         F: FnOnce(&str, &str) -> (String, String),
     {
         let mut conn = self.lock_conn();
+        let _hint = self.may_have_pending_operations.begin_write_guard();
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -1328,8 +1491,6 @@ impl StateStore {
             |row| Ok(row_to_pending_operation(row)),
         )??;
         tx.commit()?;
-        self.may_have_pending_operations
-            .store(true, Ordering::Release);
         Ok(row)
     }
 
@@ -1532,7 +1693,7 @@ impl StateStore {
         max_priority: i32,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let now_str = format_utc(now);
         let found: Option<i64> = conn
             .query_row(
@@ -1555,6 +1716,7 @@ impl StateStore {
     /// saved checkpoint.
     pub fn rotate_pending_operation_to_tail(&self, id: i64) -> Result<bool, DbError> {
         let mut conn = self.lock_conn();
+        let _hint = self.may_have_pending_operations.begin_write_guard();
         let tx = conn.transaction()?;
         let existing: Option<PendingOperation> = tx
             .query_row(
@@ -1597,8 +1759,6 @@ impl StateStore {
             ],
         )?;
         tx.commit()?;
-        self.may_have_pending_operations
-            .store(true, Ordering::Release);
         Ok(true)
     }
 
@@ -1625,7 +1785,7 @@ impl StateStore {
                 return Ok(Some(normalize(ts)));
             }
         }
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let fallback: Option<String> = conn
             .query_row(
                 "SELECT MAX(last_full_scan_at) FROM sync_roots WHERE last_full_scan_at IS NOT NULL;",
@@ -1780,7 +1940,8 @@ impl StateStore {
 
     /// Returns up to `limit` pending operations ordered by priority and scheduling order.
     pub fn list_pending_operations(&self, limit: usize) -> Result<Vec<PendingOperation>, DbError> {
-        let conn = self.lock_conn();
+        let token = self.may_have_pending_operations.begin_read();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
                     status, attempts, not_before, last_error, created_at, updated_at
@@ -1795,16 +1956,15 @@ impl StateStore {
         for r in rows {
             out.push(r??);
         }
-        if limit > 0 {
-            self.may_have_pending_operations
-                .store(!out.is_empty(), Ordering::Release);
+        if limit > 0 && out.is_empty() {
+            self.may_have_pending_operations.clear_if_unchanged(token);
         }
         Ok(out)
     }
 
     /// Counts all currently queued/preempted operations (excluding any single `running` row).
     pub fn count_queued_pending_operations(&self) -> Result<usize, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pending_operations WHERE status IN ('queued', 'preempted');",
             [],
@@ -1818,7 +1978,7 @@ impl StateStore {
         &self,
         max_priority: i32,
     ) -> Result<bool, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let exists: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM pending_operations
@@ -1837,7 +1997,7 @@ impl StateStore {
         &self,
         max_priority: i32,
     ) -> Result<Option<String>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let next: Option<String> = conn
             .query_row(
                 "SELECT MIN(not_before) FROM pending_operations
@@ -1858,7 +2018,7 @@ impl StateStore {
         &self,
         max_paths_per_root: usize,
     ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT t.sync_root_id, t.rel_path
              FROM tracked_items t

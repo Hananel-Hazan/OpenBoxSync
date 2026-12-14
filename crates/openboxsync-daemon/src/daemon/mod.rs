@@ -348,6 +348,7 @@ pub struct DaemonController {
     pub(super) tray_handle: Arc<Mutex<Option<TrayHandle>>>,
     pub(super) state: Arc<Mutex<RuntimeState>>,
     pub(super) sync_lock: Arc<Mutex<()>>,
+    pub(super) ignore_mutation_lock: Arc<Mutex<()>>,
     pub(super) ops: Arc<OperationCoordinator>,
     pub(super) shutdown_tx: watch::Sender<bool>,
     pub(super) shutdown_cancel: CancelSignal,

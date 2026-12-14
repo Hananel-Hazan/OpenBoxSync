@@ -134,7 +134,7 @@ impl StateStore {
     }
 
     pub fn list_exclusion_rules(&self, sync_root_id: i64) -> Result<Vec<ExclusionRule>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         list_exclusion_rules_conn(&conn, sync_root_id)
     }
 
@@ -188,7 +188,7 @@ impl StateStore {
     }
 
     pub fn list_global_ignore_rules(&self) -> Result<Vec<GlobalIgnoreRule>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         list_global_ignore_rules_conn(&conn)
     }
 
@@ -239,7 +239,7 @@ impl StateStore {
     }
 
     pub fn list_enabled_ignore_presets(&self) -> Result<Vec<IgnorePresetId>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         list_enabled_ignore_presets_conn(&conn)
     }
 
@@ -260,11 +260,11 @@ impl StateStore {
     }
 
     pub fn load_global_ignore_config(&self) -> Result<GlobalIgnoreConfig, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         load_global_ignore_config_conn(&conn)
     }
 
-    /// Loads `GlobalIgnoreConfig` + per-root `exclusion_rules` under a single SQLite lock, then
+    /// Loads `GlobalIgnoreConfig` + per-root `exclusion_rules` under a single SQLite read lock, then
     /// reads `root_dir/.boxignore` (if present) outside the lock.
     pub fn load_root_ignore_filter(
         &self,
@@ -272,7 +272,7 @@ impl StateStore {
         root_dir: &Path,
     ) -> Result<IgnoreFilter, DbError> {
         let (global, exclusions) = {
-            let conn = self.lock_conn();
+            let conn = self.lock_read_conn();
             let g = load_global_ignore_config_conn(&conn)?;
             let ex = list_exclusion_rules_conn(&conn, sync_root_id)?;
             (g, ex)
@@ -284,7 +284,7 @@ impl StateStore {
         ))
     }
 
-    /// Loads `GlobalIgnoreConfig` + per-root `exclusion_rules` under a single SQLite lock for an
+    /// Loads `GlobalIgnoreConfig` + per-root `exclusion_rules` under a single SQLite read lock for an
     /// `OnlineOnly` FUSE root, optionally appending cached root `.boxignore` contents.
     pub fn load_online_root_ignore_filter(
         &self,
@@ -292,7 +292,7 @@ impl StateStore {
         initial_boxignore: Option<&str>,
     ) -> Result<IgnoreFilter, DbError> {
         let (global, exclusions) = {
-            let conn = self.lock_conn();
+            let conn = self.lock_read_conn();
             let g = load_global_ignore_config_conn(&conn)?;
             let ex = list_exclusion_rules_conn(&conn, sync_root_id)?;
             (g, ex)
@@ -336,7 +336,7 @@ impl StateStore {
     ) -> Result<UntrackIgnoredReport, DbError> {
         let prefix_bounds = rel_path_prefix.and_then(rel_path_prefix_bounds);
         let (global, exclusions, rows) = {
-            let conn = self.lock_conn();
+            let conn = self.lock_read_conn();
             let g = load_global_ignore_config_conn(&conn)?;
             let ex = list_exclusion_rules_conn(&conn, sync_root_id)?;
             let mut items = Vec::new();
@@ -701,7 +701,7 @@ impl StateStore {
 
         let mut preview = TrackedIgnorePreview::default();
         let multi_root = filters_by_root.len() > 1;
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT item_type, rel_path, size
              FROM tracked_items
@@ -941,7 +941,7 @@ impl StateStore {
             .collect();
 
         let mut candidates: Vec<(u64, NoisyFolderCandidate)> = Vec::new();
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut folder_stmt = conn.prepare_cached(
             "SELECT rel_path
              FROM tracked_items

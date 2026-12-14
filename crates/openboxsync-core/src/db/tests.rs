@@ -1736,3 +1736,139 @@ fn test_app_config_snapshot_round_trip_and_zero_secret_export() {
     );
     assert_eq!(reexported.global_ignore_patterns, vec!["*.bak".to_string()]);
 }
+
+#[test]
+fn test_dedicated_readonly_wal_readers_never_block_behind_active_writer_and_hint_is_linearizable() {
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("wal_readers.sqlite")).unwrap());
+    assert_eq!(store.read_pool_size(), SQLITE_READ_POOL_SIZE);
+
+    // Confirm reader connections enforce `PRAGMA query_only = ON`.
+    {
+        let rconn = store.lock_read_conn();
+        let query_only: i64 = rconn
+            .query_row("PRAGMA query_only;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(query_only, 1);
+    }
+
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "Box".to_string(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            local_path: tmp.path().join("Box").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-wal-ro".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    let now_s = format_utc(Utc::now());
+    store
+        .upsert_tracked_item(&TrackedItem {
+            box_id: "f-initial".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::File,
+            rel_path: "initial.txt".to_string(),
+            name: "initial.txt".to_string(),
+            size: 100,
+            sha1: Some("a".repeat(40)),
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now_s.clone()),
+            local_mtime_ns: Some(1_000),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+        })
+        .unwrap();
+
+    // Hold an active write transaction (`BEGIN IMMEDIATE`) on the primary writer connection for
+    // 250ms while a second thread executes interactive UI/badge/advisor reads concurrently.
+    let writer_locked = Arc::new(Barrier::new(2));
+    let reader_done = Arc::new(Barrier::new(2));
+
+    let store_w = Arc::clone(&store);
+    let wl_w = Arc::clone(&writer_locked);
+    let rd_w = Arc::clone(&reader_done);
+    let writer_thread = std::thread::spawn(move || {
+        let conn = store_w.lock_conn();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value, updated_at) VALUES ('in_flight_write', 'yes', '2026-12-14T00:00:00Z');",
+            [],
+        )
+        .unwrap();
+        wl_w.wait();
+        // Keep holding the writer lock until the reader thread proves it finished without waiting!
+        rd_w.wait();
+        conn.execute_batch("COMMIT;").unwrap();
+    });
+
+    writer_locked.wait();
+    let t0 = Instant::now();
+    assert_eq!(store.list_sync_roots().unwrap().len(), 1);
+    assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 1);
+    let batch = store
+        .load_disk_root_badge_batch(
+            root.id,
+            &["initial.txt".to_string()],
+            &[],
+            &[],
+            32,
+            Utc::now(),
+        )
+        .unwrap();
+    assert!(batch.exact_tracked.contains_key("initial.txt"));
+    let _ = store.analyze_noisy_folders(Some(root.id), 10).unwrap();
+    let _ = store.load_global_ignore_config().unwrap();
+    let _ = store.recent_activity(20).unwrap();
+    // Uncommitted writer row must not leak into WAL reader snapshot before COMMIT.
+    assert_eq!(store.get_meta("in_flight_write").unwrap(), None);
+    let read_elapsed = t0.elapsed();
+    reader_done.wait();
+    writer_thread.join().unwrap();
+
+    assert!(
+        read_elapsed < Duration::from_millis(200),
+        "WAL read-only queries should complete immediately while writer holds BEGIN IMMEDIATE (took {:?})",
+        read_elapsed
+    );
+
+    // Immediately after COMMIT, WAL readers see the new value with zero stale cache lag.
+    assert_eq!(
+        store.get_meta("in_flight_write").unwrap().as_deref(),
+        Some("yes")
+    );
+
+    // Verify `AtomicTableNonEmptyHint` never clears `may_have` while a writer guard is active.
+    let hint = AtomicTableNonEmptyHint::new(true);
+    let guard = hint.begin_write_guard();
+    let tok_during_write = hint.begin_read();
+    hint.clear_if_unchanged(tok_during_write);
+    assert!(
+        hint.may_have(),
+        "reader must not clear hint while writer guard is active"
+    );
+    drop(guard);
+    // Reader snapshot taken before a new write also fails CAS if a writer starts before clear.
+    let tok_before_write = hint.begin_read();
+    let guard2 = hint.begin_write_guard();
+    drop(guard2);
+    hint.clear_if_unchanged(tok_before_write);
+    assert!(
+        hint.may_have(),
+        "stale reader snapshot must not clear hint after subsequent write"
+    );
+    // Clean uncontended empty read clears the hint cleanly.
+    let tok_clean = hint.begin_read();
+    hint.clear_if_unchanged(tok_clean);
+    assert!(!hint.may_have());
+}

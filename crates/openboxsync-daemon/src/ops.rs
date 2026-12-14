@@ -119,6 +119,13 @@ pub enum DurableOpPayload {
     UpdateIgnoreRules {
         mutation: IgnoreRuleMutation,
     },
+    /// Deferred background untrack & relaxation scan for large roots (`> 50,000` tracked items)
+    /// scheduled after `IpcRequest::UpdateIgnoreRules` persists the rule immediately.
+    ApplyIgnoreRuleEffects {
+        target_root_id: Option<i64>,
+        is_relaxing: bool,
+        concrete_prefix: Option<String>,
+    },
 }
 
 impl DurableOpPayload {
@@ -142,6 +149,7 @@ impl DurableOpPayload {
             Self::ResolveConflict { .. } => "resolve_conflict",
             Self::ApplyRecovery { .. } => "apply_recovery",
             Self::UpdateIgnoreRules { .. } => "update_ignore_rules",
+            Self::ApplyIgnoreRuleEffects { .. } => "apply_ignore_rule_effects",
         }
     }
 
@@ -159,9 +167,10 @@ impl DurableOpPayload {
             | Self::ResolveConflict { .. }
             | Self::ApplyRecovery { .. }
             | Self::UpdateIgnoreRules { .. } => OP_PRIORITY_INTERACTIVE,
-            Self::LocalWatchSync { .. } | Self::RemoteEventsSync | Self::FlushOnlineDirty => {
-                OP_PRIORITY_INCREMENTAL_SYNC
-            }
+            Self::LocalWatchSync { .. }
+            | Self::RemoteEventsSync
+            | Self::FlushOnlineDirty
+            | Self::ApplyIgnoreRuleEffects { .. } => OP_PRIORITY_INCREMENTAL_SYNC,
             Self::LowFreqScan { .. } | Self::SyncNow { .. } | Self::ScanLocalNow { .. } => {
                 OP_PRIORITY_HEAVY_BACKGROUND
             }
@@ -183,6 +192,7 @@ impl DurableOpPayload {
                     | IgnoreRuleMutation::RemoveRootRule { root_id, .. }
                     | IgnoreRuleMutation::SaveRootBoxignore { root_id, .. },
             } => Some(*root_id),
+            Self::ApplyIgnoreRuleEffects { target_root_id, .. } => *target_root_id,
             _ => None,
         }
     }
@@ -246,6 +256,9 @@ impl DurableOpPayload {
                 _ => "Apply recovery action".to_string(),
             },
             Self::UpdateIgnoreRules { .. } => "Update ignore rules".to_string(),
+            Self::ApplyIgnoreRuleEffects { .. } => {
+                "Apply ignore rules to tracked items".to_string()
+            }
         }
     }
 
@@ -505,6 +518,66 @@ impl OperationCoordinator {
             })
             .map_err(|e| e.to_string())?;
         self.preempt_if_lower_priority_active(row.priority, PreemptReason::HigherPriority);
+        self.wake();
+        Ok(row)
+    }
+
+    /// Enqueues (or coalesces) deferred untrack + relaxation processing for large roots after
+    /// `UpdateIgnoreRules` has already persisted the rule and invalidated FUSE/watchers.
+    pub fn enqueue_apply_ignore_rule_effects(
+        &self,
+        target_root_id: Option<i64>,
+        is_relaxing: bool,
+        concrete_prefix: Option<String>,
+    ) -> Result<PendingOperation, String> {
+        let payload = DurableOpPayload::ApplyIgnoreRuleEffects {
+            target_root_id,
+            is_relaxing,
+            concrete_prefix: concrete_prefix.clone(),
+        };
+        let label = payload.default_label();
+        let dedup_key = match target_root_id {
+            Some(rid) => format!("apply_ignore_effects:root={rid}"),
+            None => "apply_ignore_effects:all".to_string(),
+        };
+        let new_op = NewPendingOperation {
+            priority: payload.priority(),
+            op_kind: payload.op_kind().to_string(),
+            dedup_key,
+            sync_root_id: target_root_id,
+            label: label.clone(),
+            payload_json: payload.to_json(),
+        };
+        let row = self
+            .store
+            .enqueue_or_coalesce_pending_operation(&new_op, |existing_json, incoming| {
+                let merged = if let Ok(DurableOpPayload::ApplyIgnoreRuleEffects {
+                    target_root_id: ex_root,
+                    is_relaxing: ex_relax,
+                    concrete_prefix: ex_pfx,
+                }) = DurableOpPayload::from_json(existing_json)
+                {
+                    let merged_pfx = if ex_pfx == concrete_prefix {
+                        ex_pfx
+                    } else {
+                        None
+                    };
+                    DurableOpPayload::ApplyIgnoreRuleEffects {
+                        target_root_id: if ex_root == target_root_id {
+                            ex_root
+                        } else {
+                            None
+                        },
+                        is_relaxing: ex_relax || is_relaxing,
+                        concrete_prefix: merged_pfx,
+                    }
+                    .to_json()
+                } else {
+                    incoming.to_string()
+                };
+                (merged, label.clone())
+            })
+            .map_err(|e| e.to_string())?;
         self.wake();
         Ok(row)
     }

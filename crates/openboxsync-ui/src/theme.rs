@@ -543,6 +543,59 @@ pub fn sidebar_nav_item(
     response
 }
 
+/// Repaint interval for [`throttled_activity_indicator`] (`333 ms` = 3 Hz, keeping active UI CPU
+/// `< 2%` instead of `egui::Ui::spinner()`'s continuous 60+ FPS `request_repaint()` burn).
+pub const ACTIVITY_INDICATOR_REPAINT_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(333);
+
+/// Low-CPU stepped activity indicator replacing `ui.spinner()`.
+///
+/// Steps cleanly at 3 Hz (8 discrete positions) and schedules `request_repaint_after(333ms)` ONLY
+/// while the window is focused and not minimized — never calling immediate 60-FPS `request_repaint()`.
+pub fn throttled_activity_indicator(ui: &mut egui::Ui, palette: ThemePalette) -> egui::Response {
+    let size = egui::Vec2::splat(15.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let (time, should_animate) = ui.input(|i| {
+            (
+                i.time,
+                i.focused && !i.viewport().minimized.unwrap_or(false),
+            )
+        });
+        if should_animate {
+            ui.ctx()
+                .request_repaint_after(ACTIVITY_INDICATOR_REPAINT_INTERVAL);
+        }
+        let step = ((time * 3.0).floor() as i64).rem_euclid(8) as f32;
+        let start_angle = step * std::f32::consts::FRAC_PI_4;
+        let center = rect.center();
+        let radius = rect.width().min(rect.height()) * 0.42;
+        let painter = ui.painter();
+        painter.circle_stroke(
+            center,
+            radius,
+            egui::Stroke::new(1.8_f32, palette.card_border),
+        );
+        const ARC_SEGMENTS: usize = 7;
+        let arc_span = std::f32::consts::PI * 0.65;
+        let points: Vec<egui::Pos2> = (0..=ARC_SEGMENTS)
+            .map(|k| {
+                let frac = k as f32 / ARC_SEGMENTS as f32;
+                let angle = start_angle + frac * arc_span;
+                egui::pos2(
+                    center.x + radius * angle.cos(),
+                    center.y + radius * angle.sin(),
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(2.0_f32, palette.accent),
+        ));
+    }
+    response
+}
+
 /// Human-friendly name for each sync mode.
 pub fn friendly_sync_mode_label(mode: SyncMode) -> &'static str {
     match mode {
@@ -750,5 +803,41 @@ mod tests {
         let (title_sync, _, tone_sync) = friendly_status_summary(DaemonPhase::Idle, 1);
         assert_eq!(title_sync, "Syncing your files...");
         assert_eq!(tone_sync, Tone::Info);
+    }
+
+    #[test]
+    fn test_zero_60fps_ui_spinners_and_throttled_activity_interval_guard() {
+        assert!(
+            ACTIVITY_INDICATOR_REPAINT_INTERVAL >= std::time::Duration::from_millis(250),
+            "activity indicator must stay <= 4 Hz to prevent 60 FPS GUI CPU drain"
+        );
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src_dir];
+        let mut offenders = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let code_part = text.split("#[cfg(test)]").next().unwrap_or(&text);
+                    for (idx, line) in code_part.lines().enumerate() {
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("//") {
+                            continue;
+                        }
+                        if trimmed.contains(".spinner()") {
+                            offenders.push(format!("{}:{}", p.display(), idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "found unthrottled 60-FPS `.spinner()` widget(s) in UI render code: {offenders:?}"
+        );
     }
 }

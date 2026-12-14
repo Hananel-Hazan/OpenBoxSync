@@ -1,7 +1,10 @@
 use crate::fonts::bidi_display;
 use crate::ipc_bridge::IpcBridge;
 use crate::state::{format_bytes, UiAppState};
-use crate::theme::{card_frame, muted_text, primary_button, section_title, status_pill, Tone};
+use crate::theme::{
+    card_frame, muted_text, primary_button, section_title, status_pill,
+    throttled_activity_indicator, Tone,
+};
 use openboxsync_core::ipc::ConflictResolutionDto;
 
 pub fn render_conflicts_body(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
@@ -92,7 +95,7 @@ pub fn render_conflicts_body(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
                     }
                 });
                 if is_resolving {
-                    ui.spinner();
+                    throttled_activity_indicator(ui, palette);
                     muted_text(ui, palette, "Transferring large file with Box...");
                 }
             });

@@ -535,6 +535,7 @@ const UPLOAD_WRITE_LEARNED_FLOOR_CAP: Duration = Duration::from_millis(320);
 const UPLOAD_WRITE_STEP_UP_COOLDOWN: Duration = Duration::from_secs(15);
 const UPLOAD_WRITE_RELAX_AFTER_QUIET: Duration = Duration::from_secs(300);
 const UPLOAD_WRITE_RELAX_STEP_INTERVAL: Duration = Duration::from_secs(120);
+const UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET: Duration = Duration::from_secs(1800);
 const UPLOAD_WRITE_IDLE_RESET_AFTER: Duration = Duration::from_secs(1800);
 const UPLOAD_WRITE_MIN_RELAX_FLOOR: Duration = Duration::from_millis(50);
 
@@ -566,6 +567,7 @@ struct RateLimitThrottleState {
     last_upload_write_429_at: Option<tokio::time::Instant>,
     last_upload_write_step_up_at: Option<tokio::time::Instant>,
     last_upload_write_relax_at: Option<tokio::time::Instant>,
+    last_upload_write_floor_probe_at: Option<tokio::time::Instant>,
     recent_429_count: u32,
     last_429_at: Option<tokio::time::Instant>,
 }
@@ -927,10 +929,31 @@ impl BoxApiClient {
                 guard.upload_write_learned_floor = Duration::ZERO;
                 guard.next_upload_write_slot = None;
                 guard.last_upload_write_relax_at = None;
+                guard.last_upload_write_floor_probe_at = None;
             }
             guard.last_upload_write_request_at = Some(now);
             if guard.upload_write_min_interval.is_zero() {
                 return true;
+            }
+            // Runtime self-adaptation: if Box has served 30+ continuous quiet minutes with zero
+            // upload-write `429` responses, gently probe the learned floor down by 10% (every 30m)
+            // so future Box quota increases are discovered automatically without 5-minute sawtooths.
+            if !guard.upload_write_learned_floor.is_zero()
+                && guard.last_upload_write_429_at.is_some_and(|last| {
+                    now.saturating_duration_since(last) >= UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET
+                })
+                && guard.last_upload_write_floor_probe_at.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET
+                })
+            {
+                let probed_ms = (guard.upload_write_learned_floor.as_millis() as u64) * 9 / 10;
+                guard.upload_write_learned_floor =
+                    if probed_ms < UPLOAD_WRITE_MIN_RELAX_FLOOR.as_millis() as u64 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(probed_ms)
+                    };
+                guard.last_upload_write_floor_probe_at = Some(now);
             }
             if guard.last_upload_write_429_at.is_some_and(|last| {
                 now.saturating_duration_since(last) >= UPLOAD_WRITE_RELAX_AFTER_QUIET
@@ -1023,6 +1046,7 @@ impl BoxApiClient {
                         guard.next_upload_write_slot = Some(until);
                     }
                     guard.last_upload_write_429_at = Some(now);
+                    guard.last_upload_write_floor_probe_at = Some(now);
                     if retry_after_secs.is_some_and(|s| s >= 2) {
                         if guard.upload_write_min_interval.is_zero() {
                             guard.upload_write_min_interval = INITIAL_UPLOAD_WRITE_MIN_INTERVAL;
@@ -3821,6 +3845,33 @@ mod tests {
                 guard.upload_write_min_interval,
                 Duration::from_millis(260),
                 "continuous bulk relaxation must settle at the learned floor instead of sawtoothing"
+            );
+        }
+
+        // After 30+ continuous quiet minutes without a 429, runtime self-adaptation gently probes
+        // the learned floor downward by 10% so Box quota increases are picked up automatically.
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            guard.last_upload_write_429_at = Some(
+                tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(1860))
+                    .unwrap_or_else(tokio::time::Instant::now),
+            );
+            guard.last_upload_write_floor_probe_at = None;
+            guard.last_upload_write_relax_at = None;
+            guard.next_upload_write_slot = None;
+        }
+        assert!(client.wait_for_upload_write_pacing_slot().await);
+        {
+            let guard = client.rate_limit_state.lock().unwrap();
+            assert_eq!(
+                guard.upload_write_learned_floor,
+                Duration::from_millis(234),
+                "sustained 30m quiet period must probe learned floor down by 10% (260ms -> 234ms)"
+            );
+            assert!(
+                guard.upload_write_min_interval < Duration::from_millis(260),
+                "upload_write_min_interval must follow the newly probed floor downward"
             );
         }
 

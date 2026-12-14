@@ -1781,6 +1781,10 @@ pub struct UiAppState {
         std::time::Instant,
         Option<openboxsync_core::service::SystemBackupPublicStatus>,
     )>,
+    pub system_backup_status_in_flight: bool,
+    pub dir_non_empty_cache: HashMap<PathBuf, (std::time::Instant, bool, bool)>,
+    pub dir_non_empty_in_flight: HashSet<PathBuf>,
+    pub selected_activity_detail_id: Option<i64>,
     pub setup: SetupWizardState,
 }
 
@@ -1872,35 +1876,65 @@ impl UiAppState {
             daemon_starting_until: None,
             daemon_stopped_by_user: false,
             system_backup_status_cache: None,
+            system_backup_status_in_flight: false,
+            dir_non_empty_cache: HashMap::new(),
+            dir_non_empty_in_flight: HashSet::new(),
+            selected_activity_detail_id: None,
             setup,
         }
     }
 
-    /// Reads optional `/var/lib/openboxsync/public-status.json` (or `OPENBOXSYNC_SYSTEM_STATUS_PATH`)
-    /// at most once every 10 seconds (unless `force_refresh` is `true`).
+    /// Returns cached optional `/var/lib/openboxsync/public-status.json` while scheduling a
+    /// non-blocking background refresh whenever stale (`>= 10s`) or explicitly forced, ensuring
+    /// zero synchronous `std::fs` calls on the UI render thread.
     pub fn system_backup_status(
         &mut self,
+        bridge: &IpcBridge,
         force_refresh: bool,
     ) -> Option<openboxsync_core::service::SystemBackupPublicStatus> {
         let now = std::time::Instant::now();
-        if !force_refresh {
-            if let Some((fetched_at, ref cached)) = self.system_backup_status_cache {
-                if now.duration_since(fetched_at) < std::time::Duration::from_secs(10) {
-                    return cached.clone();
-                }
-            }
+        let is_stale = force_refresh
+            || self
+                .system_backup_status_cache
+                .as_ref()
+                .is_none_or(|(fetched_at, _)| {
+                    now.duration_since(*fetched_at) >= std::time::Duration::from_secs(10)
+                });
+        if is_stale && !self.system_backup_status_in_flight {
+            self.system_backup_status_in_flight = true;
+            bridge.refresh_system_backup_status();
         }
-        let status_path = std::env::var_os("OPENBOXSYNC_SYSTEM_STATUS_PATH")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(openboxsync_core::paths::DEFAULT_SYSTEM_STATE_ROOT)
-                    .join(openboxsync_core::paths::PUBLIC_SYSTEM_STATUS_FILENAME)
-            });
-        let fresh =
-            openboxsync_core::service::SystemBackupPublicStatus::load_from_path(&status_path);
-        self.system_backup_status_cache = Some((now, fresh.clone()));
-        fresh
+        self.system_backup_status_cache
+            .as_ref()
+            .and_then(|(_, cached)| cached.clone())
+    }
+
+    /// Non-blocking cached probe returning `Some((exists_dir, non_empty))` once checked, or `None`
+    /// while the initial background probe is in flight (`3s` TTL). Guarantees zero synchronous
+    /// `std::fs` calls on the UI render thread.
+    pub fn probe_dir_cached(&mut self, bridge: &IpcBridge, path: &Path) -> Option<(bool, bool)> {
+        if path.as_os_str().is_empty() {
+            return Some((false, false));
+        }
+        let now = std::time::Instant::now();
+        let cached = self.dir_non_empty_cache.get(path).copied();
+        let stale = cached
+            .is_none_or(|(ts, _, _)| now.duration_since(ts) >= std::time::Duration::from_secs(3));
+        if stale && self.dir_non_empty_in_flight.insert(path.to_path_buf()) {
+            if self.dir_non_empty_cache.len() > 128 {
+                self.dir_non_empty_cache.retain(|_, (ts, _, _)| {
+                    now.duration_since(*ts) < std::time::Duration::from_secs(30)
+                });
+            }
+            bridge.probe_dir_non_empty(path.to_path_buf());
+        }
+        cached.map(|(_, exists_dir, non_empty)| (exists_dir, non_empty))
+    }
+
+    /// Non-blocking cached check for whether `path` already contains non-ignored entries.
+    pub fn is_dir_non_empty_cached(&mut self, bridge: &IpcBridge, path: &Path) -> bool {
+        self.probe_dir_cached(bridge, path)
+            .is_some_and(|(_, non_empty)| non_empty)
     }
 
     /// Marks the background daemon as starting up for `grace` so the UI displays a calm

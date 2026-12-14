@@ -103,12 +103,12 @@ impl StateStore {
     }
 
     pub fn activity_log_count(&self) -> Result<i64, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM activity_log;", [], |r| r.get(0))?)
     }
 
     pub fn recent_activity(&self, limit: usize) -> Result<Vec<ActivityEntry>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, created_at, level, category, sync_root_id, box_id, rel_path, message, details_json
              FROM activity_log
@@ -144,7 +144,7 @@ impl StateStore {
         if categories.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let placeholders = (1..=categories.len())
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
@@ -322,7 +322,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<RejectedUpload>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
                     signature, message, created_at, updated_at
@@ -341,7 +341,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<RejectedUpload>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
                     signature, message, created_at, updated_at
@@ -365,7 +365,7 @@ impl StateStore {
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_rejected_uploads_for_root(sync_root_id);
         };
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         {
             let mut exact_stmt = conn.prepare_cached(
@@ -396,7 +396,7 @@ impl StateStore {
     }
 
     pub fn list_all_rejected_uploads(&self) -> Result<Vec<RejectedUpload>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
                     signature, message, created_at, updated_at
@@ -415,7 +415,7 @@ impl StateStore {
         &self,
         limit: usize,
     ) -> Result<Vec<RejectedUpload>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
                     signature, message, created_at, updated_at
@@ -432,7 +432,7 @@ impl StateStore {
     }
 
     pub fn count_rejected_uploads(&self) -> Result<i64, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM rejected_uploads;", [], |r| r.get(0))?)
     }
 
@@ -441,7 +441,7 @@ impl StateStore {
     pub fn count_rejected_uploads_by_reason(
         &self,
     ) -> Result<std::collections::BTreeMap<String, usize>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT reason, COUNT(*) FROM rejected_uploads GROUP BY reason ORDER BY reason ASC;",
         )?;
@@ -459,7 +459,7 @@ impl StateStore {
 
     /// Returns `true` if `sync_root_id` has at least one row in `rejected_uploads` (`O(1)` indexed probe).
     pub fn has_rejected_uploads_for_root(&self, sync_root_id: i64) -> Result<bool, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt =
             conn.prepare_cached("SELECT 1 FROM rejected_uploads WHERE sync_root_id = ?1 LIMIT 1;")?;
         let mut rows = stmt.query([sync_root_id])?;

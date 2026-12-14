@@ -1378,3 +1378,321 @@ async fn test_stress_fuse_folder_rename_with_dirty_and_uploading_child_files() {
         .await
         .expect("daemon shutdown after FUSE dirty-folder-rename timed out");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_standing_multi_mount_idle_rss_fd_wal_and_api_budgets() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_root = tmp.path().join("OpenBoxSync.AppImage.home");
+    let real_home = tmp.path().join("real-home");
+    let paths = AppPaths::from_root(state_root.clone());
+    paths.ensure_dirs().unwrap();
+    let host_mt =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-standing-budgets").unwrap();
+    store.set_event_stream_position("cursor-budget-1").unwrap();
+    store
+        .save_hydration_settings(
+            &paths,
+            &HydrationSettings {
+                cache_dir: paths.default_hydration_cache_dir(),
+                max_cache_bytes: 8 * 1024 * 1024,
+                idle_evict_secs: 1,
+                thumbnailer_guard_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+
+    const MOUNT_COUNT: usize = 6;
+    let mut mount_dirs = Vec::with_capacity(MOUNT_COUNT);
+    for idx in 0..MOUNT_COUNT {
+        let dir = real_home.join(format!("Box/Online_{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        initialize_sync_root(
+            &store,
+            &host_mt,
+            &format!("fld_{idx}"),
+            &format!("Online_{idx}"),
+            SyncMode::OnlineOnly,
+            &dir,
+            None,
+        )
+        .unwrap();
+        mount_dirs.push(dir);
+    }
+    drop(store);
+
+    let in_flight_listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak_concurrent_listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let total_api_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sample_payload = Arc::new(deterministic_bytes(64 * 1024, 0xCAFE_1234));
+    let sample_sha1 = sha1_hex(&sample_payload);
+
+    let server = MockServer::start().await;
+    let realtime_url = format!("{}/realtime", server.uri());
+
+    struct MultiMountBudgetResponder {
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+        total_calls: Arc<std::sync::atomic::AtomicUsize>,
+        payload: Arc<Vec<u8>>,
+        sha1: String,
+        realtime_url: String,
+    }
+    impl Respond for MultiMountBudgetResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let p = req.url.path();
+            if p == "/realtime" {
+                // Realistic Box realtime long-poll endpoint: stays quietly open without returning
+                // until a change arrives (cancelled immediately on daemon shutdown).
+                return ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(30))
+                    .set_body_json(json!({ "message": "reconnect" }));
+            }
+            self.total_calls.fetch_add(1, Ordering::SeqCst);
+            if p == "/2.0/events" {
+                if req.method.as_str() == "OPTIONS" {
+                    return ResponseTemplate::new(200).set_body_json(json!({
+                        "chunk_size": 1,
+                        "entries": [{
+                            "type": "realtime_server",
+                            "url": self.realtime_url,
+                            "ttl": "10",
+                            "max_retries": "10",
+                            "retry_timeout": 610
+                        }]
+                    }));
+                }
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "chunk_size": 0,
+                    "next_stream_position": "cursor-budget-1",
+                    "entries": []
+                }));
+            }
+            if p.starts_with("/2.0/folders/") && p.ends_with("/items") {
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(40));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let fid = p
+                    .trim_start_matches("/2.0/folders/")
+                    .trim_end_matches("/items");
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "total_count": 1,
+                    "entries": [{
+                        "type": "file",
+                        "id": format!("file_{fid}"),
+                        "name": "readme.bin",
+                        "size": self.payload.len(),
+                        "sha1": self.sha1,
+                        "etag": "1",
+                        "modified_at": "2026-12-14T12:00:00Z",
+                        "content_modified_at": "2026-12-14T12:00:00Z",
+                        "parent": { "id": fid, "type": "folder" }
+                    }]
+                }));
+            }
+            if p.starts_with("/2.0/files/") && p.ends_with("/content") {
+                let total = self.payload.len();
+                if let Some(range) = req.headers.get("range").and_then(|v| v.to_str().ok()) {
+                    if let Some((s, e)) =
+                        range.strip_prefix("bytes=").and_then(|v| v.split_once('-'))
+                    {
+                        let start: usize = s.parse().unwrap_or(0);
+                        let end_incl = e.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                        return ResponseTemplate::new(206)
+                            .insert_header("ETag", "\"1\"")
+                            .insert_header(
+                                "Content-Range",
+                                format!("bytes {start}-{end_incl}/{total}"),
+                            )
+                            .set_body_bytes(self.payload[start..=end_incl].to_vec());
+                    }
+                }
+                return ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"1\"")
+                    .set_body_bytes((*self.payload).clone());
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    Mock::given(any())
+        .respond_with(MultiMountBudgetResponder {
+            in_flight: Arc::clone(&in_flight_listings),
+            peak: Arc::clone(&peak_concurrent_listings),
+            total_calls: Arc::clone(&total_api_calls),
+            payload: Arc::clone(&sample_payload),
+            sha1: sample_sha1,
+            realtime_url,
+        })
+        .mount(&server)
+        .await;
+
+    let env = StartupEnvironment {
+        app_paths: paths.clone(),
+        real_user_home: RealUserHome::from_path(real_home),
+        machine_id: "machine-standing-budgets".to_string(),
+        mount_table: host_mt,
+        current_exec: Some(tmp.path().join("openboxsync")),
+        now: Utc::now(),
+        now_system: SystemTime::now(),
+        stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+    };
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.hydration_sweep_interval = Duration::from_millis(300);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.hydration_config = HydrationConfig {
+        block_size_bytes: 32 * 1024,
+        ..HydrationConfig::default()
+    };
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    struct MultiMountCleanupGuard {
+        shutdown: tokio::sync::watch::Sender<bool>,
+        mount_dirs: Vec<PathBuf>,
+    }
+    impl Drop for MultiMountCleanupGuard {
+        fn drop(&mut self) {
+            let _ = self.shutdown.send(true);
+            for d in &self.mount_dirs {
+                let _ = unmount_fuse_mountpoint(d);
+            }
+        }
+    }
+    let _cleanup_guard = MultiMountCleanupGuard {
+        shutdown: daemon.shutdown_sender(),
+        mount_dirs: mount_dirs.clone(),
+    };
+
+    // Wait for all 6 OnlineOnly mounts to be mounted and responsive.
+    let mount_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(IpcResponse::Ok(IpcPayload::HydrationStatus(h))) =
+            IpcClient::send(&sock, &IpcRequest::GetHydrationStatus).await
+        {
+            if h.mounted_online_only_roots == MOUNT_COUNT {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < mount_deadline,
+            "6 OnlineOnly mounts did not come ready"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Read a file through mount #0 and probe `.Trash-1000` across all 6 mounts.
+    let read_bytes = tokio::task::spawn_blocking({
+        let p = mount_dirs[0].join("readme.bin");
+        move || fs::read(p).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(read_bytes, *sample_payload);
+
+    let trash_probe_elapsed = tokio::task::spawn_blocking({
+        let dirs = mount_dirs.clone();
+        move || {
+            let t0 = Instant::now();
+            for _ in 0..5 {
+                for d in &dirs {
+                    assert!(!d.join(".Trash-1000").exists());
+                }
+            }
+            t0.elapsed()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        trash_probe_elapsed < Duration::from_millis(500),
+        "30 .Trash negative probes across 6 mounts took {trash_probe_elapsed:?}"
+    );
+
+    // Wait for warm root prefetches to settle and idle cache sweep (`idle_evict_secs = 1`) to run.
+    let sweep_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Ok(IpcResponse::Ok(IpcPayload::HydrationStatus(h))) =
+            IpcClient::send(&sock, &IpcRequest::GetHydrationStatus).await
+        {
+            if h.clean_cache_bytes == 0 && h.clean_block_count == 0 {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < sweep_deadline,
+            "idle hydration cache did not sweep to 0 B within budget"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // 1. Standing warm-prefetch burst cap: never exceed 4 concurrent startup folder listings!
+    let peak = peak_concurrent_listings.load(Ordering::SeqCst);
+    assert!(
+        peak <= 4,
+        "warm root prefetch concurrency peaked at {peak}, exceeding standing 4-permit burst budget"
+    );
+
+    // 2. Standing idle API call budget: 0 Box API calls during a 1.2s quiet idle window!
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let calls_before_idle = total_api_calls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let calls_after_idle = total_api_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        calls_after_idle, calls_before_idle,
+        "expected 0 idle Box API polling spikes across 6 mounts during quiet idle window"
+    );
+
+    // 3. Standing SQLite anti-bloat, FD leak, and RSS budgets:
+    let store_chk = StateStore::open_in_app_paths(&paths).unwrap();
+    assert_eq!(
+        store_chk.count_tracked_items().unwrap(),
+        0,
+        "unpinned OnlineOnly items must NEVER bloat SQLite tracked_items"
+    );
+    drop(store_chk);
+    let sqlite_bytes = sqlite_bundle_bytes(&paths.db_path());
+    assert!(
+        sqlite_bytes < 2 * 1024 * 1024,
+        "idle OnlineOnly SQLite+WAL bundle grew to {sqlite_bytes} bytes (budget: < 2 MiB)"
+    );
+    let leaked_fds = list_open_fds_under(&paths.default_hydration_cache_dir());
+    assert!(
+        leaked_fds.is_empty(),
+        "standing FD budget violated: leaked hydration cache FDs: {leaked_fds:?}"
+    );
+    if let Some(rss_kib) = current_rss_kib() {
+        // Test binary hosts wiremock + tokio + 6 mounts; keep generous debug ceiling while catching multi-hundred-MB regressions.
+        assert!(
+            rss_kib < 512 * 1024,
+            "multi-mount test process RSS {rss_kib} KiB exceeded 512 MiB sanity ceiling"
+        );
+    }
+
+    daemon.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+        .await
+        .expect("daemon shutdown after 6-mount budget test timed out");
+
+    // Verify all 6 mountpoints unmounted cleanly.
+    for d in &mount_dirs {
+        let _ = unmount_fuse_mountpoint(d);
+    }
+}

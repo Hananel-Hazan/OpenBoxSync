@@ -30,7 +30,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{watch, Mutex as AsyncMutex, RwLock};
@@ -228,8 +228,28 @@ struct CachedBlockEntry {
     path: PathBuf,
     size_bytes: u64,
     last_accessed: Instant,
+    /// Pre-existing idle age inherited from disk `mtime` when re-indexing valid `.blk` files
+    /// across a daemon restart/upgrade so expiry stays accurate even when `mtime` predates
+    /// monotonic boot time. Reset to `Duration::ZERO` on every fresh access.
+    inherited_age: Duration,
     lru_seq: u64,
     active_readers: usize,
+}
+
+impl CachedBlockEntry {
+    #[inline]
+    fn idle_duration(&self, now: Instant) -> Duration {
+        now.duration_since(self.last_accessed)
+            .saturating_add(self.inherited_age)
+    }
+
+    #[inline]
+    fn touch(&mut self, now: Instant) -> Duration {
+        let prev_idle = self.idle_duration(now);
+        self.last_accessed = now;
+        self.inherited_age = Duration::ZERO;
+        prev_idle
+    }
 }
 
 type InFlightBlockTx = Arc<watch::Sender<Option<Result<Bytes, ()>>>>;
@@ -765,8 +785,22 @@ impl HydrationCacheManager {
             })
         {
             let stg_path = PathBuf::from(&dirty.staging_path);
-            if stg_path.is_file() {
-                return read_local_file_slice(&stg_path, offset, buf).map_err(HydrationError::Io);
+            let want = buf.len();
+            let read_opt = tokio::task::spawn_blocking(move || -> io::Result<Option<Vec<u8>>> {
+                if !stg_path.is_file() {
+                    return Ok(None);
+                }
+                let mut tmp = vec![0u8; want];
+                let n = read_local_file_slice(&stg_path, offset, &mut tmp)?;
+                tmp.truncate(n);
+                Ok(Some(tmp))
+            })
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+            if let Some(bytes) = read_opt {
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                return Ok(n);
             }
         }
 
@@ -786,10 +820,24 @@ impl HydrationCacheManager {
                 };
                 if etag_matches {
                     if let Some(ref p_str) = pin.pinned_path {
-                        let p_path = Path::new(p_str);
-                        if p_path.is_file() {
-                            return read_local_file_slice(p_path, offset, buf)
-                                .map_err(HydrationError::Io);
+                        let p_path = PathBuf::from(p_str);
+                        let want = buf.len();
+                        let read_opt =
+                            tokio::task::spawn_blocking(move || -> io::Result<Option<Vec<u8>>> {
+                                if !p_path.is_file() {
+                                    return Ok(None);
+                                }
+                                let mut tmp = vec![0u8; want];
+                                let n = read_local_file_slice(&p_path, offset, &mut tmp)?;
+                                tmp.truncate(n);
+                                Ok(Some(tmp))
+                            })
+                            .await
+                            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+                        if let Some(bytes) = read_opt {
+                            let n = bytes.len().min(buf.len());
+                            buf[..n].copy_from_slice(&bytes[..n]);
+                            return Ok(n);
                         }
                     }
                 }
@@ -871,7 +919,7 @@ impl HydrationCacheManager {
         loop {
             // Fast path: check if block is already on disk in the LRU pool, or wait if in-flight.
             enum LookupAction {
-                Hit(PathBuf),
+                Hit { path: PathBuf, refresh_mtime: bool },
                 Wait(watch::Receiver<Option<Result<Bytes, ()>>>),
                 Fetch(InFlightBlockTx),
             }
@@ -879,24 +927,15 @@ impl HydrationCacheManager {
             let action = {
                 let mut pool = self.lock_pool();
                 if let Some(existing_path) = pool.blocks.get(&key).map(|e| e.path.clone()) {
-                    if existing_path.is_file() {
-                        pool.next_seq = pool.next_seq.wrapping_add(1);
-                        let seq = pool.next_seq;
-                        let entry = pool.blocks.get_mut(&key).expect("checked above");
-                        entry.last_accessed = Instant::now();
-                        entry.lru_seq = seq;
-                        entry.active_readers += 1;
-                        LookupAction::Hit(existing_path)
-                    } else {
-                        let _ = pool.remove_block(&key);
-                        if let Some(existing_tx) = pool.in_flight.get(&key) {
-                            LookupAction::Wait(existing_tx.subscribe())
-                        } else {
-                            let (tx, _rx) = watch::channel(None);
-                            let tx = Arc::new(tx);
-                            pool.in_flight.insert(key.clone(), Arc::clone(&tx));
-                            LookupAction::Fetch(tx)
-                        }
+                    pool.next_seq = pool.next_seq.wrapping_add(1);
+                    let seq = pool.next_seq;
+                    let entry = pool.blocks.get_mut(&key).expect("checked above");
+                    let prev_idle = entry.touch(Instant::now());
+                    entry.lru_seq = seq;
+                    entry.active_readers += 1;
+                    LookupAction::Hit {
+                        path: existing_path,
+                        refresh_mtime: prev_idle >= Duration::from_secs(30),
                     }
                 } else if let Some(existing_tx) = pool.in_flight.get(&key) {
                     LookupAction::Wait(existing_tx.subscribe())
@@ -909,14 +948,44 @@ impl HydrationCacheManager {
             };
 
             match action {
-                LookupAction::Hit(path) => {
+                LookupAction::Hit {
+                    path,
+                    refresh_mtime,
+                } => {
                     let _mig_guard = self.migration_lock.read().await;
                     let _reader_guard = ActiveBlockReaderGuard {
                         manager: self,
                         key: key.clone(),
                     };
-                    let read_res = read_local_file_slice(&path, in_block_offset as u64, dst);
-                    return read_res.map_err(HydrationError::Io);
+                    let want = dst.len();
+                    let read_res = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                        let mut tmp = vec![0u8; want];
+                        let n = read_local_file_slice(&path, in_block_offset as u64, &mut tmp)?;
+                        tmp.truncate(n);
+                        if refresh_mtime {
+                            let _ = OpenOptions::new()
+                                .write(true)
+                                .open(&path)
+                                .and_then(|f| f.set_modified(SystemTime::now()));
+                        }
+                        Ok(tmp)
+                    })
+                    .await
+                    .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?;
+                    match read_res {
+                        Ok(bytes) => {
+                            let n = bytes.len().min(dst.len());
+                            dst[..n].copy_from_slice(&bytes[..n]);
+                            return Ok(n);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            // Backing `.blk` file was removed externally; drop stale pool entry and re-fetch.
+                            drop(_reader_guard);
+                            let _ = self.lock_pool().remove_block(&key);
+                            continue;
+                        }
+                        Err(err) => return Err(HydrationError::Io(err)),
+                    }
                 }
                 LookupAction::Wait(mut rx) => {
                     let waited = rx.wait_for(|v| v.is_some()).await;
@@ -1182,50 +1251,71 @@ impl HydrationCacheManager {
                     manager: self,
                     reserved_bytes: data_len,
                 };
-                for p in evicted_paths {
-                    let _ = fs::remove_file(p);
-                }
 
                 let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
                 let blk_dir = blocks_subdir(&settings.cache_dir);
-                let blk_path = blk_dir.join(format!(
-                    "{}_{}_{}.blk",
-                    sanitize_id(&key.box_file_id),
-                    sanitize_id(&effective_etag_tag),
-                    key.block_idx
+                let blk_path = blk_dir.join(format_block_filename(
+                    &key.box_file_id,
+                    &effective_etag_tag,
+                    key.block_idx,
                 ));
 
                 // Clean read blocks are ephemeral and re-fetchable from Box, so skip fdatasync
-                // to avoid per-block SSD fsync stalls during heavy streaming reads.
-                match write_cache_file_atomic_with_sync(
-                    &blk_dir,
-                    &blk_path,
-                    &data,
-                    strict_perms,
-                    false,
-                ) {
+                // and run disk eviction + write on a blocking pool thread to avoid stalling
+                // Tokio async HTTP/2 & FUSE workers during heavy streaming reads.
+                let blk_dir_for_write = blk_dir.clone();
+                let blk_path_for_write = blk_path.clone();
+                let data_for_write = data.clone();
+                let write_res = tokio::task::spawn_blocking(move || {
+                    for p in evicted_paths {
+                        let _ = fs::remove_file(p);
+                    }
+                    write_cache_file_atomic_with_sync(
+                        &blk_dir_for_write,
+                        &blk_path_for_write,
+                        &data_for_write,
+                        strict_perms,
+                        false,
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
+
+                match write_res {
                     Ok(()) => {
-                        let mut pool = self.lock_pool();
-                        res_guard.defuse();
-                        pool.reserved_bytes = pool.reserved_bytes.saturating_sub(data_len);
-                        pool.next_seq = pool.next_seq.wrapping_add(1);
-                        let seq = pool.next_seq;
-                        let store_key = BlockKey {
-                            box_file_id: key.box_file_id.clone(),
-                            etag_tag: effective_etag_tag,
-                            block_idx: key.block_idx,
-                        };
-                        if let Some(prev) = pool.insert_block(
-                            store_key,
-                            CachedBlockEntry {
-                                path: blk_path,
-                                size_bytes: data_len,
-                                last_accessed: Instant::now(),
-                                lru_seq: seq,
-                                active_readers: 0,
-                            },
-                        ) {
-                            let _ = fs::remove_file(prev.path);
+                        let mut prev_to_unlink = None;
+                        {
+                            let mut pool = self.lock_pool();
+                            res_guard.defuse();
+                            pool.reserved_bytes = pool.reserved_bytes.saturating_sub(data_len);
+                            pool.next_seq = pool.next_seq.wrapping_add(1);
+                            let seq = pool.next_seq;
+                            let store_key = BlockKey {
+                                box_file_id: key.box_file_id.clone(),
+                                etag_tag: effective_etag_tag,
+                                block_idx: key.block_idx,
+                            };
+                            if let Some(prev) = pool.insert_block(
+                                store_key,
+                                CachedBlockEntry {
+                                    path: blk_path.clone(),
+                                    size_bytes: data_len,
+                                    last_accessed: Instant::now(),
+                                    inherited_age: Duration::ZERO,
+                                    lru_seq: seq,
+                                    active_readers: 0,
+                                },
+                            ) {
+                                if prev.path != blk_path {
+                                    prev_to_unlink = Some(prev.path);
+                                }
+                            }
+                        }
+                        if let Some(old_path) = prev_to_unlink {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = fs::remove_file(old_path);
+                            })
+                            .await;
                         }
                     }
                     Err(err) => {
@@ -3240,20 +3330,19 @@ impl HydrationCacheManager {
     pub async fn evict_expired_clean_blocks(&self) -> Result<EvictionReport, HydrationError> {
         let _mig_guard = self.migration_lock.read().await;
         let idle_secs = self.settings.read().await.idle_evict_secs;
-        self.evict_clean_blocks_older_than(Duration::from_secs(idle_secs))
+        self.evict_clean_blocks_older_than_async(Duration::from_secs(idle_secs))
+            .await
     }
 
     /// Immediately purges all closed, clean, unpinned read-cache blocks regardless of age,
     /// leaving `dirty_staging_files`, `pinned_items`, and actively-reading blocks untouched.
     pub async fn empty_clean_cache(&self) -> Result<EvictionReport, HydrationError> {
         let _mig_guard = self.migration_lock.read().await;
-        self.evict_clean_blocks_older_than(Duration::ZERO)
+        self.evict_clean_blocks_older_than_async(Duration::ZERO)
+            .await
     }
 
-    pub fn evict_clean_blocks_older_than(
-        &self,
-        min_idle: Duration,
-    ) -> Result<EvictionReport, HydrationError> {
+    fn collect_expired_clean_blocks(&self, min_idle: Duration) -> (Vec<PathBuf>, u64, u64, usize) {
         let now = Instant::now();
         let mut to_unlink = Vec::new();
         let mut evicted_bytes = 0u64;
@@ -3270,7 +3359,7 @@ impl HydrationCacheManager {
                 .filter(|(k, e)| {
                     e.active_readers == 0
                         && !open_readers.contains_key(&k.box_file_id)
-                        && now.duration_since(e.last_accessed) >= min_idle
+                        && e.idle_duration(now) >= min_idle
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
@@ -3289,7 +3378,49 @@ impl HydrationCacheManager {
                 .count();
             (pool.clean_bytes, active)
         };
+        (
+            to_unlink,
+            evicted_bytes,
+            remaining_clean_bytes,
+            active_read_blocks,
+        )
+    }
 
+    async fn evict_clean_blocks_older_than_async(
+        &self,
+        min_idle: Duration,
+    ) -> Result<EvictionReport, HydrationError> {
+        let (to_unlink, evicted_bytes, remaining_clean_bytes, active_read_blocks) =
+            self.collect_expired_clean_blocks(min_idle);
+        let evicted_blocks = to_unlink.len();
+        let store = Arc::clone(&self.store);
+        let (dirty_locked_bytes, pinned_bytes) = tokio::task::spawn_blocking(move || {
+            for p in to_unlink {
+                let _ = fs::remove_file(p);
+            }
+            let (dirty_bytes, _) = compute_dirty_bytes_from_store(&store)?;
+            let (pin_bytes, _) = compute_pinned_bytes_from_store(&store)?;
+            Ok::<_, HydrationError>((dirty_bytes, pin_bytes))
+        })
+        .await
+        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+
+        Ok(EvictionReport {
+            evicted_blocks,
+            evicted_bytes,
+            remaining_clean_bytes,
+            active_read_blocks,
+            dirty_locked_bytes,
+            pinned_bytes,
+        })
+    }
+
+    pub fn evict_clean_blocks_older_than(
+        &self,
+        min_idle: Duration,
+    ) -> Result<EvictionReport, HydrationError> {
+        let (to_unlink, evicted_bytes, remaining_clean_bytes, active_read_blocks) =
+            self.collect_expired_clean_blocks(min_idle);
         let evicted_blocks = to_unlink.len();
         for p in to_unlink {
             let _ = fs::remove_file(p);
@@ -3411,8 +3542,15 @@ impl HydrationCacheManager {
                 .count();
             (pool.blocks.len(), pool.clean_bytes, active)
         };
-        let (dirty_locked_bytes, dirty_file_count) = self.compute_dirty_bytes()?;
-        let (pinned_bytes, pinned_file_count) = self.compute_pinned_bytes()?;
+        let store = Arc::clone(&self.store);
+        let ((dirty_locked_bytes, dirty_file_count), (pinned_bytes, pinned_file_count)) =
+            tokio::task::spawn_blocking(move || {
+                let dirty = compute_dirty_bytes_from_store(&store)?;
+                let pinned = compute_pinned_bytes_from_store(&store)?;
+                Ok::<_, HydrationError>((dirty, pinned))
+            })
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
 
         Ok(HydrationCacheStats {
             cache_dir: settings.cache_dir,
@@ -3433,7 +3571,9 @@ impl HydrationCacheManager {
     /// verifying `0 bytes` on disk after idle sweeps and `<= max_cache_bytes` while streaming).
     pub async fn clean_blocks_disk_bytes(&self) -> io::Result<u64> {
         let dir = blocks_subdir(&self.settings.read().await.cache_dir);
-        sum_regular_files_in_dir(&dir)
+        tokio::task::spawn_blocking(move || sum_regular_files_in_dir(&dir))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
     }
 
     // --- Internal startup & refcount helpers ---
@@ -3445,16 +3585,96 @@ impl HydrationCacheManager {
             .expect("uncontended during open")
             .clone();
 
-        // 1. Clean any leftover `.tmp.` files in `blocks/`, `pinned/`, and `staging/`, and
-        //    sweep any stale unpinned `.blk` files left over from a previous daemon run so the
-        //    cache starts cleanly at 0 clean bytes while preserving 100% of dirty & pinned files.
+        // 1. Preserve valid, non-expired `<box_file_id>_<etag>_<block_idx>.blk` read-cache blocks
+        //    across daemon restarts/upgrades using their disk `mtime`, sweeping only leftover
+        //    `.tmp.` files, malformed/oversized files, expired blocks (`age >= idle_evict_secs`),
+        //    and the oldest blocks exceeding `max_cache_bytes`.
         let blk_dir = blocks_subdir(&settings.cache_dir);
         if blk_dir.is_dir() {
+            let now_wall = SystemTime::now();
+            let now_mono = Instant::now();
+            let idle_limit = Duration::from_secs(settings.idle_evict_secs);
+            let max_block_bytes = self.config.block_size_bytes;
+
+            struct SurvivingBlock {
+                mtime: SystemTime,
+                age: Duration,
+                size: u64,
+                key: BlockKey,
+                path: PathBuf,
+            }
+
+            let mut candidates: Vec<SurvivingBlock> = Vec::new();
             for entry in fs::read_dir(&blk_dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                if path.is_file() {
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name_str) = file_name.to_str() else {
                     let _ = fs::remove_file(&path);
+                    continue;
+                };
+                let Some(key) = parse_block_filename(name_str) else {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                };
+                let size = meta.len();
+                if size == 0 || size > max_block_bytes || size > settings.max_cache_bytes {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let age = now_wall.duration_since(mtime).unwrap_or(Duration::ZERO);
+                if age >= idle_limit {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                candidates.push(SurvivingBlock {
+                    mtime,
+                    age,
+                    size,
+                    key,
+                    path,
+                });
+            }
+
+            // Oldest blocks first so LRU eviction removes oldest blocks when over `max_cache_bytes`
+            // and assigns strictly ascending `lru_seq` to surviving blocks.
+            candidates.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+            let mut total_bytes: u64 = candidates.iter().map(|c| c.size).sum();
+            let mut start_idx = 0usize;
+            while total_bytes > settings.max_cache_bytes && start_idx < candidates.len() {
+                let evicted = &candidates[start_idx];
+                let _ = fs::remove_file(&evicted.path);
+                total_bytes = total_bytes.saturating_sub(evicted.size);
+                start_idx += 1;
+            }
+
+            if start_idx < candidates.len() {
+                let mut pool = self.lock_pool();
+                for cand in candidates.into_iter().skip(start_idx) {
+                    pool.next_seq = pool.next_seq.wrapping_add(1);
+                    let seq = pool.next_seq;
+                    if let Some(prev) = pool.insert_block(
+                        cand.key,
+                        CachedBlockEntry {
+                            path: cand.path.clone(),
+                            size_bytes: cand.size,
+                            last_accessed: now_mono,
+                            inherited_age: cand.age,
+                            lru_seq: seq,
+                            active_readers: 0,
+                        },
+                    ) {
+                        if prev.path != cand.path {
+                            let _ = fs::remove_file(prev.path);
+                        }
+                    }
                 }
             }
         }
@@ -3528,33 +3748,11 @@ impl HydrationCacheManager {
     }
 
     fn compute_dirty_bytes(&self) -> Result<(u64, usize), HydrationError> {
-        let rows = self.store.list_all_dirty_staging_files()?;
-        let count = rows.len();
-        let mut total = 0u64;
-        for r in rows {
-            let bytes = fs::metadata(&r.staging_path)
-                .map(|m| m.len())
-                .unwrap_or_else(|_| r.size.max(0) as u64);
-            total += bytes;
-        }
-        Ok((total, count))
+        compute_dirty_bytes_from_store(&self.store)
     }
 
     fn compute_pinned_bytes(&self) -> Result<(u64, usize), HydrationError> {
-        let rows = self.store.list_all_pinned_items()?;
-        let mut count = 0usize;
-        let mut total = 0u64;
-        for r in rows {
-            if r.item_type == ItemType::File && r.hydrated {
-                if let Some(ref p_str) = r.pinned_path {
-                    if let Ok(m) = fs::metadata(p_str) {
-                        count += 1;
-                        total += m.len();
-                    }
-                }
-            }
-        }
-        Ok((total, count))
+        compute_pinned_bytes_from_store(&self.store)
     }
 
     fn lock_pool(&self) -> std::sync::MutexGuard<'_, BlockPoolState> {
@@ -3780,10 +3978,11 @@ impl HydrationCacheManager {
 
         {
             let mut pool = self.lock_pool();
+            let now = Instant::now();
             for (k, _) in locked_blocks {
                 if let Some(entry) = pool.blocks.get_mut(&k) {
                     entry.active_readers = entry.active_readers.saturating_sub(1);
-                    entry.last_accessed = Instant::now();
+                    entry.touch(now);
                 }
             }
         }
@@ -3943,7 +4142,7 @@ impl Drop for ActiveBlockReaderGuard<'_> {
         let mut pool = self.manager.lock_pool();
         if let Some(entry) = pool.blocks.get_mut(&self.key) {
             entry.active_readers = entry.active_readers.saturating_sub(1);
-            entry.last_accessed = Instant::now();
+            entry.touch(Instant::now());
         }
     }
 }
@@ -4104,6 +4303,112 @@ fn paths_equal_lex_or_canon(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
+}
+
+fn compute_dirty_bytes_from_store(store: &StateStore) -> Result<(u64, usize), HydrationError> {
+    let rows = store.list_all_dirty_staging_files()?;
+    let count = rows.len();
+    let mut total = 0u64;
+    for r in rows {
+        let bytes = fs::metadata(&r.staging_path)
+            .map(|m| m.len())
+            .unwrap_or_else(|_| r.size.max(0) as u64);
+        total += bytes;
+    }
+    Ok((total, count))
+}
+
+fn compute_pinned_bytes_from_store(store: &StateStore) -> Result<(u64, usize), HydrationError> {
+    let rows = store.list_all_pinned_items()?;
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for r in rows {
+        if r.item_type == ItemType::File && r.hydrated {
+            if let Some(ref p_str) = r.pinned_path {
+                if let Ok(m) = fs::metadata(p_str) {
+                    count += 1;
+                    total += m.len();
+                }
+            }
+        }
+    }
+    Ok((total, count))
+}
+
+fn encode_block_token(raw: &str) -> String {
+    let sanitized = sanitize_id(raw);
+    if !sanitized.contains('_') && !sanitized.contains('~') {
+        return sanitized;
+    }
+    let mut out = String::with_capacity(sanitized.len() + 8);
+    for ch in sanitized.chars() {
+        match ch {
+            '~' => out.push_str("~t~"),
+            '_' => out.push_str("~u~"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn decode_block_token(encoded: &str) -> Option<String> {
+    if encoded.is_empty() {
+        return None;
+    }
+    if !encoded.contains('~') {
+        return Some(encoded.to_string());
+    }
+    let mut out = String::with_capacity(encoded.len());
+    let bytes = encoded.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            if i + 2 < bytes.len() && bytes[i + 2] == b'~' {
+                match bytes[i + 1] {
+                    b'u' => out.push('_'),
+                    b't' => out.push('~'),
+                    _ => return None,
+                }
+                i += 3;
+                continue;
+            }
+            return None;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn format_block_filename(box_file_id: &str, etag_tag: &str, block_idx: u64) -> String {
+    format!(
+        "{}_{}_{}.blk",
+        encode_block_token(box_file_id),
+        encode_block_token(etag_tag),
+        block_idx
+    )
+}
+
+fn parse_block_filename(file_name: &str) -> Option<BlockKey> {
+    if file_name.starts_with('.') || file_name.contains(".tmp.") {
+        return None;
+    }
+    let stem = file_name.strip_suffix(".blk")?;
+    let mut parts = stem.split('_');
+    let raw_id = parts.next()?;
+    let raw_etag = parts.next()?;
+    let raw_idx = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let block_idx = raw_idx.parse::<u64>().ok()?;
+    let box_file_id = decode_block_token(raw_id)?;
+    let etag_tag = decode_block_token(raw_etag)?;
+    Some(BlockKey {
+        box_file_id,
+        etag_tag,
+        block_idx,
+    })
 }
 
 fn sanitize_id(raw: &str) -> String {

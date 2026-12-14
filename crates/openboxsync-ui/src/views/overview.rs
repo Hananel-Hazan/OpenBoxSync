@@ -3,7 +3,7 @@ use crate::ipc_bridge::IpcBridge;
 use crate::state::{format_bytes, ActiveTab, AdoptionModalState, UiAppState};
 use crate::theme::{
     callout_frame, card_frame, format_friendly_timestamp, friendly_status_summary, primary_button,
-    section_title, status_pill, Tone,
+    section_title, status_pill, throttled_activity_indicator, Tone,
 };
 use openboxsync_core::db::{SyncMode, TransferDirection};
 use openboxsync_core::ipc::{
@@ -272,7 +272,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
                     if let Some(ref op) = status.active_operation {
                         ui.horizontal_wrapped(|ui| {
-                            ui.spinner();
+                            throttled_activity_indicator(ui, palette);
                             ui.strong(bidi_display(&op.label));
                             if let Some(ref detail) = op.detail {
                                 if !detail.is_empty() && detail != &op.label {
@@ -363,7 +363,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
                     if status.active_transfers.is_empty() {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            throttled_activity_indicator(ui, palette);
                             ui.label(
                                 egui::RichText::new("Transferring small files with Box...")
                                     .color(palette.text_muted),

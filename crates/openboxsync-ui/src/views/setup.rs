@@ -1,11 +1,12 @@
 use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
-    dir_has_non_ignored_entries, path_action_key, validate_sync_path_not_in_state_root,
-    AdoptionModalState, AuthMethodTab, UiAppState,
+    path_action_key, validate_sync_path_not_in_state_root, AdoptionModalState, AuthMethodTab,
+    UiAppState,
 };
 use crate::theme::{
-    callout_frame, card_frame, muted_text, primary_button, section_title, status_pill, Tone,
+    callout_frame, card_frame, muted_text, primary_button, section_title, status_pill,
+    throttled_activity_indicator, Tone,
 };
 use openboxsync_core::auth::box_cli::{BoxCliCompatibilityStatus, TESTED_BOX_CLI_VERSION};
 use openboxsync_core::auth::{probe_loopback_redirect_uri, BoxCloudPreset};
@@ -168,7 +169,7 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                 });
         } else {
             ui.horizontal(|ui| {
-                ui.spinner();
+                throttled_activity_indicator(ui, palette);
                 muted_text(ui, palette, "Checking system readiness...");
                 if ui.small_button("Retry").clicked() {
                     bridge.refresh_system_info();
@@ -612,7 +613,7 @@ fn render_native_oauth_section(
         }
 
         if state.setup.auth_busy {
-            ui.spinner();
+            throttled_activity_indicator(ui, palette);
             ui.label("Waiting for browser sign-in...");
             if state.setup.login_in_flight && ui.button("Cancel").clicked() {
                 bridge.cancel_auth_login();
@@ -657,7 +658,7 @@ fn render_box_cli_section(
             bridge.probe_box_cli(state.setup.cli_bin.clone());
         }
         if state.setup.cli_probe_busy {
-            ui.spinner();
+            throttled_activity_indicator(ui, palette);
         }
     });
 
@@ -725,7 +726,7 @@ fn render_box_cli_section(
         }
 
         if state.setup.auth_busy {
-            ui.spinner();
+            throttled_activity_indicator(ui, palette);
             ui.label("Running Box CLI sign-in...");
             if state.setup.login_in_flight && ui.button("Cancel").clicked() {
                 bridge.cancel_auth_login();
@@ -794,7 +795,7 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
             validate_sync_path_not_in_state_root(&expanded_default_root, state.paths.root());
         if let Err(ref err) = path_validation {
             ui.colored_label(palette.danger, err);
-        } else if dir_has_non_ignored_entries(Path::new(expanded_default_root.trim())) {
+        } else if state.is_dir_non_empty_cached(bridge, Path::new(expanded_default_root.trim())) {
             ui.add_space(6.0);
             callout_frame(palette, density, Tone::Info).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -962,7 +963,7 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
             );
         }
         if state.setup.finishing {
-            ui.spinner();
+            throttled_activity_indicator(ui, palette);
             ui.label("Saving setup and starting sync...");
         }
     });

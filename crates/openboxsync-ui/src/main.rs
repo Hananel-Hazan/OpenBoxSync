@@ -4,7 +4,10 @@ mod state;
 mod theme;
 mod views;
 
-use crate::fonts::{bidi_display, configure_unicode_fonts};
+use crate::fonts::{
+    bidi_cached, bidi_display, configure_base_unicode_fonts, install_cjk_fallback_font,
+    take_pending_cjk_load_request,
+};
 
 use crate::ipc_bridge::{
     send_ui_activation_signal, ActionJobOutcome, IpcBridge, NativeDirPickOutcome,
@@ -17,7 +20,8 @@ use crate::state::{
 };
 use crate::theme::{
     apply_preferences, callout_frame, friendly_short_status, friendly_sync_mode_label, muted_text,
-    primary_button, sidebar_nav_item, status_dot, status_pill, Tone, UiTheme,
+    primary_button, sidebar_nav_item, status_dot, status_pill, throttled_activity_indicator, Tone,
+    UiTheme,
 };
 use anyhow::Result;
 use clap::Parser;
@@ -224,7 +228,7 @@ fn main() -> Result<()> {
         &window_title,
         native_options,
         Box::new(move |cc| {
-            configure_unicode_fonts(&cc.egui_ctx);
+            let font_defs = configure_base_unicode_fonts(&cc.egui_ctx);
             bridge.bind_egui_ctx(&cc.egui_ctx);
             let mut state = UiAppState::new(paths, initial_tab);
             if daemon_starting {
@@ -253,6 +257,7 @@ fn main() -> Result<()> {
             Ok(Box::new(OpenBoxSyncUiApp {
                 state,
                 bridge,
+                font_defs,
                 last_poll: Instant::now(),
                 auto_close_at,
                 close_requested: false,
@@ -286,6 +291,7 @@ fn main() -> Result<()> {
 struct OpenBoxSyncUiApp {
     state: UiAppState,
     bridge: IpcBridge,
+    font_defs: egui::FontDefinitions,
     last_poll: Instant,
     auto_close_at: Option<Instant>,
     close_requested: bool,
@@ -312,7 +318,7 @@ impl OpenBoxSyncUiApp {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Some(ev) = self.bridge.try_recv() {
             match ev {
                 UiEvent::ExternalActivationRequested(sig) => {
@@ -1059,6 +1065,24 @@ impl OpenBoxSyncUiApp {
                     self.state.ignore_ui.advisor_in_flight = false;
                     self.state.banner = Some((true, format!("Folder advisor failed: {err}")));
                 }
+                UiEvent::CjkFontLoaded(Some(bytes)) => {
+                    install_cjk_fallback_font(ctx, &mut self.font_defs, bytes);
+                }
+                UiEvent::CjkFontLoaded(None) => {}
+                UiEvent::DirNonEmptyProbed {
+                    path,
+                    exists_dir,
+                    non_empty,
+                } => {
+                    self.state.dir_non_empty_in_flight.remove(&path);
+                    self.state
+                        .dir_non_empty_cache
+                        .insert(path, (Instant::now(), exists_dir, non_empty));
+                }
+                UiEvent::SystemBackupStatusLoaded(status_opt) => {
+                    self.state.system_backup_status_in_flight = false;
+                    self.state.system_backup_status_cache = Some((Instant::now(), status_opt));
+                }
             }
         }
     }
@@ -1325,7 +1349,7 @@ impl OpenBoxSyncUiApp {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 if active_summary.is_some() {
-                    ui.spinner();
+                    throttled_activity_indicator(ui, palette);
                 }
                 if let Some(ref line) = active_summary {
                     ui.label(egui::RichText::new(line).color(palette.text_primary));
@@ -1514,94 +1538,105 @@ impl OpenBoxSyncUiApp {
                 ui.separator();
                 ui.add_space(4.0);
                 let max_h = (self.state.action_queue.items.len() as f32 * 28.0).clamp(36.0, 170.0);
+                let row_h = (density.body_size() + 14.0).max(24.0);
                 egui::ScrollArea::vertical()
                     .id_salt("status_action_queue_scroll")
                     .max_height(max_h)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for rec in &self.state.action_queue.items {
-                            ui.horizontal_wrapped(|ui| {
-                                match &rec.state {
-                                    StatusActionState::Queued => {
-                                        status_pill(ui, palette, Tone::Neutral, "Queued");
-                                    }
-                                    StatusActionState::Running { .. } => {
-                                        status_pill(ui, palette, Tone::Info, "↻ Working");
-                                    }
-                                    StatusActionState::Succeeded { .. } => {
-                                        status_pill(ui, palette, Tone::Success, "✔ Done");
-                                    }
-                                    StatusActionState::NeedsDecision { .. } => {
-                                        status_pill(ui, palette, Tone::Warning, "⚠ Needs choice");
-                                    }
-                                    StatusActionState::Cancelled => {
-                                        status_pill(ui, palette, Tone::Neutral, "Cancelled");
-                                    }
-                                    StatusActionState::Failed { .. } => {
-                                        status_pill(ui, palette, Tone::Danger, "⚠ Failed");
-                                    }
-                                }
-
-                                ui.strong(bidi_display(&rec.item_label).as_ref());
-                                muted_text(ui, palette, format!("• {}", rec.action_label));
-
-                                match &rec.state {
-                                    StatusActionState::Queued => {
-                                        muted_text(ui, palette, "— waiting in queue");
-                                    }
-                                    StatusActionState::Running { detail } => {
-                                        let msg = detail.as_deref().unwrap_or("in progress...");
-                                        ui.label(
-                                            egui::RichText::new(format!("— {msg}"))
-                                                .color(palette.accent_text)
-                                                .small(),
-                                        );
-                                    }
-                                    StatusActionState::Succeeded { summary } => {
-                                        muted_text(ui, palette, format!("— {summary}"));
-                                    }
-                                    StatusActionState::NeedsDecision { reason } => {
-                                        ui.label(
-                                            egui::RichText::new(format!("— {reason}"))
-                                                .color(palette.warning)
-                                                .small(),
-                                        );
-                                    }
-                                    StatusActionState::Cancelled => {
-                                        muted_text(ui, palette, "— skipped by user");
-                                    }
-                                    StatusActionState::Failed { summary, raw_error } => {
-                                        let resp = ui.label(
-                                            egui::RichText::new(format!("— {summary}"))
-                                                .color(palette.danger)
-                                                .small(),
-                                        );
-                                        if show_tech && summary != raw_error {
-                                            resp.on_hover_text(raw_error);
+                    .show_rows(
+                        ui,
+                        row_h,
+                        self.state.action_queue.items.len(),
+                        |ui, range| {
+                            for rec in &self.state.action_queue.items[range] {
+                                ui.horizontal(|ui| {
+                                    match &rec.state {
+                                        StatusActionState::Queued => {
+                                            status_pill(ui, palette, Tone::Neutral, "Queued");
+                                        }
+                                        StatusActionState::Running { .. } => {
+                                            status_pill(ui, palette, Tone::Info, "↻ Working");
+                                        }
+                                        StatusActionState::Succeeded { .. } => {
+                                            status_pill(ui, palette, Tone::Success, "✔ Done");
+                                        }
+                                        StatusActionState::NeedsDecision { .. } => {
+                                            status_pill(
+                                                ui,
+                                                palette,
+                                                Tone::Warning,
+                                                "⚠ Needs choice",
+                                            );
+                                        }
+                                        StatusActionState::Cancelled => {
+                                            status_pill(ui, palette, Tone::Neutral, "Cancelled");
+                                        }
+                                        StatusActionState::Failed { .. } => {
+                                            status_pill(ui, palette, Tone::Danger, "⚠ Failed");
                                         }
                                     }
-                                }
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| match &rec.state {
-                                        StatusActionState::Queued
-                                            if ui.small_button("Cancel").clicked() =>
-                                        {
-                                            cancel_one_id = Some(rec.id);
+                                    ui.strong(bidi_cached(&rec.item_label).as_ref());
+                                    muted_text(ui, palette, format!("• {}", rec.action_label));
+
+                                    match &rec.state {
+                                        StatusActionState::Queued => {
+                                            muted_text(ui, palette, "— waiting in queue");
                                         }
-                                        StatusActionState::Failed { .. }
-                                        | StatusActionState::Cancelled
-                                            if ui.small_button("Retry").clicked() =>
-                                        {
-                                            retry_one_id = Some(rec.id);
+                                        StatusActionState::Running { detail } => {
+                                            let msg = detail.as_deref().unwrap_or("in progress...");
+                                            ui.label(
+                                                egui::RichText::new(format!("— {msg}"))
+                                                    .color(palette.accent_text)
+                                                    .small(),
+                                            );
                                         }
-                                        _ => {}
-                                    },
-                                );
-                            });
-                        }
-                    });
+                                        StatusActionState::Succeeded { summary } => {
+                                            muted_text(ui, palette, format!("— {summary}"));
+                                        }
+                                        StatusActionState::NeedsDecision { reason } => {
+                                            ui.label(
+                                                egui::RichText::new(format!("— {reason}"))
+                                                    .color(palette.warning)
+                                                    .small(),
+                                            );
+                                        }
+                                        StatusActionState::Cancelled => {
+                                            muted_text(ui, palette, "— skipped by user");
+                                        }
+                                        StatusActionState::Failed { summary, raw_error } => {
+                                            let resp = ui.label(
+                                                egui::RichText::new(format!("— {summary}"))
+                                                    .color(palette.danger)
+                                                    .small(),
+                                            );
+                                            if show_tech && summary != raw_error {
+                                                resp.on_hover_text(raw_error);
+                                            }
+                                        }
+                                    }
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| match &rec.state {
+                                            StatusActionState::Queued
+                                                if ui.small_button("Cancel").clicked() =>
+                                            {
+                                                cancel_one_id = Some(rec.id);
+                                            }
+                                            StatusActionState::Failed { .. }
+                                            | StatusActionState::Cancelled
+                                                if ui.small_button("Retry").clicked() =>
+                                            {
+                                                retry_one_id = Some(rec.id);
+                                            }
+                                            _ => {}
+                                        },
+                                    );
+                                });
+                            }
+                        },
+                    );
             }
         });
 
@@ -1630,7 +1665,7 @@ impl OpenBoxSyncUiApp {
 
 impl eframe::App for OpenBoxSyncUiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
+        self.drain_events(ctx);
 
         if self.pending_window_focus {
             self.pending_window_focus = false;
@@ -2161,7 +2196,7 @@ impl eframe::App for OpenBoxSyncUiApp {
                     callout_frame(palette, density, Tone::Info).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            throttled_activity_indicator(ui, palette);
                             ui.label(
                                 egui::RichText::new(
                                     "Starting background sync service… Checking your folders and mounts.",
@@ -2279,6 +2314,10 @@ impl eframe::App for OpenBoxSyncUiApp {
         views::folders::render_modals(ctx, &mut self.state, &self.bridge);
         views::adopt::render(ctx, &mut self.state, &self.bridge);
         views::dir_picker::render(ctx, &mut self.state);
+
+        if take_pending_cjk_load_request() {
+            self.bridge.load_cjk_font_async();
+        }
     }
 }
 

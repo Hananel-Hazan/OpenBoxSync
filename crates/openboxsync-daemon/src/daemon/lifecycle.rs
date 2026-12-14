@@ -528,6 +528,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         adoption_job: Arc::new(Mutex::new(None)),
         adoption_job_seq: AtomicU64::new(0),
         badge_query_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BADGE_QUERIES)),
+        ignore_mutation_lock: Arc::new(Mutex::new(())),
     });
 
     let mut tasks = Vec::new();

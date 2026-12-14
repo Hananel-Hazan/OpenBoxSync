@@ -247,6 +247,13 @@ pub enum UiEvent {
         box_folder_id: String,
         result: Result<(String, Option<DaemonStatus>), String>,
     },
+    CjkFontLoaded(Option<Vec<u8>>),
+    DirNonEmptyProbed {
+        path: PathBuf,
+        exists_dir: bool,
+        non_empty: bool,
+    },
+    SystemBackupStatusLoaded(Option<openboxsync_core::service::SystemBackupPublicStatus>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -2093,6 +2100,64 @@ impl IpcBridge {
                     }
                 };
             let _ = tx.send(UiEvent::NoisyFoldersAnalyzed(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Loads the host CJK fallback font on a background thread once CJK text is observed in the UI.
+    pub fn load_cjk_font_async(&self) {
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn_blocking(move || {
+            let bytes = crate::fonts::load_cjk_fallback_font();
+            let _ = tx.send(UiEvent::CjkFontLoaded(bytes));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Probes whether `path` exists as a directory and contains non-ignored user files/folders off
+    /// the UI thread so render frames never invoke synchronous `std::fs` metadata or `read_dir`.
+    pub fn probe_dir_non_empty(&self, path: PathBuf) {
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn_blocking(move || {
+            let exists_dir = path.is_dir();
+            let non_empty = if exists_dir {
+                crate::state::dir_has_non_ignored_entries(&path)
+            } else {
+                false
+            };
+            let _ = tx.send(UiEvent::DirNonEmptyProbed {
+                path,
+                exists_dir,
+                non_empty,
+            });
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Loads optional `/var/lib/openboxsync/public-status.json` off the UI thread so Settings
+    /// never performs synchronous disk I/O during frame rendering.
+    pub fn refresh_system_backup_status(&self) {
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn_blocking(move || {
+            let status_path = std::env::var_os("OPENBOXSYNC_SYSTEM_STATUS_PATH")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(openboxsync_core::paths::DEFAULT_SYSTEM_STATE_ROOT)
+                        .join(openboxsync_core::paths::PUBLIC_SYSTEM_STATUS_FILENAME)
+                });
+            let fresh =
+                openboxsync_core::service::SystemBackupPublicStatus::load_from_path(&status_path);
+            let _ = tx.send(UiEvent::SystemBackupStatusLoaded(fresh));
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
             }

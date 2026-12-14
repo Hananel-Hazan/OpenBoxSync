@@ -1,14 +1,14 @@
-use crate::fonts::bidi_display;
+use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
-    describe_recommendation_reason, dir_has_non_ignored_entries, format_bytes,
-    format_delta_size_bytes, format_delta_time_secs, format_elapsed_duration, path_action_key,
-    validate_sync_path_no_root_overlap_for_mode, validate_sync_path_not_in_state_root,
-    AdoptionDiffFilter, AdoptionModalState, AdoptionWizardStep, UiAppState,
+    describe_recommendation_reason, format_bytes, format_delta_size_bytes, format_delta_time_secs,
+    format_elapsed_duration, path_action_key, validate_sync_path_no_root_overlap_for_mode,
+    validate_sync_path_not_in_state_root, AdoptionDiffFilter, AdoptionModalState,
+    AdoptionWizardStep, UiAppState,
 };
 use crate::theme::{
     callout_frame, friendly_sync_mode_label, friendly_sync_mode_tooltip, primary_button,
-    ThemePalette, Tone,
+    throttled_activity_indicator, ThemePalette, Tone,
 };
 use openboxsync_core::adopt::{
     AdoptionAction, AdoptionItem, AdoptionJobKind, AdoptionJobPhase, AdoptionMatchKind,
@@ -250,7 +250,7 @@ fn step_chip(ui: &mut egui::Ui, palette: ThemePalette, label: &str, active: bool
 
 fn render_step_configure(
     ui: &mut egui::Ui,
-    state: &UiAppState,
+    state: &mut UiAppState,
     bridge: &IpcBridge,
     modal: &mut AdoptionModalState,
     is_busy: bool,
@@ -348,16 +348,14 @@ fn render_step_configure(
     let expanded_dir = state.expand_ui_path(modal.local_dir.trim());
     let trimmed_dir = expanded_dir.trim();
     let dir_path = Path::new(trimmed_dir);
+    let dir_probe = state.probe_dir_cached(bridge, dir_path);
     let path_check = validate_sync_path_not_in_state_root(trimmed_dir, state.paths.root())
-        .and_then(|_| {
-            if !dir_path.is_dir() {
-                Err(format!(
-                    "Directory `{}` does not exist on disk yet.",
-                    dir_path.display()
-                ))
-            } else {
-                Ok(())
-            }
+        .and_then(|_| match dir_probe {
+            Some((false, _)) => Err(format!(
+                "Directory `{}` does not exist on disk yet.",
+                dir_path.display()
+            )),
+            _ => Ok(()),
         })
         .and_then(|_| {
             let roots = state
@@ -374,23 +372,29 @@ fn render_step_configure(
             )
         });
 
-    match &path_check {
-        Ok(()) => {
-            if dir_has_non_ignored_entries(dir_path) {
-                ui.colored_label(
-                    palette.success,
-                    "✔ Existing folder found — ready to compare safely without modifying any files.",
-                );
-            } else {
-                ui.colored_label(
-                    palette.warning,
-                    "Notice: This folder looks empty; you can still continue, or add folders directly from My Folders.",
-                );
-            }
+    match (&path_check, dir_probe) {
+        (Ok(()), None) => {
+            ui.horizontal(|ui| {
+                throttled_activity_indicator(ui, palette);
+                ui.weak("Checking local folder...");
+            });
         }
-        Err(err) => {
+        (Ok(()), Some((true, true))) => {
+            ui.colored_label(
+                palette.success,
+                "✔ Existing folder found — ready to compare safely without modifying any files.",
+            );
+        }
+        (Ok(()), Some((true, false))) => {
+            ui.colored_label(
+                palette.warning,
+                "Notice: This folder looks empty; you can still continue, or add folders directly from My Folders.",
+            );
+        }
+        (Err(err), _) => {
             ui.colored_label(palette.danger, err);
         }
+        (Ok(()), Some((false, _))) => {}
     }
 
     let auth_ok = state
@@ -410,6 +414,7 @@ fn render_step_configure(
         let can_scan = !is_busy
             && auth_ok
             && path_check.is_ok()
+            && matches!(dir_probe, Some((true, _)))
             && !modal.box_folder_id.trim().is_empty();
         if ui
             .add_enabled(can_scan, primary_button(palette, "Compare Folder with Box"))
@@ -1094,11 +1099,13 @@ fn render_step_post_adopt(
         });
 
         let max_h = (ui.available_height() - 75.0).clamp(120.0, 280.0);
+        let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 12.0).max(26.0);
         egui::ScrollArea::vertical()
             .id_salt("adopt_post_subfolders_scroll")
             .max_height(max_h)
-            .show(ui, |ui| {
-                for sf in &sorted {
+            .auto_shrink([false, true])
+            .show_rows(ui, row_h, sorted.len(), |ui, row_range| {
+                for sf in &sorted[row_range] {
                     let full_sub_path = root_eff.join(&sf.rel_path).display().to_string();
                     let already_converted = modal.converted_subfolders.contains(&full_sub_path)
                         || state.daemon_status.as_ref().is_some_and(|st| {
@@ -1115,11 +1122,11 @@ fn render_step_post_adopt(
                             crate::state::StatusActionState::Queued => "Queued...",
                             _ => "↻ Converting...",
                         });
-                    let pending =
-                        modal.pending_subfolder_paths.contains(&full_sub_path) || active_label.is_some();
+                    let pending = modal.pending_subfolder_paths.contains(&full_sub_path)
+                        || active_label.is_some();
 
                     ui.horizontal(|ui| {
-                        ui.label(format!("📁 {}", bidi_display(&sf.rel_path)));
+                        ui.label(format!("📁 {}", bidi_cached(&sf.rel_path)));
                         ui.weak(format!(
                             "Local: {} ({} file(s)) • Cloud: {}",
                             format_bytes(sf.local_bytes as i64),
@@ -1157,7 +1164,6 @@ fn render_step_post_adopt(
                             }
                         });
                     });
-                    ui.separator();
                 }
             });
     }
@@ -1284,7 +1290,7 @@ fn render_rename_online_only_modal(
                 );
             }
             if modal.busy {
-                ui.spinner();
+                throttled_activity_indicator(ui, palette);
                 ui.label("Updating Box & remounting...");
             }
             if ui
@@ -1332,15 +1338,14 @@ fn render_subtree_dirty_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
             ));
             ui.weak(bidi_display(&modal.path).as_ref());
             ui.add_space(4.0);
+            let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
             egui::ScrollArea::vertical()
                 .id_salt("subtree_dirty_paths_scroll")
                 .max_height(160.0)
-                .show(ui, |ui| {
-                    for p in modal.dirty_paths.iter().take(50) {
-                        ui.monospace(bidi_display(p).as_ref());
-                    }
-                    if modal.dirty_paths.len() > 50 {
-                        ui.weak(format!("... and {} more file(s)", modal.dirty_paths.len() - 50));
+                .auto_shrink([false, true])
+                .show_rows(ui, row_h, modal.dirty_paths.len(), |ui, row_range| {
+                    for p in &modal.dirty_paths[row_range] {
+                        ui.monospace(bidi_cached(p).as_ref());
                     }
                 });
             if remaining_queued > 0 {

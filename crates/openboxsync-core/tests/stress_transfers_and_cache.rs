@@ -2354,3 +2354,224 @@ async fn test_stress_hydration_concurrent_rename_conflict_cow_readonly_cache_and
         "dirty_mutation_seq must be garbage-collected to 0 entries after dirty files flush"
     );
 }
+
+#[tokio::test]
+async fn test_redirect_url_cache_api_call_budget_and_zero_idle_cache_and_fd_budget() {
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
+    app_paths.ensure_dirs().unwrap();
+    let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+    let host_mt = MountTable::from_proc_mountinfo()
+        .unwrap_or_else(|_| MountTable::from_mount_points([tmp.path().to_path_buf()]));
+    let root_dir = tmp.path().join("OnlineBudget");
+    fs::create_dir_all(&root_dir).unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &host_mt,
+        "root-budget",
+        "OnlineBudget",
+        SyncMode::OnlineOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    // 256 KiB payload across 8 blocks of 32 KiB each.
+    let payload = Arc::new(deterministic_bytes(256 * 1024, 0xB0D6_E701));
+    let payload_sha1 = sha1_hex(&payload);
+
+    // Separate mock CDN server simulating `dl.boxcloud.com` pre-signed redirect target.
+    let cdn_server = MockServer::start().await;
+    let cdn_hits = Arc::new(AtomicUsize::new(0));
+    let quoted_if_range_hits = Arc::new(AtomicUsize::new(0));
+    struct CdnRangeResponder {
+        data: Arc<Vec<u8>>,
+        hits: Arc<AtomicUsize>,
+        quoted_if_range: Arc<AtomicUsize>,
+    }
+    impl Respond for CdnRangeResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            if let Some(ir) = req.headers.get("if-range").and_then(|v| v.to_str().ok()) {
+                if ir == "\"etag-budget-1\"" {
+                    self.quoted_if_range.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let total = self.data.len();
+            if let Some(range) = req.headers.get("range").and_then(|v| v.to_str().ok()) {
+                if let Some((s, e)) = range.strip_prefix("bytes=").and_then(|v| v.split_once('-')) {
+                    let start: usize = s.parse().unwrap_or(0);
+                    let end_incl = e.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                    return ResponseTemplate::new(206)
+                        .insert_header("ETag", "\"etag-budget-1\"")
+                        .insert_header("Content-Range", format!("bytes {start}-{end_incl}/{total}"))
+                        .set_body_bytes(self.data[start..=end_incl].to_vec());
+                }
+            }
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"etag-budget-1\"")
+                .set_body_bytes((*self.data).clone())
+        }
+    }
+    Mock::given(any())
+        .respond_with(CdnRangeResponder {
+            data: Arc::clone(&payload),
+            hits: Arc::clone(&cdn_hits),
+            quoted_if_range: Arc::clone(&quoted_if_range_hits),
+        })
+        .mount(&cdn_server)
+        .await;
+
+    // Mock Box API server returning `302 Found -> <cdn_server>/signed-blob`.
+    let api_server = MockServer::start().await;
+    let api_download_hits = Arc::new(AtomicUsize::new(0));
+    let cdn_signed_url = format!("{}/signed-blob?sig=budget", cdn_server.uri());
+    struct ApiRedirectResponder {
+        target: String,
+        hits: Arc<AtomicUsize>,
+    }
+    impl Respond for ApiRedirectResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(302).insert_header("Location", self.target.as_str())
+        }
+    }
+    Mock::given(any())
+        .respond_with(ApiRedirectResponder {
+            target: cdn_signed_url,
+            hits: Arc::clone(&api_download_hits),
+        })
+        .mount(&api_server)
+        .await;
+
+    let client = Arc::new(
+        BoxApiClient::new(
+            Arc::new(StaticAuth),
+            BoxApiConfig {
+                api_base_url: api_server.uri(),
+                upload_base_url: api_server.uri(),
+                max_retries: 2,
+                base_retry_delay: Duration::from_millis(5),
+                request_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap(),
+    );
+    let cache_dir = app_paths.default_hydration_cache_dir();
+    let settings = HydrationSettings {
+        cache_dir: cache_dir.clone(),
+        max_cache_bytes: 2 * 1024 * 1024,
+        idle_evict_secs: 2,
+        thumbnailer_guard_bytes: 1024 * 1024,
+    };
+    store
+        .save_hydration_settings(&app_paths, &settings)
+        .unwrap();
+
+    let hyd_cfg = HydrationConfig {
+        block_size_bytes: 32 * 1024,
+        transfer_config: TransferConfig::default(),
+        ..HydrationConfig::default()
+    };
+    let manager = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        Arc::clone(&client),
+        hyd_cfg.clone(),
+    )
+    .unwrap();
+
+    let spec = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "987654321".to_string(),
+        parent_box_id: "root-budget".to_string(),
+        rel_path: "streamed_dataset.bin".to_string(),
+        size: payload.len() as u64,
+        sha1: Some(payload_sha1),
+        etag: Some("etag-budget-1".to_string()),
+        content_modified_at: None,
+    };
+
+    // 1. Stream all 8 blocks sequentially: redirect cache must cut `api.box.com` hits from 8 -> 1!
+    let mut read_back = vec![0u8; payload.len()];
+    for blk in 0..8usize {
+        let off = blk * 32 * 1024;
+        let n = manager
+            .read_at(&spec, off as u64, &mut read_back[off..off + 32 * 1024])
+            .await
+            .unwrap();
+        assert_eq!(n, 32 * 1024);
+    }
+    assert_eq!(read_back, *payload);
+    assert_eq!(
+        api_download_hits.load(Ordering::SeqCst),
+        1,
+        "standing API-call budget: 8-block sequential hydration must hit api.box.com exactly ONCE via cached redirect URL"
+    );
+    assert_eq!(
+        cdn_hits.load(Ordering::SeqCst),
+        8,
+        "all 8 range chunks must stream directly from cached CDN URL"
+    );
+    assert_eq!(
+        quoted_if_range_hits.load(Ordering::SeqCst),
+        8,
+        "every range request must send RFC-quoted If-Range"
+    );
+    assert_eq!(
+        client.telemetry_snapshot().rate_limited_total,
+        0,
+        "zero 429 retry storms"
+    );
+    assert_eq!(
+        count_open_fds_under(&cache_dir),
+        0,
+        "standing FD budget: 0 leaked FDs under hydration cache dir after reads"
+    );
+
+    // 2. Restart `HydrationCacheManager` within TTL: all 8 clean blocks persist on disk (0 network hits!).
+    drop(manager);
+    let restarted = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        Arc::clone(&client),
+        hyd_cfg,
+    )
+    .unwrap();
+    let mut after_restart = vec![0u8; payload.len()];
+    for blk in 0..8usize {
+        let off = blk * 32 * 1024;
+        let n = restarted
+            .read_at(&spec, off as u64, &mut after_restart[off..off + 32 * 1024])
+            .await
+            .unwrap();
+        assert_eq!(n, 32 * 1024);
+    }
+    assert_eq!(after_restart, *payload);
+    assert_eq!(
+        api_download_hits.load(Ordering::SeqCst),
+        1,
+        "warm restart read must make 0 additional Box API calls"
+    );
+    assert_eq!(
+        cdn_hits.load(Ordering::SeqCst),
+        8,
+        "warm restart read must make 0 additional CDN calls"
+    );
+
+    // 3. Standing idle storage & FD budget: after `idle_evict_secs`, clean cache sweeps to 0 B!
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let evicted = restarted.evict_expired_clean_blocks().await.unwrap();
+    assert_eq!(evicted.evicted_blocks, 8);
+    let st = restarted.stats().await.unwrap();
+    assert_eq!(
+        st.clean_cache_bytes, 0,
+        "idle clean cache must sweep to 0 B"
+    );
+    assert_eq!(st.clean_block_count, 0);
+    assert_eq!(
+        count_open_fds_under(&cache_dir),
+        0,
+        "0 leaked FDs after idle sweep"
+    );
+}

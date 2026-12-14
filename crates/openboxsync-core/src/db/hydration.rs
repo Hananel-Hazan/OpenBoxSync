@@ -10,7 +10,6 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HydrationSettings {
@@ -252,7 +251,7 @@ impl StateStore {
         sync_root_id: i64,
         box_id: &str,
     ) -> Result<Option<PinnedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
                     expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
@@ -273,7 +272,7 @@ impl StateStore {
         rel_path: &str,
     ) -> Result<Option<PinnedItem>, DbError> {
         let norm_rel = rel_path.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
                     expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
@@ -294,7 +293,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<PinnedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
                     expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
@@ -311,7 +310,7 @@ impl StateStore {
     }
 
     pub fn list_all_pinned_items(&self) -> Result<Vec<PinnedItem>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
                     expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
@@ -327,7 +326,7 @@ impl StateStore {
     }
 
     pub fn count_pinned_items(&self) -> Result<i64, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         Ok(conn.query_row("SELECT COUNT(*) FROM pinned_items;", [], |r| r.get(0))?)
     }
 
@@ -340,7 +339,7 @@ impl StateStore {
         rel_path: &str,
     ) -> Result<bool, DbError> {
         let norm_rel = rel_path.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
 
         if let Some(bid) = box_id.filter(|s| !s.is_empty()) {
             let found: Option<i64> = conn
@@ -491,7 +490,7 @@ impl StateStore {
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_pinned_items_for_root(sync_root_id);
         };
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         {
             let mut exact_stmt = conn.prepare_cached(
@@ -564,6 +563,7 @@ impl StateStore {
         entry: &NewDirtyStagingFile,
     ) -> Result<DirtyStagingFile, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_dirty_staging.begin_write_guard();
         let now = format_utc(Utc::now());
         let norm_rel = entry.rel_path.trim_matches('/');
         conn.execute(
@@ -602,7 +602,6 @@ impl StateStore {
                 now,
             ],
         )?;
-        self.may_have_dirty_staging.store(true, Ordering::Release);
         conn.query_row(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -623,7 +622,7 @@ impl StateStore {
         rel_path: &str,
     ) -> Result<(Option<DirtyStagingFile>, Option<PinnedItem>), DbError> {
         let norm_rel = rel_path.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
 
         let dirty = {
             let mut stmt = conn.prepare_cached(
@@ -678,7 +677,7 @@ impl StateStore {
     }
 
     pub fn get_dirty_staging_by_id(&self, id: i64) -> Result<Option<DirtyStagingFile>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -700,7 +699,7 @@ impl StateStore {
         rel_path: &str,
     ) -> Result<Option<DirtyStagingFile>, DbError> {
         let norm_rel = rel_path.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -721,7 +720,7 @@ impl StateStore {
         sync_root_id: i64,
         box_file_id: &str,
     ) -> Result<Option<DirtyStagingFile>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -743,7 +742,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<DirtyStagingFile>, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -761,7 +760,8 @@ impl StateStore {
     }
 
     pub fn list_all_dirty_staging_files(&self) -> Result<Vec<DirtyStagingFile>, DbError> {
-        let conn = self.lock_conn();
+        let token = self.may_have_dirty_staging.begin_read();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -780,13 +780,14 @@ impl StateStore {
                 DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
             )
         });
-        self.may_have_dirty_staging
-            .store(has_actionable, Ordering::Release);
+        if !has_actionable {
+            self.may_have_dirty_staging.clear_if_unchanged(token);
+        }
         Ok(out)
     }
 
     pub fn count_dirty_staging_files(&self) -> Result<i64, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         Ok(
             conn.query_row("SELECT COUNT(*) FROM dirty_staging_files;", [], |r| {
                 r.get(0)
@@ -797,6 +798,7 @@ impl StateStore {
     /// Resets any rows left in `uploading` (e.g. after a crash or power loss) back to `pending_upload`.
     pub fn reset_interrupted_dirty_uploads(&self) -> Result<usize, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_dirty_staging.begin_write_guard();
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -804,9 +806,6 @@ impl StateStore {
              WHERE dirty_state = 'uploading';",
             [now],
         )?;
-        if changed > 0 {
-            self.may_have_dirty_staging.store(true, Ordering::Release);
-        }
         Ok(changed)
     }
 
@@ -818,6 +817,7 @@ impl StateStore {
         last_error: Option<&str>,
     ) -> Result<DirtyStagingFile, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_dirty_staging.begin_write_guard();
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -837,7 +837,6 @@ impl StateStore {
         if changed == 0 {
             return Err(DbError::NotFound(format!("dirty_staging_file {id}")));
         }
-        self.may_have_dirty_staging.store(true, Ordering::Release);
         conn.query_row(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -858,6 +857,7 @@ impl StateStore {
         dirty_state: DirtyStagingState,
     ) -> Result<DirtyStagingFile, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_dirty_staging.begin_write_guard();
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -881,7 +881,6 @@ impl StateStore {
         if changed == 0 {
             return Err(DbError::NotFound(format!("dirty_staging_file {id}")));
         }
-        self.may_have_dirty_staging.store(true, Ordering::Release);
         conn.query_row(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -996,7 +995,7 @@ impl StateStore {
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_dirty_staging_for_root(sync_root_id);
         };
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut out = Vec::new();
         {
             let mut exact_stmt = conn.prepare_cached(
@@ -1044,6 +1043,7 @@ impl StateStore {
     ) -> Result<(DirtyStagingFile, Option<String>), DbError> {
         let norm_rel = new_rel_path.trim_matches('/');
         let mut conn = self.lock_conn();
+        let _hint = self.may_have_dirty_staging.begin_write_guard();
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -1109,13 +1109,12 @@ impl StateStore {
         )??;
 
         tx.commit()?;
-        self.may_have_dirty_staging.store(true, Ordering::Release);
         Ok((updated, superseded_staging_path))
     }
 
     /// Returns `true` if any live `dirty_staging_files` row still references `staging_path`.
     pub fn has_dirty_staging_with_path(&self, staging_path: &str) -> Result<bool, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = ?1);",
         )?;
@@ -1307,6 +1306,7 @@ impl StateStore {
     /// crash back to `pending_upload` so Online-Only file edits resume uploading cleanly on restart.
     pub fn reset_uploading_dirty_staging_to_pending(&self) -> Result<usize, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_dirty_staging.begin_write_guard();
         let now = format_utc(Utc::now());
         let n = conn.execute(
             "UPDATE dirty_staging_files
@@ -1314,9 +1314,6 @@ impl StateStore {
              WHERE dirty_state = 'uploading';",
             [&now],
         )?;
-        if n > 0 {
-            self.may_have_dirty_staging.store(true, Ordering::Release);
-        }
         Ok(n)
     }
 }

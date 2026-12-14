@@ -1,4 +1,4 @@
-use crate::fonts::bidi_display;
+use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 use crate::state::{
     describe_recovery_issue, format_bytes, validate_sync_path_not_in_state_root, ActiveTab,
@@ -6,7 +6,7 @@ use crate::state::{
 };
 use crate::theme::{
     callout_frame, card_frame, format_friendly_timestamp, muted_text, primary_button,
-    section_title, status_pill, Tone,
+    section_title, status_pill, throttled_activity_indicator, Tone,
 };
 use openboxsync_core::db::{ActivityEntry, ActivityLevel};
 use openboxsync_core::ipc::{CircuitBreakerReport, DaemonPhase, RecoveryAction};
@@ -320,16 +320,17 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
             };
             muted_text(ui, palette, empty_msg);
         } else {
-            let max_h = (ui.available_height() - 20.0).clamp(180.0, 380.0);
+            let max_h = (ui.available_height() - 20.0).clamp(180.0, 340.0);
+            let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(24.0);
+            let mut toggled_detail_id: Option<i64> = None;
+            let selected_detail_id = state.selected_activity_detail_id;
+
             egui::ScrollArea::vertical()
                 .id_salt("activity_log_inner_scroll")
                 .max_height(max_h)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (idx, entry) in filtered.iter().enumerate() {
-                        if idx > 0 {
-                            ui.separator();
-                        }
+                .show_rows(ui, row_h, filtered.len(), |ui, row_range| {
+                    for entry in &filtered[row_range] {
                         let (badge_lbl, tone) = match entry.level {
                             ActivityLevel::Debug => ("Debug", Tone::Neutral),
                             ActivityLevel::Info => {
@@ -338,9 +339,21 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
                             ActivityLevel::Warn => ("Warning", Tone::Warning),
                             ActivityLevel::Error => ("Error", Tone::Danger),
                         };
-                        ui.horizontal_wrapped(|ui| {
+                        let has_details = entry.details_json.is_some()
+                            && (entry.category == "circuit_breaker" || show_tech);
+                        let is_selected = selected_detail_id == Some(entry.id);
+
+                        ui.horizontal(|ui| {
                             status_pill(ui, palette, tone, badge_lbl);
-                            ui.label(bidi_display(&entry.message).as_ref());
+                            if has_details {
+                                let lbl = if is_selected { "Hide" } else { "Details" };
+                                if ui.small_button(lbl).clicked() {
+                                    toggled_detail_id = Some(entry.id);
+                                }
+                            }
+                            let msg_cached = bidi_cached(&entry.message);
+                            ui.add(egui::Label::new(msg_cached.as_ref()).truncate())
+                                .on_hover_text(msg_cached.as_ref());
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -358,70 +371,73 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
                                 },
                             );
                         });
-                        if let Some(ref details) = entry.details_json {
-                            if entry.category == "circuit_breaker" || show_tech {
-                                if let Ok(cb) =
-                                    serde_json::from_str::<CircuitBreakerReport>(details)
-                                {
-                                    egui::CollapsingHeader::new(format!(
-                                        "View affected folders ({}) & sample files ({})",
-                                        cb.folder_summaries.len(),
-                                        cb.sample_paths.len()
-                                    ))
-                                    .id_salt(("cb_activity_details", entry.id))
-                                    .show(ui, |ui| {
-                                        for grp in cb.folder_summaries.iter().take(15) {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "• {} — {} files ({})",
-                                                    bidi_display(&grp.folder_path),
-                                                    grp.file_count,
-                                                    format_bytes(grp.total_bytes as i64)
-                                                ))
-                                                .small(),
-                                            );
-                                        }
-                                        if !cb.sample_paths.is_empty() {
-                                            ui.add_space(4.0);
-                                            for p in cb.sample_paths.iter().take(15) {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "  - {}",
-                                                        bidi_display(p)
-                                                    ))
-                                                    .color(palette.text_muted)
-                                                    .small(),
-                                                );
-                                            }
-                                        }
-                                    });
-                                } else if let Ok(paths) =
-                                    serde_json::from_str::<Vec<String>>(details)
-                                {
-                                    if !paths.is_empty() {
-                                        egui::CollapsingHeader::new(format!(
-                                            "View sample files ({})",
-                                            paths.len()
-                                        ))
-                                        .id_salt(("cb_activity_samples", entry.id))
-                                        .show(ui, |ui| {
-                                            for p in &paths {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "• {}",
-                                                        bidi_display(p)
-                                                    ))
-                                                    .color(palette.text_muted)
-                                                    .small(),
-                                                );
-                                            }
-                                        });
-                                    }
-                                }
-                            }
-                        }
                     }
                 });
+
+            if let Some(tid) = toggled_detail_id {
+                state.selected_activity_detail_id =
+                    if state.selected_activity_detail_id == Some(tid) {
+                        None
+                    } else {
+                        Some(tid)
+                    };
+            }
+
+            if let Some(detail_entry) = state
+                .selected_activity_detail_id
+                .and_then(|id| filtered.iter().copied().find(|e| e.id == id))
+            {
+                if let Some(ref details) = detail_entry.details_json {
+                    ui.add_space(6.0);
+                    callout_frame(palette, density, Tone::Neutral).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.strong(bidi_cached(&detail_entry.message).as_ref());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Close Details").clicked() {
+                                        state.selected_activity_detail_id = None;
+                                    }
+                                },
+                            );
+                        });
+                        if let Ok(cb) = serde_json::from_str::<CircuitBreakerReport>(details) {
+                            for grp in cb.folder_summaries.iter().take(15) {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "• {} — {} files ({})",
+                                        bidi_cached(&grp.folder_path),
+                                        grp.file_count,
+                                        format_bytes(grp.total_bytes as i64)
+                                    ))
+                                    .small(),
+                                );
+                            }
+                            if !cb.sample_paths.is_empty() {
+                                ui.add_space(4.0);
+                                for p in cb.sample_paths.iter().take(15) {
+                                    ui.label(
+                                        egui::RichText::new(format!("  - {}", bidi_cached(p)))
+                                            .color(palette.text_muted)
+                                            .small(),
+                                    );
+                                }
+                            }
+                        } else if let Ok(paths) = serde_json::from_str::<Vec<String>>(details) {
+                            for p in paths.iter().take(30) {
+                                ui.label(
+                                    egui::RichText::new(format!("• {}", bidi_cached(p)))
+                                        .color(palette.text_muted)
+                                        .small(),
+                                );
+                            }
+                        } else if show_tech {
+                            ui.monospace(details);
+                        }
+                    });
+                }
+            }
         }
     });
 }
@@ -475,15 +491,16 @@ fn render_circuit_breaker_panel(
                     .strong()
                     .color(palette.text_primary),
             );
+            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
             egui::ScrollArea::vertical()
                 .id_salt("cb_folder_summaries_scroll")
                 .max_height(150.0)
                 .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for grp in &cb.folder_summaries {
-                        ui.horizontal_wrapped(|ui| {
+                .show_rows(ui, row_h, cb.folder_summaries.len(), |ui, row_range| {
+                    for grp in &cb.folder_summaries[row_range] {
+                        ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(format!("• {}", bidi_display(&grp.folder_path)))
+                                egui::RichText::new(format!("• {}", bidi_cached(&grp.folder_path)))
                                     .strong(),
                             );
                             ui.label(
@@ -516,14 +533,15 @@ fn render_circuit_breaker_panel(
                 .id_salt("cb_sample_files_header")
                 .default_open(false)
                 .show(ui, |ui| {
+                    let sample_row_h = ui.text_style_height(&egui::TextStyle::Small) + 4.0;
                     egui::ScrollArea::vertical()
                         .id_salt("cb_sample_files_scroll")
                         .max_height(180.0)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for path in &cb.sample_paths {
+                        .show_rows(ui, sample_row_h, cb.sample_paths.len(), |ui, row_range| {
+                            for path in &cb.sample_paths[row_range] {
                                 ui.label(
-                                    egui::RichText::new(format!("• {}", bidi_display(path)))
+                                    egui::RichText::new(format!("• {}", bidi_cached(path)))
                                         .color(palette.text_muted)
                                         .small(),
                                 );
@@ -545,7 +563,7 @@ fn render_circuit_breaker_panel(
 
         if state.cb_action_in_flight {
             ui.horizontal(|ui| {
-                ui.spinner();
+                throttled_activity_indicator(ui, palette);
                 ui.label(
                     egui::RichText::new("Applying your choice (check Overview for live progress)...")
                         .color(palette.accent)

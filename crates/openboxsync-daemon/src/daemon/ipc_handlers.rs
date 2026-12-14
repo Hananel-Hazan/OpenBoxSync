@@ -389,7 +389,15 @@ impl DaemonController {
                 }
             }
             IpcRequest::SetNotificationMode { mode } => {
-                match self.store.set_notification_mode_meta(mode) {
+                let store = Arc::clone(&self.store);
+                match tokio::task::spawn_blocking(move || {
+                    store
+                        .set_notification_mode_meta(mode)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+                {
                     Ok(()) => {
                         self.notifier.set_mode(mode);
                         let status = self.build_status().await;
@@ -398,9 +406,9 @@ impl DaemonController {
                             status,
                         })
                     }
-                    Err(err) => IpcResponse::Error {
+                    Err(message) => IpcResponse::Error {
                         code: "db_error".to_string(),
-                        message: err.to_string(),
+                        message,
                     },
                 }
             }
@@ -575,9 +583,14 @@ impl DaemonController {
                     .await
             }
             IpcRequest::ListConflicts => {
-                match self
-                    .store
-                    .list_all_tracked_items_by_state(SyncState::ConflictPendingUser)
+                let store = Arc::clone(&self.store);
+                match tokio::task::spawn_blocking(move || {
+                    store
+                        .list_all_tracked_items_by_state(SyncState::ConflictPendingUser)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
                 {
                     Ok(items) => {
                         let list = items
@@ -592,23 +605,36 @@ impl DaemonController {
                             .collect();
                         IpcResponse::Ok(IpcPayload::Conflicts(list))
                     }
-                    Err(err) => IpcResponse::Error {
+                    Err(message) => IpcResponse::Error {
                         code: "db_error".to_string(),
-                        message: err.to_string(),
+                        message,
                     },
                 }
             }
             IpcRequest::RecentActivity { limit } => {
-                match self.store.recent_activity(limit.clamp(1, 1000)) {
+                let store = Arc::clone(&self.store);
+                let capped = limit.clamp(1, 1000);
+                match tokio::task::spawn_blocking(move || {
+                    store.recent_activity(capped).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+                {
                     Ok(entries) => IpcResponse::Ok(IpcPayload::Activity(entries)),
-                    Err(err) => IpcResponse::Error {
+                    Err(message) => IpcResponse::Error {
                         code: "db_error".to_string(),
-                        message: err.to_string(),
+                        message,
                     },
                 }
             }
             IpcRequest::DismissMoveRejection { activity_id } => {
-                match dismiss_move_rejection(&self.store, activity_id) {
+                let store = Arc::clone(&self.store);
+                match tokio::task::spawn_blocking(move || {
+                    dismiss_move_rejection(&store, activity_id).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+                {
                     Ok(()) => {
                         let status = self.build_status().await;
                         IpcResponse::Ok(IpcPayload::Ack {
@@ -616,9 +642,9 @@ impl DaemonController {
                             status,
                         })
                     }
-                    Err(err) => IpcResponse::Error {
+                    Err(message) => IpcResponse::Error {
                         code: "db_error".to_string(),
-                        message: err.to_string(),
+                        message,
                     },
                 }
             }
@@ -705,10 +731,16 @@ impl DaemonController {
                     message,
                 },
             },
+            // Fast metadata mutation: execute immediately under `ignore_mutation_lock` instead of
+            // queuing behind in-flight `RemoteEventsSync`/`LowFreqScan` operations.
             IpcRequest::UpdateIgnoreRules { mutation } => {
-                self.ops
-                    .submit_and_wait(DurableOpPayload::UpdateIgnoreRules { mutation }, None)
-                    .await
+                match self.update_ignore_rules(mutation).await {
+                    Ok(dto) => IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(Box::new(dto))),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
             }
             IpcRequest::TestIgnorePath {
                 root_id,
@@ -742,7 +774,13 @@ impl DaemonController {
                 }
             }
             IpcRequest::SetSyncRootMode { root_id, sync_mode } => {
-                let existing = match self.store.get_sync_root(root_id) {
+                let store = Arc::clone(&self.store);
+                let existing = match tokio::task::spawn_blocking(move || {
+                    store.get_sync_root(root_id).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+                {
                     Ok(Some(r)) => r,
                     Ok(None) => {
                         return IpcResponse::Error {
@@ -750,10 +788,10 @@ impl DaemonController {
                             message: format!("Sync root #{root_id} not found"),
                         };
                     }
-                    Err(err) => {
+                    Err(message) => {
                         return IpcResponse::Error {
                             code: "db_error".to_string(),
-                            message: err.to_string(),
+                            message,
                         };
                     }
                 };
@@ -1040,20 +1078,23 @@ impl DaemonController {
     }
 
     pub(super) async fn system_info(&self) -> SystemCheckInfo {
-        #[cfg(target_os = "linux")]
-        let inotify_max_user_watches =
-            std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        let (inotify_max_user_watches, fuse_available) = tokio::task::spawn_blocking(|| {
+            #[cfg(target_os = "linux")]
+            let inotify_max = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok());
-        #[cfg(not(target_os = "linux"))]
-        let inotify_max_user_watches: Option<u64> = None;
+            #[cfg(not(target_os = "linux"))]
+            let inotify_max: Option<u64> = None;
+            (inotify_max, probe_fuse_available())
+        })
+        .await
+        .unwrap_or((None, false));
         let appimage_path = std::env::var_os("APPIMAGE")
             .filter(|v| !v.is_empty())
             .map(|v| PathBuf::from(v).display().to_string());
         let non_portable = self.env.real_user_home.default_non_portable_state_root();
         let is_portable_appimage = appimage_path.is_some() && self.paths.root() != non_portable;
         let tray_watcher_available = crate::tray::probe_tray_watcher_available().await;
-        let fuse_available = probe_fuse_available();
 
         SystemCheckInfo {
             state_root: self.paths.root().display().to_string(),
@@ -2482,35 +2523,46 @@ impl DaemonController {
             });
         }
 
-        let settings = self
-            .store
-            .load_hydration_settings(&self.paths)
-            .map_err(|e| ("db_error", e.to_string()))?;
-        let dirty_rows = self
-            .store
-            .list_all_dirty_staging_files()
-            .unwrap_or_default();
-        let dirty_locked_bytes: u64 = dirty_rows
-            .iter()
-            .map(|r| {
-                std::fs::metadata(&r.staging_path)
-                    .map(|m| m.len())
-                    .unwrap_or(r.size.max(0) as u64)
-            })
-            .sum();
-        let pinned_rows = self.store.list_all_pinned_items().unwrap_or_default();
-        let mut pinned_file_count = 0usize;
-        let mut pinned_bytes = 0u64;
-        for p in pinned_rows {
-            if p.item_type == ItemType::File && p.hydrated {
-                if let Some(ref p_str) = p.pinned_path {
-                    if let Ok(m) = std::fs::metadata(p_str) {
-                        pinned_file_count += 1;
-                        pinned_bytes += m.len();
+        let store_c = Arc::clone(&self.store);
+        let paths_c = self.paths.clone();
+        let (settings, dirty_file_count, dirty_locked_bytes, pinned_file_count, pinned_bytes) =
+            tokio::task::spawn_blocking(move || -> Result<_, (&'static str, String)> {
+                let settings = store_c
+                    .load_hydration_settings(&paths_c)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+                let dirty_rows = store_c.list_all_dirty_staging_files().unwrap_or_default();
+                let dirty_file_count = dirty_rows.len();
+                let dirty_locked_bytes: u64 = dirty_rows
+                    .iter()
+                    .map(|r| {
+                        std::fs::metadata(&r.staging_path)
+                            .map(|m| m.len())
+                            .unwrap_or(r.size.max(0) as u64)
+                    })
+                    .sum();
+                let pinned_rows = store_c.list_all_pinned_items().unwrap_or_default();
+                let mut pinned_file_count = 0usize;
+                let mut pinned_bytes = 0u64;
+                for p in pinned_rows {
+                    if p.item_type == ItemType::File && p.hydrated {
+                        if let Some(ref p_str) = p.pinned_path {
+                            if let Ok(m) = std::fs::metadata(p_str) {
+                                pinned_file_count += 1;
+                                pinned_bytes += m.len();
+                            }
+                        }
                     }
                 }
-            }
-        }
+                Ok((
+                    settings,
+                    dirty_file_count,
+                    dirty_locked_bytes,
+                    pinned_file_count,
+                    pinned_bytes,
+                ))
+            })
+            .await
+            .map_err(|e| ("internal_error", e.to_string()))??;
         let is_default = paths_equal_canon_or_lex(&settings.cache_dir, &default_dir);
 
         Ok(HydrationStatusDto {
@@ -2523,7 +2575,7 @@ impl DaemonController {
             clean_block_count: 0,
             clean_cache_bytes: 0,
             active_read_blocks: 0,
-            dirty_file_count: dirty_rows.len(),
+            dirty_file_count,
             dirty_locked_bytes,
             pinned_file_count,
             pinned_bytes,
@@ -4915,6 +4967,13 @@ impl DaemonController {
         &self,
         mutation: IgnoreRuleMutation,
     ) -> Result<IgnoreRulesUpdateResultDto, (&'static str, String)> {
+        /// Above this affected tracked-item threshold, untrack & relaxation crawls are scheduled
+        /// asynchronously via `DurableOpPayload::ApplyIgnoreRuleEffects` so UI ignore edits
+        /// always return immediately even on 200K+ item roots.
+        const INLINE_IGNORE_UNTRACK_ITEM_LIMIT: usize = 50_000;
+
+        let _ignore_guard = self.ignore_mutation_lock.lock().await;
+
         struct IgnoreMutationWork {
             snapshot: IgnoreRulesSnapshotDto,
             target_root_id: Option<i64>,
@@ -4925,6 +4984,7 @@ impl DaemonController {
             rescans_to_enqueue: Vec<(i64, String, Vec<String>, bool)>,
             cloud_syncs_to_enqueue: Vec<(i64, String)>,
             boxignore_upload_root: Option<(i64, String)>,
+            deferred_effects: Option<(Option<i64>, bool, Option<String>)>,
             action_summary: String,
         }
 
@@ -4941,6 +5001,7 @@ impl DaemonController {
             rescans_to_enqueue,
             cloud_syncs_to_enqueue,
             boxignore_upload_root,
+            deferred_effects,
             action_summary,
         } = tokio::task::spawn_blocking(
             move || -> Result<IgnoreMutationWork, (&'static str, String)> {
@@ -4960,20 +5021,41 @@ impl DaemonController {
                     }
                 }
 
+                let total_affected_tracked: usize = all_roots
+                    .iter()
+                    .filter(|r| {
+                        r.sync_mode != SyncMode::OnlineOnly
+                            && target_root_id.is_none_or(|tid| tid == r.id)
+                    })
+                    .map(|r| {
+                        store
+                            .count_tracked_items_for_root(r.id)
+                            .unwrap_or(0)
+                            .max(0) as usize
+                    })
+                    .sum();
+                let defer_heavy_untrack = total_affected_tracked > INLINE_IGNORE_UNTRACK_ITEM_LIMIT;
+
                 // Snapshot pre-mutation filters for affected mounted disk roots so relaxing rules can
                 // pinpoint newly un-ignored local paths without crawling unrelated subtrees.
                 let mut old_filters: HashMap<i64, IgnoreFilter> = HashMap::new();
-                for r in &all_roots {
-                    if r.enabled
-                        && r.sync_mode != SyncMode::OnlineOnly
-                        && target_root_id.is_none_or(|tid| tid == r.id)
-                    {
-                        let r_dir = effective_sync_root_path(r);
-                        if read_root_marker_for_root(r, r_dir, store.state_root_dir().as_deref())
-                            .is_ok_and(|m| m.uuid == r.root_marker_uuid)
+                if !defer_heavy_untrack {
+                    for r in &all_roots {
+                        if r.enabled
+                            && r.sync_mode != SyncMode::OnlineOnly
+                            && target_root_id.is_none_or(|tid| tid == r.id)
                         {
-                            if let Ok(f) = store.load_root_ignore_filter(r.id, r_dir) {
-                                old_filters.insert(r.id, f);
+                            let r_dir = effective_sync_root_path(r);
+                            if read_root_marker_for_root(
+                                r,
+                                r_dir,
+                                store.state_root_dir().as_deref(),
+                            )
+                            .is_ok_and(|m| m.uuid == r.root_marker_uuid)
+                            {
+                                if let Ok(f) = store.load_root_ignore_filter(r.id, r_dir) {
+                                    old_filters.insert(r.id, f);
+                                }
                             }
                         }
                     }
@@ -5179,13 +5261,15 @@ impl DaemonController {
                         // on the unmounted filesystem are never mis-evaluated.
                         continue;
                     }
-                    let rep = store
-                        .untrack_ignored_items_for_root(r.id, root_dir, &[])
-                        .map_err(|e| ("db_error", e.to_string()))?;
-                    total_untracked_files += rep.untracked_files;
-                    total_untracked_folders += rep.untracked_folders;
-                    total_untracked_bytes =
-                        total_untracked_bytes.saturating_add(rep.untracked_bytes);
+                    if !defer_heavy_untrack {
+                        let rep = store
+                            .untrack_ignored_items_for_root(r.id, root_dir, &[])
+                            .map_err(|e| ("db_error", e.to_string()))?;
+                        total_untracked_files += rep.untracked_files;
+                        total_untracked_folders += rep.untracked_folders;
+                        total_untracked_bytes =
+                            total_untracked_bytes.saturating_add(rep.untracked_bytes);
+                    }
 
                     if !r.enabled {
                         continue;
@@ -5231,7 +5315,7 @@ impl DaemonController {
                         }
                     }
 
-                    if is_relaxing {
+                    if is_relaxing && !defer_heavy_untrack {
                         let new_filter = IgnoreFilter::load_from_root_with_global(
                             root_dir,
                             &new_global,
@@ -5343,6 +5427,11 @@ impl DaemonController {
 
                 let snap =
                     build_ignore_rules_snapshot(&store).map_err(|e| ("db_error", e.to_string()))?;
+                let deferred_effects = if defer_heavy_untrack {
+                    Some((target_root_id, is_relaxing, concrete_prefix))
+                } else {
+                    None
+                };
                 Ok(IgnoreMutationWork {
                     snapshot: snap,
                     target_root_id,
@@ -5353,6 +5442,7 @@ impl DaemonController {
                     rescans_to_enqueue: rescans,
                     cloud_syncs_to_enqueue: cloud_syncs,
                     boxignore_upload_root,
+                    deferred_effects,
                     action_summary,
                 })
             },
@@ -5364,9 +5454,22 @@ impl DaemonController {
             .invalidate_for_ignore_change(target_root_id)
             .await;
 
-        let cb_cleared_reason = self.reconcile_circuit_breaker_state().await;
+        let cb_cleared_reason = if deferred_effects.is_none() {
+            self.reconcile_circuit_breaker_state().await
+        } else {
+            None
+        };
 
         let mut queued_rescans = 0usize;
+        if let Some((def_root, def_relax, def_pfx)) = deferred_effects {
+            if self
+                .ops
+                .enqueue_apply_ignore_rule_effects(def_root, def_relax, def_pfx)
+                .is_ok()
+            {
+                queued_rescans += 1;
+            }
+        }
         if self.ensure_sync_allowed().await.is_ok() {
             if let Some((bi_rid, bi_rname)) = boxignore_upload_root {
                 if self
@@ -5419,15 +5522,20 @@ impl DaemonController {
             message.push_str(&format!(" (cleared outdated safety pause: {reason})"));
         }
 
-        let _ = self.store.log_activity(&NewActivityEntry {
-            level: ActivityLevel::Info,
-            category: "ignore_rules_updated".to_string(),
-            sync_root_id: None,
-            box_id: None,
-            rel_path: None,
-            message: message.clone(),
-            details_json: None,
-        });
+        let store_log = Arc::clone(&self.store);
+        let log_msg = message.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store_log.log_activity(&NewActivityEntry {
+                level: ActivityLevel::Info,
+                category: "ignore_rules_updated".to_string(),
+                sync_root_id: None,
+                box_id: None,
+                rel_path: None,
+                message: log_msg,
+                details_json: None,
+            });
+        })
+        .await;
 
         let status = self.build_status().await;
         Ok(IgnoreRulesUpdateResultDto {
@@ -5440,6 +5548,133 @@ impl DaemonController {
             message,
             status: Some(status),
         })
+    }
+
+    pub(super) async fn apply_deferred_ignore_rule_effects(
+        &self,
+        target_root_id: Option<i64>,
+        is_relaxing: bool,
+        concrete_prefix: Option<String>,
+    ) -> Result<(), String> {
+        struct DeferredIgnoreEffects {
+            untracked_files: usize,
+            untracked_folders: usize,
+            rescans_to_enqueue: Vec<(i64, String, Vec<String>, bool)>,
+        }
+        let store = Arc::clone(&self.store);
+        let watcher = Arc::clone(&self.watcher);
+        let DeferredIgnoreEffects {
+            untracked_files,
+            untracked_folders,
+            rescans_to_enqueue,
+        } = tokio::task::spawn_blocking(move || -> Result<DeferredIgnoreEffects, String> {
+            let all_roots = store.list_sync_roots().map_err(|e| e.to_string())?;
+            let new_global = store
+                .load_global_ignore_config()
+                .map_err(|e| e.to_string())?;
+            let mut total_files = 0usize;
+            let mut total_folders = 0usize;
+            let mut rescans = Vec::new();
+            for r in &all_roots {
+                if r.sync_mode == SyncMode::OnlineOnly
+                    || target_root_id.is_some_and(|tid| tid != r.id)
+                {
+                    continue;
+                }
+                let root_dir = effective_sync_root_path(r);
+                let marker_ok =
+                    read_root_marker_for_root(r, root_dir, store.state_root_dir().as_deref())
+                        .is_ok_and(|m| m.uuid == r.root_marker_uuid);
+                if !marker_ok {
+                    continue;
+                }
+                let rep = store
+                    .untrack_ignored_items_for_root(r.id, root_dir, &[])
+                    .map_err(|e| e.to_string())?;
+                total_files += rep.untracked_files;
+                total_folders += rep.untracked_folders;
+
+                if is_relaxing && r.enabled {
+                    let exclusions = store
+                        .list_exclusion_rules(r.id)
+                        .map_err(|e| e.to_string())?;
+                    let prefixes: Vec<String> = concrete_prefix.iter().cloned().collect();
+                    if r.sync_mode == SyncMode::BackupUploadOnly {
+                        if prefixes.is_empty() {
+                            clear_backup_scan_checkpoint(&store, r.id);
+                        } else {
+                            invalidate_backup_checkpoint_for_prefixes(&store, r.id, &prefixes);
+                        }
+                    }
+                    if r.sync_mode.uses_inotify() {
+                        let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                        if prefixes.is_empty() {
+                            let _ = guard.update_root_exclusions_and_watch_subtree_with_global(
+                                r.id,
+                                &all_roots,
+                                &new_global,
+                                &exclusions,
+                                "",
+                            );
+                        } else {
+                            for pfx in &prefixes {
+                                let _ = guard.update_root_exclusions_and_watch_subtree_with_global(
+                                    r.id,
+                                    &all_roots,
+                                    &new_global,
+                                    &exclusions,
+                                    pfx,
+                                );
+                            }
+                        }
+                    }
+                    rescans.push((r.id, r.name.clone(), prefixes, false));
+                }
+            }
+            Ok(DeferredIgnoreEffects {
+                untracked_files: total_files,
+                untracked_folders: total_folders,
+                rescans_to_enqueue: rescans,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let _ = self.reconcile_circuit_breaker_state().await;
+        if self.ensure_sync_allowed().await.is_ok() {
+            for (rid, rname, prefixes, shallow_root) in rescans_to_enqueue {
+                if prefixes.is_empty() {
+                    let _ = self.ops.enqueue_background_sync_now(rid, &rname);
+                } else {
+                    let _ = self.ops.enqueue_local_watch_sync_with_shallow(
+                        rid,
+                        prefixes,
+                        Vec::new(),
+                        shallow_root,
+                        false,
+                        Some(&rname),
+                    );
+                }
+            }
+        }
+        if untracked_files + untracked_folders > 0 {
+            let store_log = Arc::clone(&self.store);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store_log.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "ignore_rules_updated".to_string(),
+                    sync_root_id: target_root_id,
+                    box_id: None,
+                    rel_path: None,
+                    message: format!(
+                        "Background ignore cleanup untracked {untracked_files} file(s) and {untracked_folders} folder(s) locally (no files deleted)"
+                    ),
+                    details_json: None,
+                });
+            })
+            .await;
+        }
+        Ok(())
     }
 }
 

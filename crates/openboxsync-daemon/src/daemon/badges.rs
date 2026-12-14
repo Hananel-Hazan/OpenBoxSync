@@ -287,99 +287,23 @@ impl DaemonController {
         })?
         .map_err(|_| ("daemon_busy", "Badge query semaphore closed".to_string()))?;
 
-        let roots = self
-            .store
-            .list_sync_roots()
-            .map_err(|e| ("db_error", e.to_string()))?;
         let engine = self.current_engine().await;
         let hyd = self.current_hydration().await;
 
-        let (watched_root_ids, mut watcher_dirty_by_root) = {
-            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: std::collections::HashSet<i64> =
-                guard.watched_root_ids().into_iter().collect();
-            (ids, guard.pending_dirty_snapshot())
-        };
-        for (rid, summary) in self.ops.active_or_queued_dirty_by_root() {
-            watcher_dirty_by_root
-                .entry(rid)
-                .or_default()
-                .merge_from(&summary);
-        }
-
         enum BatchSlot {
             Resolved(PathBadgeEntry),
-            PendingUnmatched(PathBuf),
+            PendingUnmatched,
             PendingOnlineOnly { root: SyncRoot, rel_path: String },
-            PendingDisk { root: SyncRoot, norm_rel: String },
+            PendingDisk,
         }
 
-        let prepared_roots = build_prepared_badge_roots(&roots);
-        let mut slots: Vec<BatchSlot> = Vec::with_capacity(paths.len());
-        let mut needed_online_root_ids: std::collections::HashSet<i64> =
-            std::collections::HashSet::new();
-        let mut disk_root_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
-
-        for raw in paths {
-            // Preserve valid trailing spaces in Linux filenames (`raw`, NOT `raw.trim()`).
-            let target_path = Path::new(raw);
-            // Zero-syscall lexical match on the async worker; symlink-outside-root fallback runs
-            // strictly inside `spawn_blocking` below with cached root prefixes.
-            let Some((root, rel_path)) =
-                match_path_to_prepared_roots_lexical(target_path, &prepared_roots)
-            else {
-                slots.push(BatchSlot::PendingUnmatched(target_path.to_path_buf()));
-                continue;
-            };
-
-            if !rel_path.is_empty()
-                && matches!(
-                    rel_path.as_str(),
-                    ROOT_MARKER_FILENAME | LEGACY_ROOT_MARKER_FILENAME | ".noindex"
-                )
-            {
-                slots.push(BatchSlot::Resolved(PathBadgeEntry {
-                    path: raw.clone(),
-                    status: PathBadgeStatus::Ignored,
-                    pinned: false,
-                    sync_mode: Some(root.sync_mode),
-                    sync_root_id: Some(root.id),
-                    is_dir: false,
-                    detail: None,
-                }));
-                continue;
-            }
-
-            if root.sync_mode == SyncMode::OnlineOnly {
-                needed_online_root_ids.insert(root.id);
-                slots.push(BatchSlot::PendingOnlineOnly { root, rel_path });
-            } else {
-                disk_root_ids.insert(root.id);
-                let norm_rel = rel_path.trim_matches('/').to_string();
-                slots.push(BatchSlot::PendingDisk { root, norm_rel });
-            }
-        }
-
-        // Execute ALL blocking disk + SQLite badge probes inside ONE single `spawn_blocking` pass
-        // with one SQLite batch query per disk root (avoiding 512x `spawn_blocking` + 3,500x lock
-        // contention + 39,000x `/proc/self/mountinfo` / `canonicalize` / NTFS `stat` syscalls).
+        // Execute ALL blocking SQLite + watcher-lock + disk badge probes inside ONE single
+        // `spawn_blocking` pass (zero blocking calls on Tokio async workers, one SQLite batch
+        // query per disk root, and cached mount/parent-canonicalization across the batch).
         let store_for_blocking = Arc::clone(&self.store);
-        let roots_for_blocking = roots.clone();
-        let mut online_ids_for_ignore = needed_online_root_ids;
-        let mut disk_ids_for_blocking = disk_root_ids;
+        let watcher_for_blocking = Arc::clone(&self.watcher);
+        let ops_for_blocking = Arc::clone(&self.ops);
         let paths_owned: Vec<String> = paths.to_vec();
-
-        let mut unmatched_tasks: Vec<(usize, PathBuf)> = Vec::new();
-        let mut disk_tasks: Vec<(usize, SyncRoot, String)> = Vec::new();
-        for (idx, slot) in slots.iter().enumerate() {
-            match slot {
-                BatchSlot::PendingUnmatched(p) => unmatched_tasks.push((idx, p.clone())),
-                BatchSlot::PendingDisk { root, norm_rel } => {
-                    disk_tasks.push((idx, root.clone(), norm_rel.clone()))
-                }
-                _ => {}
-            }
-        }
 
         struct CancelBlockingOnDrop {
             flag: Arc<std::sync::atomic::AtomicBool>,
@@ -399,21 +323,109 @@ impl DaemonController {
         };
         let blocking_cancel_check = Arc::clone(&blocking_cancelled);
 
-        let (_permit, online_ignore_cache, outside_results, symlink_online_tasks, disk_results) =
-            tokio::task::spawn_blocking(move || {
+        struct BadgeBlockingOutput {
+            _permit: tokio::sync::OwnedSemaphorePermit,
+            roots: Vec<SyncRoot>,
+            slots: Vec<BatchSlot>,
+            online_ignore_cache: HashMap<i64, IgnoreFilter>,
+            outside_results: Vec<(usize, PathBadgeEntry)>,
+            symlink_online_tasks: Vec<(usize, SyncRoot, String)>,
+            disk_results: Vec<(usize, DiskSlotResult)>,
+        }
+
+        let BadgeBlockingOutput {
+            _permit,
+            roots,
+            mut slots,
+            online_ignore_cache,
+            outside_results,
+            symlink_online_tasks,
+            disk_results,
+        } = tokio::task::spawn_blocking(
+            move || -> Result<BadgeBlockingOutput, (&'static str, String)> {
                 let _held_permit = permit;
+                let roots_for_blocking = store_for_blocking
+                    .list_sync_roots()
+                    .map_err(|e| ("db_error", e.to_string()))?;
+
+                let (watched_root_ids, mut watcher_dirty_by_root) = {
+                    let guard = watcher_for_blocking
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let ids: std::collections::HashSet<i64> =
+                        guard.watched_root_ids().into_iter().collect();
+                    (ids, guard.pending_dirty_snapshot())
+                };
+                for (rid, summary) in ops_for_blocking.active_or_queued_dirty_by_root() {
+                    watcher_dirty_by_root
+                        .entry(rid)
+                        .or_default()
+                        .merge_from(&summary);
+                }
+
+                let prepared_roots = build_prepared_badge_roots(&roots_for_blocking);
+                let mut slots: Vec<BatchSlot> = Vec::with_capacity(paths_owned.len());
+                let mut online_ids_for_ignore: std::collections::HashSet<i64> =
+                    std::collections::HashSet::new();
+                let mut disk_ids_for_blocking: std::collections::HashSet<i64> =
+                    std::collections::HashSet::new();
+                let mut unmatched_tasks: Vec<(usize, PathBuf)> = Vec::new();
+                let mut disk_tasks: Vec<(usize, SyncRoot, String)> = Vec::new();
+
+                for (idx, raw) in paths_owned.iter().enumerate() {
+                    // Preserve valid trailing spaces in Linux filenames (`raw`, NOT `raw.trim()`).
+                    let target_path = Path::new(raw);
+                    let Some((root, rel_path)) =
+                        match_path_to_prepared_roots_lexical(target_path, &prepared_roots)
+                    else {
+                        unmatched_tasks.push((idx, target_path.to_path_buf()));
+                        slots.push(BatchSlot::PendingUnmatched);
+                        continue;
+                    };
+
+                    if !rel_path.is_empty()
+                        && matches!(
+                            rel_path.as_str(),
+                            ROOT_MARKER_FILENAME | LEGACY_ROOT_MARKER_FILENAME | ".noindex"
+                        )
+                    {
+                        slots.push(BatchSlot::Resolved(PathBadgeEntry {
+                            path: raw.clone(),
+                            status: PathBadgeStatus::Ignored,
+                            pinned: false,
+                            sync_mode: Some(root.sync_mode),
+                            sync_root_id: Some(root.id),
+                            is_dir: false,
+                            detail: None,
+                        }));
+                        continue;
+                    }
+
+                    if root.sync_mode == SyncMode::OnlineOnly {
+                        online_ids_for_ignore.insert(root.id);
+                        slots.push(BatchSlot::PendingOnlineOnly { root, rel_path });
+                    } else {
+                        disk_ids_for_blocking.insert(root.id);
+                        let norm_rel = rel_path.trim_matches('/').to_string();
+                        disk_tasks.push((idx, root, norm_rel));
+                        slots.push(BatchSlot::PendingDisk);
+                    }
+                }
+
                 let mut outside_out: Vec<(usize, PathBadgeEntry)> = Vec::new();
                 let mut symlink_online_out: Vec<(usize, SyncRoot, String)> = Vec::new();
 
                 if !unmatched_tasks.is_empty() {
                     if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
-                        return (
-                            _held_permit,
-                            HashMap::new(),
-                            outside_out,
-                            symlink_online_out,
-                            Vec::new(),
-                        );
+                        return Ok(BadgeBlockingOutput {
+                            _permit: _held_permit,
+                            roots: roots_for_blocking,
+                            slots,
+                            online_ignore_cache: HashMap::new(),
+                            outside_results: outside_out,
+                            symlink_online_tasks: symlink_online_out,
+                            disk_results: Vec::new(),
+                        });
                     }
                     let fuse_mounts = openboxsync_core::startup::active_openboxsync_fuse_mounts();
                     let resolved_roots: Vec<(SyncRoot, PathBuf, usize)> = prepared_roots
@@ -432,13 +444,15 @@ impl DaemonController {
 
                     for (idx, path_buf) in unmatched_tasks {
                         if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
-                            return (
-                                _held_permit,
-                                HashMap::new(),
-                                outside_out,
-                                symlink_online_out,
-                                Vec::new(),
-                            );
+                            return Ok(BadgeBlockingOutput {
+                                _permit: _held_permit,
+                                roots: roots_for_blocking,
+                                slots,
+                                online_ignore_cache: HashMap::new(),
+                                outside_results: outside_out,
+                                symlink_online_tasks: symlink_online_out,
+                                disk_results: Vec::new(),
+                            });
                         }
                         let (res_target, target_is_dir) = resolve_target_with_parent_cache(
                             &path_buf,
@@ -498,13 +512,15 @@ impl DaemonController {
                     HashMap::with_capacity(online_ids_for_ignore.len());
                 for r in &roots_for_blocking {
                     if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
-                        return (
-                            _held_permit,
-                            online_ignores,
-                            outside_out,
-                            symlink_online_out,
-                            Vec::new(),
-                        );
+                        return Ok(BadgeBlockingOutput {
+                            _permit: _held_permit,
+                            roots: roots_for_blocking,
+                            slots,
+                            online_ignore_cache: online_ignores,
+                            outside_results: outside_out,
+                            symlink_online_tasks: symlink_online_out,
+                            disk_results: Vec::new(),
+                        });
                     }
                     if online_ids_for_ignore.contains(&r.id) {
                         online_ignores.insert(
@@ -517,13 +533,15 @@ impl DaemonController {
                 }
 
                 if disk_tasks.is_empty() {
-                    return (
-                        _held_permit,
-                        online_ignores,
-                        outside_out,
-                        symlink_online_out,
-                        Vec::new(),
-                    );
+                    return Ok(BadgeBlockingOutput {
+                        _permit: _held_permit,
+                        roots: roots_for_blocking,
+                        slots,
+                        online_ignore_cache: online_ignores,
+                        outside_results: outside_out,
+                        symlink_online_tasks: symlink_online_out,
+                        disk_results: Vec::new(),
+                    });
                 }
 
                 let now = Utc::now();
@@ -540,13 +558,15 @@ impl DaemonController {
 
                 for r in &roots_for_blocking {
                     if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
-                        return (
-                            _held_permit,
-                            online_ignores,
-                            outside_out,
-                            symlink_online_out,
-                            Vec::new(),
-                        );
+                        return Ok(BadgeBlockingOutput {
+                            _permit: _held_permit,
+                            roots: roots_for_blocking,
+                            slots,
+                            online_ignore_cache: online_ignores,
+                            outside_results: outside_out,
+                            symlink_online_tasks: symlink_online_out,
+                            disk_results: Vec::new(),
+                        });
                     }
                     if !disk_ids_for_blocking.contains(&r.id) {
                         continue;
@@ -623,13 +643,15 @@ impl DaemonController {
                     Vec::with_capacity(disk_tasks.len());
                 for (idx, root_owned, norm_rel_owned) in disk_tasks {
                     if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
-                        return (
-                            _held_permit,
-                            online_ignores,
-                            outside_out,
-                            symlink_online_out,
-                            Vec::new(),
-                        );
+                        return Ok(BadgeBlockingOutput {
+                            _permit: _held_permit,
+                            roots: roots_for_blocking,
+                            slots,
+                            online_ignore_cache: online_ignores,
+                            outside_results: outside_out,
+                            symlink_online_tasks: symlink_online_out,
+                            disk_results: Vec::new(),
+                        });
                     }
                     let raw_owned = paths_owned[idx].clone();
                     let Some(ignore_ref) = disk_ignores.get(&root_owned.id) else {
@@ -669,16 +691,19 @@ impl DaemonController {
                     disk_out.push((idx, res));
                 }
 
-                (
-                    _held_permit,
-                    online_ignores,
-                    outside_out,
-                    symlink_online_out,
-                    disk_out,
-                )
-            })
-            .await
-            .map_err(|e| ("badge_worker_failed", e.to_string()))?;
+                Ok(BadgeBlockingOutput {
+                    _permit: _held_permit,
+                    roots: roots_for_blocking,
+                    slots,
+                    online_ignore_cache: online_ignores,
+                    outside_results: outside_out,
+                    symlink_online_tasks: symlink_online_out,
+                    disk_results: disk_out,
+                })
+            },
+        )
+        .await
+        .map_err(|e| ("badge_worker_failed", e.to_string()))??;
         cancel_guard.armed = false;
 
         for (idx, root, rel_path) in symlink_online_tasks {
@@ -783,7 +808,7 @@ impl DaemonController {
                     };
                     final_entries[idx] = Some(entry);
                 }
-                BatchSlot::PendingUnmatched(_) | BatchSlot::PendingDisk { .. } => {}
+                BatchSlot::PendingUnmatched | BatchSlot::PendingDisk => {}
             }
         }
 

@@ -1273,3 +1273,215 @@ async fn test_dirty_staging_item_name_invalid_records_rejection_and_clears_idle_
     assert_eq!(all_rows[0].dirty_state, DirtyStagingState::Rejected);
     assert!(!store.may_have_dirty_staging());
 }
+
+#[tokio::test]
+async fn test_clean_read_cache_blocks_persist_across_restarts_and_enforce_expiry_and_cap() {
+    use std::time::SystemTime;
+
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+    let server = MockServer::start().await;
+
+    let block_size = 64 * 1024u64;
+    let mut cfg = test_hydration_config();
+    cfg.block_size_bytes = block_size;
+
+    let payload_a: Arc<Vec<u8>> = Arc::new(
+        (0..(block_size as usize * 2))
+            .map(|i| (i % 251) as u8)
+            .collect(),
+    );
+    let payload_b: Arc<Vec<u8>> = Arc::new(
+        (0..(block_size as usize))
+            .map(|i| ((i * 7) % 241) as u8)
+            .collect(),
+    );
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file_persist_1/content"))
+        .respond_with(ByteRangeResponder {
+            body: Arc::clone(&payload_a),
+            etag: "etag_v1".to_string(),
+            range_calls: Arc::clone(&calls_a),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/90002/content"))
+        .respond_with(ByteRangeResponder {
+            body: Arc::clone(&payload_b),
+            etag: "4".to_string(),
+            range_calls: Arc::clone(&calls_b),
+        })
+        .mount(&server)
+        .await;
+
+    let spec_a = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "file_persist_1".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "persist_a.bin".to_string(),
+        size: payload_a.len() as u64,
+        sha1: Some(sha1_hex(&payload_a)),
+        etag: Some("etag_v1".to_string()),
+        content_modified_at: None,
+    };
+    let spec_b = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "90002".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "persist_b.bin".to_string(),
+        size: payload_b.len() as u64,
+        sha1: Some(sha1_hex(&payload_b)),
+        etag: Some("4".to_string()),
+        content_modified_at: None,
+    };
+
+    // 1. First daemon run populates 3 clean blocks (192 KiB total) under a 256 KiB cap & 120s idle TTL.
+    {
+        let mgr = HydrationCacheManager::open(
+            app_paths.clone(),
+            Arc::clone(&store),
+            make_client(&server),
+            cfg.clone(),
+        )
+        .unwrap();
+        mgr.update_limits(block_size * 4, 120, 2 * 1024 * 1024)
+            .await
+            .unwrap();
+
+        let mut buf_a = vec![0u8; payload_a.len()];
+        assert_eq!(
+            mgr.read_at(&spec_a, 0, &mut buf_a).await.unwrap(),
+            payload_a.len()
+        );
+        assert_eq!(&buf_a[..], &payload_a[..]);
+
+        let mut buf_b = vec![0u8; payload_b.len()];
+        assert_eq!(
+            mgr.read_at(&spec_b, 0, &mut buf_b).await.unwrap(),
+            payload_b.len()
+        );
+        assert_eq!(&buf_b[..], &payload_b[..]);
+
+        let st = mgr.stats().await.unwrap();
+        assert_eq!(st.clean_block_count, 3);
+        assert_eq!(st.clean_cache_bytes, block_size * 3);
+        assert!(calls_a.load(Ordering::SeqCst) >= 2);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+    }
+
+    // Plant junk files in `<cache_dir>/blocks/`: a `.tmp.` file, a malformed `.blk`, and an expired `.blk`.
+    let blk_dir = app_paths.default_hydration_cache_dir().join("blocks");
+    let tmp_junk = blk_dir.join(".90002_4_0.blk.tmp.orphan");
+    let bad_blk = blk_dir.join("malformed_only_two.blk");
+    let expired_blk = blk_dir.join("77777_1_0.blk");
+    fs::write(&tmp_junk, b"partial-write").unwrap();
+    fs::write(&bad_blk, b"bad-name").unwrap();
+    fs::write(&expired_blk, vec![0xAB; 1024]).unwrap();
+    let old_mtime = SystemTime::now() - Duration::from_secs(600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&expired_blk)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+
+    // 2. Restart HydrationCacheManager: valid fresh `.blk` files MUST survive with 0 Box HTTP calls,
+    //    while `.tmp.`, malformed, and expired `.blk` files MUST be swept on startup!
+    let calls_a_before = calls_a.load(Ordering::SeqCst);
+    let calls_b_before = calls_b.load(Ordering::SeqCst);
+    {
+        let mgr2 = HydrationCacheManager::open(
+            app_paths.clone(),
+            Arc::clone(&store),
+            make_client(&server),
+            cfg.clone(),
+        )
+        .unwrap();
+
+        assert!(!tmp_junk.exists(), ".tmp. orphan must be swept on startup");
+        assert!(!bad_blk.exists(), "malformed .blk must be swept on startup");
+        assert!(
+            !expired_blk.exists(),
+            "expired .blk must be swept on startup"
+        );
+
+        let st2 = mgr2.stats().await.unwrap();
+        assert_eq!(st2.clean_block_count, 3);
+        assert_eq!(st2.clean_cache_bytes, block_size * 3);
+        assert!(mgr2.is_range_cached_locally(&spec_a, 0, payload_a.len()));
+        assert!(mgr2.is_range_cached_locally(&spec_b, 0, payload_b.len()));
+
+        let mut buf_a = vec![0u8; payload_a.len()];
+        assert_eq!(
+            mgr2.read_at(&spec_a, 0, &mut buf_a).await.unwrap(),
+            payload_a.len()
+        );
+        assert_eq!(&buf_a[..], &payload_a[..]);
+
+        let mut buf_b = vec![0u8; payload_b.len()];
+        assert_eq!(
+            mgr2.read_at(&spec_b, 0, &mut buf_b).await.unwrap(),
+            payload_b.len()
+        );
+        assert_eq!(&buf_b[..], &payload_b[..]);
+
+        assert_eq!(
+            calls_a.load(Ordering::SeqCst),
+            calls_a_before,
+            "surviving blocks for underscore file ID must serve with 0 Box HTTP calls after restart"
+        );
+        assert_eq!(
+            calls_b.load(Ordering::SeqCst),
+            calls_b_before,
+            "surviving blocks for numeric file ID must serve with 0 Box HTTP calls after restart"
+        );
+
+        // Lower `max_cache_bytes` in SQLite directly (simulating a stricter cap across restart)
+        // and backdate one block so startup enforces `max_cache_bytes` by evicting oldest first.
+        let mut settings = store.load_hydration_settings(&app_paths).unwrap();
+        settings.max_cache_bytes = block_size * 2;
+        settings.idle_evict_secs = 2;
+        store
+            .save_hydration_settings(&app_paths, &settings)
+            .unwrap();
+    }
+
+    // Backdate `90002_4_0.blk` by 1s (oldest of the 3 surviving blocks, but still < 2s idle_evict_secs).
+    let b_blk_path = blk_dir.join("90002_4_0.blk");
+    assert!(b_blk_path.is_file());
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&b_blk_path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(1))
+        .unwrap();
+
+    // 3. Restart under tightened 2-block cap: oldest block is evicted on startup, remaining 2 survive,
+    //    and once `idle_evict_secs` elapses post-restart the cache sweeps cleanly back to 0 bytes!
+    {
+        let mgr3 = HydrationCacheManager::open(
+            app_paths.clone(),
+            Arc::clone(&store),
+            make_client(&server),
+            cfg,
+        )
+        .unwrap();
+
+        let st3 = mgr3.stats().await.unwrap();
+        assert_eq!(st3.clean_block_count, 2);
+        assert_eq!(st3.clean_cache_bytes, block_size * 2);
+        assert!(
+            !b_blk_path.exists(),
+            "oldest block must be evicted on startup when existing blocks exceed max_cache_bytes"
+        );
+
+        tokio::time::sleep(Duration::from_millis(2150)).await;
+        let report = mgr3.evict_expired_clean_blocks().await.unwrap();
+        assert_eq!(report.remaining_clean_bytes, 0);
+        assert_eq!(mgr3.clean_blocks_disk_bytes().await.unwrap(), 0);
+    }
+}
