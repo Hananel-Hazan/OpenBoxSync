@@ -812,9 +812,38 @@ extern "C" {
     fn mi_collect(force: bool);
 }
 
+static MIMALLOC_TRIM_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static WORKER_LAST_MIMALLOC_TRIM_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn trim_mimalloc_heap(force: bool) {
+    // `mi_collect` only collects the calling thread's mimalloc heap (`theap`); bumping
+    // `MIMALLOC_TRIM_EPOCH` on forced purges ensures every Tokio worker thread also purges
+    // retained segments the next time it parks idle (`on_thread_park`).
+    if force {
+        let epoch = MIMALLOC_TRIM_EPOCH
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        WORKER_LAST_MIMALLOC_TRIM_EPOCH.with(|cell| cell.set(epoch));
+    }
     // SAFETY: `mi_collect` is a thread-safe mimalloc C maintenance routine linked via `MiMalloc`.
     unsafe { mi_collect(force) };
+}
+
+fn maybe_trim_mimalloc_on_worker_park() {
+    let target = MIMALLOC_TRIM_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    if target == 0 {
+        return;
+    }
+    WORKER_LAST_MIMALLOC_TRIM_EPOCH.with(|cell| {
+        if cell.get() != target {
+            cell.set(target);
+            // SAFETY: `mi_collect` is thread-safe and collects this worker thread's heap.
+            unsafe { mi_collect(true) };
+        }
+    });
 }
 
 fn main() -> Result<()> {
@@ -823,6 +852,8 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(daemon_tokio_worker_threads())
         .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(10))
+        .on_thread_park(maybe_trim_mimalloc_on_worker_park)
         .enable_all()
         .build()
         .context("failed to build Tokio runtime")?;

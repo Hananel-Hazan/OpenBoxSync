@@ -35,13 +35,26 @@ pub const ACTIVITY_CATEGORY_FILE_DOWNLOADED: &str = "file_downloaded";
 
 const MIN_POOLED_CHUNK_BUFFER_BYTES: usize = 512 * 1024;
 const MAX_POOLED_CHUNK_BUFFER_BYTES: usize = 32 * 1024 * 1024;
-const MAX_POOLED_CHUNK_BUFFERS: usize = 24;
+const MAX_POOLED_CHUNK_BUFFERS: usize = 12;
+const MAX_POOLED_CHUNK_POOL_BYTES: usize = 96 * 1024 * 1024;
 
-static CHUNK_BUFFER_POOL: OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+#[derive(Default)]
+struct ChunkBufferPool {
+    buffers: Vec<Vec<u8>>,
+    total_capacity_bytes: usize,
+    last_used_at: Option<std::time::Instant>,
+}
 
-fn chunk_buffer_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
-    CHUNK_BUFFER_POOL
-        .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(MAX_POOLED_CHUNK_BUFFERS)))
+static CHUNK_BUFFER_POOL: OnceLock<std::sync::Mutex<ChunkBufferPool>> = OnceLock::new();
+
+fn chunk_buffer_pool() -> &'static std::sync::Mutex<ChunkBufferPool> {
+    CHUNK_BUFFER_POOL.get_or_init(|| {
+        std::sync::Mutex::new(ChunkBufferPool {
+            buffers: Vec::with_capacity(MAX_POOLED_CHUNK_BUFFERS),
+            total_capacity_bytes: 0,
+            last_used_at: None,
+        })
+    })
 }
 
 fn take_chunk_buffer_from_pool(len: usize) -> Vec<u8> {
@@ -49,11 +62,14 @@ fn take_chunk_buffer_from_pool(len: usize) -> Vec<u8> {
         let mut pool = chunk_buffer_pool()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        pool.last_used_at = Some(std::time::Instant::now());
         if let Some(idx) = pool
+            .buffers
             .iter()
             .rposition(|b| b.capacity() >= len && b.capacity() <= len.saturating_mul(2))
         {
-            let mut buf = pool.swap_remove(idx);
+            let mut buf = pool.buffers.swap_remove(idx);
+            pool.total_capacity_bytes = pool.total_capacity_bytes.saturating_sub(buf.capacity());
             buf.resize(len, 0);
             return buf;
         }
@@ -70,26 +86,65 @@ fn recycle_chunk_bytes_to_pool(bytes: Bytes) {
         return;
     };
     let mut vec = Vec::<u8>::from(bm);
-    if !(MIN_POOLED_CHUNK_BUFFER_BYTES..=MAX_POOLED_CHUNK_BUFFER_BYTES).contains(&vec.capacity()) {
+    let cap = vec.capacity();
+    if !(MIN_POOLED_CHUNK_BUFFER_BYTES..=MAX_POOLED_CHUNK_BUFFER_BYTES).contains(&cap) {
         return;
     }
     vec.clear();
     let mut pool = chunk_buffer_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if pool.len() < MAX_POOLED_CHUNK_BUFFERS {
-        pool.push(vec);
+    pool.last_used_at = Some(std::time::Instant::now());
+    if pool.buffers.len() < MAX_POOLED_CHUNK_BUFFERS
+        && pool.total_capacity_bytes.saturating_add(cap) <= MAX_POOLED_CHUNK_POOL_BYTES
+    {
+        pool.total_capacity_bytes = pool.total_capacity_bytes.saturating_add(cap);
+        pool.buffers.push(vec);
     }
 }
 
-/// Releases all pooled large chunk buffers back to the global allocator (called when streaming
-/// backup units yield or finish so idle daemon RSS returns cleanly to baseline).
-pub fn clear_chunk_buffer_pool() {
+/// Releases all pooled large transfer buffers back to the global allocator (called when heavy
+/// upload bursts drain idle or streaming backup units yield/finish so daemon RSS stays low).
+pub fn clear_chunk_buffer_pool() -> usize {
     if let Some(lock) = CHUNK_BUFFER_POOL.get() {
         let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
-        pool.clear();
-        pool.shrink_to_fit();
+        let count = pool.buffers.len();
+        if count > 0 {
+            pool.buffers.clear();
+            pool.buffers.shrink_to_fit();
+            pool.total_capacity_bytes = 0;
+        }
+        return count;
     }
+    0
+}
+
+/// Evicts pooled transfer buffers once the pool has sat unused for at least `max_idle`, returning
+/// `true` if any buffers were released so callers can force cross-thread allocator purging.
+pub fn evict_idle_chunk_buffer_pool(max_idle: Duration) -> bool {
+    if let Some(lock) = CHUNK_BUFFER_POOL.get() {
+        let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.buffers.is_empty()
+            && pool
+                .last_used_at
+                .is_none_or(|last| last.elapsed() >= max_idle)
+        {
+            pool.buffers.clear();
+            pool.buffers.shrink_to_fit();
+            pool.total_capacity_bytes = 0;
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `(pooled_buffer_count, total_pooled_capacity_bytes)` for diagnostics and tests.
+pub fn chunk_buffer_pool_stats() -> (usize, usize) {
+    if let Some(lock) = CHUNK_BUFFER_POOL.get() {
+        let pool = lock.lock().unwrap_or_else(|e| e.into_inner());
+        return (pool.buffers.len(), pool.total_capacity_bytes);
+    }
+    (0, 0)
 }
 
 /// Formats a byte count into a compact human-readable string (e.g. `52.3 KB`, `512.0 MiB`, `7.65 GiB`).
@@ -340,10 +395,11 @@ fn advise_tokio_file_dontneed(file: &tokio::fs::File, offset: u64, len: u64) {
     let _ = (file, offset, len);
 }
 
-/// Opens a regular local file for reading without following symlinks (`O_NOFOLLOW` on Unix)
-/// and verifies the opened descriptor refers to a regular file.
-async fn open_regular_file_nofollow(path: &Path) -> io::Result<tokio::fs::File> {
-    let lmeta = tokio::fs::symlink_metadata(path).await?;
+/// Opens a regular local file synchronously without following symlinks (`O_NOFOLLOW` on Unix),
+/// verifies the opened descriptor refers to a regular file, and captures its `SourceFileSnapshot`
+/// in one `fstat` call.
+fn open_regular_std_file_nofollow(path: &Path) -> io::Result<(std::fs::File, SourceFileSnapshot)> {
+    let lmeta = fs::symlink_metadata(path)?;
     if !lmeta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -351,13 +407,14 @@ async fn open_regular_file_nofollow(path: &Path) -> io::Result<tokio::fs::File> 
         ));
     }
     let file = {
-        let mut opts = tokio::fs::OpenOptions::new();
+        let mut opts = fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
-        match opts.open(path).await {
+        match opts.open(path) {
             Ok(f) => f,
             Err(err) => {
                 #[cfg(unix)]
@@ -371,14 +428,98 @@ async fn open_regular_file_nofollow(path: &Path) -> io::Result<tokio::fs::File> 
             }
         }
     };
-    let meta = file.metadata().await?;
+    let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("opened path is not a regular file: {}", path.display()),
         ));
     }
-    Ok(file)
+    let mtime_ns = metadata_mtime_ns(&meta);
+    let (dev, ino) = file_identity_for_path(path, Some(&meta))
+        .map(|id| (Some(id.dev), Some(id.ino)))
+        .unwrap_or((None, None));
+    let snap = SourceFileSnapshot {
+        size: meta.len(),
+        mtime_ns,
+        dev,
+        ino,
+    };
+    Ok((file, snap))
+}
+
+enum PreparedUploadSource {
+    Small {
+        pre_snap: SourceFileSnapshot,
+        bytes: Bytes,
+        file_sha1_hex: String,
+    },
+    Large {
+        file: std::fs::File,
+        pre_snap: SourceFileSnapshot,
+    },
+}
+
+/// Opens, snapshots, and (for `< chunked_threshold_bytes` files) reads, page-cache-evicts, and
+/// SHA-1 hashes the local source file in a single blocking thread call — eliminating per-chunk
+/// `tokio::fs::File` blocking-pool round-trips, double buffering, `4 MiB -> 8 MiB` `Vec`
+/// reallocations, and async-worker SHA-1 blocking.
+fn prepare_upload_source_blocking(
+    local_os_path: &Path,
+    rel_path: &str,
+    chunked_threshold_bytes: u64,
+) -> Result<PreparedUploadSource, TransferError> {
+    let (file, pre_snap) = open_regular_std_file_nofollow(local_os_path)?;
+    let total_size = pre_snap.size;
+    if total_size >= chunked_threshold_bytes {
+        return Ok(PreparedUploadSource::Large { file, pre_snap });
+    }
+
+    let mut file_guard = StdFileDontNeedGuard(file);
+    let std_file = &mut file_guard.0;
+    if total_size >= 256 * 1024 {
+        advise_std_file_sequential(std_file);
+    }
+
+    let mut raw = if total_size == 0 {
+        Vec::new()
+    } else if (total_size as usize) >= MIN_POOLED_CHUNK_BUFFER_BYTES {
+        take_chunk_buffer_from_pool(total_size as usize)
+    } else {
+        vec![0u8; total_size as usize]
+    };
+    let mut filled = 0usize;
+    while filled < raw.len() {
+        match std_file.read(&mut raw[filled..])? {
+            0 => {
+                return Err(TransferError::LocalFileChangedDuringTransfer {
+                    rel_path: rel_path.to_string(),
+                    detail: format!(
+                        "file size changed during read (expected {total_size} bytes, read {filled} bytes)"
+                    ),
+                });
+            }
+            n => filled += n,
+        }
+    }
+    let mut extra = [0u8; 1];
+    if std_file.read(&mut extra)? != 0 {
+        return Err(TransferError::LocalFileChangedDuringTransfer {
+            rel_path: rel_path.to_string(),
+            detail: format!(
+                "file size changed during read (expected {total_size} bytes, file grew past EOF)"
+            ),
+        });
+    }
+    check_std_file_unchanged(&file_guard.0, rel_path, pre_snap)?;
+    drop(file_guard);
+
+    let file_sha1_hex = hex::encode(FastSha1::digest(&raw).as_ref());
+    Ok(PreparedUploadSource::Small {
+        pre_snap,
+        bytes: Bytes::from(raw),
+        file_sha1_hex,
+    })
 }
 
 async fn snapshot_open_file(file: &tokio::fs::File, path: &Path) -> io::Result<SourceFileSnapshot> {
@@ -744,97 +885,94 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
         })?;
 
     let local_os_path = to_os_fs_path(req.local_path);
-    let mut file = open_regular_file_nofollow(&local_os_path).await?;
-    let pre_snap = snapshot_open_file(&file, &local_os_path).await?;
-    let total_size = pre_snap.size;
+    let rel_path_owned = req.rel_path.to_string();
+    let threshold_bytes = config.chunked_threshold_bytes;
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_upload_source_blocking(&local_os_path, &rel_path_owned, threshold_bytes)
+    })
+    .await
+    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
 
-    if total_size < config.chunked_threshold_bytes {
-        // Bound read memory so a small file actively growing past the chunked threshold mid-read
-        // never triggers unbounded RAM allocation or sends a torn half-written payload.
-        let max_read = config.chunked_threshold_bytes.saturating_add(1);
-        let mut raw = Vec::with_capacity(total_size.min(4 * 1024 * 1024) as usize);
-        (&mut file).take(max_read).read_to_end(&mut raw).await?;
-        if raw.len() as u64 != total_size {
-            return Err(TransferError::LocalFileChangedDuringTransfer {
-                rel_path: req.rel_path.to_string(),
-                detail: format!(
-                    "file size changed during read (expected {total_size} bytes, read {} bytes)",
-                    raw.len()
+    let (file, pre_snap) = match prepared {
+        PreparedUploadSource::Small {
+            pre_snap,
+            bytes,
+            file_sha1_hex,
+        } => {
+            let actual_size = bytes.len() as u64;
+            let recycle_handle =
+                (bytes.len() >= MIN_POOLED_CHUNK_BUFFER_BYTES).then(|| bytes.clone());
+            let upload_res = match req.existing_file_id {
+                Some(file_id) => {
+                    client
+                        .upload_file_version(
+                            file_id,
+                            file_name,
+                            bytes,
+                            req.if_match_etag,
+                            req.content_modified_at,
+                        )
+                        .await
+                }
+                None => {
+                    client
+                        .upload_new_file(
+                            req.parent_folder_id,
+                            file_name,
+                            bytes,
+                            req.content_modified_at,
+                        )
+                        .await
+                }
+            };
+            if let Some(handle) = recycle_handle {
+                recycle_chunk_bytes_to_pool(handle);
+            }
+            let entry = upload_res?;
+            let activity = NewActivityEntry {
+                level: ActivityLevel::Info,
+                category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
+                sync_root_id: Some(req.sync_root_id),
+                box_id: Some(entry.id.clone()),
+                rel_path: Some(req.rel_path.to_string()),
+                message: format!(
+                    "Uploaded '{}' ({})",
+                    req.rel_path,
+                    format_human_bytes(actual_size)
                 ),
-            });
-        }
-        check_open_file_unchanged(&file, req.rel_path, pre_snap).await?;
-        if total_size > 0 {
-            advise_tokio_file_dontneed(&file, 0, 0);
-        }
-        drop(file);
-
-        let actual_size = raw.len() as u64;
-        let file_sha1_hex = hex::encode(FastSha1::digest(&raw).as_ref());
-        let bytes = Bytes::from(raw);
-        let entry = match req.existing_file_id {
-            Some(file_id) => {
-                client
-                    .upload_file_version(
-                        file_id,
-                        file_name,
-                        bytes,
-                        req.if_match_etag,
-                        req.content_modified_at,
-                    )
-                    .await?
+                details_json: Some(
+                    serde_json::json!({
+                        "size": actual_size,
+                        "chunked": false,
+                        "version_update": req.existing_file_id.is_some()
+                    })
+                    .to_string(),
+                ),
+            };
+            if log_activity_inline {
+                let _ = store.log_activity(&activity);
             }
-            None => {
-                client
-                    .upload_new_file(
-                        req.parent_folder_id,
-                        file_name,
-                        bytes,
-                        req.content_modified_at,
-                    )
-                    .await?
-            }
-        };
-        let activity = NewActivityEntry {
-            level: ActivityLevel::Info,
-            category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
-            sync_root_id: Some(req.sync_root_id),
-            box_id: Some(entry.id.clone()),
-            rel_path: Some(req.rel_path.to_string()),
-            message: format!(
-                "Uploaded '{}' ({})",
-                req.rel_path,
-                format_human_bytes(actual_size)
-            ),
-            details_json: Some(
-                serde_json::json!({
-                    "size": actual_size,
-                    "chunked": false,
-                    "version_update": req.existing_file_id.is_some()
-                })
-                .to_string(),
-            ),
-        };
-        if log_activity_inline {
-            let _ = store.log_activity(&activity);
+            return Ok((
+                UploadOutcome {
+                    entry,
+                    used_chunked: false,
+                    resumed_session: false,
+                    total_parts: 1,
+                    parts_reused: 0,
+                    parts_uploaded: 1,
+                    file_sha1_hex,
+                    source_size: pre_snap.size,
+                    source_mtime_ns: pre_snap.mtime_ns,
+                    source_dev: pre_snap.dev,
+                    source_ino: pre_snap.ino,
+                },
+                activity,
+            ));
         }
-        return Ok((
-            UploadOutcome {
-                entry,
-                used_chunked: false,
-                resumed_session: false,
-                total_parts: 1,
-                parts_reused: 0,
-                parts_uploaded: 1,
-                file_sha1_hex,
-                source_size: pre_snap.size,
-                source_mtime_ns: pre_snap.mtime_ns,
-                source_dev: pre_snap.dev,
-                source_ino: pre_snap.ino,
-            },
-            activity,
-        ));
-    }
+        PreparedUploadSource::Large { file, pre_snap } => {
+            (tokio::fs::File::from_std(file), pre_snap)
+        }
+    };
 
     upload_file_chunked_delta(
         client,
@@ -2337,14 +2475,20 @@ fn validate_part_coverage(
 }
 
 async fn read_file_range(path: &Path, offset: u64, len: usize) -> io::Result<Bytes> {
-    let mut file = open_regular_file_nofollow(path).await?;
-    file.seek(SeekFrom::Start(offset)).await?;
-    let mut buf = take_chunk_buffer_from_pool(len);
-    file.read_exact(&mut buf).await?;
-    if len > 0 {
-        advise_tokio_file_dontneed(&file, offset, len as u64);
-    }
-    Ok(Bytes::from(buf))
+    let owned_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let (file, _) = open_regular_std_file_nofollow(&owned_path)?;
+        let mut guard = StdFileDontNeedGuard(file);
+        guard.0.seek(SeekFrom::Start(offset))?;
+        let mut buf = take_chunk_buffer_from_pool(len);
+        guard.0.read_exact(&mut buf)?;
+        if len > 0 {
+            advise_std_file_dontneed(&guard.0, offset, len as u64);
+        }
+        Ok(Bytes::from(buf))
+    })
+    .await
+    .map_err(|e| io::Error::other(e.to_string()))?
 }
 
 /// Computes the sibling `.boxpart` temporary path in the target file's parent directory
@@ -3013,8 +3157,8 @@ mod tests {
     }
 
     #[test]
-    fn test_chunk_buffer_pool_recycles_8mib_vec_in_place_and_clears_cleanly() {
-        clear_chunk_buffer_pool();
+    fn test_chunk_buffer_pool_recycles_enforces_byte_cap_and_evicts_when_idle() {
+        let _ = clear_chunk_buffer_pool();
         let part_len = 8 * 1024 * 1024;
         let mut buf = take_chunk_buffer_from_pool(part_len);
         buf[0] = 0xAA;
@@ -3036,8 +3180,24 @@ mod tests {
         );
         recycle_chunk_bytes_to_pool(Bytes::from(reused));
 
-        clear_chunk_buffer_pool();
-        let pool_len = chunk_buffer_pool().lock().unwrap().len();
-        assert_eq!(pool_len, 0);
+        // Pushing more than MAX_POOLED_CHUNK_BUFFERS / MAX_POOLED_CHUNK_POOL_BYTES must cap cleanly.
+        for _ in 0..20 {
+            recycle_chunk_bytes_to_pool(Bytes::from(vec![0u8; part_len]));
+        }
+        let (count, cap_bytes) = chunk_buffer_pool_stats();
+        assert!(count <= MAX_POOLED_CHUNK_BUFFERS);
+        assert!(cap_bytes <= MAX_POOLED_CHUNK_POOL_BYTES);
+        assert!(count >= 1);
+
+        // Not yet idle for 1 hour -> must not evict prematurely.
+        assert!(!evict_idle_chunk_buffer_pool(Duration::from_secs(3600)));
+        assert_eq!(chunk_buffer_pool_stats().0, count);
+
+        // Idle for >= 0s -> must evict all pooled buffers and reset byte accounting to 0.
+        assert!(evict_idle_chunk_buffer_pool(Duration::ZERO));
+        assert_eq!(chunk_buffer_pool_stats(), (0, 0));
+
+        // Repeated clear on empty pool is a clean no-op.
+        assert_eq!(clear_chunk_buffer_pool(), 0);
     }
 }

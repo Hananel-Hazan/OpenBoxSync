@@ -47,7 +47,7 @@ fn test_sqlite_pragmas_and_quick_check_on_fresh_and_reopened_db() {
         assert_eq!(pragmas.auto_vacuum, 2);
         assert_eq!(pragmas.foreign_keys, 1);
         assert_eq!(pragmas.synchronous, 1);
-        assert_eq!(pragmas.wal_autocheckpoint, 1000);
+        assert_eq!(pragmas.wal_autocheckpoint, 2500);
         store.quick_check().unwrap();
     }
 

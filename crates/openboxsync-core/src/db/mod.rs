@@ -634,7 +634,7 @@ impl StateStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
             PRAGMA foreign_keys = ON;
-            PRAGMA wal_autocheckpoint = 1000;
+            PRAGMA wal_autocheckpoint = 2500;
             PRAGMA busy_timeout = 5000;
             ",
         )?;

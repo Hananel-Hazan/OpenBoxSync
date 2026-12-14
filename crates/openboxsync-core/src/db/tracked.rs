@@ -111,7 +111,19 @@ impl StateStore {
         items: &[TrackedItem],
         activities: &[NewActivityEntry],
     ) -> Result<(), DbError> {
-        if items.is_empty() && activities.is_empty() {
+        self.bulk_record_uploaded_items_with_last_sync(items, activities, None)
+    }
+
+    /// Atomically persists a batch of completed upload `TrackedItem` rows, `activity_log` entries,
+    /// and (when provided) an updated `meta('last_sync_at')` timestamp inside **one** SQLite WAL
+    /// transaction so live `Last Sync` refreshes add zero extra SSD transactions.
+    pub fn bulk_record_uploaded_items_with_last_sync(
+        &self,
+        items: &[TrackedItem],
+        activities: &[NewActivityEntry],
+        last_sync_at_utc: Option<&str>,
+    ) -> Result<(), DbError> {
+        if items.is_empty() && activities.is_empty() && last_sync_at_utc.is_none() {
             return Ok(());
         }
         let mut conn = self.lock_conn();
@@ -138,6 +150,14 @@ impl StateStore {
                     &entry.details_json,
                 ])?;
             }
+        }
+        if let Some(ts) = last_sync_at_utc {
+            let now = format_utc(Utc::now());
+            tx.execute(
+                "INSERT INTO meta (key, value, updated_at) VALUES ('last_sync_at', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+                params![ts, now],
+            )?;
         }
         tx.commit()?;
         if items.len() >= 1_000 {

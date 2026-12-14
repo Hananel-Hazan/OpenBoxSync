@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v4";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v5";
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -125,7 +125,7 @@ impl IgnorePresetId {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
             }
             Self::EnvAndSystemCaches => {
-                "Skips reinstallable Conda/Mamba/toolchain installs, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
+                "Skips reinstallable Conda/Mamba/toolchain installs, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/) and relocated Docker data-roots (engine-id / overlay2+image+containers), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
             }
         }
     }
@@ -584,6 +584,7 @@ impl IgnoreFilter {
             return false;
         }
         is_detected_python_or_conda_env_dir(dir_disk_path)
+            || is_detected_docker_data_root_dir(dir_disk_path)
     }
 
     /// Evaluates whether an arbitrary scoped relative path `rel_path` inside `root_dir` should be
@@ -610,7 +611,8 @@ impl IgnoreFilter {
                 let anc = &norm[..idx];
                 let anc_name = rel_basename(anc);
                 if !self.is_explicitly_unignored_by_negation(anc, anc_name, true)
-                    && is_detected_python_or_conda_env_dir(&root_dir.join(anc))
+                    && (is_detected_python_or_conda_env_dir(&root_dir.join(anc))
+                        || is_detected_docker_data_root_dir(&root_dir.join(anc)))
                 {
                     return true;
                 }
@@ -619,7 +621,8 @@ impl IgnoreFilter {
         if is_dir {
             let name = rel_basename(&norm);
             if !self.is_explicitly_unignored_by_negation(&norm, name, true)
-                && is_detected_python_or_conda_env_dir(&root_dir.join(&norm))
+                && (is_detected_python_or_conda_env_dir(&root_dir.join(&norm))
+                    || is_detected_docker_data_root_dir(&root_dir.join(&norm)))
             {
                 return true;
             }
@@ -858,6 +861,37 @@ pub fn is_detected_python_or_conda_env_dir(dir_disk_path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Detects a relocated rootless or rootful Docker Engine `data-root` directory by its internal
+/// engine layout markers (regular non-symlink `engine-id` file alongside `>= 2` Docker runtime
+/// subdirectories, or classic `overlay2/` + `image/` + `containers/` triple), so custom-path
+/// container image stores on shared lab disks are skipped without matching regular user projects.
+pub fn is_detected_docker_data_root_dir(dir_disk_path: &Path) -> bool {
+    let is_regular_dir = |name: &str| {
+        let p = crate::platform::to_os_fs_path(&dir_disk_path.join(name));
+        fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    };
+    let engine_id = crate::platform::to_os_fs_path(&dir_disk_path.join("engine-id"));
+    if fs::symlink_metadata(&engine_id).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+        let mut docker_subdirs = 0usize;
+        for marker in [
+            "containers",
+            "image",
+            "buildkit",
+            "containerd",
+            "overlay2",
+            "volumes",
+        ] {
+            if is_regular_dir(marker) {
+                docker_subdirs += 1;
+                if docker_subdirs >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    is_regular_dir("overlay2") && is_regular_dir("image") && is_regular_dir("containers")
 }
 
 /// Validates a user-entered ignore pattern before saving it to SQLite, ensuring valid glob syntax
@@ -1677,5 +1711,39 @@ build/
         // Explicit `!negation` in `.boxignore` overrides marker-based skipping.
         server_filter.add_boxignore_file("project_alpha", "!venv0241/\n");
         assert!(!server_filter.should_ignore_local_dir_on_disk("project_alpha/venv0241", &py_env));
+
+        // 4. Relocated rootless Docker data-root (`docker/alice/{engine-id,buildkit,containerd,containers,image}`)
+        //    and rootful Docker data-root (`var_docker/{overlay2,image,containers}`) are auto-detected,
+        //    while benign folders with only `engine-id` or `image/` stay synced.
+        let rootless_docker = root.join("docker/alice");
+        fs::create_dir_all(rootless_docker.join("buildkit")).unwrap();
+        fs::create_dir_all(rootless_docker.join("containerd")).unwrap();
+        fs::create_dir_all(rootless_docker.join("containers")).unwrap();
+        fs::create_dir_all(rootless_docker.join("image")).unwrap();
+        fs::write(rootless_docker.join("engine-id"), "abcdef123456\n").unwrap();
+
+        let rootful_docker = root.join("var_docker");
+        fs::create_dir_all(rootful_docker.join("overlay2")).unwrap();
+        fs::create_dir_all(rootful_docker.join("image")).unwrap();
+        fs::create_dir_all(rootful_docker.join("containers")).unwrap();
+
+        let benign_img = root.join("microscopy_project");
+        fs::create_dir_all(benign_img.join("image")).unwrap();
+        fs::write(benign_img.join("engine-id"), "notes\n").unwrap();
+
+        assert!(is_detected_docker_data_root_dir(&rootless_docker));
+        assert!(is_detected_docker_data_root_dir(&rootful_docker));
+        assert!(!is_detected_docker_data_root_dir(&benign_img));
+        assert!(!default_filter.should_ignore_local_dir_on_disk("docker/alice", &rootless_docker));
+        assert!(server_filter.should_ignore_local_dir_on_disk("docker/alice", &rootless_docker));
+        assert!(server_filter.should_ignore_local_with_disk_root(
+            root,
+            "docker/alice/buildkit/cache.db",
+            false,
+        ));
+        assert!(server_filter.should_ignore_local_dir_on_disk("var_docker", &rootful_docker));
+        assert!(!server_filter.should_ignore_local_dir_on_disk("microscopy_project", &benign_img));
+        server_filter.add_boxignore_file("docker", "!alice/\n");
+        assert!(!server_filter.should_ignore_local_dir_on_disk("docker/alice", &rootless_docker));
     }
 }

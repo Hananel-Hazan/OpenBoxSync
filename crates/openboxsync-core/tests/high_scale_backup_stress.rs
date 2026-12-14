@@ -2662,6 +2662,13 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
         "{\"editor.fontSize\":14}\n",
     )
     .unwrap();
+    let alice_docker = root1_dir.join("alice/docker_data");
+    fs::create_dir_all(alice_docker.join("buildkit")).unwrap();
+    fs::create_dir_all(alice_docker.join("containerd")).unwrap();
+    fs::create_dir_all(alice_docker.join("containers")).unwrap();
+    fs::create_dir_all(alice_docker.join("image")).unwrap();
+    fs::write(alice_docker.join("engine-id"), "docker-engine-id\n").unwrap();
+    fs::write(alice_docker.join("buildkit/cache.db"), "layer\n").unwrap();
 
     let now_str = format_utc(Utc::now());
     let seed_tracked = |box_id: &str, rel: &str, item_type: ItemType| {
@@ -2726,6 +2733,17 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
     seed_tracked(
         "b_codecache",
         "alice/.config/Code/Cache/data_0",
+        ItemType::File,
+    );
+    seed_tracked("b_docker", "alice/docker_data", ItemType::Folder);
+    seed_tracked(
+        "b_docker_eid",
+        "alice/docker_data/engine-id",
+        ItemType::File,
+    );
+    seed_tracked(
+        "b_docker_bk",
+        "alice/docker_data/buildkit/cache.db",
         ItemType::File,
     );
     seed_tracked(
@@ -2969,6 +2987,9 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
         "alice/.cellpose/models/cyto3",
         "alice/.vscode/extensions/ms-python.python/ext.js",
         "alice/.config/Code/Cache/data_0",
+        "alice/docker_data",
+        "alice/docker_data/engine-id",
+        "alice/docker_data/buildkit/cache.db",
         "calcium/dir_02/custom_uv",
         "calcium/dir_02/custom_uv/pyvenv.cfg",
     ] {
@@ -3050,6 +3071,18 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
         .get_tracked_item_by_rel_path(root1.id, "zeta/split_b/final.txt")
         .unwrap()
         .is_none());
+    let ckpt_after_split_yield: Value =
+        serde_json::from_str(&store.get_meta(&ckpt_key).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        ckpt_after_split_yield["active_unit_uploads"].as_u64(),
+        Some(2),
+        "streaming unit upload counter must persist monotonically across cooperative yields"
+    );
+    assert_eq!(
+        openboxsync_core::transfers::chunk_buffer_pool_stats(),
+        (0, 0),
+        "chunk buffer pool must be empty after heavy pipeline drains/yields"
+    );
 
     let rep_finish = engine
         .reconcile_local_full_disk_diff_with_hooks(&root1, None, None)
@@ -3063,6 +3096,39 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
     store
         .complete_pending_operation(claimed_resumed.id)
         .unwrap();
+
+    // Verify zero-change top-level subtree checkpoint batching: create 8 top-level folders in
+    // `root2`, sync once, then re-scan with 0 local changes and confirm 0 uploads, 0 actions,
+    // and clean checkpoint completion.
+    for i in 0..8 {
+        let dir = root2_dir.join(format!("etc_unit_{i:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("conf.ini"), format!("k={i}\n")).unwrap();
+    }
+    let rep_root2_seed = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root2, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_root2_seed,
+        SyncRunReport::Completed { uploads: 8, .. }
+    ));
+    let rep_unchanged = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root2, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_unchanged,
+        SyncRunReport::Completed {
+            uploads: 0,
+            actions_executed: 0,
+            ..
+        }
+    ));
+    assert!(store
+        .get_meta(&backup_checkpoint_meta_key(root2.id))
+        .unwrap()
+        .is_none());
 
     // 3. Verify deferred `transfer_sessions` persistence:
     //    - Short chunked uploads leave 0 rows in `transfer_sessions`.

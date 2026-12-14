@@ -192,6 +192,7 @@ impl SyncRunTotals {
 }
 
 static EXTRA_ALLOCATOR_TRIM_HOOK: OnceLock<fn(bool)> = OnceLock::new();
+const IDLE_CHUNK_POOL_EVICT_AFTER: Duration = Duration::from_secs(30);
 
 /// Registers an optional global-allocator collection hook (such as `mimalloc`'s `mi_collect`) so
 /// daemon heap-trim points return both Rust allocator segments and C SQLite/glibc arenas to the OS.
@@ -199,12 +200,15 @@ pub fn register_allocator_trim_hook(hook: fn(bool)) {
     let _ = EXTRA_ALLOCATOR_TRIM_HOOK.set(hook);
 }
 
-/// Advises the registered Rust global allocator (`force = false`) and GNU libc on Linux to return
-/// unused free pages/arenas back to the OS after large tree scans or multi-thousand-item batches.
+/// Advises the registered Rust global allocator and GNU libc on Linux to return unused free
+/// pages/arenas back to the OS after large tree scans or multi-thousand-item batches, also
+/// evicting any pooled transfer buffers that have sat idle for `>= 30s`.
 #[inline]
 pub(super) fn trim_allocator_heap() {
+    let evicted_idle_pool =
+        crate::transfers::evict_idle_chunk_buffer_pool(IDLE_CHUNK_POOL_EVICT_AFTER);
     if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
-        hook(false);
+        hook(evicted_idle_pool);
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -217,11 +221,12 @@ pub(super) fn trim_allocator_heap() {
     }
 }
 
-/// Clears idle pooled 8 MiB chunk upload buffers and forces both the Rust global allocator
-/// (`mi_collect(true)`) and glibc `malloc_trim(0)` to purge unused segments/arenas back to the OS.
+/// Clears idle pooled transfer buffers immediately and forces both the Rust global allocator
+/// (across all Tokio worker threads via `mi_collect(true)`) and glibc `malloc_trim(0)` to purge
+/// unused segments/arenas back to the OS.
 #[inline]
 pub(super) fn release_idle_transfer_pools_and_trim_heap() {
-    crate::transfers::clear_chunk_buffer_pool();
+    let _ = crate::transfers::clear_chunk_buffer_pool();
     if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
         hook(true);
     }

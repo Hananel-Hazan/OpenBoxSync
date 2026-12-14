@@ -525,10 +525,10 @@ impl StateStore {
             }
         };
 
-        // Pre-seed detected custom-named Python (`pyvenv.cfg`) and Conda (`conda-meta`) virtual
-        // environment prefixes from tracked rows so descendant file rows are untracked with O(depth)
-        // hash lookups and zero per-file disk syscalls (even if a synthetic row lacks its parent
-        // folder row in `tracked_items`).
+        // Pre-seed detected custom-named Python (`pyvenv.cfg`), Conda (`conda-meta`), and
+        // relocated Docker Engine (`engine-id` / `overlay2`) prefixes from tracked rows so
+        // descendant file rows are untracked with O(depth) hash lookups and zero per-file disk
+        // syscalls (even if a synthetic row lacks its parent folder row in `tracked_items`).
         let mut detected_env_dirs: HashSet<String> = HashSet::new();
         if base_ignore.skips_detected_python_conda_envs() {
             let mut candidate_env_dirs: HashSet<String> = HashSet::new();
@@ -542,11 +542,19 @@ impl StateStore {
                         if !env_dir.is_empty() {
                             candidate_env_dirs.insert(env_dir.to_string());
                         }
+                    } else if let Some(docker_dir) = rel_path.strip_suffix("/engine-id") {
+                        if !docker_dir.is_empty() {
+                            candidate_env_dirs.insert(docker_dir.to_string());
+                        }
                     }
                 } else if *item_type == ItemType::Folder {
                     if let Some(env_dir) = rel_path.strip_suffix("/conda-meta") {
                         if !env_dir.is_empty() {
                             candidate_env_dirs.insert(env_dir.to_string());
+                        }
+                    } else if let Some(docker_dir) = rel_path.strip_suffix("/overlay2") {
+                        if !docker_dir.is_empty() {
+                            candidate_env_dirs.insert(docker_dir.to_string());
                         }
                     }
                 }

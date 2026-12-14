@@ -18,10 +18,18 @@ pub(super) enum RejectedScope<'a> {
     DirectChildrenOf(&'a str),
 }
 
-pub(super) const UPLOAD_DB_BATCH_MAX_ITEMS: usize = 32;
-pub(super) const UPLOAD_DB_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const UPLOAD_DB_BATCH_MAX_ITEMS: usize = 128;
+pub(super) const UPLOAD_DB_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const UPLOAD_LAST_SYNC_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) const UPLOAD_HEARTBEAT_LOG_INTERVAL: Duration = Duration::from_secs(300);
 pub(super) const UPLOAD_HEARTBEAT_LOG_ITEMS: usize = 2_000;
+
+struct UploadDbFlushBatch {
+    items: Vec<TrackedItem>,
+    activities: Vec<NewActivityEntry>,
+    clear_rejected: Vec<String>,
+    last_sync_at_utc: Option<String>,
+}
 
 /// Self-contained heavy-lane (`>= 20 MiB`) upload descriptor deferred from a streaming backup slice
 /// so fast-lane (`< 20 MiB`) files and directory scans advance across slices without stalling at a
@@ -1924,9 +1932,52 @@ impl SyncEngine {
         let mut pending_clear_rejected: Vec<String> = Vec::new();
         let batch_started_at = std::time::Instant::now();
         let mut last_upload_flush = batch_started_at;
+        let mut last_sync_meta_refresh: Option<std::time::Instant> = None;
         let mut last_heartbeat_log = batch_started_at;
         let mut uploads_at_last_heartbeat = 0usize;
         let immediate_flush_mode = total_transfers <= 4;
+
+        // Offload SQLite upload-tracking batches to a dedicated blocking writer so WAL checkpoints
+        // on multi-hundred-thousand-row databases never stall Tokio's async upload loop, while
+        // piggybacking throttled `last_sync_at` updates into the same atomic transaction.
+        let (db_flush_tx, mut db_flush_rx) = tokio::sync::mpsc::channel::<UploadDbFlushBatch>(2);
+        let db_writer_store = Arc::clone(&self.store);
+        let db_writer_root_id = root.id;
+        let db_writer_cancel = batch_cancel.clone();
+        let db_writer = tokio::spawn(async move {
+            let mut first_db_err: Option<DbError> = None;
+            while let Some(batch) = db_flush_rx.recv().await {
+                if first_db_err.is_some() {
+                    continue;
+                }
+                let st = Arc::clone(&db_writer_store);
+                let commit_res = tokio::task::spawn_blocking(move || {
+                    st.bulk_record_uploaded_items_with_last_sync(
+                        &batch.items,
+                        &batch.activities,
+                        batch.last_sync_at_utc.as_deref(),
+                    )?;
+                    if !batch.clear_rejected.is_empty() {
+                        let _ = st
+                            .bulk_delete_rejected_uploads(db_writer_root_id, &batch.clear_rejected);
+                    }
+                    Ok::<(), DbError>(())
+                })
+                .await;
+                match commit_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(db_err)) => {
+                        first_db_err = Some(db_err);
+                        db_writer_cancel.cancel();
+                    }
+                    Err(join_err) => {
+                        first_db_err = Some(DbError::Io(io::Error::other(join_err.to_string())));
+                        db_writer_cancel.cancel();
+                    }
+                }
+            }
+            first_db_err
+        });
 
         self.executor
             .execute_all_lazy_streaming_cancellable(
@@ -2055,25 +2106,51 @@ impl SyncEngine {
                                         || last_upload_flush.elapsed()
                                             >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
                                     {
-                                        if let Err(db_err) = self.store.bulk_record_uploaded_items(
-                                            &pending_upload_items,
-                                            &pending_upload_activities,
-                                        ) {
-                                            if first_fatal_err.is_none() {
-                                                first_fatal_err = Some(ReconcileError::Db(db_err));
+                                        let should_refresh_last_sync =
+                                            last_sync_meta_refresh.is_none_or(|t| {
+                                                t.elapsed() >= UPLOAD_LAST_SYNC_REFRESH_INTERVAL
+                                            });
+                                        let refresh_ts = should_refresh_last_sync.then(|| {
+                                            Utc::now()
+                                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                                        });
+                                        let flush_batch = UploadDbFlushBatch {
+                                            items: std::mem::take(&mut pending_upload_items),
+                                            activities: std::mem::take(
+                                                &mut pending_upload_activities,
+                                            ),
+                                            clear_rejected: std::mem::take(
+                                                &mut pending_clear_rejected,
+                                            ),
+                                            last_sync_at_utc: refresh_ts,
+                                        };
+                                        match db_flush_tx.try_send(flush_batch) {
+                                            Ok(()) => {
+                                                let now_flush = std::time::Instant::now();
+                                                last_upload_flush = now_flush;
+                                                if should_refresh_last_sync {
+                                                    last_sync_meta_refresh = Some(now_flush);
+                                                }
                                             }
-                                            batch_cancel.cancel();
+                                            Err(tokio::sync::mpsc::error::TrySendError::Full(
+                                                returned,
+                                            )) => {
+                                                // Background SQLite writer is still busy; retain
+                                                // and coalesce into the next flush instead of
+                                                // blocking HTTP upload workers.
+                                                pending_upload_items = returned.items;
+                                                pending_upload_activities = returned.activities;
+                                                pending_clear_rejected = returned.clear_rejected;
+                                            }
+                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(
+                                                returned,
+                                            )) => {
+                                                pending_upload_items = returned.items;
+                                                pending_upload_activities = returned.activities;
+                                                pending_clear_rejected = returned.clear_rejected;
+                                                batch_cancel.cancel();
+                                            }
                                         }
-                                        if !pending_clear_rejected.is_empty() {
-                                            let _ = self.store.bulk_delete_rejected_uploads(
-                                                root.id,
-                                                &pending_clear_rejected,
-                                            );
-                                            pending_clear_rejected.clear();
-                                        }
-                                        pending_upload_items.clear();
-                                        pending_upload_activities.clear();
-                                        last_upload_flush = std::time::Instant::now();
                                     }
                                     let uploads_since_hb =
                                         uploads.saturating_sub(uploads_at_last_heartbeat);
@@ -2135,23 +2212,35 @@ impl SyncEngine {
         drop(_cancel_forwarder);
         // Unconditionally flush any remaining buffered completed uploads to SQLite even when
         // cancelled or aborted so every finished Box upload is durably tracked immediately.
-        if !pending_upload_items.is_empty() || !pending_upload_activities.is_empty() {
-            if let Err(db_err) = self
-                .store
-                .bulk_record_uploaded_items(&pending_upload_items, &pending_upload_activities)
-            {
+        if !pending_upload_items.is_empty()
+            || !pending_upload_activities.is_empty()
+            || !pending_clear_rejected.is_empty()
+        {
+            let refresh_ts = (uploads > 0
+                && last_sync_meta_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)))
+            .then(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let final_batch = UploadDbFlushBatch {
+                items: std::mem::take(&mut pending_upload_items),
+                activities: std::mem::take(&mut pending_upload_activities),
+                clear_rejected: std::mem::take(&mut pending_clear_rejected),
+                last_sync_at_utc: refresh_ts,
+            };
+            let _ = db_flush_tx.send(final_batch).await;
+        }
+        drop(db_flush_tx);
+        match db_writer.await {
+            Ok(Some(db_err)) => {
                 if first_fatal_err.is_none() {
                     first_fatal_err = Some(ReconcileError::Db(db_err));
                 }
             }
-            pending_upload_items.clear();
-            pending_upload_activities.clear();
-        }
-        if !pending_clear_rejected.is_empty() {
-            let _ = self
-                .store
-                .bulk_delete_rejected_uploads(root.id, &pending_clear_rejected);
-            pending_clear_rejected.clear();
+            Ok(None) => {}
+            Err(join_err) => {
+                if first_fatal_err.is_none() {
+                    first_fatal_err =
+                        Some(ReconcileError::Io(io::Error::other(join_err.to_string())));
+                }
+            }
         }
         if saw_external_cancel || cancel.is_some_and(CancelSignal::is_cancelled) {
             return Err(ReconcileError::Cancelled);

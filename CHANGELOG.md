@@ -7,6 +7,16 @@
 
 ---
 
+## [0.5.21] — 2026-12-14
+
+### Highlights
+- **Idle-Evicting Transfer Buffer Pool & Cross-Thread `mimalloc` Purging (`transfers.rs`, `reconciler/mod.rs`, `reconciler/backup_chunked.rs`, `openboxsync-daemon/src/main.rs`):** Tightened the reusable transfer buffer pool ceiling from `24` buffers (`192 MiB`) to `12` buffers / `96 MiB` total capacity, added automatic `30s` idle eviction (`evict_idle_chunk_buffer_pool`) plus immediate pool release the moment `BackupHeavyTransferPipeline` drains to zero active/queued large files inside a long-running streaming unit, and added an epoch-triggered Tokio `on_thread_park` `mi_collect(true)` hook (with `10s` blocking-thread keep-alive) so every runtime worker thread purges retained allocator segments back to the OS instead of only the calling thread.
+- **Higher Small-File Upload Concurrency & Single-Hop Blocking Read/SHA-1 (`queue.rs`, `transfers.rs`):** Raised `DEFAULT_FAST_LANE_WORKERS` from `4` to `8` (protected by the existing adaptive `UploadWrite` rate-limit pacer) so multi-megabyte `< 20 MiB` file batches saturate Box's upload throughput ceiling even under `> 1s` round-trip latencies, and consolidated `< 20 MiB` file open, `fstat`, exact-sized buffered read (with pooled buffer reuse for `>= 512 KiB` files and `POSIX_FADV_DONTNEED(0, 0)` cleanup), and SHA-1 hashing into one `spawn_blocking` call (and likewise streamlined `read_file_range`), eliminating per-chunk blocking hops, double copies, `4 MiB -> 8 MiB` `Vec` reallocations, and async-worker SHA-1 stalls.
+- **Lower SQLite SSD Write Amplification, Offloaded Batch Commits, Live Mid-Batch `Last Sync` & Quiet Unchanged-Folder Scans (`db/{mod,tracked}.rs`, `reconciler/{executor,backup_chunked}.rs`):** Raised `UPLOAD_DB_BATCH_MAX_ITEMS` (`32 -> 128`), `UPLOAD_DB_BATCH_FLUSH_INTERVAL` (`2s -> 10s`), and `PRAGMA wal_autocheckpoint` (`1000 -> 2500` pages), offloaded upload batch commits off Tokio's async upload loop via a bounded background `spawn_blocking` writer channel, piggybacked throttled `last_sync_at` updates atomically inside `bulk_record_uploaded_items_with_last_sync` (eliminating multi-minute `Last Sync` lag during large small-file batches with zero extra SQLite transactions), batched zero-change top-level backup subtree checkpoints (`<= 64` units / `5s`) to avoid per-folder commit/log storms on unchanged roots, and preserved `active_unit_uploads` monotonically across cooperative backup yields.
+- **Automatic Relocated Docker Engine Data-Root Detection (`ignore.rs`, `db/ignore.rs`, `docs/CLI-AND-CONFIG.md`):** Extended opt-in `env_and_system_caches` (`CURRENT_IGNORE_PRESET_GENERATION = "v5"`) with marker-based detection of relocated rootless/rootful Docker Engine `data-root` directories (`engine-id` alongside runtime subdirectories, or `overlay2/` + `image/` + `containers/`, honoring `!dir/` overrides in `.boxignore`) across both live disk scans and one-time checkpoint upgrade untrack sweeps.
+
+---
+
 ## [0.5.20] — 2026-12-13
 
 ### Highlights
