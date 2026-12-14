@@ -520,12 +520,13 @@ impl DaemonController {
         })
         .await
         .unwrap_or_default();
-        for (root, op_priority) in ordered {
-            let dedup_key = format!("low_freq_scan:root={}", root.id);
-            let _ = self
-                .store
-                .update_queued_pending_operation_priority(&dedup_key, op_priority);
-        }
+        let ordered_keys: Vec<(String, i32)> = ordered
+            .into_iter()
+            .map(|(root, op_priority)| (format!("low_freq_scan:root={}", root.id), op_priority))
+            .collect();
+        let _ = self
+            .store
+            .resequence_queued_operations_in_order(&ordered_keys);
     }
 
     pub(super) async fn run_due_low_freq_scans(&self) {
@@ -587,6 +588,7 @@ impl DaemonController {
 
     pub(super) async fn execute_low_freq_scan(
         &self,
+        op_id: i64,
         root_id: i64,
         cancel: &CancelSignal,
         progress: &SyncProgressCallback,
@@ -617,14 +619,36 @@ impl DaemonController {
             .count_tracked_items_for_root(root.id)
             .unwrap_or(0);
         let before_ckpt = self.store.get_meta(&ckpt_key).ok().flatten();
+
+        let store_for_yield = Arc::clone(&self.store);
+        let started = std::time::Instant::now();
+        let time_slice = engine.backup_fair_time_slice;
+        let yield_probe = openboxsync_core::reconciler::BackupYieldProbe::new(move || {
+            if started.elapsed() < time_slice {
+                return false;
+            }
+            store_for_yield
+                .has_other_runnable_pending_operation(op_id, OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+                .unwrap_or(false)
+        });
+
         match engine
-            .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
+            .reconcile_local_full_disk_diff_with_yield_hooks(
+                &root,
+                Some(&yield_probe),
+                Some(cancel),
+                Some(progress),
+            )
             .await
         {
             Ok(rep) => {
                 self.process_sync_report(root.id, rep).await;
                 self.finish_sync_cycle().await;
-                CoordinatedOutcome::BackgroundCompleted
+                if yield_probe.did_yield() {
+                    CoordinatedOutcome::BackgroundYieldedAtCheckpoint
+                } else {
+                    CoordinatedOutcome::BackgroundCompleted
+                }
             }
             Err(ReconcileError::Cancelled) => {
                 self.clear_syncing_phase_without_error().await;
@@ -880,6 +904,10 @@ impl DaemonController {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
                 }
+                CoordinatedOutcome::BackgroundYieldedAtCheckpoint => {
+                    let _ = self.store.rotate_pending_operation_to_tail(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                }
                 CoordinatedOutcome::PreemptedOrCancelled => {
                     let reason = self.ops.finish_active(op.id);
                     if *shutdown_rx.borrow() || reason == Some(PreemptReason::Shutdown) {
@@ -988,7 +1016,8 @@ impl DaemonController {
                 self.execute_flush_online_dirty(cancel, progress).await
             }
             DurableOpPayload::LowFreqScan { root_id } => {
-                self.execute_low_freq_scan(root_id, cancel, progress).await
+                self.execute_low_freq_scan(op.id, root_id, cancel, progress)
+                    .await
             }
             DurableOpPayload::SyncNow { root_id } => {
                 match self.sync_now(root_id, Some(cancel), Some(progress)).await {
@@ -1268,15 +1297,23 @@ impl DaemonController {
     }
 
     pub(super) async fn finish_sync_cycle(&self) {
+        let mut persisted_ts: Option<String> = None;
         {
             let mut st = self.state.lock().await;
             if !st.paused {
-                st.last_sync_at = Some(format_utc(Utc::now()));
+                let now_ts = format_utc(Utc::now());
+                st.last_sync_at = Some(now_ts.clone());
+                persisted_ts = Some(now_ts);
                 if st.recovery_issues.is_empty() && st.phase == DaemonPhase::Syncing {
                     st.phase = DaemonPhase::Idle;
                     st.last_error = None;
                 }
             }
+        }
+        if let Some(ts) = persisted_ts {
+            let store = Arc::clone(&self.store);
+            let _ =
+                tokio::task::spawn_blocking(move || store.set_persisted_last_sync_at(&ts)).await;
         }
         self.refresh_tray().await;
     }
@@ -1551,23 +1588,51 @@ mod fast_root_priority_tests {
         let default_ranked = order_due_low_freq_roots_for_enqueue(&store, vec![r_disk.clone()]);
         assert_eq!(default_ranked[0].1, OP_PRIORITY_HEAVY_BACKGROUND);
 
-        // Simulate stale pre-upgrade queued ops where `home` was queued first at priority 3 and
-        // `etc` was queued after it at priority 3; re-ranking must demote `home` to priority 4 so
-        // `claim_next_pending_operation` picks `etc` first.
+        // Simulate stale pre-upgrade / interrupted queued ops where `data1` was preempted first,
+        // `home` was queued at priority 3, and `etc` was queued last; `resequence_queued_operations_in_order`
+        // must claim `etc` first, then `home` (more tracked items), then `data1`!
         let store_arc = Arc::new(store);
         let ops = OperationCoordinator::new(Arc::clone(&store_arc));
+        let disk_op = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_disk.id,
+                "data1",
+                OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            )
+            .unwrap();
+        store_arc
+            .mark_pending_operation_preempted(disk_op.id)
+            .unwrap();
         ops.enqueue_low_freq_scan_with_priority(r_home.id, "home", OP_PRIORITY_HEAVY_BACKGROUND)
             .unwrap();
         ops.enqueue_low_freq_scan_with_priority(r_etc.id, "etc", OP_PRIORITY_HEAVY_BACKGROUND)
             .unwrap();
-        for (root, op_priority) in ordered {
-            let dedup_key = format!("low_freq_scan:root={}", root.id);
-            let _ = store_arc.update_queued_pending_operation_priority(&dedup_key, op_priority);
-        }
-        let claimed = store_arc
+        let ordered_keys: Vec<(String, i32)> = ordered
+            .into_iter()
+            .map(|(root, prio)| (format!("low_freq_scan:root={}", root.id), prio))
+            .collect();
+        store_arc
+            .resequence_queued_operations_in_order(&ordered_keys)
+            .unwrap();
+
+        let claimed_1 = store_arc
             .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
             .unwrap()
-            .expect("expected queued op");
-        assert_eq!(claimed.sync_root_id, Some(r_etc.id));
+            .expect("expected etc");
+        assert_eq!(claimed_1.sync_root_id, Some(r_etc.id));
+        store_arc.complete_pending_operation(claimed_1.id).unwrap();
+
+        let claimed_2 = store_arc
+            .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+            .unwrap()
+            .expect("expected home before data1");
+        assert_eq!(claimed_2.sync_root_id, Some(r_home.id));
+        store_arc.complete_pending_operation(claimed_2.id).unwrap();
+
+        let claimed_3 = store_arc
+            .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+            .unwrap()
+            .expect("expected data1");
+        assert_eq!(claimed_3.sync_root_id, Some(r_disk.id));
     }
 }

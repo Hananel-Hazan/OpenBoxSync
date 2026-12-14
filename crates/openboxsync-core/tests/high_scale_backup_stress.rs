@@ -119,6 +119,7 @@ struct StressMockBoxState {
     part_503_remaining: HashMap<u64, usize>,
     on_upload: Option<UploadHook>,
     on_part_put: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    part_put_delay: Option<Duration>,
     forbid_create_folder_names: HashSet<String>,
 }
 
@@ -150,6 +151,7 @@ impl StressMockBoxState {
             part_503_remaining: HashMap::new(),
             on_upload: None,
             on_part_put: None,
+            part_put_delay: None,
             forbid_create_folder_names: HashSet::new(),
         }
     }
@@ -602,17 +604,53 @@ impl Respond for StressMockBoxResponder {
             let size = req.body.len() as u64;
             sess.parts
                 .insert(offset, (part_id.clone(), req.body.clone()));
+            let delay = st.part_put_delay;
             drop(st);
             if let Some(cb) = part_hook {
                 cb(offset);
             }
-            return ResponseTemplate::new(200).set_body_json(json!({
+            let resp = ResponseTemplate::new(200).set_body_json(json!({
                 "part": {
                     "part_id": part_id,
                     "offset": offset,
                     "size": size,
                     "sha1": part_sha1,
                 }
+            }));
+            return match delay {
+                Some(d) => resp.set_delay(d),
+                None => resp,
+            };
+        }
+
+        // GET /api/2.0/files/upload_sessions/{sid}/parts
+        if method == "GET"
+            && path.starts_with("/api/2.0/files/upload_sessions/")
+            && path.ends_with("/parts")
+        {
+            let sid = path
+                .trim_start_matches("/api/2.0/files/upload_sessions/")
+                .trim_end_matches("/parts");
+            let Some(sess) = st.sessions.get(sid) else {
+                return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
+            };
+            let entries: Vec<Value> = sess
+                .parts
+                .iter()
+                .map(|(offset, (pid, bytes))| {
+                    json!({
+                        "part_id": pid,
+                        "offset": *offset,
+                        "size": bytes.len(),
+                        "sha1": sha1_hex(bytes),
+                    })
+                })
+                .collect();
+            let count = entries.len();
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "entries": entries,
+                "total_count": count,
+                "offset": 0,
             }));
         }
 
@@ -2551,4 +2589,458 @@ async fn test_coalesced_small_sibling_subtrees_crash_resume_telemetry_and_progre
         reclaimed.attempts, 1,
         "reset_attempts=true must reset prior attempt count before next claim increments to 1"
     );
+}
+
+#[tokio::test]
+async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_and_deferred_sessions(
+) {
+    use openboxsync_core::db::{NewPendingOperation, OP_PRIORITY_BACKGROUND_MAX};
+    use openboxsync_core::reconciler::BackupYieldProbe;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::EnvAndSystemCaches, true)
+        .unwrap();
+
+    let root1_dir = tmp.path().join("backup_pipelined");
+    let root2_dir = tmp.path().join("backup_sibling");
+    fs::create_dir_all(&root1_dir).unwrap();
+    fs::create_dir_all(&root2_dir).unwrap();
+
+    let root1 = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "data1",
+        SyncMode::BackupUploadOnly,
+        &root1_dir,
+        None,
+    )
+    .unwrap();
+    let root2 = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "root2_box",
+        "home",
+        SyncMode::BackupUploadOnly,
+        &root2_dir,
+        None,
+    )
+    .unwrap();
+
+    // 1. Pre-populate `alice` as an ALREADY-CHECKPOINTED top-level unit under an older preset
+    //    generation (`v2`) with tracked rows inside a custom Python venv (`pyvenv.cfg`), a custom
+    //    Conda env (`conda-meta/history`), `.nimby`, and `.cellpose/models` alongside real user code.
+    let alice_proj = root1_dir.join("alice/project_alpha");
+    fs::create_dir_all(alice_proj.join("venv0241/lib")).unwrap();
+    fs::write(alice_proj.join("venv0241/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    fs::write(alice_proj.join("venv0241/lib/site.py"), "x = 1\n").unwrap();
+    fs::write(alice_proj.join("train.py"), "print('train')\n").unwrap();
+
+    let alice_conda = root1_dir.join("alice/dhh_env/env");
+    fs::create_dir_all(alice_conda.join("conda-meta")).unwrap();
+    fs::create_dir_all(alice_conda.join("lib")).unwrap();
+    fs::write(alice_conda.join("conda-meta/history"), "conda\n").unwrap();
+    fs::write(root1_dir.join("alice/dhh_env/spec.yml"), "name: dhh\n").unwrap();
+
+    fs::create_dir_all(root1_dir.join("alice/.nimby/pkgs")).unwrap();
+    fs::write(root1_dir.join("alice/.nimby/pkgs/p1"), "nim\n").unwrap();
+    fs::create_dir_all(root1_dir.join("alice/.cellpose/models")).unwrap();
+    fs::write(root1_dir.join("alice/.cellpose/models/cyto3"), "weights\n").unwrap();
+
+    let now_str = format_utc(Utc::now());
+    let seed_tracked = |box_id: &str, rel: &str, item_type: ItemType| {
+        let p = root1_dir.join(rel);
+        let meta = fs::symlink_metadata(&p).unwrap();
+        let mtime_ns = openboxsync_core::transfers::metadata_mtime_ns(&meta).unwrap_or(1);
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: box_id.to_string(),
+                sync_root_id: root1.id,
+                parent_box_id: Some("0".to_string()),
+                item_type,
+                rel_path: rel.to_string(),
+                name: p.file_name().unwrap().to_str().unwrap().to_string(),
+                size: if item_type == ItemType::Folder {
+                    0
+                } else {
+                    meta.len() as i64
+                },
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_str.clone()),
+                local_mtime_ns: Some(mtime_ns),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_str.clone()),
+                updated_at: now_str.clone(),
+            })
+            .unwrap();
+    };
+    seed_tracked("b_alice", "alice", ItemType::Folder);
+    seed_tracked("b_cog", "alice/project_alpha", ItemType::Folder);
+    seed_tracked("b_train", "alice/project_alpha/train.py", ItemType::File);
+    seed_tracked("b_venv", "alice/project_alpha/venv0241", ItemType::Folder);
+    seed_tracked(
+        "b_pyvenv",
+        "alice/project_alpha/venv0241/pyvenv.cfg",
+        ItemType::File,
+    );
+    seed_tracked(
+        "b_site",
+        "alice/project_alpha/venv0241/lib/site.py",
+        ItemType::File,
+    );
+    seed_tracked("b_dhh", "alice/dhh_env", ItemType::Folder);
+    seed_tracked("b_spec", "alice/dhh_env/spec.yml", ItemType::File);
+    seed_tracked("b_cenv", "alice/dhh_env/env", ItemType::Folder);
+    seed_tracked("b_cm", "alice/dhh_env/env/conda-meta", ItemType::Folder);
+    seed_tracked(
+        "b_chist",
+        "alice/dhh_env/env/conda-meta/history",
+        ItemType::File,
+    );
+    seed_tracked("b_nimby", "alice/.nimby/pkgs/p1", ItemType::File);
+    seed_tracked("b_cell", "alice/.cellpose/models/cyto3", ItemType::File);
+
+    let ckpt_key = backup_checkpoint_meta_key(root1.id);
+    store
+        .set_meta(
+            &ckpt_key,
+            &serde_json::to_string(&json!({
+                "completed_units": ["__root_files__", "alice"],
+                "started_at": now_str,
+                "total_units": 4
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    store
+        .set_meta(&format!("ignore_preset_gen:{}", root1.id), "v2")
+        .unwrap();
+
+    // 2. Build streaming unit `calcium` with slow heavy files in `dir_01` and fast small files in
+    //    `dir_02` and `dir_03`, plus a custom uv venv in `dir_02/custom_uv` that must be skipped,
+    //    plus another top-level unit `zeta` so cooperative `BackupYieldProbe` can yield after `calcium`.
+    fs::create_dir_all(root1_dir.join("calcium/dir_01")).unwrap();
+    let heavy_0 = deterministic_bytes(128 * 1024, 101);
+    let heavy_1 = deterministic_bytes(128 * 1024, 202);
+    fs::write(root1_dir.join("calcium/dir_01/arr_0.npy"), &heavy_0).unwrap();
+    fs::write(root1_dir.join("calcium/dir_01/arr_1.npy"), &heavy_1).unwrap();
+
+    fs::create_dir_all(root1_dir.join("calcium/dir_02/custom_uv/bin")).unwrap();
+    fs::write(
+        root1_dir.join("calcium/dir_02/custom_uv/pyvenv.cfg"),
+        "uv = 0.5\n",
+    )
+    .unwrap();
+    fs::write(
+        root1_dir.join("calcium/dir_02/custom_uv/bin/python"),
+        b"bin",
+    )
+    .unwrap();
+    for i in 0..3usize {
+        fs::write(
+            root1_dir.join(format!("calcium/dir_02/fast2_{i}.json")),
+            format!("{{\"idx\":{i}}}"),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(root1_dir.join("calcium/dir_03")).unwrap();
+    for i in 0..3usize {
+        fs::write(
+            root1_dir.join(format!("calcium/dir_03/fast3_{i}.json")),
+            format!("{{\"later\":{i}}}"),
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(root1_dir.join("zeta")).unwrap();
+    fs::write(root1_dir.join("zeta/final.txt"), b"zeta-ok").unwrap();
+
+    fs::write(root2_dir.join("notes.md"), b"home-fast").unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(server.uri(), 32 * 1024)));
+    // Slow down chunk PUTs by 80ms so `dir_01`'s 4-part heavy files take ~320ms while `dir_02`
+    // and `dir_03` small files complete immediately across the fast lane without stalling!
+    let fast_finished_while_heavy_active = Arc::new(AtomicBool::new(false));
+    {
+        let mut st = state.lock().unwrap();
+        st.folders.insert(
+            "root2_box".to_string(),
+            MockFolder {
+                id: "root2_box".to_string(),
+                name: "home".to_string(),
+                parent_id: Some("0".to_string()),
+                etag: 1,
+            },
+        );
+        st.part_put_delay = Some(Duration::from_millis(80));
+        let state_for_hook = Arc::clone(&state);
+        let overlap_flag = Arc::clone(&fast_finished_while_heavy_active);
+        st.on_upload = Some(Arc::new(move |_, fname| {
+            if fname.starts_with("fast3_") {
+                let guard = state_for_hook.lock().unwrap();
+                let arr_committed = guard
+                    .files
+                    .values()
+                    .filter(|f| f.name.ends_with(".npy"))
+                    .count();
+                if !guard.sessions.is_empty() || arr_committed < 2 {
+                    overlap_flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }));
+    }
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let client = BoxApiClient::new(
+        Arc::new(StaticAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 2,
+            base_retry_delay: Duration::from_millis(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let executor = TwoLaneExecutor::new(QueueConfig {
+        fast_lane_workers: 4,
+        heavy_lane_workers: 4,
+        heavy_threshold_bytes: 64 * 1024,
+    });
+    let transfer_cfg = TransferConfig {
+        chunked_threshold_bytes: 64 * 1024,
+        part_upload_concurrency: 2,
+        ..Default::default()
+    };
+    let engine = SyncEngine::new(
+        client.clone(),
+        Arc::clone(&store),
+        executor,
+        transfer_cfg.clone(),
+        ReconcilePolicy::default(),
+    )
+    .with_mount_table(MountTable::default())
+    .with_backup_subtree_checkpoint_threshold(3)
+    .with_backup_streaming_window_size(3);
+
+    // Enqueue both `root1` and `root2` in `pending_operations`, claim `root1`, and arm
+    // `BackupYieldProbe` once `calcium` finishes so `root1` yields before `zeta` to let `root2` run!
+    let op1 = store
+        .enqueue_pending_operation(&NewPendingOperation {
+            priority: 4,
+            op_kind: "low_freq_scan".to_string(),
+            dedup_key: format!("low_freq_scan:root={}", root1.id),
+            sync_root_id: Some(root1.id),
+            label: "Scan data1".to_string(),
+            payload_json: "{}".to_string(),
+        })
+        .unwrap();
+    let op2 = store
+        .enqueue_pending_operation(&NewPendingOperation {
+            priority: 4,
+            op_kind: "low_freq_scan".to_string(),
+            dedup_key: format!("low_freq_scan:root={}", root2.id),
+            sync_root_id: Some(root2.id),
+            label: "Scan home".to_string(),
+            payload_json: "{}".to_string(),
+        })
+        .unwrap();
+    let claimed1 = store
+        .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed1.id, op1.id);
+
+    let store_for_probe = Arc::clone(&store);
+    let root1_id = root1.id;
+    let ckpt_key_for_probe = ckpt_key.clone();
+    let yield_probe = BackupYieldProbe::new(move || {
+        let calcium_done = store_for_probe
+            .get_meta(&ckpt_key_for_probe)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| {
+                v["completed_units"]
+                    .as_array()
+                    .map(|arr| arr.iter().any(|u| u.as_str() == Some("calcium")))
+            })
+            .unwrap_or(false);
+        calcium_done
+            && store_for_probe
+                .has_other_runnable_pending_operation(
+                    op1.id,
+                    OP_PRIORITY_BACKGROUND_MAX,
+                    Utc::now(),
+                )
+                .unwrap_or(false)
+            && root1_id > 0
+    });
+
+    let rep_slice1 = engine
+        .reconcile_local_full_disk_diff_with_yield_hooks(&root1, Some(&yield_probe), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep_slice1, SyncRunReport::Completed { .. }));
+    assert!(
+        yield_probe.did_yield(),
+        "expected BackupYieldProbe to yield cleanly after checkpointing calcium"
+    );
+    assert!(
+        fast_finished_while_heavy_active.load(Ordering::SeqCst),
+        "fast-lane files in dir_03 must upload without stalling on dir_01 heavy chunked uploads"
+    );
+
+    // Preset-generation upgrade sweep must have untracked custom venv, Conda env, `.nimby`, and
+    // `.cellpose/models` inside already-checkpointed `alice` while preserving real code/spec files,
+    // and `calcium/dir_02/custom_uv` must never have been uploaded!
+    for untracked_rel in [
+        "alice/project_alpha/venv0241",
+        "alice/project_alpha/venv0241/pyvenv.cfg",
+        "alice/project_alpha/venv0241/lib/site.py",
+        "alice/dhh_env/env",
+        "alice/dhh_env/env/conda-meta/history",
+        "alice/.nimby/pkgs/p1",
+        "alice/.cellpose/models/cyto3",
+        "calcium/dir_02/custom_uv",
+        "calcium/dir_02/custom_uv/pyvenv.cfg",
+    ] {
+        assert!(
+            store
+                .get_tracked_item_by_rel_path(root1.id, untracked_rel)
+                .unwrap()
+                .is_none(),
+            "expected `{untracked_rel}` to be skipped/untracked"
+        );
+    }
+    assert!(store
+        .get_tracked_item_by_rel_path(root1.id, "alice/project_alpha/train.py")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_tracked_item_by_rel_path(root1.id, "alice/dhh_env/spec.yml")
+        .unwrap()
+        .is_some());
+    assert!(store.get_meta(&ckpt_key).unwrap().is_some());
+
+    // Rotate `op1` to tail: `op2` (`home`) must be claimed next ahead of `op1` (`data1`)!
+    assert!(store.rotate_pending_operation_to_tail(op1.id).unwrap());
+    let claimed_next = store
+        .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed_next.id, op2.id);
+    let rep_root2 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root2, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_root2,
+        SyncRunReport::Completed { uploads: 1, .. }
+    ));
+    store.complete_pending_operation(op2.id).unwrap();
+
+    // Now claim rotated `op1` and finish `zeta`, clearing the checkpoint cleanly!
+    let claimed_resumed = store
+        .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed_resumed.sync_root_id, Some(root1.id));
+    let rep_finish = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root1, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_finish,
+        SyncRunReport::Completed { uploads: 1, .. }
+    ));
+    assert!(store.get_meta(&ckpt_key).unwrap().is_none());
+    store
+        .complete_pending_operation(claimed_resumed.id)
+        .unwrap();
+
+    // 3. Verify deferred `transfer_sessions` persistence:
+    //    - Short chunked uploads leave 0 rows in `transfer_sessions`.
+    //    - A chunked upload interrupted on part offset `64 KiB` (after part 0 & part 1 succeeded)
+    //      persists its completed parts to `transfer_sessions` and resumes on retry!
+    assert!(store
+        .list_active_transfer_sessions(Utc::now())
+        .unwrap()
+        .is_empty());
+    let resume_file = root2_dir.join("interrupted_large.bin");
+    let resume_bytes = deterministic_bytes(128 * 1024, 999);
+    fs::write(&resume_file, &resume_bytes).unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.part_put_delay = None;
+        // More 503s than `max_retries` (2) on offset 64 KiB so upload fails after parts 0 & 32 KiB succeed!
+        st.part_503_remaining.insert(64 * 1024, 10);
+    }
+    let fail_res = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root2.id,
+            rel_path: "interrupted_large.bin",
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &resume_file,
+            content_modified_at: None,
+        },
+        &TransferConfig {
+            chunked_threshold_bytes: 64 * 1024,
+            part_upload_concurrency: 1,
+            enable_delta_plan: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(fail_res.is_err());
+    let saved_sessions = store.list_active_transfer_sessions(Utc::now()).unwrap();
+    assert_eq!(
+        saved_sessions.len(),
+        1,
+        "interrupted chunked upload with >= 1 completed part must persist session to SQLite"
+    );
+
+    state.lock().unwrap().part_503_remaining.clear();
+    let resumed_out = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root2.id,
+            rel_path: "interrupted_large.bin",
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &resume_file,
+            content_modified_at: None,
+        },
+        &TransferConfig {
+            chunked_threshold_bytes: 64 * 1024,
+            part_upload_concurrency: 1,
+            enable_delta_plan: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(resumed_out.resumed_session);
+    assert_eq!(resumed_out.parts_reused, 2);
+    assert_eq!(resumed_out.parts_uploaded, 2);
+    assert!(store
+        .list_active_transfer_sessions(Utc::now())
+        .unwrap()
+        .is_empty());
 }

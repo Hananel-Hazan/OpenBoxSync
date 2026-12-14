@@ -21,8 +21,9 @@ use tokio::net::windows::named_pipe::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_LOCK_VIOLATION,
-    ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING,
+    ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE,
+    MAX_PATH, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -50,8 +51,8 @@ use windows_sys::Win32::System::Registry::{
     RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcessToken, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-    DETACHED_PROCESS,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, CREATE_NEW_PROCESS_GROUP,
+    CREATE_NO_WINDOW, DETACHED_PROCESS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::UI::Shell::{
@@ -1075,4 +1076,23 @@ impl AdvisoryFileLock {
             }
         }
     }
+}
+
+/// Returns `true` if OS process `pid` currently exists and is still active on Windows.
+pub fn is_process_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` performs a read-only handle
+    // lookup; any returned non-null handle is closed immediately via `CloseHandle`.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok != 0 && exit_code == (STILL_ACTIVE as u32)
 }

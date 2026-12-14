@@ -207,10 +207,13 @@ struct SourceFileSnapshot {
 /// Minimum file size (`256 MiB`) above which coarse 25% chunk-progress lines are emitted at `INFO`
 /// (smaller chunked files still log session start/completion at `INFO` and per-part progress at `DEBUG`).
 const CHUNK_PROGRESS_INFO_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
-/// Persist chunked upload progress to SQLite at least on the first part, every 4 parts, every 5s,
-/// and unconditionally before returning any retryable error so interrupted uploads lose zero parts.
-const CHUNK_SESSION_PERSIST_PART_INTERVAL: usize = 4;
-const CHUNK_SESSION_PERSIST_TIME_INTERVAL: Duration = Duration::from_secs(5);
+/// Persist chunked upload progress to SQLite lazily (only once a large session exceeds 16 parts /
+/// 128 MiB or runs for >= 12s, or unconditionally whenever an upload with >= 1 completed part is
+/// interrupted/errored) so short 5-second chunked files execute zero `transfer_sessions` SSD
+/// writes while long and interrupted sessions retain full crash-resume and live UI progress.
+const CHUNK_SESSION_PERSIST_PART_INTERVAL: usize = 16;
+const CHUNK_SESSION_PERSIST_TIME_INTERVAL: Duration = Duration::from_secs(12);
+const SINGLE_PASS_CHUNK_LOOKAHEAD: usize = 2;
 
 struct StdFileDontNeedGuard(std::fs::File);
 
@@ -655,15 +658,18 @@ pub async fn upload_file_smart(
     config: &TransferConfig,
 ) -> Result<UploadOutcome, TransferError> {
     let (outcome, _) =
-        upload_file_smart_with_activity_mode(client, store, req, config, true).await?;
+        upload_file_smart_with_activity_mode(client, store, None, req, config, true).await?;
     Ok(outcome)
 }
 
 /// Uploads a local file and optionally returns its `NewActivityEntry` for callers that batch
-/// `TrackedItem` + `activity_log` writes into a single SQLite WAL transaction.
+/// `TrackedItem` + `activity_log` writes into a single SQLite WAL transaction. When `store_arc`
+/// is provided, any SQLite `transfer_sessions` checkpoints run via `spawn_blocking` off Tokio's
+/// async HTTP/2 worker threads.
 pub(crate) async fn upload_file_smart_with_activity_mode(
     client: &BoxApiClient,
     store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
     req: &UploadRequest<'_>,
     config: &TransferConfig,
     log_activity_inline: bool,
@@ -774,6 +780,7 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
     upload_file_chunked_delta(
         client,
         store,
+        store_arc,
         req,
         file_name,
         file,
@@ -784,20 +791,69 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
     .await
 }
 
+async fn delete_transfer_session_maybe_async(
+    store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
+    session_id: &str,
+    persisted_in_db: bool,
+) {
+    if !persisted_in_db {
+        return;
+    }
+    if let Some(arc) = store_arc {
+        let st = Arc::clone(arc);
+        let sid = session_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || st.delete_transfer_session(&sid)).await;
+    } else {
+        let _ = store.delete_transfer_session(session_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_upload_session_maybe_async(
+    store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
+    req: &UploadRequest<'_>,
+    session_id: &str,
+    total_size: u64,
+    part_size: u64,
+    endpoints: &UploadSessionEndpoints,
+    part_map: &BTreeMap<u64, UploadedPart>,
+    expires_at: &str,
+    now: DateTime<Utc>,
+) -> Result<(), TransferError> {
+    let row = build_transfer_session_row(
+        req, session_id, total_size, part_size, endpoints, part_map, expires_at, now,
+    )?;
+    if let Some(arc) = store_arc {
+        let st = Arc::clone(arc);
+        tokio::task::spawn_blocking(move || st.upsert_transfer_session(&row))
+            .await
+            .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+        Ok(())
+    } else {
+        store.upsert_transfer_session(&row)?;
+        Ok(())
+    }
+}
+
 async fn abort_and_cleanup_session(
     client: &BoxApiClient,
     store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
     abort_url: &str,
     session_id: &str,
+    persisted_in_db: bool,
 ) {
     let _ = client.abort_upload_session_by_url(abort_url).await;
-    let _ = store.delete_transfer_session(session_id);
+    delete_transfer_session_maybe_async(store, store_arc, session_id, persisted_in_db).await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn upload_file_chunked_delta(
     client: &BoxApiClient,
     store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
     req: &UploadRequest<'_>,
     file_name: &str,
     mut file: tokio::fs::File,
@@ -807,8 +863,10 @@ async fn upload_file_chunked_delta(
 ) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
     let total_size = pre_snap.size;
     let now = Utc::now();
+    let session_started = tokio::time::Instant::now();
     let (session_id, part_size, endpoints, expires_at, mut resumed_parts, resumed_session) =
         resolve_or_create_upload_session(client, store, req, file_name, total_size, now).await?;
+    let mut persisted_in_db = resumed_session;
 
     let effective_concurrency =
         effective_part_upload_concurrency(config.part_upload_concurrency, part_size);
@@ -855,6 +913,7 @@ async fn upload_file_chunked_delta(
         manifest = upload_parts_single_pass_streaming(
             client,
             store,
+            store_arc,
             req,
             file,
             pre_snap,
@@ -864,6 +923,8 @@ async fn upload_file_chunked_delta(
             &endpoints,
             &expires_at,
             effective_concurrency,
+            session_started,
+            &mut persisted_in_db,
             &mut part_map,
         )
         .await?;
@@ -880,7 +941,15 @@ async fn upload_file_chunked_delta(
         {
             Ok(m) => m,
             Err(err) if err.is_skippable_local_source_error() => {
-                abort_and_cleanup_session(client, store, &endpoints.abort, &session_id).await;
+                abort_and_cleanup_session(
+                    client,
+                    store,
+                    store_arc,
+                    &endpoints.abort,
+                    &session_id,
+                    persisted_in_db,
+                )
+                .await;
                 return Err(err);
             }
             Err(err) => return Err(err),
@@ -968,6 +1037,7 @@ async fn upload_file_chunked_delta(
             let res = upload_missing_parts_chunked(
                 client,
                 store,
+                store_arc,
                 req,
                 &session_id,
                 total_size,
@@ -976,6 +1046,8 @@ async fn upload_file_chunked_delta(
                 &endpoints,
                 &expires_at,
                 effective_concurrency,
+                session_started,
+                &mut persisted_in_db,
                 misses_to_upload,
                 &mut part_map,
             )
@@ -1008,7 +1080,15 @@ async fn upload_file_chunked_delta(
         check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await
     {
         if err.is_skippable_local_source_error() {
-            abort_and_cleanup_session(client, store, &endpoints.abort, &session_id).await;
+            abort_and_cleanup_session(
+                client,
+                store,
+                store_arc,
+                &endpoints.abort,
+                &session_id,
+                persisted_in_db,
+            )
+            .await;
         }
         return Err(err);
     }
@@ -1040,13 +1120,27 @@ async fn upload_file_chunked_delta(
                 {
                     reconciled
                 } else {
-                    let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-                    let _ = store.delete_transfer_session(&session_id);
+                    abort_and_cleanup_session(
+                        client,
+                        store,
+                        store_arc,
+                        &endpoints.abort,
+                        &session_id,
+                        persisted_in_db,
+                    )
+                    .await;
                     return Err(TransferError::Api(api_err));
                 }
             } else {
-                let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-                let _ = store.delete_transfer_session(&session_id);
+                abort_and_cleanup_session(
+                    client,
+                    store,
+                    store_arc,
+                    &endpoints.abort,
+                    &session_id,
+                    persisted_in_db,
+                )
+                .await;
                 return Err(TransferError::Api(api_err));
             }
         }
@@ -1062,7 +1156,8 @@ async fn upload_file_chunked_delta(
             {
                 reconciled
             } else {
-                let _ = store.delete_transfer_session(&session_id);
+                delete_transfer_session_maybe_async(store, store_arc, &session_id, persisted_in_db)
+                    .await;
                 return Err(TransferError::Api(BoxApiError::NotFound(msg)));
             }
         }
@@ -1087,6 +1182,21 @@ async fn upload_file_chunked_delta(
             {
                 reconciled
             } else {
+                if !part_map.is_empty() {
+                    let _ = persist_upload_session_maybe_async(
+                        store,
+                        store_arc,
+                        req,
+                        &session_id,
+                        total_size,
+                        part_size,
+                        &endpoints,
+                        &part_map,
+                        &expires_at,
+                        Utc::now(),
+                    )
+                    .await;
+                }
                 return Err(TransferError::Api(api_err));
             }
         }
@@ -1103,10 +1213,33 @@ async fn upload_file_chunked_delta(
             let server_parts = match client.list_upload_session_parts(list_url).await {
                 Ok(p) => p,
                 Err(BoxApiError::NotFound(msg)) => {
-                    let _ = store.delete_transfer_session(&session_id);
+                    delete_transfer_session_maybe_async(
+                        store,
+                        store_arc,
+                        &session_id,
+                        persisted_in_db,
+                    )
+                    .await;
                     return Err(TransferError::Api(BoxApiError::NotFound(msg)));
                 }
-                Err(err) => return Err(TransferError::Api(err)),
+                Err(err) => {
+                    if !part_map.is_empty() {
+                        let _ = persist_upload_session_maybe_async(
+                            store,
+                            store_arc,
+                            req,
+                            &session_id,
+                            total_size,
+                            part_size,
+                            &endpoints,
+                            &part_map,
+                            &expires_at,
+                            Utc::now(),
+                        )
+                        .await;
+                    }
+                    return Err(TransferError::Api(err));
+                }
             };
 
             let part_index: HashMap<u64, &PartHash> =
@@ -1126,8 +1259,9 @@ async fn upload_file_chunked_delta(
                     }
                 }
             }
-            persist_upload_session(
+            persist_upload_session_maybe_async(
                 store,
+                store_arc,
                 req,
                 &session_id,
                 total_size,
@@ -1136,7 +1270,9 @@ async fn upload_file_chunked_delta(
                 &part_map,
                 &expires_at,
                 Utc::now(),
-            )?;
+            )
+            .await?;
+            persisted_in_db = true;
 
             let missing_after_refresh: Vec<PartHash> = manifest
                 .parts
@@ -1149,6 +1285,7 @@ async fn upload_file_chunked_delta(
                 upload_missing_parts_chunked(
                     client,
                     store,
+                    store_arc,
                     req,
                     &session_id,
                     total_size,
@@ -1157,13 +1294,15 @@ async fn upload_file_chunked_delta(
                     &endpoints,
                     &expires_at,
                     effective_concurrency,
+                    session_started,
+                    &mut persisted_in_db,
                     missing_after_refresh,
                     &mut part_map,
                 )
                 .await?;
             }
 
-            let refreshed_ordered: Vec<UploadedPart> = part_map.into_values().collect();
+            let refreshed_ordered: Vec<UploadedPart> = part_map.values().cloned().collect();
             validate_part_coverage(req.rel_path, total_size, &refreshed_ordered)?;
 
             match client
@@ -1193,13 +1332,27 @@ async fn upload_file_chunked_delta(
                         {
                             reconciled
                         } else {
-                            let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-                            let _ = store.delete_transfer_session(&session_id);
+                            abort_and_cleanup_session(
+                                client,
+                                store,
+                                store_arc,
+                                &endpoints.abort,
+                                &session_id,
+                                persisted_in_db,
+                            )
+                            .await;
                             return Err(TransferError::Api(err));
                         }
                     } else {
-                        let _ = client.abort_upload_session_by_url(&endpoints.abort).await;
-                        let _ = store.delete_transfer_session(&session_id);
+                        abort_and_cleanup_session(
+                            client,
+                            store,
+                            store_arc,
+                            &endpoints.abort,
+                            &session_id,
+                            persisted_in_db,
+                        )
+                        .await;
                         return Err(TransferError::Api(err));
                     }
                 }
@@ -1215,17 +1368,57 @@ async fn upload_file_chunked_delta(
                     {
                         reconciled
                     } else {
-                        let _ = store.delete_transfer_session(&session_id);
+                        delete_transfer_session_maybe_async(
+                            store,
+                            store_arc,
+                            &session_id,
+                            persisted_in_db,
+                        )
+                        .await;
                         return Err(TransferError::Api(BoxApiError::NotFound(msg)));
                     }
                 }
-                Err(err) => return Err(TransferError::Api(err)),
+                Err(err) => {
+                    if !part_map.is_empty() {
+                        let _ = persist_upload_session_maybe_async(
+                            store,
+                            store_arc,
+                            req,
+                            &session_id,
+                            total_size,
+                            part_size,
+                            &endpoints,
+                            &part_map,
+                            &expires_at,
+                            Utc::now(),
+                        )
+                        .await;
+                    }
+                    return Err(TransferError::Api(err));
+                }
             }
         }
-        Err(api_err) => return Err(TransferError::Api(api_err)),
+        Err(api_err) => {
+            if !part_map.is_empty() {
+                let _ = persist_upload_session_maybe_async(
+                    store,
+                    store_arc,
+                    req,
+                    &session_id,
+                    total_size,
+                    part_size,
+                    &endpoints,
+                    &part_map,
+                    &expires_at,
+                    Utc::now(),
+                )
+                .await;
+            }
+            return Err(TransferError::Api(api_err));
+        }
     };
 
-    let _ = store.delete_transfer_session(&session_id);
+    delete_transfer_session_maybe_async(store, store_arc, &session_id, persisted_in_db).await;
     let activity = NewActivityEntry {
         level: ActivityLevel::Info,
         category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
@@ -1352,6 +1545,7 @@ enum StreamChunkMsg {
 async fn upload_parts_single_pass_streaming(
     client: &BoxApiClient,
     store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
     req: &UploadRequest<'_>,
     file: tokio::fs::File,
     pre_snap: SourceFileSnapshot,
@@ -1361,17 +1555,20 @@ async fn upload_parts_single_pass_streaming(
     endpoints: &UploadSessionEndpoints,
     expires_at: &str,
     effective_concurrency: usize,
+    session_started: tokio::time::Instant,
+    persisted_in_db: &mut bool,
     part_map: &mut BTreeMap<u64, UploadedPart>,
 ) -> Result<FileHashManifest, TransferError> {
     let total_size = pre_snap.size;
     let std_file = file.into_std().await;
     let rel_path_owned = req.rel_path.to_string();
 
-    // Bounded 1-slot lookahead channel overlaps sequential disk read + hardware SHA-1 hashing of
-    // chunk `N+1` on a blocking thread with concurrent HTTPS uploads of chunks `<= N` on Tokio,
-    // without blocking async runtime workers and within strict bounded memory.
-    let (chunk_tx, mut chunk_rx) =
-        tokio::sync::mpsc::channel::<Result<StreamChunkMsg, TransferError>>(1);
+    // Bounded 2-slot lookahead channel overlaps sequential disk read + hardware SHA-1 hashing of
+    // upcoming chunks on a blocking thread with concurrent HTTPS uploads on Tokio without stalling
+    // between chunk waves and within strict bounded memory.
+    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<
+        Result<StreamChunkMsg, TransferError>,
+    >(SINGLE_PASS_CHUNK_LOOKAHEAD);
     let producer = tokio::task::spawn_blocking(move || {
         let mut std_file_guard = StdFileDontNeedGuard(std_file);
         let std_file = &mut std_file_guard.0;
@@ -1490,11 +1687,20 @@ async fn upload_parts_single_pass_streaming(
                     drop(chunk_rx);
                     let _ = producer.await;
                     if err.is_skippable_local_source_error() {
-                        abort_and_cleanup_session(client, store, &endpoints.abort, session_id)
-                            .await;
-                    } else if parts_since_persist > 0 {
-                        let _ = persist_upload_session(
+                        abort_and_cleanup_session(
+                            client,
                             store,
+                            store_arc,
+                            &endpoints.abort,
+                            session_id,
+                            *persisted_in_db,
+                        )
+                        .await;
+                    } else if !part_map.is_empty()
+                        && (!*persisted_in_db || parts_since_persist > 0)
+                        && persist_upload_session_maybe_async(
+                            store,
+                            store_arc,
                             req,
                             session_id,
                             total_size,
@@ -1503,7 +1709,11 @@ async fn upload_parts_single_pass_streaming(
                             part_map,
                             expires_at,
                             Utc::now(),
-                        );
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        *persisted_in_db = true;
                     }
                     return Err(err);
                 }
@@ -1520,23 +1730,39 @@ async fn upload_parts_single_pass_streaming(
                     drop(in_flight);
                     drop(chunk_rx);
                     let _ = producer.await;
-                    abort_and_cleanup_session(client, store, &endpoints.abort, session_id).await;
+                    abort_and_cleanup_session(
+                        client,
+                        store,
+                        store_arc,
+                        &endpoints.abort,
+                        session_id,
+                        *persisted_in_db,
+                    )
+                    .await;
                     return Err(TransferError::Api(api_err));
                 }
                 Err(TransferError::Api(BoxApiError::NotFound(msg))) => {
                     drop(in_flight);
                     drop(chunk_rx);
                     let _ = producer.await;
-                    let _ = store.delete_transfer_session(session_id);
+                    delete_transfer_session_maybe_async(
+                        store,
+                        store_arc,
+                        session_id,
+                        *persisted_in_db,
+                    )
+                    .await;
                     return Err(TransferError::Api(BoxApiError::NotFound(msg)));
                 }
                 Err(err) => {
                     drop(in_flight);
                     drop(chunk_rx);
                     let _ = producer.await;
-                    if parts_since_persist > 0 {
-                        let _ = persist_upload_session(
+                    if !part_map.is_empty()
+                        && (!*persisted_in_db || parts_since_persist > 0)
+                        && persist_upload_session_maybe_async(
                             store,
+                            store_arc,
                             req,
                             session_id,
                             total_size,
@@ -1545,7 +1771,11 @@ async fn upload_parts_single_pass_streaming(
                             part_map,
                             expires_at,
                             Utc::now(),
-                        );
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        *persisted_in_db = true;
                     }
                     return Err(err);
                 }
@@ -1553,13 +1783,15 @@ async fn upload_parts_single_pass_streaming(
             part_map.insert(uploaded.offset, uploaded);
             uploaded_so_far += 1;
             parts_since_persist += 1;
-            let should_persist = last_session_persist.is_none()
-                || parts_since_persist >= CHUNK_SESSION_PERSIST_PART_INTERVAL
-                || last_session_persist
-                    .is_some_and(|t| t.elapsed() >= CHUNK_SESSION_PERSIST_TIME_INTERVAL);
+            let all_parts_done = uploaded_so_far >= total_parts;
+            let elapsed_since_anchor = last_session_persist.unwrap_or(session_started).elapsed();
+            let should_persist = !all_parts_done
+                && (parts_since_persist >= CHUNK_SESSION_PERSIST_PART_INTERVAL
+                    || elapsed_since_anchor >= CHUNK_SESSION_PERSIST_TIME_INTERVAL);
             if should_persist {
-                persist_upload_session(
+                persist_upload_session_maybe_async(
                     store,
+                    store_arc,
                     req,
                     session_id,
                     total_size,
@@ -1568,7 +1800,9 @@ async fn upload_parts_single_pass_streaming(
                     part_map,
                     expires_at,
                     Utc::now(),
-                )?;
+                )
+                .await?;
+                *persisted_in_db = true;
                 last_session_persist = Some(tokio::time::Instant::now());
                 parts_since_persist = 0;
             }
@@ -1617,6 +1851,7 @@ async fn upload_parts_single_pass_streaming(
 async fn upload_missing_parts_chunked(
     client: &BoxApiClient,
     store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
     req: &UploadRequest<'_>,
     session_id: &str,
     total_size: u64,
@@ -1625,6 +1860,8 @@ async fn upload_missing_parts_chunked(
     endpoints: &UploadSessionEndpoints,
     expires_at: &str,
     effective_concurrency: usize,
+    session_started: tokio::time::Instant,
+    persisted_in_db: &mut bool,
     misses_to_upload: Vec<PartHash>,
     part_map: &mut BTreeMap<u64, UploadedPart>,
 ) -> Result<(), TransferError> {
@@ -1692,25 +1929,44 @@ async fn upload_missing_parts_chunked(
             Ok(u) => u,
             Err(err) if err.is_skippable_local_source_error() => {
                 drop(futs);
-                abort_and_cleanup_session(client, store, &endpoints.abort, session_id).await;
+                abort_and_cleanup_session(
+                    client,
+                    store,
+                    store_arc,
+                    &endpoints.abort,
+                    session_id,
+                    *persisted_in_db,
+                )
+                .await;
                 return Err(err);
             }
             Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
                 drop(futs);
-                abort_and_cleanup_session(client, store, &endpoints.abort, session_id).await;
+                abort_and_cleanup_session(
+                    client,
+                    store,
+                    store_arc,
+                    &endpoints.abort,
+                    session_id,
+                    *persisted_in_db,
+                )
+                .await;
                 return Err(TransferError::Api(api_err));
             }
             Err(TransferError::Api(BoxApiError::NotFound(msg))) => {
                 // Server-side upload session disappeared/expired; drop stale SQLite row so
                 // the next retry creates a fresh session cleanly.
                 drop(futs);
-                let _ = store.delete_transfer_session(session_id);
+                delete_transfer_session_maybe_async(store, store_arc, session_id, *persisted_in_db)
+                    .await;
                 return Err(TransferError::Api(BoxApiError::NotFound(msg)));
             }
             Err(err) => {
-                if parts_since_persist > 0 {
-                    let _ = persist_upload_session(
+                if !part_map.is_empty()
+                    && (!*persisted_in_db || parts_since_persist > 0)
+                    && persist_upload_session_maybe_async(
                         store,
+                        store_arc,
                         req,
                         session_id,
                         total_size,
@@ -1719,7 +1975,11 @@ async fn upload_missing_parts_chunked(
                         part_map,
                         expires_at,
                         Utc::now(),
-                    );
+                    )
+                    .await
+                    .is_ok()
+                {
+                    *persisted_in_db = true;
                 }
                 return Err(err);
             }
@@ -1727,13 +1987,15 @@ async fn upload_missing_parts_chunked(
         part_map.insert(uploaded.offset, uploaded);
         uploaded_so_far += 1;
         parts_since_persist += 1;
-        let should_persist = last_session_persist.is_none()
-            || parts_since_persist >= CHUNK_SESSION_PERSIST_PART_INTERVAL
-            || last_session_persist
-                .is_some_and(|t| t.elapsed() >= CHUNK_SESSION_PERSIST_TIME_INTERVAL);
+        let all_parts_done = uploaded_so_far >= parts_to_upload;
+        let elapsed_since_anchor = last_session_persist.unwrap_or(session_started).elapsed();
+        let should_persist = !all_parts_done
+            && (parts_since_persist >= CHUNK_SESSION_PERSIST_PART_INTERVAL
+                || elapsed_since_anchor >= CHUNK_SESSION_PERSIST_TIME_INTERVAL);
         if should_persist {
-            persist_upload_session(
+            persist_upload_session_maybe_async(
                 store,
+                store_arc,
                 req,
                 session_id,
                 total_size,
@@ -1742,7 +2004,9 @@ async fn upload_missing_parts_chunked(
                 part_map,
                 expires_at,
                 Utc::now(),
-            )?;
+            )
+            .await?;
+            *persisted_in_db = true;
             last_session_persist = Some(tokio::time::Instant::now());
             parts_since_persist = 0;
         }
@@ -1871,19 +2135,6 @@ async fn resolve_or_create_upload_session(
         }
     };
 
-    let empty_map = BTreeMap::new();
-    persist_upload_session(
-        store,
-        req,
-        &session.id,
-        total_size,
-        session.part_size,
-        &session.session_endpoints,
-        &empty_map,
-        &session.session_expires_at,
-        now,
-    )?;
-
     Ok((
         session.id,
         session.part_size,
@@ -1895,8 +2146,7 @@ async fn resolve_or_create_upload_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn persist_upload_session(
-    store: &StateStore,
+fn build_transfer_session_row(
     req: &UploadRequest<'_>,
     session_id: &str,
     total_size: u64,
@@ -1905,7 +2155,7 @@ fn persist_upload_session(
     part_map: &BTreeMap<u64, UploadedPart>,
     expires_at: &str,
     now: DateTime<Utc>,
-) -> Result<(), TransferError> {
+) -> Result<TransferSession, TransferError> {
     let persisted = PersistedUploadState {
         endpoints: endpoints.clone(),
         parts: part_map.values().cloned().collect(),
@@ -1913,7 +2163,7 @@ fn persist_upload_session(
     let json = serde_json::to_string(&persisted)
         .map_err(|e| TransferError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
     let now_str = format_utc(now);
-    store.upsert_transfer_session(&TransferSession {
+    Ok(TransferSession {
         session_id: session_id.to_string(),
         sync_root_id: req.sync_root_id,
         box_item_id: req.existing_file_id.map(str::to_string),
@@ -1927,8 +2177,7 @@ fn persist_upload_session(
         expires_at: expires_at.to_string(),
         created_at: now_str.clone(),
         updated_at: now_str,
-    })?;
-    Ok(())
+    })
 }
 
 fn decode_persisted_upload_state(

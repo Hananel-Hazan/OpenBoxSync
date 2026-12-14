@@ -419,6 +419,7 @@ impl StateStore {
             }
             let _ = self.delete_ignored_rejected_uploads_for_prefix(
                 sync_root_id,
+                root_dir,
                 rel_path_prefix,
                 &base_ignore,
                 &HashMap::new(),
@@ -507,12 +508,11 @@ impl StateStore {
             }
         }
 
-        let mut to_untrack: Vec<(String, String, ItemType, u64)> = Vec::new();
-        for (box_id, item_type, rel_path, size) in rows {
-            let active_filter = if sub_ignores_by_dir.is_empty() {
+        let lookup_active_filter = |rel_path: &str| -> &IgnoreFilter {
+            if sub_ignores_by_dir.is_empty() {
                 &base_ignore
             } else {
-                let mut cur = rel_path.as_str();
+                let mut cur = rel_path;
                 let mut found: Option<&IgnoreFilter> = None;
                 while let Some((anc, _)) = cur.rsplit_once('/') {
                     if let Some(f) = sub_ignores_by_dir.get(anc) {
@@ -522,16 +522,82 @@ impl StateStore {
                     cur = anc;
                 }
                 found.unwrap_or(&base_ignore)
-            };
-            if active_filter.is_box_id_excluded(&box_id)
-                || active_filter.should_ignore_local(&rel_path, item_type == ItemType::Folder)
+            }
+        };
+
+        // Pre-seed detected custom-named Python (`pyvenv.cfg`) and Conda (`conda-meta`) virtual
+        // environment prefixes from tracked rows so descendant file rows are untracked with O(depth)
+        // hash lookups and zero per-file disk syscalls (even if a synthetic row lacks its parent
+        // folder row in `tracked_items`).
+        let mut detected_env_dirs: HashSet<String> = HashSet::new();
+        if base_ignore.skips_detected_python_conda_envs() {
+            let mut candidate_env_dirs: HashSet<String> = HashSet::new();
+            for (_, item_type, rel_path, _) in &rows {
+                if *item_type == ItemType::File {
+                    if let Some(env_dir) = rel_path.strip_suffix("/pyvenv.cfg") {
+                        if !env_dir.is_empty() {
+                            candidate_env_dirs.insert(env_dir.to_string());
+                        }
+                    } else if let Some(env_dir) = rel_path.strip_suffix("/conda-meta/history") {
+                        if !env_dir.is_empty() {
+                            candidate_env_dirs.insert(env_dir.to_string());
+                        }
+                    }
+                } else if *item_type == ItemType::Folder {
+                    if let Some(env_dir) = rel_path.strip_suffix("/conda-meta") {
+                        if !env_dir.is_empty() {
+                            candidate_env_dirs.insert(env_dir.to_string());
+                        }
+                    }
+                }
+            }
+            for cand in candidate_env_dirs {
+                let filt = lookup_active_filter(&cand);
+                if filt.should_ignore_local_dir_on_disk(&cand, &root_dir.join(&cand)) {
+                    detected_env_dirs.insert(cand);
+                }
+            }
+        }
+
+        let has_detected_env_ancestor = |rel_path: &str, env_dirs: &HashSet<String>| -> bool {
+            if env_dirs.is_empty() {
+                return false;
+            }
+            if env_dirs.contains(rel_path) {
+                return true;
+            }
+            for (idx, byte) in rel_path.bytes().enumerate() {
+                if byte == b'/' && env_dirs.contains(&rel_path[..idx]) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut to_untrack: Vec<(String, String, ItemType, u64)> = Vec::new();
+        for (box_id, item_type, rel_path, size) in rows {
+            let active_filter = lookup_active_filter(&rel_path);
+            let is_dir = item_type == ItemType::Folder;
+            let mut ignored = active_filter.is_box_id_excluded(&box_id)
+                || active_filter.should_ignore_local(&rel_path, is_dir)
+                || has_detected_env_ancestor(&rel_path, &detected_env_dirs);
+            if !ignored
+                && is_dir
+                && active_filter.skips_detected_python_conda_envs()
+                && active_filter
+                    .should_ignore_local_dir_on_disk(&rel_path, &root_dir.join(&rel_path))
             {
+                detected_env_dirs.insert(rel_path.clone());
+                ignored = true;
+            }
+            if ignored {
                 to_untrack.push((box_id, rel_path, item_type, size.max(0) as u64));
             }
         }
 
         let stale_rejected_rels = self.collect_ignored_rejected_uploads_for_prefix(
             sync_root_id,
+            root_dir,
             rel_path_prefix,
             &base_ignore,
             &sub_ignores_by_dir,
@@ -721,6 +787,17 @@ impl StateStore {
                 }
             }
 
+            let mut draft_env_dirs: HashSet<String> = HashSet::new();
+            let mut cur_env_dirs: HashSet<String> = HashSet::new();
+            let has_anc = |rel: &str, dirs: &HashSet<String>| -> bool {
+                !dirs.is_empty()
+                    && (dirs.contains(rel)
+                        || rel
+                            .bytes()
+                            .enumerate()
+                            .any(|(idx, b)| b == b'/' && dirs.contains(&rel[..idx])))
+            };
+
             for (item_type, rel_path, size) in root_rows {
                 let is_dir = item_type == ItemType::Folder;
                 let draft_eff = draft_sub_ignores
@@ -733,7 +810,18 @@ impl StateStore {
                     })
                     .map(|(_, f)| f)
                     .unwrap_or(draft_base_filter);
-                if !draft_eff.should_ignore_local(&rel_path, is_dir) {
+                let mut draft_ignored = draft_eff.should_ignore_local(&rel_path, is_dir)
+                    || has_anc(&rel_path, &draft_env_dirs);
+                if !draft_ignored && is_dir && draft_eff.skips_detected_python_conda_envs() {
+                    if let Some(ref rd) = root_dir_opt {
+                        if draft_eff.should_ignore_local_dir_on_disk(&rel_path, &rd.join(&rel_path))
+                        {
+                            draft_env_dirs.insert(rel_path.clone());
+                            draft_ignored = true;
+                        }
+                    }
+                }
+                if !draft_ignored {
                     continue;
                 }
                 if let Some(ref cb) = cur_base_opt {
@@ -747,7 +835,19 @@ impl StateStore {
                         })
                         .map(|(_, f)| f)
                         .unwrap_or(cb);
-                    if cur_eff.should_ignore_local(&rel_path, is_dir) {
+                    let mut cur_ignored = cur_eff.should_ignore_local(&rel_path, is_dir)
+                        || has_anc(&rel_path, &cur_env_dirs);
+                    if !cur_ignored && is_dir && cur_eff.skips_detected_python_conda_envs() {
+                        if let Some(ref rd) = root_dir_opt {
+                            if cur_eff
+                                .should_ignore_local_dir_on_disk(&rel_path, &rd.join(&rel_path))
+                            {
+                                cur_env_dirs.insert(rel_path.clone());
+                                cur_ignored = true;
+                            }
+                        }
+                    }
+                    if cur_ignored {
                         continue;
                     }
                 }

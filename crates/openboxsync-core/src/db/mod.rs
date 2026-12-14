@@ -554,6 +554,7 @@ pub struct StateStore {
     pub(super) conn: Mutex<Connection>,
     pub(super) may_have_dirty_staging: AtomicBool,
     pub(super) may_have_pending_operations: AtomicBool,
+    pub(super) may_have_transfer_sessions: AtomicBool,
 }
 
 impl StateStore {
@@ -589,6 +590,7 @@ impl StateStore {
             conn: Mutex::new(conn),
             may_have_dirty_staging: AtomicBool::new(false),
             may_have_pending_operations: AtomicBool::new(false),
+            may_have_transfer_sessions: AtomicBool::new(false),
         };
         store.set_meta("schema_version", "3")?;
         Ok(store)
@@ -650,10 +652,18 @@ impl StateStore {
              );",
         )?;
 
+        let has_transfer_sessions: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM transfer_sessions LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
         let store = Self {
             conn: Mutex::new(conn),
             may_have_dirty_staging: AtomicBool::new(true),
             may_have_pending_operations: AtomicBool::new(true),
+            may_have_transfer_sessions: AtomicBool::new(has_transfer_sessions),
         };
         if store.get_meta("schema_version")?.as_deref() != Some("3") {
             store.set_meta("schema_version", "3")?;
@@ -1378,6 +1388,7 @@ impl StateStore {
     fn collect_ignored_rejected_uploads_for_prefix(
         &self,
         sync_root_id: i64,
+        root_dir: &Path,
         rel_path_prefix: Option<&str>,
         base_ignore: &IgnoreFilter,
         sub_ignores_by_dir: &HashMap<String, IgnoreFilter>,
@@ -1402,7 +1413,11 @@ impl StateStore {
                 }
                 found.unwrap_or(base_ignore)
             };
-            if active_filter.should_ignore_local(&rej.rel_path, rej.item_type == ItemType::Folder) {
+            if active_filter.should_ignore_local_with_disk_root(
+                root_dir,
+                &rej.rel_path,
+                rej.item_type == ItemType::Folder,
+            ) {
                 stale.push(rej.rel_path);
             }
         }
@@ -1412,12 +1427,14 @@ impl StateStore {
     pub(super) fn delete_ignored_rejected_uploads_for_prefix(
         &self,
         sync_root_id: i64,
+        root_dir: &Path,
         rel_path_prefix: Option<&str>,
         base_ignore: &IgnoreFilter,
         sub_ignores_by_dir: &HashMap<String, IgnoreFilter>,
     ) -> Result<usize, DbError> {
         let stale = self.collect_ignored_rejected_uploads_for_prefix(
             sync_root_id,
+            root_dir,
             rel_path_prefix,
             base_ignore,
             sub_ignores_by_dir,
@@ -1441,6 +1458,183 @@ impl StateStore {
             params![priority, now, dedup_key],
         )?;
         Ok(affected)
+    }
+
+    /// Re-sequences queued/preempted pending operations matching `(dedup_key, priority)` in exact
+    /// ranked order within a single transaction so `claim_next_pending_operation` (`ORDER BY
+    /// priority ASC, ..., id ASC`) honors the full multi-key scheduler ranking across restarts
+    /// (preventing an interrupted lower-ranked root from leaping ahead solely due to an older `id`
+    /// or `preempted` status).
+    pub fn resequence_queued_operations_in_order(
+        &self,
+        ordered_dedup_keys: &[(String, i32)],
+    ) -> Result<usize, DbError> {
+        if ordered_dedup_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let now = format_utc(Utc::now());
+        let mut moved = 0usize;
+
+        for (dedup_key, priority) in ordered_dedup_keys {
+            let existing: Option<PendingOperation> = tx
+                .query_row(
+                    "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                            status, attempts, not_before, last_error, created_at, updated_at
+                     FROM pending_operations
+                     WHERE dedup_key = ?1 AND status IN ('queued', 'preempted')
+                     ORDER BY id ASC
+                     LIMIT 1;",
+                    [dedup_key],
+                    |row| Ok(row_to_pending_operation(row)),
+                )
+                .optional()?
+                .transpose()?;
+            let Some(op) = existing else {
+                continue;
+            };
+            tx.execute(
+                "DELETE FROM pending_operations
+                 WHERE dedup_key = ?1 AND status IN ('queued', 'preempted');",
+                [dedup_key],
+            )?;
+            tx.execute(
+                "INSERT INTO pending_operations (
+                    priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                    status, attempts, not_before, last_error, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?8, ?9, ?10, ?11);",
+                params![
+                    priority,
+                    op.op_kind,
+                    op.dedup_key,
+                    op.sync_root_id,
+                    op.label,
+                    op.payload_json,
+                    op.attempts,
+                    op.not_before,
+                    op.last_error,
+                    op.created_at,
+                    now,
+                ],
+            )?;
+            moved += 1;
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
+    /// Returns `true` when at least one other runnable (`queued` or `preempted`, `not_before <= now`)
+    /// operation with `priority <= max_priority` is waiting behind `exclude_op_id`.
+    pub fn has_other_runnable_pending_operation(
+        &self,
+        exclude_op_id: i64,
+        max_priority: i32,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let now_str = format_utc(now);
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pending_operations
+                 WHERE id != ?1
+                   AND priority <= ?2
+                   AND status IN ('queued', 'preempted')
+                   AND (not_before IS NULL OR not_before <= ?3)
+                 LIMIT 1;",
+                params![exclude_op_id, max_priority, now_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Rotates a running operation that yielded cooperatively at a checkpoint boundary to the
+    /// tail of its priority queue (`status = 'queued'`, fresh tail `id`, `attempts = 0`) so
+    /// waiting sibling roots get fair execution time before this operation resumes from its
+    /// saved checkpoint.
+    pub fn rotate_pending_operation_to_tail(&self, id: i64) -> Result<bool, DbError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let existing: Option<PendingOperation> = tx
+            .query_row(
+                "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                        status, attempts, not_before, last_error, created_at, updated_at
+                 FROM pending_operations WHERE id = ?1;",
+                [id],
+                |row| Ok(row_to_pending_operation(row)),
+            )
+            .optional()?
+            .transpose()?;
+        let Some(op) = existing else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let now = format_utc(Utc::now());
+        tx.execute("DELETE FROM pending_operations WHERE id = ?1;", [id])?;
+        if !op.dedup_key.is_empty() {
+            // If a duplicate queued row was enqueued while `op` was running, coalesce cleanly.
+            tx.execute(
+                "DELETE FROM pending_operations
+                 WHERE dedup_key = ?1 AND status IN ('queued', 'preempted');",
+                [&op.dedup_key],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO pending_operations (
+                priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                status, attempts, not_before, last_error, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, NULL, NULL, ?7, ?8);",
+            params![
+                op.priority,
+                op.op_kind,
+                op.dedup_key,
+                op.sync_root_id,
+                op.label,
+                op.payload_json,
+                op.created_at,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        self.may_have_pending_operations
+            .store(true, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Persists the daemon's most recent sync-activity timestamp in SQLite `meta` so restarts
+    /// during multi-day backups never revert `last_sync_at` to `null`.
+    pub fn set_persisted_last_sync_at(&self, rfc3339_utc: &str) -> Result<(), DbError> {
+        self.set_meta("last_sync_at", rfc3339_utc)
+    }
+
+    /// Loads the persisted `last_sync_at` timestamp from SQLite `meta`, falling back to the
+    /// latest `sync_roots.last_full_scan_at` on pre-upgrade databases, normalized to whole-second
+    /// RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub fn load_persisted_last_sync_at(&self) -> Result<Option<String>, DbError> {
+        let normalize = |raw: String| -> String {
+            DateTime::parse_from_rfc3339(raw.trim())
+                .map(|dt| {
+                    dt.with_timezone(&Utc)
+                        .to_rfc3339_opts(SecondsFormat::Secs, true)
+                })
+                .unwrap_or(raw)
+        };
+        if let Some(ts) = self.get_meta("last_sync_at")? {
+            if !ts.trim().is_empty() {
+                return Ok(Some(normalize(ts)));
+            }
+        }
+        let conn = self.lock_conn();
+        let fallback: Option<String> = conn
+            .query_row(
+                "SELECT MAX(last_full_scan_at) FROM sync_roots WHERE last_full_scan_at IS NOT NULL;",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(fallback.filter(|s| !s.trim().is_empty()).map(normalize))
     }
 
     /// Atomically claims the highest-priority runnable pending operation (`priority <= max_priority`

@@ -1,5 +1,7 @@
 use super::executor::{
-    FolderMapScope, RejectedScope, UPLOAD_HEARTBEAT_LOG_INTERVAL, UPLOAD_HEARTBEAT_LOG_ITEMS,
+    execute_single_transfer_action, DeferredHeavySliceSink, DeferredHeavyUploadTask,
+    FolderMapScope, RejectedScope, TransferOutcomeKind, UPLOAD_DB_BATCH_FLUSH_INTERVAL,
+    UPLOAD_DB_BATCH_MAX_ITEMS, UPLOAD_HEARTBEAT_LOG_INTERVAL, UPLOAD_HEARTBEAT_LOG_ITEMS,
 };
 use super::planner::{
     coalesce_rel_prefixes, is_equal_or_under_any_prefix, parent_rel_of,
@@ -12,6 +14,7 @@ use super::scanner::{
     SubtreeProbeResult,
 };
 use super::*;
+use tokio::task::JoinSet;
 
 pub(super) const BACKUP_CHECKPOINT_ROOT_FILES_UNIT: &str = "__root_files__";
 
@@ -213,6 +216,9 @@ pub(super) fn classify_backup_resume_dir(
 }
 
 pub(super) const MAX_COALESCED_SMALL_PREFIXES: usize = 128;
+pub(super) const MAX_COALESCED_SMALL_BATCH_ENTRIES: usize = 1_024;
+pub(super) const MAX_COALESCED_SMALL_BATCH_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_QUEUED_HEAVY_TRANSFERS: usize = 512;
 pub(super) const BACKUP_CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD: usize = 64;
 
@@ -225,39 +231,550 @@ pub(super) struct SmallSubtreeCoalesceBatch {
     pub(super) invalid_names: Vec<InvalidNameWarning>,
     pub(super) unreadable_prefixes: Vec<String>,
     pub(super) total_cost: usize,
+    pub(super) total_bytes: u64,
     pub(super) pre_untracked: usize,
     pub(super) last_dir_rel: Option<String>,
+}
+
+struct PendingCheckpointSlice {
+    slice_id: u64,
+    cursor_after: BackupScanCheckpoint,
+    remaining_heavy: usize,
+}
+
+/// Cross-slice heavy-lane (`>= 20 MiB`) upload pipeline for streaming `BackupUploadOnly` runs.
+///
+/// Decouples multi-gigabyte chunked uploads from fast-lane (`< 20 MiB`) batches and directory scans
+/// so all 4 fast-lane workers and 4 heavy-lane workers stay saturated concurrently, while advancing
+/// the persisted SQLite `BackupScanCheckpoint` strictly in contiguous FIFO slice completion order.
+pub(super) struct BackupHeavyTransferPipeline {
+    root_id: i64,
+    root_name: String,
+    root_sync_mode: SyncMode,
+    root_box_folder_id: Arc<str>,
+    root_dir: Arc<Path>,
+    trust_inodes: bool,
+    next_slice_id: u64,
+    durable_ckpt: BackupScanCheckpoint,
+    pending_slices: VecDeque<PendingCheckpointSlice>,
+    queued_heavy: VecDeque<(u64, DeferredHeavyUploadTask)>,
+    in_flight: JoinSet<(u64, Result<TransferOutcomeKind, ReconcileError>)>,
+    pipeline_cancel: CancelSignal,
+    _cancel_forwarder: Option<AbortHandleOnDrop>,
+    max_heavy_spawned: usize,
+    pending_upload_items: Vec<TrackedItem>,
+    pending_upload_activities: Vec<NewActivityEntry>,
+    pending_clear_rejected: Vec<String>,
+    last_upload_flush: std::time::Instant,
+    last_ckpt_save: std::time::Instant,
+    ckpt_dirty: bool,
+    actions_since_ckpt: usize,
+    consecutive_outage_errors: usize,
+    saw_external_cancel: bool,
+    first_fatal_err: Option<ReconcileError>,
+    completed_totals: SyncRunTotals,
+    saw_rejected: bool,
+}
+
+impl BackupHeavyTransferPipeline {
+    pub(super) fn new(
+        engine: &SyncEngine,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        initial_ckpt: BackupScanCheckpoint,
+        ext_cancel: Option<&CancelSignal>,
+    ) -> Self {
+        let pipeline_cancel = CancelSignal::new();
+        let cancel_forwarder = ext_cancel.map(|ext| {
+            if ext.is_cancelled() {
+                pipeline_cancel.cancel();
+                AbortHandleOnDrop(None)
+            } else {
+                let ext_c = ext.clone();
+                let pc_c = pipeline_cancel.clone();
+                AbortHandleOnDrop(Some(tokio::spawn(async move {
+                    ext_c.cancelled().await;
+                    pc_c.cancel();
+                })))
+            }
+        });
+        let now = std::time::Instant::now();
+        let max_heavy_spawned = engine
+            .executor
+            .config()
+            .heavy_lane_workers
+            .max(1)
+            .saturating_mul(2);
+        Self {
+            root_id: root.id,
+            root_name: root.name.clone(),
+            root_sync_mode: root.sync_mode,
+            root_box_folder_id: Arc::from(root.box_folder_id.as_str()),
+            root_dir: Arc::from(root_dir),
+            trust_inodes,
+            next_slice_id: 1,
+            durable_ckpt: initial_ckpt,
+            pending_slices: VecDeque::new(),
+            queued_heavy: VecDeque::new(),
+            in_flight: JoinSet::new(),
+            pipeline_cancel,
+            _cancel_forwarder: cancel_forwarder,
+            max_heavy_spawned,
+            pending_upload_items: Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS),
+            pending_upload_activities: Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS),
+            pending_clear_rejected: Vec::new(),
+            last_upload_flush: now,
+            last_ckpt_save: now,
+            ckpt_dirty: false,
+            actions_since_ckpt: 0,
+            consecutive_outage_errors: 0,
+            saw_external_cancel: false,
+            first_fatal_err: None,
+            completed_totals: SyncRunTotals::default(),
+            saw_rejected: false,
+        }
+    }
+
+    pub(super) fn durable_ckpt(&self) -> &BackupScanCheckpoint {
+        &self.durable_ckpt
+    }
+
+    pub(super) fn take_totals_into(
+        &mut self,
+        dst: &mut SyncRunTotals,
+        root_may_have_rejected: &mut bool,
+    ) {
+        let taken = std::mem::take(&mut self.completed_totals);
+        dst.actions_executed += taken.actions_executed;
+        dst.uploads += taken.uploads;
+        dst.downloads += taken.downloads;
+        dst.remote_moves += taken.remote_moves;
+        dst.local_moves += taken.local_moves;
+        dst.remote_deletes += taken.remote_deletes;
+        dst.local_deletes += taken.local_deletes;
+        dst.small_conflicts_resolved += taken.small_conflicts_resolved;
+        dst.large_conflicts_flagged += taken.large_conflicts_flagged;
+        dst.read_only_preserved += taken.read_only_preserved;
+        dst.read_only_restored += taken.read_only_restored;
+        dst.uploads_rejected += taken.uploads_rejected;
+        dst.case_collisions_skipped += taken.case_collisions_skipped;
+        if self.saw_rejected {
+            *root_may_have_rejected = true;
+        }
+    }
+
+    fn pump_spawns(&mut self, engine: &SyncEngine, progress: Option<&SyncProgressCallback>) {
+        if self.pipeline_cancel.is_cancelled()
+            || self.first_fatal_err.is_some()
+            || self.saw_external_cancel
+        {
+            return;
+        }
+        while self.in_flight.len() < self.max_heavy_spawned {
+            let Some((slice_id, task)) = self.queued_heavy.pop_front() else {
+                break;
+            };
+            let action_label = match &task.action {
+                SyncAction::UploadNewFile { local }
+                | SyncAction::UploadFileVersion { local, .. } => {
+                    format!("Uploading {}", local.rel_path)
+                }
+                _ => "Uploading large file".to_string(),
+            };
+            let exec = engine.executor.clone();
+            let client = engine.client.clone();
+            let store = Arc::clone(&engine.store);
+            let transfer_cfg = engine.transfer_config.clone();
+            let policy = engine.policy.clone();
+            let root_id = self.root_id;
+            let root_sync_mode = self.root_sync_mode;
+            let root_box_folder_id = Arc::clone(&self.root_box_folder_id);
+            let root_dir = Arc::clone(&self.root_dir);
+            let trust_inodes = self.trust_inodes;
+            let local_write_hook = engine.local_write_hook.clone();
+            let cancel_c = self.pipeline_cancel.clone();
+            let progress_c = progress.cloned();
+
+            self.in_flight.spawn(async move {
+                let cancel_for_lane = cancel_c.clone();
+                let res = exec
+                    .run_in_lane_cancellable(
+                        TransferLane::Heavy,
+                        Some(&cancel_for_lane),
+                        || ReconcileError::Cancelled,
+                        async move {
+                            if cancel_c.is_cancelled() {
+                                return Err(ReconcileError::Cancelled);
+                            }
+                            let out = execute_single_transfer_action(
+                                &client,
+                                &store,
+                                &transfer_cfg,
+                                &policy,
+                                root_id,
+                                root_sync_mode,
+                                &root_box_folder_id,
+                                &root_dir,
+                                &task.folder_map,
+                                &task.rejected_file_rels,
+                                trust_inodes,
+                                local_write_hook.as_ref(),
+                                task.action,
+                            )
+                            .await;
+                            emit_progress(progress_c.as_ref(), action_label, None, None);
+                            out
+                        },
+                    )
+                    .await;
+                (slice_id, res)
+            });
+        }
+    }
+
+    fn flush_pending_db(&mut self, engine: &SyncEngine) {
+        if !self.pending_upload_items.is_empty() || !self.pending_upload_activities.is_empty() {
+            if let Err(db_err) = engine.store.bulk_record_uploaded_items(
+                &self.pending_upload_items,
+                &self.pending_upload_activities,
+            ) {
+                if self.first_fatal_err.is_none() {
+                    self.first_fatal_err = Some(ReconcileError::Db(db_err));
+                }
+                self.pipeline_cancel.cancel();
+            }
+            self.pending_upload_items.clear();
+            self.pending_upload_activities.clear();
+            self.last_upload_flush = std::time::Instant::now();
+        }
+        if !self.pending_clear_rejected.is_empty() {
+            let _ = engine
+                .store
+                .bulk_delete_rejected_uploads(self.root_id, &self.pending_clear_rejected);
+            self.pending_clear_rejected.clear();
+        }
+    }
+
+    fn handle_joined_result(
+        &mut self,
+        engine: &SyncEngine,
+        slice_id: u64,
+        res: Result<TransferOutcomeKind, ReconcileError>,
+        ext_cancel: Option<&CancelSignal>,
+    ) {
+        match res {
+            Err(err) if is_api_cancelled_error(&err) => {
+                if !matches!(err, ReconcileError::Cancelled)
+                    || ext_cancel.is_some_and(CancelSignal::is_cancelled)
+                {
+                    self.saw_external_cancel = true;
+                    self.pipeline_cancel.cancel();
+                }
+            }
+            Err(err) => {
+                if is_immediate_batch_abort_error(&err) {
+                    tracing::warn!(
+                        root = %self.root_name,
+                        error = %err,
+                        "aborting heavy backup pipeline after non-recoverable auth/database/safety error"
+                    );
+                    self.pipeline_cancel.cancel();
+                } else if is_outage_streak_error(&err) {
+                    self.consecutive_outage_errors += 1;
+                    if self.consecutive_outage_errors >= CONSECUTIVE_OUTAGE_ERRORS_ABORT_THRESHOLD {
+                        tracing::warn!(
+                            root = %self.root_name,
+                            consecutive_errors = self.consecutive_outage_errors,
+                            error = %err,
+                            "aborting heavy backup pipeline after consecutive network/server failures"
+                        );
+                        self.pipeline_cancel.cancel();
+                    }
+                }
+                if self.first_fatal_err.is_none() {
+                    self.first_fatal_err = Some(err);
+                }
+            }
+            Ok(kind) => {
+                self.consecutive_outage_errors = 0;
+                if let Ok(idx) = self
+                    .pending_slices
+                    .binary_search_by_key(&slice_id, |s| s.slice_id)
+                {
+                    self.pending_slices[idx].remaining_heavy =
+                        self.pending_slices[idx].remaining_heavy.saturating_sub(1);
+                }
+                match kind {
+                    TransferOutcomeKind::Uploaded => {
+                        self.completed_totals.uploads += 1;
+                        self.completed_totals.actions_executed += 1;
+                        self.actions_since_ckpt += 1;
+                    }
+                    TransferOutcomeKind::UploadedBatched {
+                        tracked,
+                        activity,
+                        clear_rejected_rel,
+                    } => {
+                        self.completed_totals.uploads += 1;
+                        self.completed_totals.actions_executed += 1;
+                        self.actions_since_ckpt += 1;
+                        self.pending_upload_items.push(*tracked);
+                        self.pending_upload_activities.push(*activity);
+                        if let Some(rej_rel) = clear_rejected_rel {
+                            self.pending_clear_rejected.push(rej_rel);
+                        }
+                        if self.pending_upload_items.len() >= UPLOAD_DB_BATCH_MAX_ITEMS
+                            || self.last_upload_flush.elapsed() >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
+                        {
+                            self.flush_pending_db(engine);
+                        }
+                    }
+                    TransferOutcomeKind::UploadRejected => {
+                        self.completed_totals.uploads_rejected += 1;
+                        self.saw_rejected = true;
+                    }
+                    TransferOutcomeKind::AdoptedExisting => {
+                        self.completed_totals.actions_executed += 1;
+                        self.actions_since_ckpt += 1;
+                    }
+                    TransferOutcomeKind::SkippedTransientLocal => {}
+                    TransferOutcomeKind::Downloaded
+                    | TransferOutcomeKind::SmallConflictResolved { .. }
+                    | TransferOutcomeKind::LargeConflictFlagged
+                    | TransferOutcomeKind::ReadOnlyPreserved => {
+                        self.completed_totals.actions_executed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn advance_contiguous_cursor(
+        &mut self,
+        engine: &SyncEngine,
+        ckpt_key: Option<&str>,
+        force_save: bool,
+    ) -> Result<(), ReconcileError> {
+        let mut advanced = false;
+        while self
+            .pending_slices
+            .front()
+            .is_some_and(|front| front.remaining_heavy == 0)
+        {
+            if let Some(done) = self.pending_slices.pop_front() {
+                self.durable_ckpt = done.cursor_after;
+                advanced = true;
+            }
+        }
+        if advanced {
+            self.ckpt_dirty = true;
+        }
+        if self.ckpt_dirty
+            && (force_save
+                || self.actions_since_ckpt >= BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD
+                || self.last_ckpt_save.elapsed() >= BACKUP_CHECKPOINT_SAVE_INTERVAL)
+        {
+            self.flush_pending_db(engine);
+            engine.save_backup_checkpoint(ckpt_key, &self.durable_ckpt)?;
+            self.ckpt_dirty = false;
+            self.actions_since_ckpt = 0;
+            self.last_ckpt_save = std::time::Instant::now();
+        }
+        Ok(())
+    }
+
+    fn poll_completed_nonblocking(
+        &mut self,
+        engine: &SyncEngine,
+        ckpt_key: Option<&str>,
+        ext_cancel: Option<&CancelSignal>,
+    ) -> Result<(), ReconcileError> {
+        while let Some(joined) = self.in_flight.try_join_next() {
+            if let Ok((slice_id, res)) = joined {
+                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            }
+        }
+        self.advance_contiguous_cursor(engine, ckpt_key, false)
+    }
+
+    async fn check_error_and_unwind_if_needed(
+        &mut self,
+        engine: &SyncEngine,
+        ckpt_key: Option<&str>,
+        ext_cancel: Option<&CancelSignal>,
+    ) -> Result<(), ReconcileError> {
+        if !self.saw_external_cancel
+            && self.first_fatal_err.is_none()
+            && !ext_cancel.is_some_and(CancelSignal::is_cancelled)
+        {
+            return Ok(());
+        }
+        self.pipeline_cancel.cancel();
+        self.queued_heavy.clear();
+        while let Some(joined) = self.in_flight.join_next().await {
+            if let Ok((slice_id, res)) = joined {
+                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            }
+        }
+        self.flush_pending_db(engine);
+        let _ = self.advance_contiguous_cursor(engine, ckpt_key, true);
+        if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(ReconcileError::Cancelled);
+        }
+        if let Some(err) = self.first_fatal_err.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn enqueue_slice(
+        &mut self,
+        engine: &SyncEngine,
+        ckpt_key: Option<&str>,
+        tasks: Vec<DeferredHeavyUploadTask>,
+        cursor_after: Option<BackupScanCheckpoint>,
+        fast_actions_in_slice: usize,
+        force_save: bool,
+        ext_cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<(), ReconcileError> {
+        self.actions_since_ckpt += fast_actions_in_slice;
+        self.poll_completed_nonblocking(engine, ckpt_key, ext_cancel)?;
+        self.check_error_and_unwind_if_needed(engine, ckpt_key, ext_cancel)
+            .await?;
+
+        let slice_id = self.next_slice_id;
+        self.next_slice_id += 1;
+        let heavy_count = tasks.len();
+        for task in tasks {
+            self.queued_heavy.push_back((slice_id, task));
+        }
+        if let Some(cursor) = cursor_after {
+            self.pending_slices.push_back(PendingCheckpointSlice {
+                slice_id,
+                cursor_after: cursor,
+                remaining_heavy: heavy_count,
+            });
+            self.advance_contiguous_cursor(engine, ckpt_key, force_save)?;
+        }
+        self.pump_spawns(engine, progress);
+
+        while self.queued_heavy.len() >= MAX_QUEUED_HEAVY_TRANSFERS
+            && self.first_fatal_err.is_none()
+            && !self.saw_external_cancel
+            && !ext_cancel.is_some_and(CancelSignal::is_cancelled)
+        {
+            let Some(joined) = self.in_flight.join_next().await else {
+                break;
+            };
+            if let Ok((done_slice_id, res)) = joined {
+                self.handle_joined_result(engine, done_slice_id, res, ext_cancel);
+            }
+            self.advance_contiguous_cursor(engine, ckpt_key, false)?;
+            self.pump_spawns(engine, progress);
+        }
+
+        self.check_error_and_unwind_if_needed(engine, ckpt_key, ext_cancel)
+            .await
+    }
+
+    pub(super) async fn drain_all(
+        &mut self,
+        engine: &SyncEngine,
+        ckpt_key: Option<&str>,
+        ext_cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<(), ReconcileError> {
+        loop {
+            if ext_cancel.is_some_and(CancelSignal::is_cancelled) {
+                self.saw_external_cancel = true;
+                self.pipeline_cancel.cancel();
+            }
+            if !self.pipeline_cancel.is_cancelled()
+                && self.first_fatal_err.is_none()
+                && !self.saw_external_cancel
+            {
+                self.pump_spawns(engine, progress);
+            } else {
+                self.queued_heavy.clear();
+            }
+            let Some(joined) = self.in_flight.join_next().await else {
+                break;
+            };
+            if let Ok((slice_id, res)) = joined {
+                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            }
+            self.advance_contiguous_cursor(engine, ckpt_key, false)?;
+        }
+        self.flush_pending_db(engine);
+        self.advance_contiguous_cursor(engine, ckpt_key, true)?;
+        if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(ReconcileError::Cancelled);
+        }
+        if let Some(err) = self.first_fatal_err.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Drops unstarted queued heavy uploads, finishes ONLY the `<= max_heavy_spawned` currently
+    /// spawned uploads so zero uploaded bytes are wasted, flushes `tracked_items`, and persists
+    /// the highest contiguous `BackupScanCheckpoint` for cooperative root rotation.
+    pub(super) async fn yield_and_drain_in_flight(
+        &mut self,
+        engine: &SyncEngine,
+        ckpt_key: Option<&str>,
+        ext_cancel: Option<&CancelSignal>,
+    ) -> Result<(), ReconcileError> {
+        self.queued_heavy.clear();
+        while let Some(joined) = self.in_flight.join_next().await {
+            if ext_cancel.is_some_and(CancelSignal::is_cancelled) {
+                self.saw_external_cancel = true;
+                self.pipeline_cancel.cancel();
+            }
+            if let Ok((slice_id, res)) = joined {
+                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            }
+        }
+        self.flush_pending_db(engine);
+        self.advance_contiguous_cursor(engine, ckpt_key, true)?;
+        engine.save_backup_checkpoint(ckpt_key, &self.durable_ckpt)?;
+        self.ckpt_dirty = false;
+        if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(ReconcileError::Cancelled);
+        }
+        if let Some(err) = self.first_fatal_err.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn abort_and_flush_best_effort(
+        &mut self,
+        engine: &SyncEngine,
+        ckpt_key: Option<&str>,
+        ext_cancel: Option<&CancelSignal>,
+    ) {
+        self.pipeline_cancel.cancel();
+        self.queued_heavy.clear();
+        while let Some(joined) = self.in_flight.join_next().await {
+            if let Ok((slice_id, res)) = joined {
+                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            }
+        }
+        self.flush_pending_db(engine);
+        let _ = self.advance_contiguous_cursor(engine, ckpt_key, true);
+    }
 }
 
 pub(super) struct StreamingUnitProgressState {
     pub(super) totals: SyncRunTotals,
     pub(super) root_may_have_rejected: bool,
     pub(super) pending_small: SmallSubtreeCoalesceBatch,
-    pub(super) last_ckpt_save: std::time::Instant,
     pub(super) last_unit_heartbeat: std::time::Instant,
     pub(super) uploads_at_last_unit_hb: usize,
-    pub(super) ckpt_dirty: bool,
-    pub(super) actions_since_ckpt: usize,
-}
-
-impl StreamingUnitProgressState {
-    pub(super) fn mark_checkpoint_saved(&mut self) {
-        self.ckpt_dirty = false;
-        self.actions_since_ckpt = 0;
-        self.last_ckpt_save = std::time::Instant::now();
-    }
-
-    pub(super) fn flush_dirty_checkpoint_on_exit(
-        &mut self,
-        engine: &SyncEngine,
-        ckpt_key: Option<&str>,
-        checkpoint: &BackupScanCheckpoint,
-    ) {
-        if self.ckpt_dirty {
-            let _ = engine.save_backup_checkpoint(ckpt_key, checkpoint);
-            self.mark_checkpoint_saved();
-        }
-    }
 }
 
 impl SyncEngine {
@@ -287,6 +804,7 @@ impl SyncEngine {
         pre_untracked_actions: usize,
         base_ignore: &IgnoreFilter,
         existing_ckpt: Option<BackupScanCheckpoint>,
+        yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -347,7 +865,8 @@ impl SyncEngine {
         let mut swapped_root_folder_to_file: Vec<String> = Vec::new();
         for base in direct_tracked_folders {
             if base_ignore.is_box_id_excluded(&base.box_id)
-                || base_ignore.should_ignore_local(&base.rel_path, true)
+                || base_ignore
+                    .should_ignore_local_dir_on_disk(&base.rel_path, &root_dir.join(&base.rel_path))
             {
                 ignored_top_dirs.push(base.rel_path);
             } else if !top_dir_set.contains(&base.rel_path) {
@@ -437,7 +956,15 @@ impl SyncEngine {
                 None,
                 None,
             );
-            let rep = self
+            let mut root_pipeline = BackupHeavyTransferPipeline::new(
+                self,
+                root,
+                root_dir,
+                trust_inodes,
+                checkpoint.clone(),
+                cancel,
+            );
+            let rep_res = self
                 .reconcile_backup_dir_files_windowed(
                     root,
                     root_dir,
@@ -451,11 +978,38 @@ impl SyncEngine {
                     0,
                     &mut checkpoint,
                     Some(&ckpt_key),
+                    &mut root_pipeline,
+                    None,
                     &mut remaining_delete_budget,
+                    yield_probe,
                     cancel,
                     progress,
                 )
+                .await;
+            let rep = match rep_res {
+                Ok(r) => r,
+                Err(err) => {
+                    root_pipeline
+                        .abort_and_flush_best_effort(self, Some(&ckpt_key), cancel)
+                        .await;
+                    return Err(err);
+                }
+            };
+            if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                let mut ignored_flag = false;
+                root_pipeline.take_totals_into(&mut totals, &mut ignored_flag);
+                if let Some(breaker) = totals.add_completed(rep) {
+                    return Ok(breaker);
+                }
+                trim_allocator_heap();
+                return Ok(totals.into_report());
+            }
+            root_pipeline
+                .drain_all(self, Some(&ckpt_key), cancel, progress)
                 .await?;
+            let mut ignored_flag = false;
+            root_pipeline.take_totals_into(&mut totals, &mut ignored_flag);
+            checkpoint = root_pipeline.durable_ckpt().clone();
             if let Some(breaker) = totals.add_completed(rep) {
                 return Ok(breaker);
             }
@@ -469,6 +1023,20 @@ impl SyncEngine {
             }
             self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint)?;
             trim_allocator_heap();
+            if top_dirs.iter().any(|d| !completed_set.contains(d))
+                && yield_probe.is_some_and(BackupYieldProbe::should_yield)
+            {
+                if let Some(p) = yield_probe {
+                    p.mark_yielded();
+                }
+                tracing::info!(
+                    root = %root.name,
+                    completed_units = checkpoint.completed_units.len(),
+                    total_units,
+                    "yielding backup time-slice after root-files checkpoint so queued sibling roots can sync"
+                );
+                return Ok(totals.into_report());
+            }
         } else {
             drop(root_files);
         }
@@ -556,6 +1124,7 @@ impl SyncEngine {
                             &mut checkpoint,
                             Some(&ckpt_key),
                             &mut remaining_delete_budget,
+                            yield_probe,
                             cancel,
                             progress,
                         )
@@ -579,6 +1148,11 @@ impl SyncEngine {
                     return Ok(breaker);
                 }
 
+                if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                    trim_allocator_heap();
+                    return Ok(totals.into_report());
+                }
+
                 if checkpoint.active_unit.as_deref() == Some(top_dir.as_str()) {
                     checkpoint.active_unit = None;
                     checkpoint.active_unit_dir_cursor = None;
@@ -597,6 +1171,23 @@ impl SyncEngine {
                     "checkpointed completed backup subtree"
                 );
                 trim_allocator_heap();
+
+                let more_units_in_round = pending_top_dirs[idx + 1..]
+                    .iter()
+                    .any(|d| !completed_set.contains(d));
+                if more_units_in_round && yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+                    if let Some(p) = yield_probe {
+                        p.mark_yielded();
+                    }
+                    tracing::info!(
+                        root = %root.name,
+                        unit = %top_dir,
+                        completed_units = checkpoint.completed_units.len(),
+                        total_units,
+                        "yielding backup time-slice after completed subtree so queued sibling roots can sync"
+                    );
+                    return Ok(totals.into_report());
+                }
             }
 
             if catchup_round == 2 {
@@ -1007,6 +1598,7 @@ impl SyncEngine {
                             &mut ephemeral_ckpt,
                             None,
                             &mut remaining_delete_budget,
+                            None,
                             cancel,
                             progress,
                         )
@@ -1030,7 +1622,7 @@ impl SyncEngine {
                 }
                 Ok(meta) if meta.is_file() => {
                     let eff_ignore = ignore_for_rel_prefix(&root_dir, &pfx, &base_ignore);
-                    if eff_ignore.should_ignore_local(&pfx, false) {
+                    if eff_ignore.should_ignore_local_with_disk_root(&root_dir, &pfx, false) {
                         let untrack_rep = self
                             .untrack_ignored_async(root.id, &root_dir, Some(&pfx), &[])
                             .await?;
@@ -1129,6 +1721,7 @@ impl SyncEngine {
         checkpoint: &mut BackupScanCheckpoint,
         ckpt_key: Option<&str>,
         remaining_delete_budget: &mut usize,
+        yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -1149,18 +1742,24 @@ impl SyncEngine {
             window_size = window_limit,
             resume_dir_cursor = ?checkpoint.active_unit_dir_cursor,
             resume_flat_dir = ?checkpoint.active_flat_dir,
-            "streaming large backup unit with recursive subtree splitting & rolling windows"
+            "streaming large backup unit with pipelined lanes & recursive subtree splitting"
         );
 
+        let mut planned_ckpt = checkpoint.clone();
+        let mut pipeline = BackupHeavyTransferPipeline::new(
+            self,
+            root,
+            root_dir,
+            trust_inodes,
+            checkpoint.clone(),
+            cancel,
+        );
         let mut stream_state = StreamingUnitProgressState {
             totals: SyncRunTotals::default(),
             root_may_have_rejected: self.store.has_rejected_uploads_for_root(root.id)?,
             pending_small: SmallSubtreeCoalesceBatch::default(),
-            last_ckpt_save: std::time::Instant::now(),
             last_unit_heartbeat: std::time::Instant::now(),
             uploads_at_last_unit_hb: 0,
-            ckpt_dirty: false,
-            actions_since_ckpt: 0,
         };
         let top_parent_ignore = Arc::new(ignore_for_rel_prefix(root_dir, top_dir, base_ignore));
         let mut dir_stack: Vec<(String, Arc<IgnoreFilter>)> =
@@ -1168,13 +1767,16 @@ impl SyncEngine {
 
         while let Some((dir_rel, parent_ignore)) = dir_stack.pop() {
             if let Err(err) = check_cancelled(cancel) {
-                stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                pipeline
+                    .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                    .await;
+                *checkpoint = pipeline.durable_ckpt().clone();
                 return Err(err);
             }
             let resume_action = classify_backup_resume_dir(
                 &dir_rel,
-                checkpoint.active_unit_dir_cursor.as_deref(),
-                checkpoint.active_unit_cursor_children_pending,
+                planned_ckpt.active_unit_dir_cursor.as_deref(),
+                planned_ckpt.active_unit_cursor_children_pending,
             );
             if resume_action == BackupResumeDirAction::SkipAll {
                 continue;
@@ -1188,9 +1790,10 @@ impl SyncEngine {
                         top_dir,
                         trust_inodes,
                         base_ignore,
-                        checkpoint,
+                        &mut planned_ckpt,
                         ckpt_key,
                         &mut stream_state,
+                        &mut pipeline,
                         remaining_delete_budget,
                         true,
                         cancel,
@@ -1198,8 +1801,17 @@ impl SyncEngine {
                     )
                     .await?
                 {
+                    *checkpoint = pipeline.durable_ckpt().clone();
                     return Ok(breaker);
                 }
+                if let Err(err) = pipeline.drain_all(self, ckpt_key, cancel, progress).await {
+                    *checkpoint = pipeline.durable_ckpt().clone();
+                    return Err(err);
+                }
+                pipeline.take_totals_into(
+                    &mut stream_state.totals,
+                    &mut stream_state.root_may_have_rejected,
+                );
                 // Directory vanished concurrently (or was removed between crash and resume).
                 if resume_action == BackupResumeDirAction::ProcessNormally {
                     let rep = self
@@ -1215,24 +1827,35 @@ impl SyncEngine {
                         )
                         .await?;
                     if let Some(breaker) = stream_state.totals.add_completed(rep) {
+                        *checkpoint = pipeline.durable_ckpt().clone();
                         return Ok(breaker);
                     }
-                    checkpoint.active_unit_dir_cursor = Some(dir_rel);
-                    checkpoint.active_unit_cursor_children_pending = false;
-                    checkpoint.active_flat_dir = None;
-                    checkpoint.active_flat_file_cursor = None;
-                    self.save_backup_checkpoint(ckpt_key, checkpoint)?;
-                    stream_state.mark_checkpoint_saved();
+                    planned_ckpt.active_unit_dir_cursor = Some(dir_rel);
+                    planned_ckpt.active_unit_cursor_children_pending = false;
+                    planned_ckpt.active_flat_dir = None;
+                    planned_ckpt.active_flat_file_cursor = None;
+                    pipeline
+                        .enqueue_slice(
+                            self,
+                            ckpt_key,
+                            Vec::new(),
+                            Some(planned_ckpt.clone()),
+                            0,
+                            true,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
                 }
                 continue;
             }
 
             // When not mid-flat-dir and not descending through an ancestor of a deeper cursor,
             // single-pass probe+scan nested directories that fit inside `window_limit`, coalescing
-            // consecutive small sibling subtrees into one rolling batch to eliminate double scans,
-            // `O(K^2)` parent sibling scans, and per-tiny-folder worker pipeline drains.
+            // consecutive small sibling subtrees into byte- and entry-bounded slices while heavy
+            // uploads stream concurrently through `BackupHeavyTransferPipeline`.
             let resuming_flat_here =
-                checkpoint.active_flat_dir.as_deref() == Some(dir_rel.as_str());
+                planned_ckpt.active_flat_dir.as_deref() == Some(dir_rel.as_str());
             if resume_action == BackupResumeDirAction::ProcessNormally && !resuming_flat_here {
                 let db_count = match self.store.count_tracked_items_under_prefix_capped(
                     root.id,
@@ -1241,7 +1864,10 @@ impl SyncEngine {
                 ) {
                     Ok(c) => c,
                     Err(err) => {
-                        stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                        pipeline
+                            .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                            .await;
+                        *checkpoint = pipeline.durable_ckpt().clone();
                         return Err(err.into());
                     }
                 };
@@ -1275,11 +1901,17 @@ impl SyncEngine {
                     {
                         Ok(Ok(res)) => res,
                         Ok(Err(err)) => {
-                            stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                            pipeline
+                                .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                                .await;
+                            *checkpoint = pipeline.durable_ckpt().clone();
                             return Err(err);
                         }
                         Err(e) => {
-                            stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                            pipeline
+                                .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                                .await;
+                            *checkpoint = pipeline.durable_ckpt().clone();
                             return Err(ReconcileError::Io(io::Error::other(e.to_string())));
                         }
                     }
@@ -1287,12 +1919,19 @@ impl SyncEngine {
 
                 if let SubtreeProbeResult::Small(scan_out) = probe_res {
                     let subtree_cost = scan_out.entries.len().max(db_count);
+                    let subtree_bytes: u64 = scan_out.entries.iter().map(|e| e.size).sum();
+                    let entry_cap = window_limit.clamp(1, MAX_COALESCED_SMALL_BATCH_ENTRIES);
                     if !stream_state.pending_small.prefixes.is_empty()
                         && (stream_state
                             .pending_small
                             .total_cost
                             .saturating_add(subtree_cost)
-                            > window_limit
+                            > entry_cap
+                            || stream_state
+                                .pending_small
+                                .total_bytes
+                                .saturating_add(subtree_bytes)
+                                > MAX_COALESCED_SMALL_BATCH_BYTES
                             || stream_state.pending_small.prefixes.len()
                                 >= MAX_COALESCED_SMALL_PREFIXES)
                     {
@@ -1303,9 +1942,10 @@ impl SyncEngine {
                                 top_dir,
                                 trust_inodes,
                                 base_ignore,
-                                checkpoint,
+                                &mut planned_ckpt,
                                 ckpt_key,
                                 &mut stream_state,
+                                &mut pipeline,
                                 remaining_delete_budget,
                                 false,
                                 cancel,
@@ -1313,7 +1953,28 @@ impl SyncEngine {
                             )
                             .await?
                         {
+                            *checkpoint = pipeline.durable_ckpt().clone();
                             return Ok(breaker);
+                        }
+                        if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+                            pipeline
+                                .yield_and_drain_in_flight(self, ckpt_key, cancel)
+                                .await?;
+                            pipeline.take_totals_into(
+                                &mut stream_state.totals,
+                                &mut stream_state.root_may_have_rejected,
+                            );
+                            *checkpoint = pipeline.durable_ckpt().clone();
+                            if let Some(p) = yield_probe {
+                                p.mark_yielded();
+                            }
+                            tracing::info!(
+                                root = %root.name,
+                                unit = %top_dir,
+                                dir_cursor = ?checkpoint.active_unit_dir_cursor,
+                                "yielding backup time-slice at streaming subtree checkpoint so queued sibling roots can sync"
+                            );
+                            return Ok(stream_state.totals.into_report());
                         }
                     }
                     let pre_untracked = if db_count > 0 || stream_state.root_may_have_rejected {
@@ -1323,8 +1984,10 @@ impl SyncEngine {
                         {
                             Ok(r) => r,
                             Err(err) => {
-                                stream_state
-                                    .flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                                pipeline
+                                    .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                                    .await;
+                                *checkpoint = pipeline.durable_ckpt().clone();
                                 return Err(err);
                             }
                         };
@@ -1337,8 +2000,10 @@ impl SyncEngine {
                             match self.store.list_tracked_items_by_prefix(root.id, &dir_rel) {
                                 Ok(b) => b,
                                 Err(err) => {
-                                    stream_state
-                                        .flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                                    pipeline
+                                        .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                                        .await;
+                                    *checkpoint = pipeline.durable_ckpt().clone();
                                     return Err(err.into());
                                 }
                             };
@@ -1362,6 +2027,10 @@ impl SyncEngine {
                         .pending_small
                         .total_cost
                         .saturating_add(subtree_cost);
+                    stream_state.pending_small.total_bytes = stream_state
+                        .pending_small
+                        .total_bytes
+                        .saturating_add(subtree_bytes);
                     stream_state.pending_small.pre_untracked += pre_untracked;
                     stream_state.pending_small.last_dir_rel = Some(dir_rel);
                     continue;
@@ -1376,9 +2045,10 @@ impl SyncEngine {
                     top_dir,
                     trust_inodes,
                     base_ignore,
-                    checkpoint,
+                    &mut planned_ckpt,
                     ckpt_key,
                     &mut stream_state,
+                    &mut pipeline,
                     remaining_delete_budget,
                     true,
                     cancel,
@@ -1386,7 +2056,28 @@ impl SyncEngine {
                 )
                 .await?
             {
+                *checkpoint = pipeline.durable_ckpt().clone();
                 return Ok(breaker);
+            }
+            if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+                pipeline
+                    .yield_and_drain_in_flight(self, ckpt_key, cancel)
+                    .await?;
+                pipeline.take_totals_into(
+                    &mut stream_state.totals,
+                    &mut stream_state.root_may_have_rejected,
+                );
+                *checkpoint = pipeline.durable_ckpt().clone();
+                if let Some(p) = yield_probe {
+                    p.mark_yielded();
+                }
+                tracing::info!(
+                    root = %root.name,
+                    unit = %top_dir,
+                    dir_cursor = ?checkpoint.active_unit_dir_cursor,
+                    "yielding backup time-slice at streaming directory boundary so queued sibling roots can sync"
+                );
+                return Ok(stream_state.totals.into_report());
             }
 
             // Split directory `dir_rel`: scan ONLY its immediate children (zero-extra-syscall
@@ -1396,7 +2087,7 @@ impl SyncEngine {
             let scan_root_dir = root_dir.to_path_buf();
             let scan_dir_rel = dir_rel.clone();
             let scan_parent_ignore = Arc::clone(&parent_ignore);
-            let (dir_ignore, direct_scan) = tokio::task::spawn_blocking(move || {
+            let (dir_ignore, direct_scan) = match tokio::task::spawn_blocking(move || {
                 scan_local_direct_children_with_parent_ignore(
                     &scan_root_dir,
                     &scan_dir_rel,
@@ -1412,8 +2103,30 @@ impl SyncEngine {
                 )
             })
             .await
-            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
-            check_cancelled(cancel)?;
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    pipeline
+                        .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                        .await;
+                    *checkpoint = pipeline.durable_ckpt().clone();
+                    return Err(err);
+                }
+                Err(e) => {
+                    pipeline
+                        .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                        .await;
+                    *checkpoint = pipeline.durable_ckpt().clone();
+                    return Err(ReconcileError::Io(io::Error::other(e.to_string())));
+                }
+            };
+            if let Err(err) = check_cancelled(cancel) {
+                pipeline
+                    .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                    .await;
+                *checkpoint = pipeline.durable_ckpt().clone();
+                return Err(err);
+            }
 
             if !direct_scan.unreadable_prefixes.is_empty() {
                 log_unreadable_scan_prefixes(
@@ -1427,12 +2140,22 @@ impl SyncEngine {
                     .any(|p| p == &dir_rel)
                 {
                     // Directory itself is unreadable: preserve tracked items inside it and move on.
-                    checkpoint.active_unit_dir_cursor = Some(dir_rel);
-                    checkpoint.active_unit_cursor_children_pending = false;
-                    checkpoint.active_flat_dir = None;
-                    checkpoint.active_flat_file_cursor = None;
-                    self.save_backup_checkpoint(ckpt_key, checkpoint)?;
-                    stream_state.mark_checkpoint_saved();
+                    planned_ckpt.active_unit_dir_cursor = Some(dir_rel);
+                    planned_ckpt.active_unit_cursor_children_pending = false;
+                    planned_ckpt.active_flat_dir = None;
+                    planned_ckpt.active_flat_file_cursor = None;
+                    pipeline
+                        .enqueue_slice(
+                            self,
+                            ckpt_key,
+                            Vec::new(),
+                            Some(planned_ckpt.clone()),
+                            0,
+                            true,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
                     continue;
                 }
             }
@@ -1449,8 +2172,21 @@ impl SyncEngine {
             local_subdirs.sort_by(|a, b| cmp_rel_path_components(a, b));
 
             if resume_action == BackupResumeDirAction::ProcessNormally {
+                // If `dir_rel` was previously tracked as a File (File -> Folder swap), drain
+                // in-flight heavy uploads first before replacing the remote file with a folder.
+                if let Ok(Some(existing_item)) =
+                    self.store.get_tracked_item_by_rel_path(root.id, &dir_rel)
+                {
+                    if existing_item.item_type == ItemType::File {
+                        if let Err(err) = pipeline.drain_all(self, ckpt_key, cancel, progress).await
+                        {
+                            *checkpoint = pipeline.durable_ckpt().clone();
+                            return Err(err);
+                        }
+                    }
+                }
                 // 1. Ensure `dir_rel` itself exists on Box & in SQLite before uploading children.
-                let (dir_box_id_opt, ensure_rep) = self
+                let (dir_box_id_opt, ensure_rep) = match self
                     .ensure_backup_split_dir_tracked(
                         root,
                         root_dir,
@@ -1461,20 +2197,44 @@ impl SyncEngine {
                         cancel,
                         progress,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        pipeline
+                            .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                            .await;
+                        *checkpoint = pipeline.durable_ckpt().clone();
+                        return Err(err);
+                    }
+                };
                 if let Some(breaker) = stream_state.totals.add_completed(ensure_rep) {
+                    pipeline
+                        .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                        .await;
+                    *checkpoint = pipeline.durable_ckpt().clone();
                     return Ok(breaker);
                 }
                 let Some(dir_box_id) = dir_box_id_opt else {
                     // Folder creation rejected (e.g. 403 read-only parent) or folder vanished:
                     // do not descend into its files or child subdirectories.
                     stream_state.root_may_have_rejected = true;
-                    checkpoint.active_unit_dir_cursor = Some(dir_rel);
-                    checkpoint.active_unit_cursor_children_pending = false;
-                    checkpoint.active_flat_dir = None;
-                    checkpoint.active_flat_file_cursor = None;
-                    self.save_backup_checkpoint(ckpt_key, checkpoint)?;
-                    stream_state.mark_checkpoint_saved();
+                    planned_ckpt.active_unit_dir_cursor = Some(dir_rel);
+                    planned_ckpt.active_unit_cursor_children_pending = false;
+                    planned_ckpt.active_flat_dir = None;
+                    planned_ckpt.active_flat_file_cursor = None;
+                    pipeline
+                        .enqueue_slice(
+                            self,
+                            ckpt_key,
+                            Vec::new(),
+                            Some(planned_ckpt.clone()),
+                            0,
+                            true,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
                     continue;
                 };
 
@@ -1513,17 +2273,41 @@ impl SyncEngine {
                     .store
                     .list_direct_tracked_subfolders(root.id, &dir_rel)?;
                 for sub in direct_tracked_subfolders {
-                    check_cancelled(cancel)?;
+                    if let Err(err) = check_cancelled(cancel) {
+                        pipeline
+                            .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                            .await;
+                        *checkpoint = pipeline.durable_ckpt().clone();
+                        return Err(err);
+                    }
                     if dir_ignore.is_box_id_excluded(&sub.box_id)
-                        || dir_ignore.should_ignore_local(&sub.rel_path, true)
+                        || dir_ignore.should_ignore_local_dir_on_disk(
+                            &sub.rel_path,
+                            &root_dir.join(&sub.rel_path),
+                        )
                     {
-                        let rep = self
+                        let rep = match self
                             .untrack_ignored_async(root.id, root_dir, Some(&sub.rel_path), &[])
-                            .await?;
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                pipeline
+                                    .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                                    .await;
+                                *checkpoint = pipeline.durable_ckpt().clone();
+                                return Err(err);
+                            }
+                        };
                         stream_state.totals.actions_executed +=
                             rep.untracked_files + rep.untracked_folders;
                     } else if !local_subdir_set.contains(sub.rel_path.as_str()) {
-                        let rep = self
+                        if let Err(err) = pipeline.drain_all(self, ckpt_key, cancel, progress).await
+                        {
+                            *checkpoint = pipeline.durable_ckpt().clone();
+                            return Err(err);
+                        }
+                        let rep = match self
                             .reconcile_missing_backup_folder(
                                 root,
                                 root_dir,
@@ -1534,22 +2318,42 @@ impl SyncEngine {
                                 cancel,
                                 progress,
                             )
-                            .await?;
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                pipeline
+                                    .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                                    .await;
+                                *checkpoint = pipeline.durable_ckpt().clone();
+                                return Err(err);
+                            }
+                        };
                         if let Some(breaker) = stream_state.totals.add_completed(rep) {
+                            *checkpoint = pipeline.durable_ckpt().clone();
                             return Ok(breaker);
                         }
                     }
                 }
 
-                // 4. Stream direct files of `dir_rel` in rolling `O(window_size)` windows.
-                //    Catches File -> Folder type-swaps BEFORE descending into child subdirs.
-                //    Pass `dir_ignore` directly so rolling windows reuse the already-layered
-                //    filter without re-walking ancestor `.boxignore` files on every window.
-                let files_rep = self
+                // 4. Stream direct files of `dir_rel` in rolling `O(window_size)` windows,
+                //    attaching Step 5's post-directory-files checkpoint cursor directly to the
+                //    final window so heavy uploads continue in the background while child subdirs
+                //    scan and upload small files concurrently.
+                let mut post_dir_files_ckpt = planned_ckpt.clone();
+                post_dir_files_ckpt.active_unit_dir_cursor = Some(dir_rel);
+                post_dir_files_ckpt.active_unit_cursor_children_pending = !local_subdirs.is_empty();
+                post_dir_files_ckpt.active_flat_dir = None;
+                post_dir_files_ckpt.active_flat_file_cursor = None;
+
+                let files_rep = match self
                     .reconcile_backup_dir_files_windowed(
                         root,
                         root_dir,
-                        &dir_rel,
+                        post_dir_files_ckpt
+                            .active_unit_dir_cursor
+                            .as_deref()
+                            .unwrap_or(""),
                         &dir_box_id,
                         trust_inodes,
                         base_ignore,
@@ -1557,13 +2361,30 @@ impl SyncEngine {
                         dir_files,
                         &direct_scan.unreadable_prefixes,
                         dir_case_collisions,
-                        checkpoint,
+                        &mut planned_ckpt,
                         ckpt_key,
+                        &mut pipeline,
+                        Some(post_dir_files_ckpt.clone()),
                         remaining_delete_budget,
+                        yield_probe,
                         cancel,
                         progress,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        pipeline
+                            .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                            .await;
+                        *checkpoint = pipeline.durable_ckpt().clone();
+                        return Err(err);
+                    }
+                };
+                pipeline.take_totals_into(
+                    &mut stream_state.totals,
+                    &mut stream_state.root_may_have_rejected,
+                );
                 if matches!(
                     &files_rep,
                     SyncRunReport::Completed {
@@ -1574,16 +2395,18 @@ impl SyncEngine {
                     stream_state.root_may_have_rejected = true;
                 }
                 if let Some(breaker) = stream_state.totals.add_completed(files_rep) {
+                    pipeline
+                        .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                        .await;
+                    *checkpoint = pipeline.durable_ckpt().clone();
                     return Ok(breaker);
                 }
+                if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                    *checkpoint = pipeline.durable_ckpt().clone();
+                    return Ok(stream_state.totals.into_report());
+                }
 
-                // 5. Checkpoint `dir_rel`'s own direct files complete before descending into subdirs.
-                checkpoint.active_unit_dir_cursor = Some(dir_rel);
-                checkpoint.active_unit_cursor_children_pending = !local_subdirs.is_empty();
-                checkpoint.active_flat_dir = None;
-                checkpoint.active_flat_file_cursor = None;
-                self.save_backup_checkpoint(ckpt_key, checkpoint)?;
-                stream_state.mark_checkpoint_saved();
+                planned_ckpt = post_dir_files_ckpt;
                 trim_allocator_heap();
             } else {
                 drop(dir_files);
@@ -1603,9 +2426,10 @@ impl SyncEngine {
                 top_dir,
                 trust_inodes,
                 base_ignore,
-                checkpoint,
+                &mut planned_ckpt,
                 ckpt_key,
                 &mut stream_state,
+                &mut pipeline,
                 remaining_delete_budget,
                 true,
                 cancel,
@@ -1613,8 +2437,21 @@ impl SyncEngine {
             )
             .await?
         {
+            pipeline
+                .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                .await;
+            *checkpoint = pipeline.durable_ckpt().clone();
             return Ok(breaker);
         }
+        if let Err(err) = pipeline.drain_all(self, ckpt_key, cancel, progress).await {
+            *checkpoint = pipeline.durable_ckpt().clone();
+            return Err(err);
+        }
+        pipeline.take_totals_into(
+            &mut stream_state.totals,
+            &mut stream_state.root_may_have_rejected,
+        );
+        *checkpoint = pipeline.durable_ckpt().clone();
         Ok(stream_state.totals.into_report())
     }
 
@@ -1626,18 +2463,18 @@ impl SyncEngine {
         top_dir: &str,
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
-        checkpoint: &mut BackupScanCheckpoint,
+        planned_ckpt: &mut BackupScanCheckpoint,
         ckpt_key: Option<&str>,
         stream_state: &mut StreamingUnitProgressState,
+        pipeline: &mut BackupHeavyTransferPipeline,
         remaining_delete_budget: &mut usize,
         force_save: bool,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<Option<SyncRunReport>, ReconcileError> {
         if stream_state.pending_small.prefixes.is_empty() {
-            if force_save && stream_state.ckpt_dirty {
-                self.save_backup_checkpoint(ckpt_key, checkpoint)?;
-                stream_state.mark_checkpoint_saved();
+            if force_save {
+                pipeline.advance_contiguous_cursor(self, ckpt_key, true)?;
             }
             return Ok(None);
         }
@@ -1659,7 +2496,9 @@ impl SyncEngine {
                     match self.store.list_rejected_uploads_by_prefix(root.id, pfx) {
                         Ok(rows) => existing_rejected.extend(rows),
                         Err(err) => {
-                            stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                            pipeline
+                                .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                                .await;
                             return Err(err.into());
                         }
                     }
@@ -1673,7 +2512,9 @@ impl SyncEngine {
             ) {
                 Ok(n) => n,
                 Err(err) => {
-                    stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                    pipeline
+                        .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                        .await;
                     return Err(err);
                 }
             }
@@ -1681,8 +2522,9 @@ impl SyncEngine {
             0
         };
 
+        let mut heavy_sink = DeferredHeavySliceSink::default();
         let rep = match self
-            .reconcile_backup_unit_slice_with_scope(
+            .reconcile_backup_unit_slice_with_scope_inner(
                 root,
                 root_dir,
                 trust_inodes,
@@ -1695,6 +2537,7 @@ impl SyncEngine {
                 RejectedScope::MultiplePrefixes(&batch.prefixes),
                 batch_case_collisions,
                 remaining_delete_budget,
+                Some(&mut heavy_sink),
                 cancel,
                 progress,
             )
@@ -1702,7 +2545,9 @@ impl SyncEngine {
         {
             Ok(r) => r,
             Err(err) => {
-                stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+                pipeline
+                    .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                    .await;
                 return Err(err);
             }
         };
@@ -1723,26 +2568,41 @@ impl SyncEngine {
         };
         stream_state.totals.actions_executed += batch.pre_untracked;
         if let Some(breaker) = stream_state.totals.add_completed(rep) {
-            stream_state.flush_dirty_checkpoint_on_exit(self, ckpt_key, checkpoint);
+            pipeline
+                .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                .await;
             return Ok(Some(breaker));
         }
 
-        checkpoint.active_unit_dir_cursor = batch.last_dir_rel;
-        checkpoint.active_unit_cursor_children_pending = false;
-        checkpoint.active_flat_dir = None;
-        checkpoint.active_flat_file_cursor = None;
-        stream_state.ckpt_dirty = true;
-        stream_state.actions_since_ckpt += batch_actions;
+        planned_ckpt.active_unit_dir_cursor = batch.last_dir_rel;
+        planned_ckpt.active_unit_cursor_children_pending = false;
+        planned_ckpt.active_flat_dir = None;
+        planned_ckpt.active_flat_file_cursor = None;
 
-        if force_save
-            || stream_state.actions_since_ckpt >= BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD
-            || stream_state.last_ckpt_save.elapsed() >= BACKUP_CHECKPOINT_SAVE_INTERVAL
+        if let Err(err) = pipeline
+            .enqueue_slice(
+                self,
+                ckpt_key,
+                heavy_sink.tasks,
+                Some(planned_ckpt.clone()),
+                batch_actions,
+                force_save,
+                cancel,
+                progress,
+            )
+            .await
         {
-            self.save_backup_checkpoint(ckpt_key, checkpoint)?;
-            stream_state.mark_checkpoint_saved();
-            if batch_actions > 0 {
-                trim_allocator_heap();
-            }
+            pipeline
+                .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                .await;
+            return Err(err);
+        }
+        pipeline.take_totals_into(
+            &mut stream_state.totals,
+            &mut stream_state.root_may_have_rejected,
+        );
+        if batch_actions > 0 && force_save {
+            trim_allocator_heap();
         }
 
         let unit_uploads_since_hb = stream_state
@@ -2115,9 +2975,12 @@ impl SyncEngine {
         mut dir_files: Vec<LocalSnapshotEntry>,
         unreadable_prefixes: &[String],
         initial_case_collisions: usize,
-        checkpoint: &mut BackupScanCheckpoint,
+        planned_ckpt: &mut BackupScanCheckpoint,
         ckpt_key: Option<&str>,
+        pipeline: &mut BackupHeavyTransferPipeline,
+        final_dir_cursor: Option<BackupScanCheckpoint>,
         remaining_delete_budget: &mut usize,
+        yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -2125,9 +2988,9 @@ impl SyncEngine {
         let window_size = self.backup_streaming_window_size.max(1);
         dir_files.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let resuming_here = checkpoint.active_flat_dir.as_deref() == Some(dir_rel);
+        let resuming_here = planned_ckpt.active_flat_dir.as_deref() == Some(dir_rel);
         let mut prev_name_bound: Option<String> = if resuming_here {
-            checkpoint.active_flat_file_cursor.clone()
+            planned_ckpt.active_flat_file_cursor.clone()
         } else {
             None
         };
@@ -2195,10 +3058,12 @@ impl SyncEngine {
                 0
             };
 
+            let mut heavy_sink = DeferredHeavySliceSink::default();
+            let mut fast_actions = 0usize;
             if !window_local.is_empty() || !window_baseline.is_empty() || window_case_collisions > 0
             {
                 let rep = self
-                    .reconcile_backup_unit_slice_with_scope(
+                    .reconcile_backup_unit_slice_with_scope_inner(
                         root,
                         root_dir,
                         trust_inodes,
@@ -2211,31 +3076,77 @@ impl SyncEngine {
                         rejected_scope,
                         window_case_collisions,
                         remaining_delete_budget,
+                        Some(&mut heavy_sink),
                         cancel,
                         progress,
                     )
                     .await?;
+                if let SyncRunReport::Completed {
+                    actions_executed, ..
+                } = &rep
+                {
+                    fast_actions = *actions_executed;
+                }
                 if let Some(breaker) = totals.add_completed(rep) {
                     return Ok(breaker);
                 }
             }
 
             if is_final_window {
+                if planned_ckpt.active_flat_dir.as_deref() == Some(dir_rel) {
+                    planned_ckpt.active_flat_dir = None;
+                    planned_ckpt.active_flat_file_cursor = None;
+                }
+                pipeline
+                    .enqueue_slice(
+                        self,
+                        ckpt_key,
+                        heavy_sink.tasks,
+                        final_dir_cursor.clone(),
+                        fast_actions,
+                        final_dir_cursor.is_some(),
+                        cancel,
+                        progress,
+                    )
+                    .await?;
                 break;
             }
 
             prev_name_bound = actual_upper;
-            checkpoint.active_flat_dir = Some(dir_rel.to_string());
-            checkpoint.active_flat_file_cursor = prev_name_bound.clone();
-            self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+            planned_ckpt.active_flat_dir = Some(dir_rel.to_string());
+            planned_ckpt.active_flat_file_cursor = prev_name_bound.clone();
+            pipeline
+                .enqueue_slice(
+                    self,
+                    ckpt_key,
+                    heavy_sink.tasks,
+                    Some(planned_ckpt.clone()),
+                    fast_actions,
+                    true,
+                    cancel,
+                    progress,
+                )
+                .await?;
             trim_allocator_heap();
             first_window = false;
+
+            if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+                pipeline
+                    .yield_and_drain_in_flight(self, ckpt_key, cancel)
+                    .await?;
+                if let Some(p) = yield_probe {
+                    p.mark_yielded();
+                }
+                tracing::info!(
+                    root = %root.name,
+                    flat_dir = %dir_rel,
+                    flat_cursor = ?pipeline.durable_ckpt().active_flat_file_cursor,
+                    "yielding backup time-slice at mid-directory window checkpoint so queued sibling roots can sync"
+                );
+                return Ok(totals.into_report());
+            }
         }
 
-        if checkpoint.active_flat_dir.as_deref() == Some(dir_rel) {
-            checkpoint.active_flat_dir = None;
-            checkpoint.active_flat_file_cursor = None;
-        }
         Ok(totals.into_report())
     }
 
@@ -2257,6 +3168,45 @@ impl SyncEngine {
         rejected_scope: RejectedScope<'_>,
         case_collisions_skipped: usize,
         remaining_delete_budget: &mut usize,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        self.reconcile_backup_unit_slice_with_scope_inner(
+            root,
+            root_dir,
+            trust_inodes,
+            base_ignore,
+            known_dir_ignore,
+            unit_baseline,
+            unit_local,
+            unreadable_prefixes,
+            folder_scope,
+            rejected_scope,
+            case_collisions_skipped,
+            remaining_delete_budget,
+            None,
+            cancel,
+            progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_backup_unit_slice_with_scope_inner(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        base_ignore: &IgnoreFilter,
+        known_dir_ignore: Option<&IgnoreFilter>,
+        unit_baseline: Vec<TrackedItem>,
+        unit_local: Vec<LocalSnapshotEntry>,
+        unreadable_prefixes: &[String],
+        folder_scope: FolderMapScope<'_>,
+        rejected_scope: RejectedScope<'_>,
+        case_collisions_skipped: usize,
+        remaining_delete_budget: &mut usize,
+        deferred_heavy_sink: Option<&mut DeferredHeavySliceSink>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -2305,9 +3255,16 @@ impl SyncEngine {
                         })
                 }
             };
+            let is_dir_item = base.item_type == ItemType::Folder;
             if eff_ignore.is_box_id_excluded(&base.box_id)
-                || eff_ignore
-                    .should_ignore_local(&base.rel_path, base.item_type == ItemType::Folder)
+                || eff_ignore.should_ignore_local(&base.rel_path, is_dir_item)
+                || (!local_by_rel.contains_key(base.rel_path.as_str())
+                    && eff_ignore.skips_detected_python_conda_envs()
+                    && eff_ignore.should_ignore_local_with_disk_root(
+                        root_dir,
+                        &base.rel_path,
+                        is_dir_item,
+                    ))
             {
                 scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
                 continue;
@@ -2626,13 +3583,14 @@ impl SyncEngine {
                     .count();
                 trim_allocator_heap();
                 let report = self
-                    .execute_plan_with_hooks_scoped(
+                    .execute_plan_with_hooks_scoped_and_heavy_sink(
                         root,
                         root_dir,
                         trust_inodes,
                         case_collisions_skipped,
                         filtered_actions,
                         folder_scope,
+                        deferred_heavy_sink,
                         cancel,
                         progress,
                     )

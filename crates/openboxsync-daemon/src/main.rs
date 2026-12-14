@@ -941,7 +941,21 @@ async fn async_main() -> Result<()> {
             init_daemon_logging_with_format(&paths, true, log_format)?;
             run_health_check(&paths).await
         }
-        Some(Commands::Status(args)) => run_status_command(&paths, args, print_status).await,
+        Some(Commands::Status(args)) => {
+            let allow_default_sys_fallback = cli.home.is_none()
+                && std::env::var_os("APPIMAGE").is_none()
+                && !paths.root().extension().is_some_and(|e| e == "home")
+                && std::env::var_os("OPENBOXSYNC_HOME").is_none()
+                && std::env::var_os("BOXSYNC_HOME").is_none();
+            run_status_command(
+                &paths,
+                system_mode,
+                allow_default_sys_fallback,
+                args,
+                print_status,
+            )
+            .await
+        }
         Some(Commands::Sync(args)) => {
             run_sync_command(&paths, args, cli.no_notifications, headless_mode).await
         }

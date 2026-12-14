@@ -5,7 +5,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 pub const DEFAULT_FAST_LANE_WORKERS: usize = 4;
-pub const DEFAULT_HEAVY_LANE_WORKERS: usize = 2;
+pub const DEFAULT_HEAVY_LANE_WORKERS: usize = 4;
 pub const DEFAULT_HEAVY_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Thread-safe cooperative cancellation signal usable in both async (`tokio::select!`)

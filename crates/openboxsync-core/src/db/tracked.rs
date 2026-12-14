@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedItem {
@@ -1591,11 +1592,16 @@ impl StateStore {
                 session.updated_at,
             ],
         )?;
+        self.may_have_transfer_sessions
+            .store(true, Ordering::Release);
         Ok(())
     }
 
     /// Lists `local_temp_path` entries for transfer sessions that are NOT expired as of `now`.
     pub fn list_active_temp_paths(&self, now: DateTime<Utc>) -> Result<Vec<String>, DbError> {
+        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT local_temp_path, expires_at
@@ -1622,6 +1628,9 @@ impl StateStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<TransferSession>, DbError> {
+        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
@@ -1632,7 +1641,9 @@ impl StateStore {
         )?;
         let mut rows = stmt.query([])?;
         let mut active = Vec::new();
+        let mut saw_any = false;
         while let Some(row) = rows.next()? {
+            saw_any = true;
             let session = row_to_transfer_session(row)?;
             let is_active = DateTime::parse_from_rfc3339(&session.expires_at)
                 .map(|dt| dt.with_timezone(&Utc) > now)
@@ -1640,6 +1651,10 @@ impl StateStore {
             if is_active {
                 active.push(session);
             }
+        }
+        if !saw_any {
+            self.may_have_transfer_sessions
+                .store(false, Ordering::Release);
         }
         Ok(active)
     }
@@ -1673,11 +1688,27 @@ impl StateStore {
     }
 
     pub fn delete_transfer_session(&self, session_id: &str) -> Result<bool, DbError> {
+        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let conn = self.lock_conn();
         let changed = conn.execute(
             "DELETE FROM transfer_sessions WHERE session_id = ?1;",
             [session_id],
         )?;
+        if changed > 0 {
+            let any_left: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM transfer_sessions LIMIT 1);",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(true);
+            if !any_left {
+                self.may_have_transfer_sessions
+                    .store(false, Ordering::Release);
+            }
+        }
         Ok(changed > 0)
     }
 
@@ -1708,6 +1739,9 @@ impl StateStore {
         direction: TransferDirection,
         now: DateTime<Utc>,
     ) -> Result<Option<TransferSession>, DbError> {
+        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
@@ -1738,6 +1772,9 @@ impl StateStore {
         rel_path_prefix: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
+        if !self.may_have_transfer_sessions.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let conn = self.lock_conn();
         let mut out = Vec::new();
         if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {

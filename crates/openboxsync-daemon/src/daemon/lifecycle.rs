@@ -426,6 +426,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         .clone()
         .unwrap_or_else(|| openboxsync_core::APP_VERSION.to_string());
 
+    let initial_last_sync_at = store.load_persisted_last_sync_at().ok().flatten();
     let ops = Arc::new(OperationCoordinator::new(Arc::clone(&store)));
     let controller = Arc::new(DaemonController {
         paths: config.paths.clone(),
@@ -451,7 +452,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             auth_configured: auth.is_some(),
             auth_health: report.auth_health.clone(),
             recovery_issues: recovery_issues.clone(),
-            last_sync_at: None,
+            last_sync_at: initial_last_sync_at,
             last_error: initial_last_error,
         })),
         sync_lock: Arc::new(Mutex::new(())),
@@ -1658,6 +1659,15 @@ impl DaemonController {
             ));
             let circuit_breaker = load_circuit_breaker_report(&store);
 
+            let effective_last_sync_at = match (
+                store.load_persisted_last_sync_at().ok().flatten(),
+                last_sync_at,
+            ) {
+                (Some(db_ts), Some(mem_ts)) => Some(db_ts.max(mem_ts)),
+                (Some(db_ts), None) => Some(db_ts),
+                (None, mem_opt) => mem_opt,
+            };
+
             let status = DaemonStatus {
                 pid: std::process::id(),
                 version: Some(current_version),
@@ -1690,7 +1700,7 @@ impl DaemonController {
                 update_status,
                 transfer_settings,
                 api_telemetry,
-                last_sync_at,
+                last_sync_at: effective_last_sync_at,
                 last_error,
             };
             if system_mode {
@@ -2277,8 +2287,10 @@ impl DaemonController {
                         });
                         self.process_sync_report(root.id, report).await;
                         {
+                            let now_ts = format_utc(Utc::now());
+                            let _ = self.store.set_persisted_last_sync_at(&now_ts);
                             let mut st = self.state.lock().await;
-                            st.last_sync_at = Some(format_utc(Utc::now()));
+                            st.last_sync_at = Some(now_ts);
                             if !st.paused {
                                 st.phase = compute_active_phase(&st.auth_health, true, false);
                             }
@@ -2456,8 +2468,10 @@ impl DaemonController {
                     details_json: None,
                 });
                 {
+                    let now_ts = format_utc(Utc::now());
+                    let _ = self.store.set_persisted_last_sync_at(&now_ts);
                     let mut st = self.state.lock().await;
-                    st.last_sync_at = Some(format_utc(Utc::now()));
+                    st.last_sync_at = Some(now_ts);
                     st.phase = compute_active_phase(&st.auth_health, true, false);
                 }
                 for prefix in &prefixes {

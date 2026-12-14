@@ -122,7 +122,7 @@ where
         if !is_dir && !meta.is_file() {
             return Ok(LocalScanOutput::default());
         }
-        if start_ignore.should_ignore_local(&norm_start, is_dir) {
+        if start_ignore.should_ignore_local_with_disk_root(root_dir, &norm_start, is_dir) {
             return Ok(LocalScanOutput::default());
         }
 
@@ -624,7 +624,12 @@ pub(super) fn probe_backup_top_level_units(
             if !is_dir && !ft.is_file() {
                 continue;
             }
-            if dir_ignore.should_ignore_local(&rel, is_dir) {
+            let entry_path = entry.path();
+            if if is_dir {
+                dir_ignore.should_ignore_local_dir_on_disk(&rel, &entry_path)
+            } else {
+                dir_ignore.should_ignore_local(&rel, false)
+            } {
                 continue;
             }
             counted += 1;
@@ -632,7 +637,7 @@ pub(super) fn probe_backup_top_level_units(
                 return Ok(true);
             }
             if is_dir {
-                queue.push_back((entry.path(), rel, Arc::clone(&dir_ignore)));
+                queue.push_back((entry_path, rel, Arc::clone(&dir_ignore)));
             }
         }
     }
@@ -729,7 +734,12 @@ pub(super) fn probe_subtree_exceeds_limit_with_parent_ignore(
             if !is_dir && !ft.is_file() {
                 continue;
             }
-            if dir_ignore.should_ignore_local(&rel, is_dir) {
+            let entry_path = entry.path();
+            if if is_dir {
+                dir_ignore.should_ignore_local_dir_on_disk(&rel, &entry_path)
+            } else {
+                dir_ignore.should_ignore_local(&rel, false)
+            } {
                 continue;
             }
             counted += 1;
@@ -737,7 +747,7 @@ pub(super) fn probe_subtree_exceeds_limit_with_parent_ignore(
                 return Ok(true);
             }
             if is_dir {
-                queue.push_back((entry.path(), rel, Arc::clone(&dir_ignore)));
+                queue.push_back((entry_path, rel, Arc::clone(&dir_ignore)));
             }
         }
     }
@@ -791,7 +801,7 @@ where
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(SubtreeProbeResult::Small(LocalScanOutput::default()));
     }
-    if start_ignore.should_ignore_local(norm_start, true) {
+    if start_ignore.should_ignore_local_dir_on_disk(norm_start, &full_start) {
         return Ok(SubtreeProbeResult::Small(LocalScanOutput::default()));
     }
 
@@ -1003,7 +1013,11 @@ where
                 if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
                     continue;
                 }
-                if dir_ignore.should_ignore_local(&rel_path, ft.is_dir()) {
+                if if ft.is_dir() {
+                    dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
+                } else {
+                    dir_ignore.should_ignore_local(&rel_path, false)
+                } {
                     continue;
                 }
                 let (size, mtime_ns) = fs::symlink_metadata(to_os_fs_path(&full_path))
@@ -1041,7 +1055,11 @@ where
             if !is_dir && !ft.is_file() {
                 continue;
             }
-            if dir_ignore.should_ignore_local(&rel_path, is_dir) {
+            if if is_dir {
+                dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
+            } else {
+                dir_ignore.should_ignore_local(&rel_path, false)
+            } {
                 continue;
             }
             if is_dir && !trust_posix_inodes {
@@ -1086,7 +1104,11 @@ where
         if !is_dir && !meta.is_file() {
             continue;
         }
-        if dir_ignore.should_ignore_local(&rel_path, is_dir) {
+        if if is_dir {
+            dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
+        } else {
+            dir_ignore.should_ignore_local(&rel_path, false)
+        } {
             continue;
         }
 
@@ -1638,10 +1660,19 @@ pub fn find_newly_unignored_local_prefixes_with_old_boxignores(
             if is_symlink || (!is_dir && !is_file) {
                 continue;
             }
-            if new_f.should_ignore_local(&child_rel, is_dir) {
+            let entry_path = entry.path();
+            if if is_dir {
+                new_f.should_ignore_local_dir_on_disk(&child_rel, &entry_path)
+            } else {
+                new_f.should_ignore_local(&child_rel, false)
+            } {
                 continue;
             }
-            if old_f.should_ignore_local(&child_rel, is_dir) {
+            if if is_dir {
+                old_f.should_ignore_local_dir_on_disk(&child_rel, &entry_path)
+            } else {
+                old_f.should_ignore_local(&child_rel, false)
+            } {
                 if cur_rel.is_empty() && !is_dir {
                     shallow_root = true;
                 }
@@ -1649,7 +1680,7 @@ pub fn find_newly_unignored_local_prefixes_with_old_boxignores(
                 continue;
             }
             if is_dir {
-                stack.push((entry.path(), child_rel, old_f.clone(), new_f.clone()));
+                stack.push((entry_path, child_rel, old_f.clone(), new_f.clone()));
             }
         }
     }
@@ -1798,7 +1829,11 @@ pub(super) fn any_inode_present_in_root(
             } else {
                 format!("{dir_rel}/{name}")
             };
-            if dir_ignore.should_ignore_local(&rel_path, is_dir) {
+            if if is_dir {
+                dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
+            } else {
+                dir_ignore.should_ignore_local(&rel_path, false)
+            } {
                 continue;
             }
             if let Some(id) = file_identity_for_path(&full_path, Some(&meta)) {

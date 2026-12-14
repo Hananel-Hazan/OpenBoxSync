@@ -313,6 +313,9 @@ pub(super) enum CoordinatedOutcome {
         message: String,
     },
     BackgroundCompleted,
+    /// Cooperative checkpoint yield during a multi-hour `BackupUploadOnly` pass so queued sibling
+    /// roots receive fair sync turns without losing any checkpointed progress.
+    BackgroundYieldedAtCheckpoint,
     PreemptedOrCancelled,
     BackgroundTransientError(String),
     /// Transient background failure after verified forward progress (e.g. files uploaded or

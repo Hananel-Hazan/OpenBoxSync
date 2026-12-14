@@ -7,6 +7,16 @@
 
 ---
 
+## [0.5.18] — 2026-12-13
+
+### Highlights
+- **Cross-Slice Fast+Heavy Backup Pipelining & 2x Heavy-Lane Throughput (`reconciler/backup_chunked.rs`, `reconciler/executor.rs`, `queue.rs`, `transfers.rs`):** Added `BackupHeavyTransferPipeline` with strictly contiguous FIFO `BackupScanCheckpoint` cursor advancement plus byte- and entry-bounded subtree coalescing (`512 MiB` / `1,024` entries), decoupling `>= 20 MiB` chunked uploads from `< 20 MiB` fast-lane batches and directory scans so small-file workers no longer sit idle at per-batch barriers during mixed large-array backups. Raised default heavy-lane concurrency from `2` to `4` workers and increased single-pass chunk reader lookahead to `2` parts to overlap `create_upload_session` and `commit_upload_session` round-trips cleanly on gigabit links.
+- **Zero-Write Short Chunked Upload Sessions & Lock-Free `transfer_sessions` Fast Path (`transfers.rs`, `db/tracked.rs`):** Deferred SQLite `transfer_sessions` persistence on brand-new chunked uploads until `>= 16` parts (`128 MiB`) or `>= 12 s` elapsed (running periodic checkpoints off Tokio HTTP/2 workers via `spawn_blocking`, while unconditionally persisting any interrupted or errored session with `>= 1` completed part and short-circuiting empty-table probes via an atomic `may_have_transfer_sessions` hint), eliminating `5` synchronous SQLite write transactions per short chunked file on SSD state drives.
+- **Fair Multi-Root Backup Time-Slicing, Full-Order Startup Queue Resequencing & Persisted `last_sync_at` (`daemon/scheduler.rs`, `db/mod.rs`, `cli_headless.rs`, `service.rs`):** Added cooperative checkpoint-boundary `BackupYieldProbe` rotation (`45`-minute fair time-slices with zero wasted in-flight bytes via `rotate_pending_operation_to_tail`) and `resequence_queued_operations_in_order` on startup so multi-terabyte backup volumes never starve sibling roots across days or restarts. Fixed non-root `openboxsync --system status [--check] [--json]` (and bare `openboxsync status` on headless servers) to fall back cleanly to world-readable `public-status.json` with OS PID liveness verification (`is_process_pid_alive`), and persisted `last_sync_at` in SQLite across daemon restarts.
+- **Automatic Custom Python (`pyvenv.cfg`) & Conda (`conda-meta/`) Virtual-Environment Detection + Checkpoint Preset-Upgrade Sweep (`ignore.rs`, `db/ignore.rs`, `reconciler/{scanner,planner,backup_chunked}.rs`, `watcher.rs`):** When `env_and_system_caches` is enabled, OpenBoxSync now automatically detects and skips custom-named Python virtual environments (`pyvenv.cfg`) and Conda/Mamba environments (`conda-meta/` layout markers) anywhere on disk while keeping sibling project source code and honoring `!env_dir/` overrides in `.boxignore`, adds container/ML/compiler cache patterns (`**/.nimby/`, `**/.cellpose/models/`, `**/.local/share/docker/`, `**/.local/share/containers/`, `**/.apptainer/cache/`, `**/.singularity/cache/`), and runs a one-time `CURRENT_IGNORE_PRESET_GENERATION` untrack sweep across active backup checkpoints on binary upgrades.
+
+---
+
 ## [0.5.17] — 2026-12-13
 
 ### Highlights

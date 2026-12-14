@@ -23,6 +23,20 @@ pub(super) const UPLOAD_DB_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(
 pub(super) const UPLOAD_HEARTBEAT_LOG_INTERVAL: Duration = Duration::from_secs(300);
 pub(super) const UPLOAD_HEARTBEAT_LOG_ITEMS: usize = 2_000;
 
+/// Self-contained heavy-lane (`>= 20 MiB`) upload descriptor deferred from a streaming backup slice
+/// so fast-lane (`< 20 MiB`) files and directory scans advance across slices without stalling at a
+/// per-slice barrier while heavy workers stream multi-gigabyte uploads concurrently.
+pub(super) struct DeferredHeavyUploadTask {
+    pub(super) action: SyncAction,
+    pub(super) folder_map: Arc<HashMap<String, String>>,
+    pub(super) rejected_file_rels: Arc<HashSet<String>>,
+}
+
+#[derive(Default)]
+pub(super) struct DeferredHeavySliceSink {
+    pub(super) tasks: Vec<DeferredHeavyUploadTask>,
+}
+
 impl SyncEngine {
     pub(super) fn sync_scan_warnings(
         &self,
@@ -262,6 +276,33 @@ impl SyncEngine {
         case_collisions_skipped: usize,
         actions: Vec<SyncAction>,
         folder_map_scope: FolderMapScope<'_>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        self.execute_plan_with_hooks_scoped_and_heavy_sink(
+            root,
+            root_dir,
+            trust_inodes,
+            case_collisions_skipped,
+            actions,
+            folder_map_scope,
+            None,
+            cancel,
+            progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_plan_with_hooks_scoped_and_heavy_sink(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        trust_inodes: bool,
+        case_collisions_skipped: usize,
+        actions: Vec<SyncAction>,
+        folder_map_scope: FolderMapScope<'_>,
+        deferred_heavy_sink: Option<&mut DeferredHeavySliceSink>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -1737,8 +1778,6 @@ impl SyncEngine {
         // Execute file transfers via Two-Lane Executor using lazy on-demand future construction
         // and streaming result tallying so multi-million-file syncs keep at most O(workers)
         // futures in RAM instead of pre-allocating gigabytes of unpolled async state machines.
-        let total_transfers = runnable_transfers.len();
-        let completed_transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let shared_folder_map = Arc::new(folder_id_map);
         let shared_root_box_folder_id: Arc<str> = Arc::from(root.box_folder_id.as_str());
         let shared_root_dir: Arc<Path> = Arc::from(root_dir);
@@ -1746,36 +1785,6 @@ impl SyncEngine {
         let shared_policy = Arc::new(self.policy.clone());
         let root_id = root.id;
         let root_sync_mode = root.sync_mode;
-
-        let lane_items = runnable_transfers.into_iter().map(|action| {
-            let lane = match &action {
-                SyncAction::UploadNewFile { local, .. }
-                | SyncAction::UploadFileVersion { local, .. } => {
-                    self.executor.lane_for_size(local.size)
-                }
-                SyncAction::DownloadFile { remote } => self.executor.lane_for_size(remote.size),
-                SyncAction::ResolveSmallConflict { remote, .. } => {
-                    self.executor.lane_for_size(remote.size)
-                }
-                _ => TransferLane::Fast,
-            };
-            (lane, action)
-        });
-
-        let batch_cancel = CancelSignal::new();
-        let _cancel_forwarder = cancel.map(|ext| {
-            if ext.is_cancelled() {
-                batch_cancel.cancel();
-                AbortHandleOnDrop(None)
-            } else {
-                let ext_c = ext.clone();
-                let bc_c = batch_cancel.clone();
-                AbortHandleOnDrop(Some(tokio::spawn(async move {
-                    ext_c.cancelled().await;
-                    bc_c.cancel();
-                })))
-            }
-        });
 
         let existing_rejected_file_rels: Arc<HashSet<String>> =
             Arc::new(if self.store.has_rejected_uploads_for_root(root.id)? {
@@ -1830,6 +1839,79 @@ impl SyncEngine {
             } else {
                 HashSet::new()
             });
+
+        let can_defer_heavy = delete_locals.is_empty() && delete_remotes.is_empty();
+        let mut lane_items: Vec<(TransferLane, SyncAction)> =
+            Vec::with_capacity(runnable_transfers.len());
+        match deferred_heavy_sink {
+            Some(sink) if can_defer_heavy => {
+                for action in runnable_transfers {
+                    let lane = match &action {
+                        SyncAction::UploadNewFile { local, .. }
+                        | SyncAction::UploadFileVersion { local, .. } => {
+                            self.executor.lane_for_size(local.size)
+                        }
+                        SyncAction::DownloadFile { remote } => {
+                            self.executor.lane_for_size(remote.size)
+                        }
+                        SyncAction::ResolveSmallConflict { remote, .. } => {
+                            self.executor.lane_for_size(remote.size)
+                        }
+                        _ => TransferLane::Fast,
+                    };
+                    if lane == TransferLane::Heavy
+                        && matches!(
+                            action,
+                            SyncAction::UploadNewFile { .. } | SyncAction::UploadFileVersion { .. }
+                        )
+                    {
+                        sink.tasks.push(DeferredHeavyUploadTask {
+                            action,
+                            folder_map: Arc::clone(&shared_folder_map),
+                            rejected_file_rels: Arc::clone(&existing_rejected_file_rels),
+                        });
+                    } else {
+                        lane_items.push((lane, action));
+                    }
+                }
+            }
+            _ => {
+                for action in runnable_transfers {
+                    let lane = match &action {
+                        SyncAction::UploadNewFile { local, .. }
+                        | SyncAction::UploadFileVersion { local, .. } => {
+                            self.executor.lane_for_size(local.size)
+                        }
+                        SyncAction::DownloadFile { remote } => {
+                            self.executor.lane_for_size(remote.size)
+                        }
+                        SyncAction::ResolveSmallConflict { remote, .. } => {
+                            self.executor.lane_for_size(remote.size)
+                        }
+                        _ => TransferLane::Fast,
+                    };
+                    lane_items.push((lane, action));
+                }
+            }
+        }
+
+        let total_transfers = lane_items.len();
+        let completed_transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let batch_cancel = CancelSignal::new();
+        let _cancel_forwarder = cancel.map(|ext| {
+            if ext.is_cancelled() {
+                batch_cancel.cancel();
+                AbortHandleOnDrop(None)
+            } else {
+                let ext_c = ext.clone();
+                let bc_c = batch_cancel.clone();
+                AbortHandleOnDrop(Some(tokio::spawn(async move {
+                    ext_c.cancelled().await;
+                    bc_c.cancel();
+                })))
+            }
+        });
 
         let mut saw_external_cancel = false;
         let mut first_fatal_err: Option<ReconcileError> = None;
@@ -3790,7 +3872,7 @@ pub(super) fn order_remote_moves(remote_moves: &mut [SyncAction]) {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_single_transfer_action(
     client: &BoxApiClient,
-    store: &StateStore,
+    store: &Arc<StateStore>,
     transfer_cfg: &TransferConfig,
     policy: &ReconcilePolicy,
     root_id: i64,
@@ -3813,6 +3895,7 @@ pub(super) async fn execute_single_transfer_action(
             let res = upload_file_smart_with_activity_mode(
                 client,
                 store,
+                Some(store),
                 &UploadRequest {
                     sync_root_id: root_id,
                     rel_path: &rel_path,
@@ -4166,6 +4249,7 @@ pub(super) async fn execute_single_transfer_action(
             let res = upload_file_smart_with_activity_mode(
                 client,
                 store,
+                Some(store),
                 &UploadRequest {
                     sync_root_id: root_id,
                     rel_path: &rel_path,

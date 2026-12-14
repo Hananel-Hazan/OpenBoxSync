@@ -1824,6 +1824,17 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        self.reconcile_local_full_disk_diff_with_yield_hooks(root, None, cancel, progress)
+            .await
+    }
+
+    pub async fn reconcile_local_full_disk_diff_with_yield_hooks(
+        &self,
+        root: &SyncRoot,
+        yield_probe: Option<&BackupYieldProbe>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
         if root.sync_mode == SyncMode::OnlineOnly {
             return Ok(SyncRunReport::empty_completed());
         }
@@ -1875,14 +1886,35 @@ impl SyncEngine {
             };
 
             if should_chunk {
+                let preset_gen_key = format!("ignore_preset_gen:{}", root.id);
+                let saved_gen = self.store.get_meta(&preset_gen_key)?;
+                let mut pre_untracked_actions = 0usize;
+                if saved_gen.as_deref() != Some(CURRENT_IGNORE_PRESET_GENERATION) {
+                    if self
+                        .store
+                        .count_tracked_items_for_root(root.id)
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        let untrack_rep = self
+                            .untrack_ignored_async(root.id, &root_dir, None, &[])
+                            .await?;
+                        pre_untracked_actions =
+                            untrack_rep.untracked_files + untrack_rep.untracked_folders;
+                    }
+                    let _ = self
+                        .store
+                        .set_meta(&preset_gen_key, CURRENT_IGNORE_PRESET_GENERATION);
+                }
                 return self
                     .reconcile_backup_upload_only_chunked_with_hooks(
                         root,
                         &root_dir,
                         trust_inodes,
-                        0,
+                        pre_untracked_actions,
                         &base_ignore,
                         existing_ckpt,
+                        yield_probe,
                         cancel,
                         progress,
                     )
@@ -2000,9 +2032,16 @@ impl SyncEngine {
                         ignore_for_rel_prefix(&root_dir, &base.rel_path, &base_ignore)
                     })
             };
+            let is_dir_item = base.item_type == ItemType::Folder;
             if eff_ignore.is_box_id_excluded(&base.box_id)
-                || eff_ignore
-                    .should_ignore_local(&base.rel_path, base.item_type == ItemType::Folder)
+                || eff_ignore.should_ignore_local(&base.rel_path, is_dir_item)
+                || (!local_by_rel.contains_key(base.rel_path.as_str())
+                    && eff_ignore.skips_detected_python_conda_envs()
+                    && eff_ignore.should_ignore_local_with_disk_root(
+                        &root_dir,
+                        &base.rel_path,
+                        is_dir_item,
+                    ))
             {
                 // Newly ignored by `.boxignore` or exclusion rule: untrack cleanly without
                 // fetching remotely (never emit DeleteRemote for ignored items).
@@ -3398,7 +3437,11 @@ impl SyncEngine {
                     continue;
                 }
                 if pfx_ignore.is_box_id_excluded(&tracked.box_id)
-                    || pfx_ignore.should_ignore_local(pfx, tracked.item_type == ItemType::Folder)
+                    || pfx_ignore.should_ignore_local_with_disk_root(
+                        &root_dir,
+                        pfx,
+                        tracked.item_type == ItemType::Folder,
+                    )
                 {
                     // Newly ignored item at `pfx`: omit from `remote_by_id` so 3-way reconciliation
                     // emits `UntrackItem` rather than `DeleteRemote`.

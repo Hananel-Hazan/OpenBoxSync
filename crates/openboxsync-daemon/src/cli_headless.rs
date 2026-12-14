@@ -28,6 +28,7 @@ use openboxsync_core::ipc::{
 };
 use openboxsync_core::logging::LogFormat;
 use openboxsync_core::paths::{write_file_atomic_preserve_dir, AppPaths, RealUserHome};
+use openboxsync_core::platform::is_process_pid_alive;
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
     clear_backup_scan_checkpoint, ConflictResolutionChoice, DeselectDirtyPolicy, ReconcilePolicy,
@@ -37,10 +38,11 @@ use openboxsync_core::restore::{
     execute_verified_restore, RestoreConflictPolicy, RestoreOptions, DEFAULT_RESTORE_CONCURRENCY,
 };
 use openboxsync_core::service::{
-    evaluate_daemon_health_check, install_systemd_user_service, query_systemd_user_service_status,
+    evaluate_daemon_health_check, evaluate_public_status_health_check,
+    install_systemd_user_service, query_systemd_user_service_status,
     render_system_backup_service_unit, render_user_service_unit, run_alert_hook_command,
-    uninstall_systemd_user_service, HealthCheckVerdict, ServiceStatusDto, SystemdServiceSpec,
-    HEALTH_EXIT_DAEMON_UNREACHABLE, SYSTEM_SERVICE_UNIT_NAME,
+    uninstall_systemd_user_service, HealthCheckVerdict, ServiceStatusDto, SystemBackupPublicStatus,
+    SystemdServiceSpec, HEALTH_EXIT_DAEMON_UNREACHABLE, SYSTEM_SERVICE_UNIT_NAME,
 };
 use openboxsync_core::startup::{
     effective_sync_root_path, initialize_sync_root, move_sync_root_local_dir,
@@ -185,8 +187,114 @@ pub struct StatusCommandArgs {
     pub json: bool,
 }
 
+pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: Option<&str>) {
+    println!("OpenBoxSync System Backup Status (Read-Only Public View — {UNOFFICIAL_NOTICE})");
+    if let Some(n) = note {
+        println!("  Note:             {n}");
+    }
+    if let Some(ref ver) = pub_status.version {
+        println!("  Version:          v{ver}");
+    }
+    println!("  PID:              {}", pub_status.pid);
+    println!("  Uptime:           {}s", pub_status.uptime_secs);
+    println!(
+        "  Phase:            {} (paused={})",
+        pub_status.phase.label(),
+        pub_status.paused
+    );
+    if let Some(ref reason) = pub_status.pause_reason {
+        println!("  Pause Reason:     {reason}");
+    }
+    println!(
+        "  In-Flight Lanes:  fast={}, heavy={}",
+        pub_status.fast_in_flight, pub_status.heavy_in_flight
+    );
+    if let Some(reqs) = pub_status.api_requests_total {
+        println!(
+            "  Box API Calls:    requests={}, 429s={}, retries={}",
+            reqs,
+            pub_status.api_rate_limited_total.unwrap_or(0),
+            pub_status.api_retries_total.unwrap_or(0)
+        );
+    }
+    if let Some(ref root) = pub_status.active_root {
+        let stage = pub_status.active_stage.as_deref().unwrap_or("syncing");
+        let batch_prog = match (pub_status.progress_done, pub_status.progress_total) {
+            (Some(d), Some(t)) if t > 0 => format!(" ({d}/{t} in current batch)"),
+            (Some(d), None) => format!(" ({d} done)"),
+            _ => String::new(),
+        };
+        let unit_prog = match (
+            pub_status.active_unit_completed,
+            pub_status.active_unit_total,
+        ) {
+            (Some(c), Some(t)) if t > 0 => format!(" [subtrees: {c}/{t}]"),
+            _ => String::new(),
+        };
+        println!("  Active Backup:    '{root}' — {stage}{batch_prog}{unit_prog}");
+    }
+    if pub_status.queued_operations_count > 0 {
+        println!(
+            "  Queued Jobs:      {} pending",
+            pub_status.queued_operations_count
+        );
+    }
+    println!("  Pending Conflicts:{}", pub_status.pending_conflicts);
+    if pub_status.rejected_uploads_count > 0 {
+        if let Some(ref by_reason) = pub_status.rejected_uploads_by_reason {
+            let parts: Vec<String> = by_reason.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            println!(
+                "  Skipped Uploads:  {} ({})",
+                pub_status.rejected_uploads_count,
+                parts.join(", ")
+            );
+        } else {
+            println!("  Skipped Uploads:  {}", pub_status.rejected_uploads_count);
+        }
+    }
+    if pub_status.warnings_count > 0 {
+        println!("  Warnings Count:   {}", pub_status.warnings_count);
+    }
+    if let Some(deletes) = pub_status.circuit_breaker_deletes {
+        println!(
+            "  Circuit Breaker:  {} missing file(s) in '{}' (limit={})",
+            deletes,
+            pub_status
+                .circuit_breaker_root
+                .as_deref()
+                .unwrap_or("backup root"),
+            pub_status.circuit_breaker_limit.unwrap_or(50)
+        );
+    }
+    if let Some(ref last) = pub_status.last_sync_at {
+        println!("  Last Sync:        {last}");
+    }
+    println!("  Updated At:       {}", pub_status.updated_at);
+    if !pub_status.roots.is_empty() {
+        println!("  Backup Roots:");
+        for r in &pub_status.roots {
+            let scan_txt = r.last_full_scan_at.as_deref().unwrap_or("in progress");
+            println!(
+                "    - [{}] {} (mode={:?}, tracked={}, last_full_scan={})",
+                if r.enabled { "enabled" } else { "disabled" },
+                r.name,
+                r.sync_mode,
+                r.tracked_items,
+                scan_txt
+            );
+        }
+    }
+}
+
+fn load_live_public_status(path: &Path) -> Option<SystemBackupPublicStatus> {
+    let pub_status = SystemBackupPublicStatus::load_from_path(path)?;
+    is_process_pid_alive(pub_status.pid).then_some(pub_status)
+}
+
 pub async fn run_status_command<F>(
     paths: &AppPaths,
+    system_mode: bool,
+    allow_default_system_fallback: bool,
     args: StatusCommandArgs,
     print_human_status: F,
 ) -> Result<()>
@@ -195,32 +303,76 @@ where
 {
     let sock = paths.socket_path();
     if !args.check {
-        let resp = IpcClient::send(&sock, &IpcRequest::Status)
-            .await
-            .with_context(|| {
-                format!("failed to contact OpenBoxSync daemon at {}", sock.display())
-            })?;
-        if args.json {
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            if matches!(resp, IpcResponse::Error { .. }) {
-                bail!("daemon returned an error");
+        match IpcClient::send(&sock, &IpcRequest::Status).await {
+            Ok(resp) => {
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    if matches!(resp, IpcResponse::Error { .. }) {
+                        bail!("daemon returned an error");
+                    }
+                    return Ok(());
+                }
+                match resp {
+                    IpcResponse::Ok(IpcPayload::Status(status)) => {
+                        print_human_status(&status);
+                        return Ok(());
+                    }
+                    IpcResponse::Error { code, message } => {
+                        bail!("daemon error [{code}]: {message}")
+                    }
+                    other => {
+                        println!("{}", serde_json::to_string_pretty(&other)?);
+                        return Ok(());
+                    }
+                }
             }
-            return Ok(());
-        }
-        match resp {
-            IpcResponse::Ok(IpcPayload::Status(status)) => {
-                print_human_status(&status);
-                return Ok(());
-            }
-            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
-            other => {
-                println!("{}", serde_json::to_string_pretty(&other)?);
-                return Ok(());
+            Err(ipc_err) => {
+                // 1. Same-profile public status fallback (e.g. non-root user running
+                //    `openboxsync --system status [--json]` when `/var/lib/openboxsync/run.sock`
+                //    is `0700` owned by the `openboxsync` service user).
+                if let Some(pub_status) = load_live_public_status(&paths.public_status_path()) {
+                    if args.json {
+                        println!("{}", serde_json::to_string_pretty(&pub_status)?);
+                    } else {
+                        print_public_system_status(&pub_status, None);
+                    }
+                    return Ok(());
+                }
+
+                // 2. Headless server convenience: when a non-root user runs bare `openboxsync status`
+                //    with no custom `--home`, no portable `.home`, and no personal `state.sqlite`
+                //    configured, display the active `--system` backup service status if running.
+                if !system_mode && allow_default_system_fallback && !args.json {
+                    let default_sys_pub =
+                        openboxsync_core::platform::default_system_state_root_path()
+                            .join(openboxsync_core::paths::PUBLIC_SYSTEM_STATUS_FILENAME);
+                    if let Some(pub_status) = load_live_public_status(&default_sys_pub) {
+                        if !paths.db_path().exists() {
+                            print_public_system_status(
+                                &pub_status,
+                                Some("No personal user daemon is configured; showing active system backup service (`--system`)."),
+                            );
+                            return Ok(());
+                        }
+                        return Err(ipc_err).with_context(|| {
+                            format!(
+                                "failed to contact personal OpenBoxSync daemon at {} (note: system backup service PID {} is active; run `openboxsync --system status` to inspect it)",
+                                sock.display(),
+                                pub_status.pid
+                            )
+                        });
+                    }
+                }
+
+                return Err(ipc_err).with_context(|| {
+                    format!("failed to contact OpenBoxSync daemon at {}", sock.display())
+                });
             }
         }
     }
 
     // `--check` health evaluation mode with deterministic exit codes (0, 2, 3, 4, 5).
+    let mut public_status_opt: Option<SystemBackupPublicStatus> = None;
     let (verdict, status_opt) = match IpcClient::send(&sock, &IpcRequest::Status).await {
         Ok(IpcResponse::Ok(IpcPayload::Status(status))) => {
             let v = evaluate_daemon_health_check(&status);
@@ -244,15 +396,33 @@ where
             },
             None,
         ),
-        Err(err) => (
-            HealthCheckVerdict {
-                healthy: false,
-                exit_code: HEALTH_EXIT_DAEMON_UNREACHABLE,
-                status_code: "daemon_unreachable".to_string(),
-                reason: format!("Daemon is not running at {}: {err}", sock.display()),
-            },
-            None,
-        ),
+        Err(err) => {
+            if let Some(pub_status) =
+                SystemBackupPublicStatus::load_from_path(&paths.public_status_path())
+            {
+                let alive = is_process_pid_alive(pub_status.pid);
+                if alive {
+                    let v = evaluate_public_status_health_check(&pub_status, true);
+                    public_status_opt = Some(pub_status);
+                    (v, None)
+                } else {
+                    (
+                        evaluate_public_status_health_check(&pub_status, false),
+                        None,
+                    )
+                }
+            } else {
+                (
+                    HealthCheckVerdict {
+                        healthy: false,
+                        exit_code: HEALTH_EXIT_DAEMON_UNREACHABLE,
+                        status_code: "daemon_unreachable".to_string(),
+                        reason: format!("Daemon is not running at {}: {err}", sock.display()),
+                    },
+                    None,
+                )
+            }
+        }
     };
 
     if !verdict.healthy {
@@ -263,13 +433,16 @@ where
     }
 
     if args.json {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "healthy": verdict.healthy,
             "exit_code": verdict.exit_code,
             "status_code": verdict.status_code,
             "reason": verdict.reason,
             "daemon_status": status_opt,
         });
+        if let Some(pub_st) = public_status_opt {
+            out["public_status"] = serde_json::to_value(pub_st)?;
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else if verdict.healthy {
         println!("OK [{}]: {}", verdict.status_code, verdict.reason);

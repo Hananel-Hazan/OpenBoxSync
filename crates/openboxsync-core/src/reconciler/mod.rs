@@ -37,7 +37,7 @@ use crate::db::{
 };
 use crate::ignore::{
     is_builtin_local_ignored_name, normalize_rel_path, GlobalIgnoreConfig, IgnoreFilter,
-    BOXIGNORE_FILENAME,
+    BOXIGNORE_FILENAME, CURRENT_IGNORE_PRESET_GENERATION,
 };
 use crate::ipc::{save_circuit_breaker_report, CircuitBreakerFolderSummary, CircuitBreakerReport};
 use crate::platform::{
@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
@@ -81,7 +81,42 @@ pub const DEFAULT_BACKUP_SUBTREE_CHECKPOINT_THRESHOLD: usize = 2_000;
 /// Subtrees exceeding this bound are split recursively into smaller subtrees and flat-directory
 /// rolling windows so RAM stays strictly `O(window)` even on multi-million-file / flat directories.
 pub const DEFAULT_BACKUP_STREAMING_WINDOW_SIZE: usize = 4_096;
+/// Default cooperative fair time-slice (`45` minutes) after which a multi-terabyte background
+/// backup pass yields cleanly at its next durable checkpoint boundary whenever another runnable
+/// sync root is waiting in `pending_operations`.
+pub const DEFAULT_BACKUP_FAIR_TIME_SLICE: Duration = Duration::from_secs(45 * 60);
 pub(super) const FOLDER_CREATE_DB_BATCH_SIZE: usize = 64;
+
+/// Cooperative checkpoint-boundary yield signal allowing multi-day `BackupUploadOnly` passes to
+/// rotate fairly across queued sibling roots without interrupting in-flight HTTP chunk uploads.
+pub struct BackupYieldProbe {
+    check: Arc<dyn Fn() -> bool + Send + Sync>,
+    yielded: AtomicBool,
+}
+
+impl BackupYieldProbe {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        Self {
+            check: Arc::new(f),
+            yielded: AtomicBool::new(false),
+        }
+    }
+
+    pub fn should_yield(&self) -> bool {
+        self.yielded.load(Ordering::Acquire) || (self.check)()
+    }
+
+    pub fn mark_yielded(&self) {
+        self.yielded.store(true, Ordering::Release);
+    }
+
+    pub fn did_yield(&self) -> bool {
+        self.yielded.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct SyncRunTotals {
@@ -792,6 +827,7 @@ pub struct SyncEngine {
     pub enforce_windows_filename_rules: bool,
     pub backup_subtree_checkpoint_threshold: usize,
     pub backup_streaming_window_size: usize,
+    pub backup_fair_time_slice: Duration,
 }
 
 impl SyncEngine {
@@ -813,6 +849,7 @@ impl SyncEngine {
             enforce_windows_filename_rules: cfg!(windows),
             backup_subtree_checkpoint_threshold: DEFAULT_BACKUP_SUBTREE_CHECKPOINT_THRESHOLD,
             backup_streaming_window_size: DEFAULT_BACKUP_STREAMING_WINDOW_SIZE,
+            backup_fair_time_slice: DEFAULT_BACKUP_FAIR_TIME_SLICE,
         }
     }
 
@@ -828,6 +865,11 @@ impl SyncEngine {
 
     pub fn with_backup_streaming_window_size(mut self, window: usize) -> Self {
         self.backup_streaming_window_size = window.max(1);
+        self
+    }
+
+    pub fn with_backup_fair_time_slice(mut self, time_slice: Duration) -> Self {
+        self.backup_fair_time_slice = time_slice;
         self
     }
 
@@ -866,6 +908,7 @@ impl SyncEngine {
             enforce_windows_filename_rules: self.enforce_windows_filename_rules,
             backup_subtree_checkpoint_threshold: self.backup_subtree_checkpoint_threshold,
             backup_streaming_window_size: self.backup_streaming_window_size,
+            backup_fair_time_slice: self.backup_fair_time_slice,
         }
     }
 

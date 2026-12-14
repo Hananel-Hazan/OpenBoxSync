@@ -8,6 +8,12 @@ use thiserror::Error;
 
 pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 
+/// Monotonic generation stamp for built-in ignore preset definitions. When a binary upgrade
+/// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
+/// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
+/// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v3";
+
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
     ".openboxsync-root",
@@ -119,7 +125,7 @@ impl IgnorePresetId {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
             }
             Self::EnvAndSystemCaches => {
-                "Skips reinstallable Conda/Mamba/toolchain installs, user .cache/, GPU shader/kernel caches (.nv/ComputeCache/, .triton/cache/), remote IDE servers (.vscode-server/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), browser/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
+                "Skips reinstallable Conda/Mamba/toolchain installs, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, remote IDE servers (.vscode-server/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), browser/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
             }
         }
     }
@@ -183,6 +189,12 @@ impl IgnorePresetId {
                 "**/.local/share/Trash/",
                 "**/.nv/ComputeCache/",
                 "**/.triton/cache/",
+                "**/.nimby/",
+                "**/.cellpose/models/",
+                "**/.local/share/docker/",
+                "**/.local/share/containers/",
+                "**/.apptainer/cache/",
+                "**/.singularity/cache/",
                 "**/.choosenim/toolchains/",
                 "**/.rustup/toolchains/",
                 "**/.cargo/registry/cache/",
@@ -310,6 +322,7 @@ pub struct IgnoreFilter {
     pattern_rules: Vec<CompiledPatternRule>,
     excluded_box_ids: HashSet<String>,
     excluded_rel_paths: HashSet<String>,
+    skip_detected_python_conda_envs: bool,
 }
 
 impl IgnoreFilter {
@@ -410,11 +423,21 @@ impl IgnoreFilter {
             }
         }
 
+        let skip_detected_python_conda_envs =
+            enabled_set.contains(&IgnorePresetId::EnvAndSystemCaches);
+
         Self {
             pattern_rules,
             excluded_box_ids,
             excluded_rel_paths,
+            skip_detected_python_conda_envs,
         }
+    }
+
+    /// Returns true when marker-based detection of custom-named Python (`pyvenv.cfg`) and
+    /// Conda/Mamba (`conda-meta/`) virtual environment directories is active.
+    pub fn skips_detected_python_conda_envs(&self) -> bool {
+        self.skip_detected_python_conda_envs
     }
 
     /// Returns true if `box_id` is explicitly excluded on this root via `ExclusionRuleType::BoxItemId`.
@@ -500,6 +523,72 @@ impl IgnoreFilter {
             return true;
         }
         self.matches_pattern_rules(&norm, name, is_dir)
+    }
+
+    /// Evaluates whether a local directory at `dir_disk_path` (whose ancestor directories were
+    /// already verified non-ignored during top-down traversal) should be skipped, combining
+    /// pattern/DB rules with marker-based Python (`pyvenv.cfg`) and Conda (`conda-meta/`)
+    /// virtual-environment detection when `EnvAndSystemCaches` is enabled.
+    ///
+    /// Explicit `!negation` rules matching `rel_path` (e.g. `!my_custom_env/` in `.boxignore`)
+    /// override marker-based virtual-environment skipping.
+    pub fn should_ignore_local_dir_on_disk(&self, rel_path: &str, dir_disk_path: &Path) -> bool {
+        if self.should_ignore_local(rel_path, true) {
+            return true;
+        }
+        if !self.skip_detected_python_conda_envs {
+            return false;
+        }
+        let norm = normalize_rel_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        let name = rel_basename(&norm);
+        if self.is_explicitly_unignored_by_negation(&norm, name, true) {
+            return false;
+        }
+        is_detected_python_or_conda_env_dir(dir_disk_path)
+    }
+
+    /// Evaluates whether an arbitrary scoped relative path `rel_path` inside `root_dir` should be
+    /// skipped, checking both `rel_path` itself and any enclosing custom-named Python/Conda
+    /// virtual-environment ancestor directory on disk when `EnvAndSystemCaches` is enabled.
+    pub fn should_ignore_local_with_disk_root(
+        &self,
+        root_dir: &Path,
+        rel_path: &str,
+        is_dir: bool,
+    ) -> bool {
+        if self.should_ignore_local(rel_path, is_dir) {
+            return true;
+        }
+        if !self.skip_detected_python_conda_envs {
+            return false;
+        }
+        let norm = normalize_rel_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        for (idx, byte) in norm.bytes().enumerate() {
+            if byte == b'/' {
+                let anc = &norm[..idx];
+                let anc_name = rel_basename(anc);
+                if !self.is_explicitly_unignored_by_negation(anc, anc_name, true)
+                    && is_detected_python_or_conda_env_dir(&root_dir.join(anc))
+                {
+                    return true;
+                }
+            }
+        }
+        if is_dir {
+            let name = rel_basename(&norm);
+            if !self.is_explicitly_unignored_by_negation(&norm, name, true)
+                && is_detected_python_or_conda_env_dir(&root_dir.join(&norm))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns true if a remote Box item should never be downloaded or persisted in SQLite.
@@ -702,6 +791,37 @@ impl IgnoreFilter {
         }
         (ignored, winning, saw_ignore)
     }
+
+    fn is_explicitly_unignored_by_negation(
+        &self,
+        norm_rel: &str,
+        name: &str,
+        is_dir: bool,
+    ) -> bool {
+        let (ignored, winning, _) = self.eval_single_target_detailed(norm_rel, name, is_dir);
+        !ignored && winning.is_some_and(|r| r.negated)
+    }
+}
+
+/// Detects whether `dir_disk_path` is the root of a Python virtual environment (`python -m venv`,
+/// `uv venv`, `virtualenv`, Poetry/Hatch/PDM via `pyvenv.cfg`) or a Conda/Mamba/Micromamba/Pixi
+/// environment (`conda create -p <dir>` via `conda-meta/` + environment layout markers).
+pub fn is_detected_python_or_conda_env_dir(dir_disk_path: &Path) -> bool {
+    let pyvenv_cfg = crate::platform::to_os_fs_path(&dir_disk_path.join("pyvenv.cfg"));
+    if fs::symlink_metadata(&pyvenv_cfg).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+        return true;
+    }
+
+    let conda_meta = crate::platform::to_os_fs_path(&dir_disk_path.join("conda-meta"));
+    if fs::symlink_metadata(&conda_meta).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        for marker in ["conda-meta/history", "lib", "Library", "bin", "Scripts"] {
+            let p = crate::platform::to_os_fs_path(&dir_disk_path.join(marker));
+            if fs::symlink_metadata(&p).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Validates a user-entered ignore pattern before saving it to SQLite, ensuring valid glob syntax
@@ -1366,6 +1486,12 @@ build/
             ("alice/.local/share/Trash/files/old.bin", false),
             ("alice/.nv/ComputeCache/0/shader.bin", false),
             ("alice/.triton/cache/abc123/kernel.cubin", false),
+            ("alice/.nimby/pkgs/foo", false),
+            ("alice/.cellpose/models/cyto3", false),
+            ("alice/.local/share/docker/overlay2/layer", false),
+            ("alice/.local/share/containers/storage/blob", false),
+            ("alice/.apptainer/cache/oci-tmp/blob", false),
+            ("alice/.singularity/cache/library/sha256", false),
             ("alice/.choosenim/toolchains/nim-2.2.4/bin/nim", false),
             ("alice/.rustup/toolchains/stable/bin/rustc", false),
             (
@@ -1408,5 +1534,73 @@ build/
                 "expected `{path}` NOT to be ignored by EnvAndSystemCaches preset"
             );
         }
+    }
+
+    #[test]
+    fn test_detected_custom_python_and_conda_envs_skip_envs_keep_code_and_honor_negation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+
+        // 1. Custom-named Python venv (`project_alpha/venv0241/pyvenv.cfg`) alongside real code.
+        let proj = root.join("project_alpha");
+        let py_env = proj.join("venv0241");
+        fs::create_dir_all(py_env.join("lib/python3.12/site-packages")).unwrap();
+        fs::write(py_env.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(proj.join("train.py"), "print('ok')\n").unwrap();
+
+        // 2. Custom-named Conda env (`dhh_e7_env/env/conda-meta/history`) alongside spec file.
+        let conda_proj = root.join("dhh_e7_env");
+        let conda_env = conda_proj.join("env");
+        fs::create_dir_all(conda_env.join("conda-meta")).unwrap();
+        fs::create_dir_all(conda_env.join("lib")).unwrap();
+        fs::write(conda_env.join("conda-meta/history"), "==> 2026-12-01 <==\n").unwrap();
+        fs::write(conda_proj.join("environment.yml"), "name: dhh\n").unwrap();
+
+        // 3. Regular user folder that happens to contain an unrelated empty `conda-meta` subdir
+        //    without Conda layout markers (`history`/`lib`/`bin`/`Library`/`Scripts`) -> NOT skipped.
+        let benign = root.join("notes_dir");
+        fs::create_dir_all(benign.join("conda-meta")).unwrap();
+
+        assert!(is_detected_python_or_conda_env_dir(&py_env));
+        assert!(is_detected_python_or_conda_env_dir(&conda_env));
+        assert!(!is_detected_python_or_conda_env_dir(&proj));
+        assert!(!is_detected_python_or_conda_env_dir(&benign));
+
+        // Disabled by default when `EnvAndSystemCaches` is off.
+        let default_filter = IgnoreFilter::empty();
+        assert!(!default_filter.should_ignore_local_dir_on_disk("project_alpha/venv0241", &py_env));
+        assert!(!default_filter.should_ignore_local_dir_on_disk("dhh_e7_env/env", &conda_env));
+
+        // Active when `EnvAndSystemCaches` is enabled: skips custom venv & Conda env, keeps sibling project dirs/files.
+        let mut server_filter = IgnoreFilter::from_global_and_exclusion_rules(
+            &GlobalIgnoreConfig {
+                enabled_presets: vec![IgnorePresetId::EnvAndSystemCaches],
+                custom_rules: Vec::new(),
+            },
+            &[],
+        );
+        assert!(server_filter.should_ignore_local_dir_on_disk("project_alpha/venv0241", &py_env));
+        assert!(server_filter.should_ignore_local_with_disk_root(
+            root,
+            "project_alpha/venv0241/lib/python3.12/site-packages",
+            true,
+        ));
+        assert!(server_filter.should_ignore_local_with_disk_root(
+            root,
+            "project_alpha/venv0241/pyvenv.cfg",
+            false,
+        ));
+        assert!(!server_filter.should_ignore_local_dir_on_disk("project_alpha", &proj));
+        assert!(!server_filter.should_ignore_local_with_disk_root(
+            root,
+            "project_alpha/train.py",
+            false,
+        ));
+        assert!(server_filter.should_ignore_local_dir_on_disk("dhh_e7_env/env", &conda_env));
+        assert!(!server_filter.should_ignore_local_dir_on_disk("notes_dir", &benign));
+
+        // Explicit `!negation` in `.boxignore` overrides marker-based skipping.
+        server_filter.add_boxignore_file("project_alpha", "!venv0241/\n");
+        assert!(!server_filter.should_ignore_local_dir_on_disk("project_alpha/venv0241", &py_env));
     }
 }

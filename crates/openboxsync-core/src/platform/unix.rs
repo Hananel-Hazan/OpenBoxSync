@@ -362,3 +362,30 @@ impl AdvisoryFileLock {
         }
     }
 }
+
+/// Returns `true` if OS process `pid` currently exists and has not exited into a zombie state.
+///
+/// Works even when the target process runs under another local UID (such as the dedicated
+/// `openboxsync` system backup user), where `kill(pid, 0)` returns `EPERM`.
+pub fn is_process_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat_raw) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some((_, after_comm)) = stat_raw.rsplit_once(") ") {
+                if after_comm.starts_with('Z') || after_comm.starts_with('X') {
+                    return false;
+                }
+            }
+        }
+    }
+    // SAFETY: `kill(pid, 0)` sends signal 0 (no signal delivered), performing only kernel
+    // existence and permission checks on `pid`.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}

@@ -709,6 +709,104 @@ impl SystemBackupPublicStatus {
     }
 }
 
+/// Evaluates a sanitized [`SystemBackupPublicStatus`] snapshot (plus verified OS PID liveness)
+/// into the same deterministic monitoring [`HealthCheckVerdict`] exit codes (`0`, `2`, `3`, `4`, `5`)
+/// as [`evaluate_daemon_health_check`], allowing non-root monitoring and SSH users to check a
+/// running `--system` backup service without `sudo` access to `run.sock`.
+pub fn evaluate_public_status_health_check(
+    pub_status: &SystemBackupPublicStatus,
+    pid_alive: bool,
+) -> HealthCheckVerdict {
+    if !pid_alive {
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_DAEMON_UNREACHABLE,
+            status_code: "daemon_unreachable".to_string(),
+            reason: format!(
+                "System backup daemon (last recorded PID {}) is not running",
+                pub_status.pid
+            ),
+        };
+    }
+
+    if pub_status.phase == DaemonPhase::NeedsFirstRunSetup {
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_AUTH_REQUIRED,
+            status_code: "setup_or_auth_required".to_string(),
+            reason:
+                "OpenBoxSync system backup service requires initial setup or Box authentication"
+                    .to_string(),
+        };
+    }
+
+    if pub_status.phase == DaemonPhase::AuthRequired {
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_AUTH_REQUIRED,
+            status_code: "auth_required".to_string(),
+            reason: pub_status
+                .pause_reason
+                .clone()
+                .unwrap_or_else(|| "Box re-authentication required".to_string()),
+        };
+    }
+
+    if let Some(deletes) = pub_status.circuit_breaker_deletes {
+        let root_label = pub_status
+            .circuit_breaker_root
+            .as_deref()
+            .unwrap_or("backup root");
+        let limit = pub_status.circuit_breaker_limit.unwrap_or(50);
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_RECOVERY_NEEDED,
+            status_code: "circuit_breaker_tripped".to_string(),
+            reason: format!(
+                "Mass deletion circuit breaker tripped on '{root_label}' ({deletes} missing files > limit {limit})"
+            ),
+        };
+    }
+
+    if matches!(
+        pub_status.phase,
+        DaemonPhase::PausedNeedsRecovery | DaemonPhase::WaitingForDrive | DaemonPhase::Error
+    ) {
+        let detail = pub_status
+            .pause_reason
+            .clone()
+            .unwrap_or_else(|| pub_status.phase.label().to_string());
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_RECOVERY_NEEDED,
+            status_code: "recovery_needed".to_string(),
+            reason: format!(
+                "System backup service requires safety/drive recovery ({}): {detail}",
+                pub_status.phase.label()
+            ),
+        };
+    }
+
+    if pub_status.pending_conflicts > 0 {
+        return HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_CONFLICTS_PENDING,
+            status_code: "conflicts_pending".to_string(),
+            reason: format!(
+                "{} large file conflict(s) pending resolution",
+                pub_status.pending_conflicts
+            ),
+        };
+    }
+
+    HealthCheckVerdict {
+        healthy: true,
+        exit_code: HEALTH_EXIT_OK,
+        status_code: "ok".to_string(),
+        reason: format!("Healthy ({})", pub_status.phase.label()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,5 +1064,107 @@ mod tests {
         assert!(!paused_json.contains("alice"));
         assert!(!paused_json.contains("private_project"));
         assert!(!paused_json.contains("secret"));
+    }
+
+    #[test]
+    fn test_evaluate_public_status_health_check_and_pid_liveness() {
+        assert!(crate::platform::is_process_pid_alive(std::process::id()));
+        assert!(!crate::platform::is_process_pid_alive(0));
+
+        let base_pub = SystemBackupPublicStatus {
+            version: Some("0.5.18".to_string()),
+            pid: std::process::id(),
+            uptime_secs: 120,
+            phase: DaemonPhase::Syncing,
+            paused: false,
+            roots: Vec::new(),
+            fast_in_flight: 2,
+            heavy_in_flight: 4,
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings_count: 0,
+            active_root: Some("data1".to_string()),
+            active_stage: Some("uploading_files".to_string()),
+            progress_done: Some(10),
+            progress_total: Some(100),
+            active_unit_completed: Some(1),
+            active_unit_total: Some(9),
+            rejected_uploads_by_reason: None,
+            queued_operations_count: 2,
+            api_requests_total: Some(500),
+            api_rate_limited_total: Some(0),
+            api_retries_total: Some(0),
+            circuit_breaker_root: None,
+            circuit_breaker_deletes: None,
+            circuit_breaker_limit: None,
+            pause_reason: None,
+            last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
+            updated_at: "2026-12-13T20:00:00Z".to_string(),
+        };
+
+        let ok_verdict = evaluate_public_status_health_check(&base_pub, true);
+        assert!(ok_verdict.healthy);
+        assert_eq!(ok_verdict.exit_code, HEALTH_EXIT_OK);
+
+        let dead_verdict = evaluate_public_status_health_check(&base_pub, false);
+        assert!(!dead_verdict.healthy);
+        assert_eq!(dead_verdict.exit_code, HEALTH_EXIT_DAEMON_UNREACHABLE);
+
+        let mut auth_pub = base_pub.clone();
+        auth_pub.phase = DaemonPhase::AuthRequired;
+        assert_eq!(
+            evaluate_public_status_health_check(&auth_pub, true).exit_code,
+            HEALTH_EXIT_AUTH_REQUIRED
+        );
+
+        let mut cb_pub = base_pub.clone();
+        cb_pub.circuit_breaker_root = Some("home".to_string());
+        cb_pub.circuit_breaker_deletes = Some(75);
+        cb_pub.circuit_breaker_limit = Some(50);
+        assert_eq!(
+            evaluate_public_status_health_check(&cb_pub, true).exit_code,
+            HEALTH_EXIT_RECOVERY_NEEDED
+        );
+
+        let mut conf_pub = base_pub;
+        conf_pub.pending_conflicts = 3;
+        assert_eq!(
+            evaluate_public_status_health_check(&conf_pub, true).exit_code,
+            HEALTH_EXIT_CONFLICTS_PENDING
+        );
+
+        // Verify persisted `last_sync_at` fallback from `sync_roots.last_full_scan_at` and override via `meta`.
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        assert_eq!(store.load_persisted_last_sync_at().unwrap(), None);
+        let root_dir = tmp.path().join("ex0");
+        fs::create_dir_all(&root_dir).unwrap();
+        let root = crate::startup::initialize_sync_root(
+            &store,
+            &crate::startup::MountTable::default(),
+            "b0",
+            "data0",
+            crate::db::SyncMode::BackupUploadOnly,
+            &root_dir,
+            None,
+        )
+        .unwrap();
+        let scan_ts = chrono::DateTime::parse_from_rfc3339("2026-12-13T07:43:34Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        store
+            .update_sync_root_last_full_scan(root.id, scan_ts)
+            .unwrap();
+        assert_eq!(
+            store.load_persisted_last_sync_at().unwrap().as_deref(),
+            Some("2026-12-13T07:43:34Z")
+        );
+        store
+            .set_persisted_last_sync_at("2026-12-13T21:00:00Z")
+            .unwrap();
+        assert_eq!(
+            store.load_persisted_last_sync_at().unwrap().as_deref(),
+            Some("2026-12-13T21:00:00Z")
+        );
     }
 }

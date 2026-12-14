@@ -1507,6 +1507,14 @@ fn is_dir_watchable(
         }
     }
 
+    if norm_dir != norm_root {
+        if let Some(rel) = relative_subpath_str(&norm_root, &norm_dir) {
+            if ignore_filter.should_ignore_local_dir_on_disk(&rel, &norm_dir) {
+                return false;
+            }
+        }
+    }
+
     true
 }
 

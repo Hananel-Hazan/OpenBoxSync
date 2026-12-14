@@ -1684,3 +1684,101 @@ async fn test_cli_verified_restore_and_roots_set_priority_end_to_end() {
     assert_eq!(resume_json["files_skipped_verified"], 1);
     assert_eq!(resume_json["files_downloaded"], 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission_denied() {
+    use openboxsync_core::ipc::DaemonPhase;
+    use openboxsync_core::paths::AppPaths;
+    use openboxsync_core::service::{SystemBackupPublicStatus, SystemBackupRootSummary};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("sys-state");
+    let paths = AppPaths::from_root(&state_dir);
+    paths.ensure_dirs_for_mode(true).unwrap();
+
+    // Simulate a locked `0000` Unix socket owned by the `openboxsync` service user so an
+    // unprivileged SSH user receives `PermissionDenied` on `run.sock`, while `public-status.json`
+    // is world-readable `0644` with a live PID (our own test runner PID).
+    let sock_guard_dir = state_dir.join("locked-sock");
+    fs::create_dir_all(&sock_guard_dir).unwrap();
+    // Put a dummy `run.sock` inside a `0000` directory? No, `paths.socket_path()` is `<state_dir>/run.sock`:
+    // bind a real UnixListener at `paths.socket_path()` and `chmod 0000` it!
+    let _listener = std::os::unix::net::UnixListener::bind(paths.socket_path()).unwrap();
+    fs::set_permissions(paths.socket_path(), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut reasons = BTreeMap::new();
+    reasons.insert("invalid_name".to_string(), 14);
+    let pub_snap = SystemBackupPublicStatus {
+        version: Some("0.5.18".to_string()),
+        pid: std::process::id(),
+        uptime_secs: 3600,
+        phase: DaemonPhase::Syncing,
+        paused: false,
+        roots: vec![SystemBackupRootSummary {
+            name: "data1".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            enabled: true,
+            tracked_items: 28_354,
+            last_full_scan_at: None,
+        }],
+        fast_in_flight: 4,
+        heavy_in_flight: 4,
+        pending_conflicts: 0,
+        rejected_uploads_count: 14,
+        warnings_count: 0,
+        active_root: Some("data1".to_string()),
+        active_stage: Some("uploading_files".to_string()),
+        progress_done: Some(120),
+        progress_total: Some(500),
+        active_unit_completed: Some(1),
+        active_unit_total: Some(9),
+        rejected_uploads_by_reason: Some(reasons),
+        queued_operations_count: 2,
+        api_requests_total: Some(155_000),
+        api_rate_limited_total: Some(2),
+        api_retries_total: Some(4),
+        circuit_breaker_root: None,
+        circuit_breaker_deletes: None,
+        circuit_breaker_limit: None,
+        pause_reason: None,
+        last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
+        updated_at: "2026-12-13T20:00:00Z".to_string(),
+    };
+    pub_snap.write_to_app_paths(&paths).unwrap();
+
+    // Only run the `PermissionDenied` assertion when the test runner itself is non-root
+    // (root bypasses `0000` permissions on Linux).
+    let running_as_root = unsafe { libc::geteuid() == 0 };
+    if !running_as_root {
+        let human_out = headless_cli_cmd(&state_dir, "http://127.0.0.1:9")
+            .args(["--system", "status"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            human_out.status.success(),
+            "status fallback failed: {}",
+            String::from_utf8_lossy(&human_out.stderr)
+        );
+        let stdout_txt = String::from_utf8_lossy(&human_out.stdout);
+        assert!(stdout_txt.contains("OpenBoxSync System Backup Status"));
+        assert!(stdout_txt.contains("data1"));
+        assert!(stdout_txt.contains("2026-12-13T07:43:34Z"));
+
+        let check_out = headless_cli_cmd(&state_dir, "http://127.0.0.1:9")
+            .args(["--system", "status", "--check", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(check_out.status.success());
+        let check_json: serde_json::Value = serde_json::from_slice(&check_out.stdout).unwrap();
+        assert_eq!(check_json["healthy"], true);
+        assert_eq!(check_json["exit_code"], 0);
+    }
+
+    let _ = fs::set_permissions(paths.socket_path(), fs::Permissions::from_mode(0o600));
+    let _ = fs::remove_dir_all(&sock_guard_dir);
+}
