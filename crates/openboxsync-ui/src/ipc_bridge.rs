@@ -2771,6 +2771,14 @@ mod tests {
 
         let mock_cli = tmp.path().join("mock-box-gui");
         let script = r#"#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then
+  echo "@box/cli/4.6.0 linux-x64 node-v22.0.0"
+  exit 0
+fi
+if [ "$1" = "login" ] && [ "$2" = "--help" ]; then
+  echo "Usage: box login -d --name <name> --no-color"
+  exit 0
+fi
 echo "Starting enterprise @box/cli login..."
 xdg-open "https://account.box-gov.com/api/oauth2/authorize?response_type=code&client_id=govcli&state=g1"
 sleep 60

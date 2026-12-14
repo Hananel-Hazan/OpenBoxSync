@@ -380,6 +380,17 @@ impl BoxCliBridgeProvider {
         timeout: Duration,
     ) -> Result<std::process::Output, AuthError> {
         let mut cmd = self.build_command()?;
+        // Isolate short CLI probes (`--version`, `login --help`, `users:get me`) with the same
+        // headless browser shim used by `stream_login` so a custom wrapper script can never
+        // accidentally invoke a host desktop URL opener (`xdg-open`/`kde-open`).
+        if let Ok((shim_dir, shim_bin)) = install_cli_browser_shim(&self.config.state_root) {
+            let combined_path = prepend_dir_to_path(shim_dir);
+            cmd.env("BROWSER", &shim_bin)
+                .env("PATH", combined_path)
+                .env("XDG_CURRENT_DESKTOP", "X-Generic")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY");
+        }
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1422,7 +1433,7 @@ fn prepend_dir_to_path(dir: PathBuf) -> std::ffi::OsString {
     let inherited_path = std::env::var_os("PATH").unwrap_or_default();
     let mut combined = dir.into_os_string();
     if !inherited_path.is_empty() {
-        combined.push(":");
+        combined.push(if cfg!(windows) { ";" } else { ":" });
         combined.push(inherited_path);
     }
     combined

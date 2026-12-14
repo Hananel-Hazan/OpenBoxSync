@@ -24,6 +24,54 @@ pub fn resolve_ui_binary_path() -> PathBuf {
     PathBuf::from(ui_name)
 }
 
+const DAEMON_SHUTDOWN_TASK_GRACE_TIMEOUT: Duration = Duration::from_secs(15);
+const DAEMON_SHUTDOWN_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_SHUTDOWN_TRAY_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn await_background_tasks_with_grace(
+    mut tasks: Vec<JoinHandle<()>>,
+    grace: Duration,
+) -> usize {
+    if tasks.is_empty() {
+        return 0;
+    }
+    let deadline = tokio::time::Instant::now() + grace;
+    let mut idx = 0usize;
+    while idx < tasks.len() {
+        if tasks[idx].is_finished() {
+            let _ = (&mut tasks[idx]).await;
+            idx += 1;
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, &mut tasks[idx]).await {
+            Ok(_) => {
+                idx += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    let mut aborted = 0usize;
+    for handle in &tasks[idx..] {
+        if !handle.is_finished() {
+            handle.abort();
+            aborted += 1;
+        }
+    }
+    let reap_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    for handle in tasks.into_iter().skip(idx) {
+        let rem = reap_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let _ = tokio::time::timeout(rem, handle).await;
+    }
+    aborted
+}
+
 impl DaemonHandle {
     /// Injects a synthetic mount-table update (primarily for deterministic tests running with
     /// `use_live_mount_table = false`) to exercise automatic drive mount/unmount transitions.
@@ -56,6 +104,7 @@ impl DaemonHandle {
     }
 
     pub fn shutdown(&self) {
+        self.controller.shutdown_cancel.cancel();
         self.controller.ops.cancel_active_for_shutdown();
         self.controller.executor.resume();
         let _ = self.shutdown_tx.send(true);
@@ -83,6 +132,9 @@ impl DaemonHandle {
                 break;
             }
         }
+        self.controller.shutdown_cancel.cancel();
+        self.controller.ops.cancel_active_for_shutdown();
+        self.controller.executor.resume();
         if let Some(mut monitor) = self.mount_monitor.take() {
             monitor.shutdown();
         }
@@ -113,16 +165,33 @@ impl DaemonHandle {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
-        for task in self.tasks {
-            let _ = task.await;
+        let aborted_tasks =
+            await_background_tasks_with_grace(self.tasks, DAEMON_SHUTDOWN_TASK_GRACE_TIMEOUT).await;
+        if aborted_tasks > 0 {
+            tracing::warn!(
+                aborted_tasks,
+                grace_secs = DAEMON_SHUTDOWN_TASK_GRACE_TIMEOUT.as_secs(),
+                "aborted stuck background task(s) after shutdown grace deadline to complete clean unmount and SQLite shutdown"
+            );
         }
-        self.controller.mount_manager.unmount_all().await;
+        if tokio::time::timeout(
+            DAEMON_SHUTDOWN_UNMOUNT_TIMEOUT,
+            self.controller.mount_manager.unmount_all(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                timeout_secs = DAEMON_SHUTDOWN_UNMOUNT_TIMEOUT.as_secs(),
+                "OnlineOnly FUSE unmount exceeded shutdown timeout; proceeding with clean SQLite shutdown"
+            );
+        }
         let tray = {
             let mut guard = self.controller.tray_handle.lock().await;
             guard.take()
         };
         if let Some(handle) = tray {
-            handle.shutdown().await;
+            let _ = tokio::time::timeout(DAEMON_SHUTDOWN_TRAY_TIMEOUT, handle.shutdown()).await;
         }
         if let Err(err) = self
             .controller
@@ -3175,5 +3244,37 @@ pub fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> 
             tracing::warn!(error = %err, "failed to load saved OAuth2 provider config");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_grace_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_await_background_tasks_with_grace_aborts_hung_task_cleanly() {
+        let fast_done = Arc::new(AtomicBool::new(false));
+        let fast_flag = Arc::clone(&fast_done);
+        let fast = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            fast_flag.store(true, Ordering::SeqCst);
+        });
+        let hung = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+        });
+
+        let started = Instant::now();
+        let aborted =
+            await_background_tasks_with_grace(vec![hung, fast], Duration::from_millis(120)).await;
+        assert_eq!(aborted, 1, "expected only the hung task to be aborted");
+        assert!(
+            fast_done.load(Ordering::SeqCst),
+            "healthy sibling task should finish cleanly within grace window"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "grace shutdown should complete promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -457,6 +457,14 @@ for act in kde_actions:
 "#;
 
     let py_out = Command::new("python3")
+        // Keep real CLI `--notify` menu executions isolated from the host desktop session bus
+        // so running tests on a live desktop never spams the user's notification center.
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/openboxsync-test-dbus",
+        )
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
         .arg("-c")
         .arg(py_verify)
         .arg(&autostart_desktop_path)
@@ -482,6 +490,12 @@ for act in kde_actions:
 
     // 4. Verify `ListUnsyncedRemoteFolders` (`cloud-here`) returns `Unsynced Cloud Project` with 0 unselected DB rows.
     let cloud_out = Command::new(&tricky_bin)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/openboxsync-test-dbus",
+        )
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
         .arg("--home")
         .arg(paths.root())
         .arg("cloud-here")

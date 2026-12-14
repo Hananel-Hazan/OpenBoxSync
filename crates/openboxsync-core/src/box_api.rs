@@ -535,7 +535,7 @@ const UPLOAD_WRITE_LEARNED_FLOOR_CAP: Duration = Duration::from_millis(320);
 const UPLOAD_WRITE_STEP_UP_COOLDOWN: Duration = Duration::from_secs(15);
 const UPLOAD_WRITE_RELAX_AFTER_QUIET: Duration = Duration::from_secs(300);
 const UPLOAD_WRITE_RELAX_STEP_INTERVAL: Duration = Duration::from_secs(120);
-const UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET: Duration = Duration::from_secs(1800);
+const UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET: Duration = Duration::from_secs(7200);
 const UPLOAD_WRITE_IDLE_RESET_AFTER: Duration = Duration::from_secs(1800);
 const UPLOAD_WRITE_MIN_RELAX_FLOOR: Duration = Duration::from_millis(50);
 
@@ -935,9 +935,10 @@ impl BoxApiClient {
             if guard.upload_write_min_interval.is_zero() {
                 return true;
             }
-            // Runtime self-adaptation: if Box has served 30+ continuous quiet minutes with zero
-            // upload-write `429` responses, gently probe the learned floor down by 10% (every 30m)
-            // so future Box quota increases are discovered automatically without 5-minute sawtooths.
+            // Runtime self-adaptation: if Box has served 2+ continuous quiet hours with zero
+            // upload-write `429` responses, gently probe the learned floor down by 5% (every 2h)
+            // so future Box quota increases are discovered automatically without periodic 429 bursts
+            // on 24/7 bulk backup servers.
             if !guard.upload_write_learned_floor.is_zero()
                 && guard.last_upload_write_429_at.is_some_and(|last| {
                     now.saturating_duration_since(last) >= UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET
@@ -946,7 +947,7 @@ impl BoxApiClient {
                     now.saturating_duration_since(prev) >= UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET
                 })
             {
-                let probed_ms = (guard.upload_write_learned_floor.as_millis() as u64) * 9 / 10;
+                let probed_ms = (guard.upload_write_learned_floor.as_millis() as u64) * 19 / 20;
                 guard.upload_write_learned_floor =
                     if probed_ms < UPLOAD_WRITE_MIN_RELAX_FLOOR.as_millis() as u64 {
                         Duration::ZERO
@@ -997,10 +998,6 @@ impl BoxApiClient {
                 .await;
         }
         true
-    }
-
-    async fn wait_for_rate_limit_cooldown(&self) {
-        let _ = self.wait_for_rate_limit_cooldown_cancellable(None).await;
     }
 
     fn record_rate_limit_cooldown(&self, delay: Duration) {
@@ -1236,7 +1233,11 @@ impl BoxApiClient {
 
         match res {
             Ok(entry) => Ok(entry),
-            Err(err) if had_ambiguous.load(Ordering::SeqCst) => {
+            Err(err)
+                if !matches!(err, BoxApiError::Cancelled)
+                    && !self.shutdown_cancel.is_cancelled()
+                    && had_ambiguous.load(Ordering::SeqCst) =>
+            {
                 if let Some(reconciled) = self
                     .reconcile_ambiguous_folder_create(parent_folder_id, name, &err)
                     .await
@@ -1439,10 +1440,12 @@ impl BoxApiClient {
         timeout: Duration,
     ) -> Result<LongPollResult, BoxApiError> {
         let mut refreshed_after_401 = false;
-        let mut token = self.auth.access_token().await?;
+        let mut token = self.access_token_cancellable().await?;
 
         loop {
-            self.wait_for_rate_limit_cooldown().await;
+            if !self.wait_for_rate_limit_cooldown_cancellable(None).await {
+                return Err(BoxApiError::Cancelled);
+            }
             self.telemetry
                 .requests_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -1451,7 +1454,12 @@ impl BoxApiClient {
                 .get(server_url)
                 .header(AUTHORIZATION, format!("Bearer {token}"))
                 .timeout(timeout);
-            let resp = match req.send().await {
+            let send_res = tokio::select! {
+                biased;
+                _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+                res = req.send() => res,
+            };
+            let resp = match send_res {
                 Ok(r) => r,
                 Err(err) if err.is_timeout() => {
                     tracing::debug!(
@@ -1470,18 +1478,18 @@ impl BoxApiClient {
 
             let status = resp.status();
             if status.is_success() {
-                return parse_json_response(resp).await;
+                return self.parse_json_response_cancellable(resp).await;
             }
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
                 refreshed_after_401 = true;
                 self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
-                token = self.auth.force_refresh_if_matches(&token).await?;
+                token = self.force_refresh_cancellable(&token).await?;
                 continue;
             }
 
             let retry_after = parse_retry_after(resp.headers());
             let header_request_id = parse_box_request_id(resp.headers(), &token);
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = self.read_response_text_lossy_cancellable(resp).await?;
             let clean_body = redact_token(&body_text, &token);
             let mapped = map_error_status_with_request_id(
                 status,
@@ -1562,7 +1570,11 @@ impl BoxApiClient {
 
         match res {
             Ok(parsed) => parsed.into_single(),
-            Err(err) if had_ambiguous.load(Ordering::SeqCst) => {
+            Err(err)
+                if !matches!(err, BoxApiError::Cancelled)
+                    && !self.shutdown_cancel.is_cancelled()
+                    && had_ambiguous.load(Ordering::SeqCst) =>
+            {
                 if let Some(reconciled) = self
                     .reconcile_ambiguous_new_file_upload(parent_folder_id, file_name, &bytes, &err)
                     .await
@@ -1695,7 +1707,11 @@ impl BoxApiClient {
 
         match res {
             Ok(parsed) => parsed.into_single(),
-            Err(err) if had_ambiguous.load(Ordering::SeqCst) => {
+            Err(err)
+                if !matches!(err, BoxApiError::Cancelled)
+                    && !self.shutdown_cancel.is_cancelled()
+                    && had_ambiguous.load(Ordering::SeqCst) =>
+            {
                 if let Some(entry) = self
                     .reconcile_ambiguous_file_version_upload(file_id, &bytes, &err)
                     .await
@@ -1979,11 +1995,15 @@ impl BoxApiClient {
                 } else {
                     Duration::from_secs(retry_secs).min(Duration::from_secs(15))
                 };
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
                 continue;
             }
 
-            let parsed: EntryOrEntries = parse_json_response(resp).await?;
+            let parsed: EntryOrEntries = self.parse_json_response_cancellable(resp).await?;
             return parsed.into_single();
         }
 
@@ -2209,8 +2229,63 @@ impl BoxApiClient {
                 policy,
             )
             .await?;
-        let _ = resp.bytes().await;
+        tokio::select! {
+            biased;
+            _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+            _ = resp.bytes() => {}
+        }
         Ok(())
+    }
+
+    async fn access_token_cancellable(&self) -> Result<String, BoxApiError> {
+        if self.shutdown_cancel.is_cancelled() {
+            return Err(BoxApiError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = self.shutdown_cancel.cancelled() => Err(BoxApiError::Cancelled),
+            res = self.auth.access_token() => res.map_err(Into::into),
+        }
+    }
+
+    async fn force_refresh_cancellable(&self, failed_token: &str) -> Result<String, BoxApiError> {
+        if self.shutdown_cancel.is_cancelled() {
+            return Err(BoxApiError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = self.shutdown_cancel.cancelled() => Err(BoxApiError::Cancelled),
+            res = self.auth.force_refresh_if_matches(failed_token) => res.map_err(Into::into),
+        }
+    }
+
+    async fn read_response_text_lossy_cancellable(
+        &self,
+        resp: Response,
+    ) -> Result<String, BoxApiError> {
+        if self.shutdown_cancel.is_cancelled() {
+            return Err(BoxApiError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = self.shutdown_cancel.cancelled() => Err(BoxApiError::Cancelled),
+            res = resp.text() => Ok(res.unwrap_or_default()),
+        }
+    }
+
+    async fn parse_json_response_cancellable<T: serde::de::DeserializeOwned>(
+        &self,
+        resp: Response,
+    ) -> Result<T, BoxApiError> {
+        if self.shutdown_cancel.is_cancelled() {
+            return Err(BoxApiError::Cancelled);
+        }
+        let body = tokio::select! {
+            biased;
+            _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+            res = resp.text() => res.map_err(|e| BoxApiError::Http(format_reqwest_error(&e, "")))?,
+        };
+        Ok(serde_json::from_str(&body)?)
     }
 
     async fn execute_json_with_policy<T, F>(
@@ -2223,7 +2298,7 @@ impl BoxApiClient {
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
     {
         let resp = self.send_with_retry_inner(build_req, policy).await?;
-        parse_json_response(resp).await
+        self.parse_json_response_cancellable(resp).await
     }
 
     #[allow(dead_code)]
@@ -2270,7 +2345,7 @@ impl BoxApiClient {
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
     {
         let mut refreshed_after_401 = false;
-        let mut token = self.auth.access_token().await?;
+        let mut token = self.access_token_cancellable().await?;
 
         for attempt in 0..=self.config.max_retries {
             if self.shutdown_cancel.is_cancelled() {
@@ -2366,13 +2441,13 @@ impl BoxApiClient {
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
                 refreshed_after_401 = true;
                 self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
-                token = self.auth.force_refresh_if_matches(&token).await?;
+                token = self.force_refresh_cancellable(&token).await?;
                 continue;
             }
 
             let retry_after = parse_retry_after(resp.headers());
             let header_request_id = parse_box_request_id(resp.headers(), &token);
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = self.read_response_text_lossy_cancellable(resp).await?;
             let clean_body = redact_token(&body_text, &token);
             let mapped = map_error_status_with_request_id(
                 status,
@@ -2566,16 +2641,6 @@ fn if_match_headers(if_match_etag: Option<&str>) -> Result<Option<HeaderMap>, Bo
     let val = HeaderValue::from_str(etag).map_err(|e| BoxApiError::Http(e.to_string()))?;
     headers.insert(IF_MATCH, val);
     Ok(Some(headers))
-}
-
-async fn parse_json_response<T: serde::de::DeserializeOwned>(
-    resp: Response,
-) -> Result<T, BoxApiError> {
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, "")))?;
-    Ok(serde_json::from_str(&body)?)
 }
 
 #[allow(dead_code)]
@@ -3848,13 +3913,14 @@ mod tests {
             );
         }
 
-        // After 30+ continuous quiet minutes without a 429, runtime self-adaptation gently probes
-        // the learned floor downward by 10% so Box quota increases are picked up automatically.
+        // After 2+ continuous quiet hours without a 429, runtime self-adaptation gently probes
+        // the learned floor downward by 5% so Box quota increases are picked up automatically
+        // without causing periodic 429 bursts on continuous backup servers.
         {
             let mut guard = client.rate_limit_state.lock().unwrap();
             guard.last_upload_write_429_at = Some(
                 tokio::time::Instant::now()
-                    .checked_sub(Duration::from_secs(1860))
+                    .checked_sub(Duration::from_secs(7260))
                     .unwrap_or_else(tokio::time::Instant::now),
             );
             guard.last_upload_write_floor_probe_at = None;
@@ -3866,8 +3932,8 @@ mod tests {
             let guard = client.rate_limit_state.lock().unwrap();
             assert_eq!(
                 guard.upload_write_learned_floor,
-                Duration::from_millis(234),
-                "sustained 30m quiet period must probe learned floor down by 10% (260ms -> 234ms)"
+                Duration::from_millis(247),
+                "sustained 2h quiet period must probe learned floor down by 5% (260ms -> 247ms)"
             );
             assert!(
                 guard.upload_write_min_interval < Duration::from_millis(260),
@@ -3914,5 +3980,105 @@ mod tests {
             "expected prompt shutdown unwind during 45s Retry-After sleep, took {:?}",
             cancel_started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_cancel_aborts_stalled_auth_refresh_and_stalled_response_body() {
+        use tokio::io::AsyncWriteExt;
+
+        struct HangingAuth;
+        #[async_trait]
+        impl AuthProvider for HangingAuth {
+            fn provider_name(&self) -> &'static str {
+                "HangingAuth"
+            }
+            async fn access_token(&self) -> Result<String, AuthError> {
+                std::future::pending::<Result<String, AuthError>>().await
+            }
+            async fn force_refresh(&self) -> Result<String, AuthError> {
+                std::future::pending::<Result<String, AuthError>>().await
+            }
+            async fn is_authenticated(&self) -> bool {
+                true
+            }
+        }
+
+        // 1. Stalled auth token fetch/refresh must unwind immediately on shutdown_cancel.
+        let auth_sig = CancelSignal::new();
+        let auth_client = BoxApiClient::new(
+            Arc::new(HangingAuth),
+            BoxApiConfig {
+                api_base_url: "http://127.0.0.1:1".to_string(),
+                upload_base_url: "http://127.0.0.1:1".to_string(),
+                ..BoxApiConfig::default()
+            },
+        )
+        .expect("auth client")
+        .with_shutdown_cancel(auth_sig.clone());
+        let auth_trigger = auth_sig.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            auth_trigger.cancel();
+        });
+        let t0 = std::time::Instant::now();
+        let err = auth_client
+            .get_folder_info("0")
+            .await
+            .expect_err("stalled access_token must abort on shutdown");
+        assert!(matches!(err, BoxApiError::Cancelled), "got {err:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "stalled access_token took too long to unwind: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Stalled HTTP 200 response body read must unwind immediately on shutdown_cancel.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"id\":\"0\"",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let body_sig = CancelSignal::new();
+        let body_client = BoxApiClient::new(
+            Arc::new(StaticTestAuth::new("tok", "tok2")),
+            BoxApiConfig {
+                api_base_url: format!("http://{addr}"),
+                upload_base_url: format!("http://{addr}"),
+                ..BoxApiConfig::default()
+            },
+        )
+        .expect("body client")
+        .with_shutdown_cancel(body_sig.clone());
+        let body_trigger = body_sig.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            body_trigger.cancel();
+        });
+        let t1 = std::time::Instant::now();
+        let body_err = body_client
+            .get_folder_info("0")
+            .await
+            .expect_err("stalled response body must abort on shutdown");
+        assert!(
+            matches!(body_err, BoxApiError::Cancelled),
+            "got {body_err:?}"
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "stalled response body took too long to unwind: {:?}",
+            t1.elapsed()
+        );
+        srv.abort();
     }
 }

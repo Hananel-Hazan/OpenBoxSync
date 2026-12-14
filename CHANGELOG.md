@@ -7,6 +7,15 @@
 
 ---
 
+## [0.5.23] — 2026-12-14
+
+### Highlights
+- **Bounded Clean Shutdown Across Network Drops & Reboots (`box_api.rs`, `daemon/lifecycle.rs`):** Wrapped Box OAuth token refreshes (`access_token` / `force_refresh_if_matches`), HTTP response-body reads (`parse_json_response_cancellable`, error body reads, `202 Accepted` commit polls, and realtime long-poll reads), and ambiguous-write reconciliation guards in `shutdown_cancel` so network teardown during a server reboot or desktop logout never stalls past `systemd`'s `TimeoutStopSec=30s`. Added a `15s` background-task grace deadline (`await_background_tasks_with_grace`) plus bounded FUSE unmount (`10s`) and tray shutdown (`2s`) timeouts inside `DaemonHandle::wait()` so `OnlineOnly` FUSE mounts, `mark_daemon_clean_shutdown`, and `run.sock` cleanup always complete cleanly before `SIGKILL`.
+- **Gentler Box Upload-Pacing Upward Probing (`box_api.rs`, `docs/ASSUMPTIONS.md`):** Tuned sustained-quiet downward probing of `upload_write_learned_floor` from `-10%` every `30 min` to `-5%` every `2 hours` so 24/7 bulk backup workloads discover future Box quota increases automatically without avoidable half-hourly `429` pauses.
+- **Headless CLI Probe & Desktop Test-Suite Isolation (`box_cli.rs`, `ipc_bridge.rs`, `desktop_launchers_and_menus.rs`):** Isolated short `@box/cli` probe invocations (`--version`, `login --help`, `users:get me`) with the headless browser shim so misconfigured wrapper scripts can never trigger a host desktop URL opener (`xdg-open`/`kde-open`), and isolated live CLI `--notify` menu integration tests from the developer's host D-Bus notification bus.
+
+---
+
 ## [0.5.22] — 2026-12-14
 
 ### Highlights
