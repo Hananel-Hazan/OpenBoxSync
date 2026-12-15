@@ -14,6 +14,7 @@ use super::scanner::{
     SubtreeProbeResult,
 };
 use super::*;
+use std::collections::VecDeque;
 use tokio::task::JoinSet;
 
 pub(super) const BACKUP_CHECKPOINT_ROOT_FILES_UNIT: &str = "__root_files__";
@@ -233,6 +234,48 @@ pub(super) const BACKUP_CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs
 pub(super) const BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD: usize = 64;
 pub(super) const BACKUP_UNCHANGED_TOP_UNIT_CHECKPOINT_BATCH: usize = 64;
 pub(super) const LAST_SYNC_CHECKPOINT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const MIN_FLAT_DIR_QUEUE_SHRINK_CAPACITY: usize = 4_096;
+
+/// Returns `true` when enough new uploads (`>= UPLOAD_HEARTBEAT_LOG_ITEMS`) or wall-clock time
+/// (`>= UPLOAD_HEARTBEAT_LOG_INTERVAL` with at least one upload) have elapsed since the previous
+/// `INFO` progress heartbeat.
+#[inline]
+fn should_emit_upload_heartbeat(uploads_since_hb: usize, elapsed: Duration) -> bool {
+    uploads_since_hb >= UPLOAD_HEARTBEAT_LOG_ITEMS
+        || (uploads_since_hb > 0 && elapsed >= UPLOAD_HEARTBEAT_LOG_INTERVAL)
+}
+
+/// Converts a sorted directory file list into a streaming `VecDeque`, dropping any already-
+/// checkpointed `<= prev_name_bound` prefix immediately on resume so processed entries do not
+/// linger in memory while the rest of a huge flat directory uploads.
+fn take_remaining_windowed_dir_files(
+    mut dir_files: Vec<LocalSnapshotEntry>,
+    prev_name_bound: Option<&str>,
+) -> (VecDeque<LocalSnapshotEntry>, usize) {
+    dir_files.sort_by(|a, b| a.name.cmp(&b.name));
+    let resume_skip = match prev_name_bound {
+        Some(cur) => dir_files.partition_point(|e| e.name.as_str() <= cur),
+        None => 0,
+    };
+    if resume_skip == 0 {
+        (VecDeque::from(dir_files), 0)
+    } else {
+        let mut remaining = VecDeque::with_capacity(dir_files.len().saturating_sub(resume_skip));
+        remaining.extend(dir_files.drain(resume_skip..));
+        drop(dir_files);
+        (remaining, resume_skip)
+    }
+}
+
+/// Reclaims excess backing-array capacity from the remaining flat-directory queue once at least
+/// half of a large (`>= 4,096` slots) buffer has been drained, giving `O(N)` amortized total work
+/// while releasing heap memory steadily across multi-hour directories.
+fn maybe_shrink_remaining_dir_files(remaining: &mut VecDeque<LocalSnapshotEntry>) {
+    let cap = remaining.capacity();
+    if cap >= MIN_FLAT_DIR_QUEUE_SHRINK_CAPACITY && remaining.len().saturating_mul(2) <= cap {
+        remaining.shrink_to_fit();
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SmallSubtreeCoalesceBatch {
@@ -2837,15 +2880,9 @@ impl SyncEngine {
             .totals
             .uploads
             .saturating_sub(stream_state.uploads_at_last_unit_hb);
-        if unit_uploads_since_hb >= UPLOAD_HEARTBEAT_LOG_ITEMS
-            || (unit_uploads_since_hb > 0
-                && stream_state.last_unit_heartbeat.elapsed() >= UPLOAD_HEARTBEAT_LOG_INTERVAL)
-        {
-            let elapsed_secs = stream_state
-                .last_unit_heartbeat
-                .elapsed()
-                .as_secs_f64()
-                .max(0.001);
+        let unit_hb_elapsed = stream_state.last_unit_heartbeat.elapsed();
+        if should_emit_upload_heartbeat(unit_uploads_since_hb, unit_hb_elapsed) {
+            let elapsed_secs = unit_hb_elapsed.as_secs_f64().max(0.001);
             let rate = unit_uploads_since_hb as f64 / elapsed_secs;
             tracing::info!(
                 root = %root.name,
@@ -3200,7 +3237,7 @@ impl SyncEngine {
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
         dir_ignore: &IgnoreFilter,
-        mut dir_files: Vec<LocalSnapshotEntry>,
+        dir_files: Vec<LocalSnapshotEntry>,
         unreadable_prefixes: &[String],
         initial_case_collisions: usize,
         planned_ckpt: &mut BackupScanCheckpoint,
@@ -3216,7 +3253,6 @@ impl SyncEngine {
         let window_size = self
             .backup_streaming_window_size
             .clamp(1, MAX_BACKUP_FLAT_DIR_WINDOW_ENTRIES);
-        dir_files.sort_by(|a, b| a.name.cmp(&b.name));
 
         let resuming_here = planned_ckpt.active_flat_dir.as_deref() == Some(dir_rel);
         let mut prev_name_bound: Option<String> = if resuming_here {
@@ -3225,11 +3261,11 @@ impl SyncEngine {
             None
         };
 
-        let mut local_idx = if let Some(ref cur) = prev_name_bound {
-            dir_files.partition_point(|e| e.name.as_str() <= cur.as_str())
-        } else {
-            0
-        };
+        let (mut remaining_files, resumed_skipped) =
+            take_remaining_windowed_dir_files(dir_files, prev_name_bound.as_deref());
+        if resumed_skipped > 0 {
+            trim_allocator_heap();
+        }
 
         let folder_scope = if dir_rel.is_empty() {
             FolderMapScope::None
@@ -3240,12 +3276,14 @@ impl SyncEngine {
 
         let mut totals = SyncRunTotals::default();
         let mut first_window = true;
+        let mut flat_last_hb = std::time::Instant::now();
+        let mut flat_uploads_at_hb: usize = 0;
         loop {
             check_cancelled(cancel)?;
-            let local_end = (local_idx + window_size).min(dir_files.len());
-            let has_more_local = local_end < dir_files.len();
+            let local_end = window_size.min(remaining_files.len());
+            let has_more_local = local_end < remaining_files.len();
             let tentative_upper: Option<&str> = if has_more_local {
-                Some(dir_files[local_end - 1].name.as_str())
+                Some(remaining_files[local_end - 1].name.as_str())
             } else {
                 None
             };
@@ -3263,13 +3301,14 @@ impl SyncEngine {
                 window_baseline.truncate(window_size);
             }
 
-            let (actual_upper, actual_local_end, is_final_window) = if baseline_truncated {
+            let (actual_upper, actual_local_count, is_final_window) = if baseline_truncated {
                 let cap_name = window_baseline.last().unwrap().name.clone();
-                let mut end = local_idx;
-                while end < local_end && dir_files[end].name.as_str() <= cap_name.as_str() {
-                    end += 1;
+                let mut count = 0;
+                while count < local_end && remaining_files[count].name.as_str() <= cap_name.as_str()
+                {
+                    count += 1;
                 }
-                (Some(cap_name), end, false)
+                (Some(cap_name), count, false)
             } else {
                 (
                     tentative_upper.map(str::to_string),
@@ -3278,9 +3317,10 @@ impl SyncEngine {
                 )
             };
 
+            // Move this window out of `remaining_files` (zero cloning) so processed entries and
+            // their `String` paths are freed immediately once each slice finishes uploading.
             let window_local: Vec<LocalSnapshotEntry> =
-                dir_files[local_idx..actual_local_end].to_vec();
-            local_idx = actual_local_end;
+                remaining_files.drain(..actual_local_count).collect();
 
             let window_case_collisions = if first_window {
                 initial_case_collisions
@@ -3327,6 +3367,7 @@ impl SyncEngine {
             }
 
             if is_final_window {
+                drop(remaining_files);
                 if planned_ckpt.active_flat_dir.as_deref() == Some(dir_rel) {
                     planned_ckpt.active_flat_dir = None;
                     planned_ckpt.active_flat_file_cursor = None;
@@ -3365,8 +3406,27 @@ impl SyncEngine {
                     progress,
                 )
                 .await?;
+            maybe_shrink_remaining_dir_files(&mut remaining_files);
             trim_allocator_heap();
             first_window = false;
+
+            let uploads_since_hb = totals.uploads.saturating_sub(flat_uploads_at_hb);
+            let hb_elapsed = flat_last_hb.elapsed();
+            if should_emit_upload_heartbeat(uploads_since_hb, hb_elapsed) {
+                let elapsed_secs = hb_elapsed.as_secs_f64().max(0.001);
+                let rate = uploads_since_hb as f64 / elapsed_secs;
+                tracing::info!(
+                    root = %root.name,
+                    flat_dir = if dir_rel.is_empty() { "<root>" } else { dir_rel },
+                    dir_uploads = totals.uploads,
+                    remaining_local_files = remaining_files.len(),
+                    unit_uploads = planned_ckpt.active_unit_uploads,
+                    files_per_sec = format_args!("{rate:.2}"),
+                    "streaming flat-directory backup progress heartbeat"
+                );
+                flat_last_hb = std::time::Instant::now();
+                flat_uploads_at_hb = totals.uploads;
+            }
 
             if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
                 pipeline
@@ -3841,5 +3901,77 @@ impl SyncEngine {
                 Ok(report)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_local_file(name: &str) -> LocalSnapshotEntry {
+        LocalSnapshotEntry {
+            rel_path: format!("huge_dir/{name}"),
+            name: name.to_string(),
+            item_type: ItemType::File,
+            size: 1024,
+            mtime_ns: 1_700_000_000_000_000_000,
+            dev: None,
+            ino: None,
+            sha1: None,
+        }
+    }
+
+    #[test]
+    fn test_should_emit_upload_heartbeat_thresholds() {
+        assert!(!should_emit_upload_heartbeat(0, Duration::from_secs(600)));
+        assert!(!should_emit_upload_heartbeat(1, Duration::from_secs(299)));
+        assert!(should_emit_upload_heartbeat(1, Duration::from_secs(300)));
+        assert!(should_emit_upload_heartbeat(
+            UPLOAD_HEARTBEAT_LOG_ITEMS,
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn test_windowed_dir_files_drain_frees_resume_prefix_and_shrinks_capacity() {
+        // Build 10,000 unsorted entries and resume halfway at `file_04999.tif`.
+        let entries: Vec<LocalSnapshotEntry> = (0..10_000)
+            .rev()
+            .map(|i| fake_local_file(&format!("file_{i:05}.tif")))
+            .collect();
+        let (remaining, skipped) =
+            take_remaining_windowed_dir_files(entries, Some("file_04999.tif"));
+        assert_eq!(skipped, 5_000);
+        assert_eq!(remaining.len(), 5_000);
+        assert_eq!(remaining.front().unwrap().name, "file_05000.tif");
+        assert_eq!(remaining.back().unwrap().name, "file_09999.tif");
+
+        // Fresh start (`prev_name_bound = None`) keeps all 10,000 sorted entries and shrinks
+        // backing capacity steadily as 1,024-file windows drain.
+        let fresh_entries: Vec<LocalSnapshotEntry> = (0..10_000)
+            .map(|i| fake_local_file(&format!("img_{i:05}.tif")))
+            .collect();
+        let (mut queue, fresh_skipped) = take_remaining_windowed_dir_files(fresh_entries, None);
+        assert_eq!(fresh_skipped, 0);
+        let initial_cap = queue.capacity();
+        assert!(initial_cap >= 10_000);
+
+        let mut drained_total = 0usize;
+        let mut saw_shrink = false;
+        while !queue.is_empty() {
+            let take = MAX_BACKUP_FLAT_DIR_WINDOW_ENTRIES.min(queue.len());
+            let slice: Vec<_> = queue.drain(..take).collect();
+            assert_eq!(slice.len(), take);
+            drained_total += slice.len();
+            maybe_shrink_remaining_dir_files(&mut queue);
+            if queue.capacity() < initial_cap {
+                saw_shrink = true;
+            }
+        }
+        assert_eq!(drained_total, 10_000);
+        assert!(
+            saw_shrink,
+            "backing queue capacity must shrink as large flat-dir windows finish"
+        );
     }
 }
