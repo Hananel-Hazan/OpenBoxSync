@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Unofficial, lightweight, portable Rust sync client for Box on Linux and Windows with 0 B Online-Only FUSE/CfApi virtual mounts, delta transfers, and data-safety guardrails."

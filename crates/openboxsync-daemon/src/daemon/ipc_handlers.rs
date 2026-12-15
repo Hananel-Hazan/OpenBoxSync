@@ -1004,6 +1004,7 @@ impl DaemonController {
             IpcRequest::AckAlertIncident {
                 incident_key,
                 snooze_secs,
+                until_changed,
             } => {
                 let store = Arc::clone(&self.store);
                 let dur_secs = snooze_secs
@@ -1011,7 +1012,11 @@ impl DaemonController {
                     .clamp(60, 365 * 24 * 3600);
                 match tokio::task::spawn_blocking(move || {
                     let now = Utc::now();
-                    let inc = store.snooze_alert_incident(&incident_key, dur_secs, now)?;
+                    let inc = if until_changed {
+                        store.acknowledge_alert_incident_until_changed(&incident_key, now)?
+                    } else {
+                        store.snooze_alert_incident(&incident_key, dur_secs, now)?
+                    };
                     Ok::<_, openboxsync_core::db::DbError>(AlertIncidentDto::from_incident(
                         inc, now,
                     ))
@@ -1019,11 +1024,18 @@ impl DaemonController {
                 .await
                 {
                     Ok(Ok(dto)) => {
-                        let msg = format!(
-                            "Snoozed alert incident '{}' until {}.",
-                            dto.incident_key,
-                            dto.snoozed_until.as_deref().unwrap_or("later")
-                        );
+                        let msg = if until_changed {
+                            format!(
+                                "Acknowledged alert incident '{}' until its details change.",
+                                dto.incident_key
+                            )
+                        } else {
+                            format!(
+                                "Snoozed alert incident '{}' until {}.",
+                                dto.incident_key,
+                                dto.snoozed_until.as_deref().unwrap_or("later")
+                            )
+                        };
                         IpcResponse::Ok(IpcPayload::AlertIncidentUpdated {
                             incident: dto,
                             message: msg,

@@ -814,8 +814,30 @@ async fn test_activity_history_filters_search_and_targeted_retry_without_full_re
             item_type: ItemType::File,
             size: 1024,
             mtime_ns: 12345,
+            reason: UploadRejectionReason::Forbidden,
+            message: "Box rejected upload bad/invoice.pdf (403 Forbidden)".to_string(),
+        })
+        .unwrap();
+    store
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "naming/snap\\x2dtest.mount".to_string(),
+            item_type: ItemType::File,
+            size: 512,
+            mtime_ns: 12346,
             reason: UploadRejectionReason::InvalidName,
-            message: "Box rejected filename bad/invoice.pdf".to_string(),
+            message: "Box forbids backslash in filename".to_string(),
+        })
+        .unwrap();
+    store
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "naming/videos".to_string(),
+            item_type: ItemType::Folder,
+            size: 0,
+            mtime_ns: 12347,
+            reason: UploadRejectionReason::CaseCollision,
+            message: "Sibling Videos differs only in letter case".to_string(),
         })
         .unwrap();
     store
@@ -859,7 +881,10 @@ async fn test_activity_history_filters_search_and_targeted_retry_without_full_re
     assert_eq!(up_snap.counts_uploads, 1);
     assert_eq!(up_snap.counts_downloads, 1);
     assert!(up_snap.counts_errors >= 2);
-    assert_eq!(up_snap.counts_skipped, 1);
+    assert_eq!(
+        up_snap.counts_skipped, 3,
+        "Skipped bucket must include upload_skipped_local + permanent InvalidName & CaseCollision skips"
+    );
     assert_eq!(up_snap.items.len(), 1);
     assert_eq!(
         up_snap.items[0].rel_path.as_deref(),
@@ -902,10 +927,28 @@ async fn test_activity_history_filters_search_and_targeted_retry_without_full_re
         IpcResponse::Ok(IpcPayload::ActivityHistory(s)) => *s,
         other => panic!("expected ActivityHistory, got {other:?}"),
     };
-    assert_eq!(sk_snap.items.len(), 1);
-    assert_eq!(
-        sk_snap.items[0].rel_path.as_deref(),
-        Some("build/temp.lock")
+    assert_eq!(sk_snap.items.len(), 3);
+    assert!(sk_snap
+        .items
+        .iter()
+        .any(|i| i.rel_path.as_deref() == Some("build/temp.lock")));
+    let invalid_item = sk_snap
+        .items
+        .iter()
+        .find(|i| i.rel_path.as_deref() == Some("naming/snap\\x2dtest.mount"))
+        .expect("InvalidName must appear under Skipped filter");
+    assert!(
+        !invalid_item.retryable,
+        "InvalidName naming skip must NOT be flagged as retryable"
+    );
+    let case_item = sk_snap
+        .items
+        .iter()
+        .find(|i| i.rel_path.as_deref() == Some("naming/videos"))
+        .expect("CaseCollision must appear under Skipped filter");
+    assert!(
+        !case_item.retryable,
+        "CaseCollision naming skip must NOT be flagged as retryable"
     );
 
     // 4. Query Errors + search `"invoice"`
@@ -959,7 +1002,9 @@ async fn test_activity_history_filters_search_and_targeted_retry_without_full_re
     };
     assert_eq!(retried_items, 1);
     assert_eq!(roots_queued, 1);
-    assert_eq!(store.count_rejected_uploads().unwrap(), 0);
+    // Bulk retry must clear ONLY retryable rejected uploads (`Forbidden`) and leave permanent
+    // naming skips (`InvalidName`, `CaseCollision`) untouched instead of pointlessly churning them.
+    assert_eq!(store.count_rejected_uploads().unwrap(), 2);
 
     let pending_ops = store.list_pending_operations(100).unwrap();
     let watch_ops: Vec<_> = pending_ops

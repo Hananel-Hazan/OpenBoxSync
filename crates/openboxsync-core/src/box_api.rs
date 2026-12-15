@@ -92,6 +92,8 @@ pub struct BoxApiTelemetrySnapshot {
     pub requests_total: u64,
     pub rate_limited_total: u64,
     pub retries_total: u64,
+    #[serde(default)]
+    pub upload_bytes_total: u64,
 }
 
 #[derive(Debug, Default)]
@@ -99,6 +101,7 @@ struct BoxApiTelemetry {
     requests_total: AtomicU64,
     rate_limited_total: AtomicU64,
     retries_total: AtomicU64,
+    upload_bytes_total: AtomicU64,
 }
 
 impl BoxApiTelemetry {
@@ -107,6 +110,7 @@ impl BoxApiTelemetry {
             requests_total: self.requests_total.load(Ordering::Relaxed),
             rate_limited_total: self.rate_limited_total.load(Ordering::Relaxed),
             retries_total: self.retries_total.load(Ordering::Relaxed),
+            upload_bytes_total: self.upload_bytes_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -536,6 +540,8 @@ const UPLOAD_WRITE_STEP_UP_COOLDOWN: Duration = Duration::from_secs(15);
 const UPLOAD_WRITE_RELAX_AFTER_QUIET: Duration = Duration::from_secs(300);
 const UPLOAD_WRITE_RELAX_STEP_INTERVAL: Duration = Duration::from_secs(120);
 const UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET: Duration = Duration::from_secs(7200);
+const UPLOAD_WRITE_FLOOR_PROBE_MAX_BACKOFF_MULT: u32 = 12; // 12 × 2h = 24h cap
+const UPLOAD_WRITE_PROBE_VERIFY_WINDOW: Duration = Duration::from_secs(1800);
 const UPLOAD_WRITE_IDLE_RESET_AFTER: Duration = Duration::from_secs(1800);
 const UPLOAD_WRITE_MIN_RELAX_FLOOR: Duration = Duration::from_millis(50);
 
@@ -568,6 +574,12 @@ struct RateLimitThrottleState {
     last_upload_write_step_up_at: Option<tokio::time::Instant>,
     last_upload_write_relax_at: Option<tokio::time::Instant>,
     last_upload_write_floor_probe_at: Option<tokio::time::Instant>,
+    /// Pre-probe stable floor remembered across the `UPLOAD_WRITE_PROBE_VERIFY_WINDOW` so a
+    /// rejected probe snaps straight back without multi-step `429` oscillation.
+    upload_write_pre_probe_floor: Option<Duration>,
+    /// Exponential backoff multiplier (`1 -> 2 -> 4 -> 8 -> 12` = `2h -> 24h`) on rejected probes,
+    /// reset back to `1` once a probe survives cleanly past `UPLOAD_WRITE_PROBE_VERIFY_WINDOW`.
+    upload_write_probe_backoff_mult: u32,
     recent_429_count: u32,
     last_429_at: Option<tokio::time::Instant>,
 }
@@ -930,23 +942,42 @@ impl BoxApiClient {
                 guard.next_upload_write_slot = None;
                 guard.last_upload_write_relax_at = None;
                 guard.last_upload_write_floor_probe_at = None;
+                guard.upload_write_pre_probe_floor = None;
+                guard.upload_write_probe_backoff_mult = 0;
             }
             guard.last_upload_write_request_at = Some(now);
             if guard.upload_write_min_interval.is_zero() {
                 return true;
             }
-            // Runtime self-adaptation: if Box has served 2+ continuous quiet hours with zero
-            // upload-write `429` responses, gently probe the learned floor down by 5% (every 2h)
-            // so future Box quota increases are discovered automatically without periodic 429 bursts
-            // on 24/7 bulk backup servers.
-            if !guard.upload_write_learned_floor.is_zero()
-                && guard.last_upload_write_429_at.is_some_and(|last| {
-                    now.saturating_duration_since(last) >= UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET
-                })
-                && guard.last_upload_write_floor_probe_at.is_none_or(|prev| {
-                    now.saturating_duration_since(prev) >= UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET
-                })
+            // If a recent floor probe survived cleanly past the verification window without
+            // triggering any `429`, commit the lower floor and reset probe backoff to 1x (`2h`).
+            if guard.upload_write_pre_probe_floor.is_some()
+                && guard
+                    .last_upload_write_floor_probe_at
+                    .is_some_and(|probe_at| {
+                        now.saturating_duration_since(probe_at) >= UPLOAD_WRITE_PROBE_VERIFY_WINDOW
+                    })
             {
+                guard.upload_write_pre_probe_floor = None;
+                guard.upload_write_probe_backoff_mult = 1;
+            }
+            // Runtime self-adaptation: after an exponentially backed-off quiet window
+            // (`2h -> 4h -> 8h -> 16h -> 24h` on rejected probes) with zero upload-write `429`
+            // responses, gently probe the learned floor down by 5% so future Box quota increases
+            // are discovered automatically without causing 2-hour `429` bounces on 24/7 backups.
+            let probe_backoff = guard
+                .upload_write_probe_backoff_mult
+                .clamp(1, UPLOAD_WRITE_FLOOR_PROBE_MAX_BACKOFF_MULT);
+            let probe_quiet = UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET.saturating_mul(probe_backoff);
+            if !guard.upload_write_learned_floor.is_zero()
+                && guard
+                    .last_upload_write_429_at
+                    .is_some_and(|last| now.saturating_duration_since(last) >= probe_quiet)
+                && guard
+                    .last_upload_write_floor_probe_at
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= probe_quiet)
+            {
+                guard.upload_write_pre_probe_floor = Some(guard.upload_write_learned_floor);
                 let probed_ms = (guard.upload_write_learned_floor.as_millis() as u64) * 19 / 20;
                 guard.upload_write_learned_floor =
                     if probed_ms < UPLOAD_WRITE_MIN_RELAX_FLOOR.as_millis() as u64 {
@@ -1042,14 +1073,41 @@ impl BoxApiClient {
                     {
                         guard.next_upload_write_slot = Some(until);
                     }
+                    let rejected_recent_probe =
+                        guard.upload_write_pre_probe_floor.take().filter(|_| {
+                            guard
+                                .last_upload_write_floor_probe_at
+                                .is_some_and(|probe_at| {
+                                    now.saturating_duration_since(probe_at)
+                                        < UPLOAD_WRITE_PROBE_VERIFY_WINDOW
+                                })
+                        });
                     guard.last_upload_write_429_at = Some(now);
                     guard.last_upload_write_floor_probe_at = Some(now);
                     if retry_after_secs.is_some_and(|s| s >= 2) {
-                        if guard.upload_write_min_interval.is_zero() {
+                        if let Some(prev_stable_floor) = rejected_recent_probe {
+                            let cur_ms = guard.upload_write_min_interval.as_millis() as u64;
+                            let next_floor = Duration::from_millis(cur_ms.saturating_add(5))
+                                .max(prev_stable_floor)
+                                .min(UPLOAD_WRITE_LEARNED_FLOOR_CAP);
+                            guard.upload_write_learned_floor = next_floor;
+                            let next_ms = (next_floor.as_millis() as u64 * 115 / 100)
+                                .max(next_floor.as_millis() as u64 + 10);
+                            guard.upload_write_min_interval =
+                                Duration::from_millis(next_ms).min(MAX_UPLOAD_WRITE_MIN_INTERVAL);
+                            guard.upload_write_probe_backoff_mult = guard
+                                .upload_write_probe_backoff_mult
+                                .max(1)
+                                .saturating_mul(2)
+                                .min(UPLOAD_WRITE_FLOOR_PROBE_MAX_BACKOFF_MULT);
+                            guard.last_upload_write_step_up_at = Some(now);
+                        } else if guard.upload_write_min_interval.is_zero() {
                             guard.upload_write_min_interval = INITIAL_UPLOAD_WRITE_MIN_INTERVAL;
                             guard.upload_write_learned_floor = guard
                                 .upload_write_learned_floor
                                 .max(INITIAL_UPLOAD_WRITE_MIN_INTERVAL);
+                            guard.upload_write_probe_backoff_mult =
+                                guard.upload_write_probe_backoff_mult.max(1);
                             guard.last_upload_write_step_up_at = Some(now);
                         } else if guard.last_upload_write_step_up_at.is_none_or(|prev| {
                             now.saturating_duration_since(prev) >= UPLOAD_WRITE_STEP_UP_COOLDOWN
@@ -1568,8 +1626,15 @@ impl BoxApiClient {
             )
             .await;
 
+        let payload_bytes = bytes.len() as u64;
         match res {
-            Ok(parsed) => parsed.into_single(),
+            Ok(parsed) => {
+                let entry = parsed.into_single()?;
+                self.telemetry
+                    .upload_bytes_total
+                    .fetch_add(payload_bytes, Ordering::Relaxed);
+                Ok(entry)
+            }
             Err(err)
                 if !matches!(err, BoxApiError::Cancelled)
                     && !self.shutdown_cancel.is_cancelled()
@@ -1585,6 +1650,9 @@ impl BoxApiClient {
                         box_id = %reconciled.id,
                         "reconciled file uploaded on Box across ambiguous timeout/5xx retry"
                     );
+                    self.telemetry
+                        .upload_bytes_total
+                        .fetch_add(payload_bytes, Ordering::Relaxed);
                     return Ok(reconciled);
                 }
                 Err(err)
@@ -1705,8 +1773,15 @@ impl BoxApiClient {
             )
             .await;
 
+        let payload_bytes = bytes.len() as u64;
         match res {
-            Ok(parsed) => parsed.into_single(),
+            Ok(parsed) => {
+                let entry = parsed.into_single()?;
+                self.telemetry
+                    .upload_bytes_total
+                    .fetch_add(payload_bytes, Ordering::Relaxed);
+                Ok(entry)
+            }
             Err(err)
                 if !matches!(err, BoxApiError::Cancelled)
                     && !self.shutdown_cancel.is_cancelled()
@@ -1721,6 +1796,9 @@ impl BoxApiClient {
                         file_name,
                         "reconciled file version upload across ambiguous timeout/5xx retry"
                     );
+                    self.telemetry
+                        .upload_bytes_total
+                        .fetch_add(payload_bytes, Ordering::Relaxed);
                     return Ok(entry);
                 }
                 Err(err)
@@ -1837,6 +1915,7 @@ impl BoxApiClient {
         let digest = format!("sha={part_sha1_base64}");
         let part_timeout = self.upload_timeout_for_bytes(chunk.len());
 
+        let part_bytes = chunk.len() as u64;
         let wrapper: UploadPartWrapper = self
             .execute_json_with_policy(
                 RequestRetryPolicy {
@@ -1866,6 +1945,9 @@ impl BoxApiClient {
                 },
             )
             .await?;
+        self.telemetry
+            .upload_bytes_total
+            .fetch_add(part_bytes, Ordering::Relaxed);
         Ok(wrapper.part)
     }
 
@@ -3935,9 +4017,84 @@ mod tests {
                 Duration::from_millis(247),
                 "sustained 2h quiet period must probe learned floor down by 5% (260ms -> 247ms)"
             );
+            assert_eq!(
+                guard.upload_write_pre_probe_floor,
+                Some(Duration::from_millis(260)),
+                "probing downward must remember the previous stable floor"
+            );
             assert!(
                 guard.upload_write_min_interval < Duration::from_millis(260),
                 "upload_write_min_interval must follow the newly probed floor downward"
+            );
+        }
+
+        // If that probe triggers a quota-window 429 inside the verification window, snap straight
+        // back to the pre-probe stable floor (260ms, never oscillating at 252ms) and double the
+        // backoff multiplier so the next probe waits 4h instead of bouncing every 2h.
+        client.record_rate_limit_cooldown_in_bucket(
+            RateLimitBucket::UploadWrite,
+            Duration::from_millis(20),
+            Some(12),
+        );
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            assert_eq!(
+                guard.upload_write_learned_floor,
+                Duration::from_millis(260),
+                "rejected probe must snap immediately back to pre-probe floor (260ms)"
+            );
+            assert_eq!(guard.upload_write_pre_probe_floor, None);
+            assert_eq!(guard.upload_write_probe_backoff_mult, 2);
+            // After only 2h quiet, backoff_mult=2 must NOT probe yet.
+            guard.upload_write_cooldown_until = None;
+            guard.next_upload_write_slot = None;
+            guard.last_upload_write_429_at = Some(
+                tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(7260))
+                    .unwrap_or_else(tokio::time::Instant::now),
+            );
+            guard.last_upload_write_floor_probe_at = guard.last_upload_write_429_at;
+        }
+        assert!(client.wait_for_upload_write_pacing_slot().await);
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            assert_eq!(
+                guard.upload_write_learned_floor,
+                Duration::from_millis(260),
+                "2h quiet must NOT probe while backoff_mult=2 (requires 4h)"
+            );
+            // After 4h quiet, probe fires again and if it survives past the 30m verify window,
+            // backoff resets back to 1x.
+            guard.last_upload_write_429_at = Some(
+                tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(14_460))
+                    .unwrap_or_else(tokio::time::Instant::now),
+            );
+            guard.last_upload_write_floor_probe_at = guard.last_upload_write_429_at;
+            guard.next_upload_write_slot = None;
+        }
+        assert!(client.wait_for_upload_write_pacing_slot().await);
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            assert_eq!(guard.upload_write_learned_floor, Duration::from_millis(247));
+            assert_eq!(
+                guard.upload_write_pre_probe_floor,
+                Some(Duration::from_millis(260))
+            );
+            guard.last_upload_write_floor_probe_at = Some(
+                tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(1860))
+                    .unwrap_or_else(tokio::time::Instant::now),
+            );
+            guard.next_upload_write_slot = None;
+        }
+        assert!(client.wait_for_upload_write_pacing_slot().await);
+        {
+            let guard = client.rate_limit_state.lock().unwrap();
+            assert_eq!(guard.upload_write_pre_probe_floor, None);
+            assert_eq!(
+                guard.upload_write_probe_backoff_mult, 1,
+                "successful probe past verification window must reset backoff to 1x"
             );
         }
 

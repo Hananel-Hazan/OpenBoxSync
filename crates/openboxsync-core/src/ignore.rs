@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v5";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v6";
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -125,7 +125,7 @@ impl IgnorePresetId {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
             }
             Self::EnvAndSystemCaches => {
-                "Skips reinstallable Conda/Mamba/toolchain installs, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/) and relocated Docker data-roots (engine-id / overlay2+image+containers), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
+                "Skips reinstallable Conda/Mamba/toolchain installs, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/) and relocated Docker data-roots (engine-id / overlay2+image+containers), ephemeral systemd snap mount units (systemd/system/snap-*.mount), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
             }
         }
     }
@@ -186,6 +186,10 @@ impl IgnorePresetId {
                 "aquota.user",
                 "aquota.group",
                 "snap/",
+                "**/systemd/system/snap-*.mount",
+                "**/systemd/system/snap-*/**/*.mount",
+                "**/systemd/system/*.wants/snap-*.mount",
+                "**/systemd/system/*.wants/snap-*/**/*.mount",
                 "**/.local/share/Trash/",
                 "**/.nv/ComputeCache/",
                 "**/.triton/cache/",
@@ -1745,5 +1749,29 @@ build/
         assert!(!server_filter.should_ignore_local_dir_on_disk("microscopy_project", &benign_img));
         server_filter.add_boxignore_file("docker", "!alice/\n");
         assert!(!server_filter.should_ignore_local_dir_on_disk("docker/alice", &rootless_docker));
+
+        // 5. Ephemeral Ubuntu/snapd systemd mount units (containing `\x2d` backslashes that Box
+        //    always rejects) are ignored by `EnvAndSystemCaches`, while normal systemd services
+        //    and user-authored `.mount` units remain backed up.
+        assert!(server_filter.should_ignore_local(
+            "systemd/system/snap-canonical\\x2dlivepatch-425.mount",
+            false,
+        ));
+        assert!(server_filter.should_ignore_local(
+            "etc/systemd/system/snap-gnome\\x2d42\\x2d2204-247.mount",
+            false,
+        ));
+        assert!(server_filter.should_ignore_local(
+            "systemd/system/multi-user.target.wants/snap-core24-2307.mount",
+            false,
+        ));
+        assert!(
+            !server_filter.should_ignore_local("systemd/system/openboxsync-system.service", false,)
+        );
+        assert!(!server_filter.should_ignore_local("systemd/system/mnt-data.mount", false));
+        assert!(!default_filter.should_ignore_local(
+            "systemd/system/snap-canonical\\x2dlivepatch-425.mount",
+            false,
+        ));
     }
 }

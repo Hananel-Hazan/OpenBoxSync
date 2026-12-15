@@ -187,6 +187,12 @@ impl DaemonController {
                     if root_id.is_some_and(|want| want != r.sync_root_id) {
                         continue;
                     }
+                    // Skip deterministic Box naming incompatibilities (`InvalidName` and
+                    // `CaseCollision`) during bulk retry; users can still retry an explicit path
+                    // after renaming or fixing the local collision.
+                    if r.reason.is_permanent_naming_skip() {
+                        continue;
+                    }
                     let _ = store
                         .delete_rejected_upload(r.sync_root_id, &r.rel_path)
                         .map_err(db_err)?;

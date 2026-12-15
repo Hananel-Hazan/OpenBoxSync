@@ -2059,6 +2059,8 @@ pub enum IpcRequest {
         incident_key: String,
         #[serde(default)]
         snooze_secs: Option<u64>,
+        #[serde(default)]
+        until_changed: bool,
     },
     ExportConfigSnapshot,
     ImportConfigSnapshot {

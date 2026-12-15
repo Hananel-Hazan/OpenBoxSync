@@ -420,6 +420,9 @@ pub async fn run_activity_command(
                 if args.root_id.is_some_and(|want| want != r.sync_root_id) {
                     continue;
                 }
+                if r.reason.is_permanent_naming_skip() {
+                    continue;
+                }
                 if store.delete_rejected_upload(r.sync_root_id, &r.rel_path)? {
                     cleared += 1;
                 }

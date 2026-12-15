@@ -220,7 +220,6 @@ fn matches_activity_filter(item: &ActivityHistoryItemDto, filter: ActivityHistor
         ActivityHistoryFilter::All => true,
         ActivityHistoryFilter::Errors => {
             item.filter_bucket == ActivityHistoryFilter::Errors
-                || item.source == ActivityHistorySource::RejectedUpload
                 || item.source == ActivityHistorySource::AlertIncident
         }
         other => item.filter_bucket == other,
@@ -676,16 +675,19 @@ impl StateStore {
         let initial_due_str =
             format_utc(now + Duration::seconds(update.effective_coalesce_secs() as i64));
 
-        let existing: Option<(String, String)> = conn
+        let existing: Option<(String, String, String, String, Option<String>)> = conn
             .query_row(
-                "SELECT status, severity FROM alert_incidents WHERE incident_key = ?1;",
+                "SELECT status, severity, summary, details, snoozed_until
+                 FROM alert_incidents WHERE incident_key = ?1;",
                 params![update.incident_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
 
         match existing {
-            Some((ref st, ref prev_sev)) if st == "open" => {
+            Some((ref st, ref prev_sev, ref prev_summary, ref prev_details, ref prev_snoozed))
+                if st == "open" =>
+            {
                 let effective_sev = if prev_sev == "critical"
                     || update.severity == AlertIncidentSeverity::Critical
                 {
@@ -693,27 +695,60 @@ impl StateStore {
                 } else {
                     AlertIncidentSeverity::Warning
                 };
-                conn.execute(
-                    "UPDATE alert_incidents
-                     SET kind = ?2,
-                         severity = ?3,
-                         sync_root_id = ?4,
-                         summary = ?5,
-                         details = ?6,
-                         occurrence_count = occurrence_count + 1,
-                         last_seen_at = ?7,
-                         updated_at = ?7
-                     WHERE incident_key = ?1;",
-                    params![
-                        update.incident_key,
-                        update.kind.as_str(),
-                        effective_sev.as_str(),
-                        update.sync_root_id,
-                        update.summary,
-                        update.details,
-                        now_str,
-                    ],
-                )?;
+                // If an admin acknowledged this incident "until changed" and its summary or
+                // details actually changed (e.g. a new rejected file appeared), automatically
+                // lift the acknowledgement and schedule a fresh coalesced notification.
+                let wake_until_changed = prev_snoozed.as_deref()
+                    == Some(crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED)
+                    && (prev_summary != &update.summary || prev_details != &update.details);
+                if wake_until_changed {
+                    conn.execute(
+                        "UPDATE alert_incidents
+                         SET kind = ?2,
+                             severity = ?3,
+                             sync_root_id = ?4,
+                             summary = ?5,
+                             details = ?6,
+                             occurrence_count = occurrence_count + 1,
+                             last_seen_at = ?7,
+                             snoozed_until = NULL,
+                             next_notify_at = ?8,
+                             updated_at = ?7
+                         WHERE incident_key = ?1;",
+                        params![
+                            update.incident_key,
+                            update.kind.as_str(),
+                            effective_sev.as_str(),
+                            update.sync_root_id,
+                            update.summary,
+                            update.details,
+                            now_str,
+                            initial_due_str,
+                        ],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE alert_incidents
+                         SET kind = ?2,
+                             severity = ?3,
+                             sync_root_id = ?4,
+                             summary = ?5,
+                             details = ?6,
+                             occurrence_count = occurrence_count + 1,
+                             last_seen_at = ?7,
+                             updated_at = ?7
+                         WHERE incident_key = ?1;",
+                        params![
+                            update.incident_key,
+                            update.kind.as_str(),
+                            effective_sev.as_str(),
+                            update.sync_root_id,
+                            update.summary,
+                            update.details,
+                            now_str,
+                        ],
+                    )?;
+                }
             }
             Some(_) => {
                 // Re-opening a previously resolved incident starts fresh.
@@ -987,15 +1022,38 @@ impl StateStore {
         snooze_secs: u64,
         now: DateTime<Utc>,
     ) -> Result<AlertIncident, DbError> {
+        let until_str = format_utc(now + Duration::seconds(snooze_secs as i64));
+        self.set_alert_incident_snoozed_until(incident_key, &until_str, now)
+    }
+
+    /// Acknowledges an open incident until its summary or details change (suppressing daily
+    /// repeat emails for accepted static issues while automatically re-alerting on any change).
+    pub fn acknowledge_alert_incident_until_changed(
+        &self,
+        incident_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AlertIncident, DbError> {
+        self.set_alert_incident_snoozed_until(
+            incident_key,
+            crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED,
+            now,
+        )
+    }
+
+    fn set_alert_incident_snoozed_until(
+        &self,
+        incident_key: &str,
+        snoozed_until_value: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AlertIncident, DbError> {
         let conn = self.lock_conn();
         let now_str = format_utc(now);
-        let until_str = format_utc(now + Duration::seconds(snooze_secs as i64));
         let changed = conn.execute(
             "UPDATE alert_incidents
              SET snoozed_until = ?2,
                  updated_at = ?3
              WHERE incident_key = ?1 AND status = 'open';",
-            params![incident_key, until_str, now_str],
+            params![incident_key, snoozed_until_value, now_str],
         )?;
         if changed == 0 {
             return Err(DbError::NotFound(format!(
@@ -1352,25 +1410,36 @@ impl StateStore {
         let mut retryable_targets: Vec<RetryableItemTarget> = Vec::new();
 
         for r in &rejected_uploads {
-            let key = (r.sync_root_id, r.rel_path.clone());
-            if retry_seen.insert(key) {
-                retryable_targets.push(RetryableItemTarget {
-                    sync_root_id: r.sync_root_id,
-                    rel_path: r.rel_path.clone(),
-                });
+            let is_naming_skip = r.reason.is_permanent_naming_skip();
+            if !is_naming_skip {
+                let key = (r.sync_root_id, r.rel_path.clone());
+                if retry_seen.insert(key) {
+                    retryable_targets.push(RetryableItemTarget {
+                        sync_root_id: r.sync_root_id,
+                        rel_path: r.rel_path.clone(),
+                    });
+                }
             }
             merged.push(ActivityHistoryItemDto {
                 source: ActivityHistorySource::RejectedUpload,
                 source_id: format!("rejected:{}", r.id),
                 timestamp: r.updated_at.clone(),
-                level: ActivityLevel::Error,
+                level: if is_naming_skip {
+                    ActivityLevel::Warn
+                } else {
+                    ActivityLevel::Error
+                },
                 category: format!("rejected:{}", r.reason.as_str()),
-                filter_bucket: ActivityHistoryFilter::Errors,
+                filter_bucket: if is_naming_skip {
+                    ActivityHistoryFilter::Skipped
+                } else {
+                    ActivityHistoryFilter::Errors
+                },
                 sync_root_id: Some(r.sync_root_id),
                 root_name: root_names.get(&r.sync_root_id).cloned(),
                 rel_path: Some(r.rel_path.clone()),
                 message: format!("[{}] {}", r.reason.short_label(), r.message),
-                retryable: true,
+                retryable: !is_naming_skip,
             });
         }
 

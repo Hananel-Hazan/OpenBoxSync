@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const DEFAULT_CHUNKED_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_HASH_BUFFER_BYTES: usize = 256 * 1024;
@@ -176,10 +176,30 @@ pub fn summarize_persisted_upload_parts(raw: &str) -> (usize, u64) {
     let bytes: u64 = parts.iter().map(|p| p.size).sum();
     (parts.len(), bytes)
 }
-/// Cap total in-flight chunk upload bytes (`32 MiB`) so large Box part sizes (`32 MiB` / `64 MiB`
-/// on multi-GB files) upload sequentially (`1` chunk at a time), dedicating 100% of uplink
-/// bandwidth to finish & SQLite-checkpoint every part cleanly instead of starving parallel chunks.
-pub const MAX_IN_FLIGHT_UPLOAD_PART_BYTES: u64 = 32 * 1024 * 1024;
+/// Cap per-file in-flight chunk upload bytes (`128 MiB`) so `8 MiB` / `16 MiB` parts keep full
+/// `3`-stream concurrency while `64 MiB` parts on multi-GB (`20+ GiB`) files still drive `2`
+/// parallel HTTP upload streams instead of collapsing to a single-stream TCP bottleneck.
+pub const MAX_IN_FLIGHT_UPLOAD_PART_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Process-wide chunked upload RAM budget (`576 MiB` = `9 × 64 MiB`) shared across all concurrent
+/// heavy-lane workers. Permits `8` simultaneous `64 MiB` chunk PUT streams (`4` workers × `2`) plus
+/// `1` overlapped read+SHA-1 chunk without allowing 4 workers to accumulate `1+ GiB` of queued
+/// `64 MiB` lookahead buffers.
+pub const MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB: u32 = 576;
+
+static GLOBAL_CHUNK_UPLOAD_MEM_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn global_chunk_upload_mem_semaphore() -> Arc<Semaphore> {
+    Arc::clone(
+        GLOBAL_CHUNK_UPLOAD_MEM_SEM
+            .get_or_init(|| Arc::new(Semaphore::new(MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB as usize))),
+    )
+}
+
+pub(crate) fn chunk_memory_permits_for_bytes(len: u64) -> u32 {
+    len.div_ceil(1024 * 1024)
+        .clamp(1, u64::from(MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB)) as u32
+}
 
 pub(crate) fn effective_part_upload_concurrency(configured: usize, part_size: u64) -> usize {
     let configured = configured.max(1);
@@ -188,6 +208,17 @@ pub(crate) fn effective_part_upload_concurrency(configured: usize, part_size: u6
     }
     let budget_slots = (MAX_IN_FLIGHT_UPLOAD_PART_BYTES / part_size).max(1) as usize;
     configured.min(budget_slots)
+}
+
+/// Scales the single-pass chunk producer lookahead depth by `part_size`: `<= 8 MiB` parts keep a
+/// 2-slot queue to saturate 3-stream uploads, while `>= 16 MiB` parts use a 1-slot queue so
+/// multi-GB `64 MiB` uploads do not pin extra `64 MiB` buffers waiting behind network I/O.
+pub(crate) fn effective_single_pass_lookahead(part_size: u64) -> usize {
+    if part_size >= 16 * 1024 * 1024 {
+        1
+    } else {
+        SINGLE_PASS_CHUNK_LOOKAHEAD
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1731,6 +1762,7 @@ enum StreamChunkMsg {
     Chunk {
         part: PartHash,
         bytes: Bytes,
+        mem_permit: OwnedSemaphorePermit,
     },
     Finished {
         file_sha1_base64: String,
@@ -1759,13 +1791,15 @@ async fn upload_parts_single_pass_streaming(
     let total_size = pre_snap.size;
     let std_file = file.into_std().await;
     let rel_path_owned = req.rel_path.to_string();
+    let lookahead_slots = effective_single_pass_lookahead(part_size);
+    let mem_sem = global_chunk_upload_mem_semaphore();
+    let rt_handle = tokio::runtime::Handle::current();
 
-    // Bounded 2-slot lookahead channel overlaps sequential disk read + hardware SHA-1 hashing of
-    // upcoming chunks on a blocking thread with concurrent HTTPS uploads on Tokio without stalling
-    // between chunk waves and within strict bounded memory.
-    let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<
-        Result<StreamChunkMsg, TransferError>,
-    >(SINGLE_PASS_CHUNK_LOOKAHEAD);
+    // Bounded lookahead channel (2 slots for <= 8 MiB parts, 1 slot for >= 16 MiB parts) paired
+    // with the process-wide chunk RAM semaphore overlaps sequential disk read + hardware SHA-1
+    // hashing with concurrent HTTPS uploads while bounding total daemon chunk RAM strictly.
+    let (chunk_tx, mut chunk_rx) =
+        tokio::sync::mpsc::channel::<Result<StreamChunkMsg, TransferError>>(lookahead_slots);
     let producer = tokio::task::spawn_blocking(move || {
         let mut std_file_guard = StdFileDontNeedGuard(std_file);
         let std_file = &mut std_file_guard.0;
@@ -1783,6 +1817,16 @@ async fn upload_parts_single_pass_streaming(
         let mut offset = 0u64;
         while offset < total_size {
             let this_part_len = (total_size - offset).min(part_size);
+            let permits = chunk_memory_permits_for_bytes(this_part_len);
+            let Some(mem_permit) = rt_handle.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = chunk_tx.closed() => None,
+                    res = Arc::clone(&mem_sem).acquire_many_owned(permits) => res.ok(),
+                }
+            }) else {
+                return;
+            };
             let mut buf = take_chunk_buffer_from_pool(this_part_len as usize);
             let mut filled = 0usize;
             while filled < buf.len() {
@@ -1826,6 +1870,7 @@ async fn upload_parts_single_pass_streaming(
                 .blocking_send(Ok(StreamChunkMsg::Chunk {
                     part,
                     bytes: Bytes::from(buf),
+                    mem_permit,
                 }))
                 .is_err()
             {
@@ -1852,9 +1897,34 @@ async fn upload_parts_single_pass_streaming(
     let mut final_file_sha1: Option<(String, String)> = None;
 
     while !producer_done || !in_flight.is_empty() {
-        while !producer_done && in_flight.len() < max_in_flight {
-            match chunk_rx.recv().await {
-                Some(Ok(StreamChunkMsg::Chunk { part, bytes })) => {
+        // Drive any already-queued HTTP PUT concurrently with receiving the next chunk so
+        // waiting on the global chunk memory semaphore can never stall in-flight uploads that
+        // will release permits upon completion (deadlock-free for any worker count).
+        let mut completed_opt = None;
+        let incoming_opt = if !producer_done && in_flight.len() < max_in_flight {
+            if in_flight.is_empty() {
+                Some(chunk_rx.recv().await)
+            } else {
+                tokio::select! {
+                    msg = chunk_rx.recv() => Some(msg),
+                    res = in_flight.next() => {
+                        completed_opt = res;
+                        None
+                    }
+                }
+            }
+        } else {
+            completed_opt = in_flight.next().await;
+            None
+        };
+
+        if let Some(incoming) = incoming_opt {
+            match incoming {
+                Some(Ok(StreamChunkMsg::Chunk {
+                    part,
+                    bytes,
+                    mem_permit,
+                })) => {
                     let part_offset = part.offset;
                     let p_sha1_b64 = part.sha1_base64.clone();
                     parts.push(part);
@@ -1872,6 +1942,7 @@ async fn upload_parts_single_pass_streaming(
                             .await
                             .map_err(TransferError::Api);
                         recycle_chunk_bytes_to_pool(recycle_handle);
+                        drop(mem_permit);
                         res
                     });
                 }
@@ -1923,7 +1994,7 @@ async fn upload_parts_single_pass_streaming(
             }
         }
 
-        if let Some(res) = in_flight.next().await {
+        if let Some(res) = completed_opt {
             let uploaded = match res {
                 Ok(u) => u,
                 Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
@@ -2067,10 +2138,12 @@ async fn upload_missing_parts_chunked(
 ) -> Result<(), TransferError> {
     let parts_to_upload = misses_to_upload.len();
     let sem = Arc::new(Semaphore::new(effective_concurrency));
+    let mem_sem = global_chunk_upload_mem_semaphore();
     let mut futs = FuturesUnordered::new();
 
     for part in misses_to_upload {
         let permit_sem = Arc::clone(&sem);
+        let mem_permit_sem = Arc::clone(&mem_sem);
         let upload_url = endpoints.upload_part.clone();
         let local_path = to_os_fs_path(req.local_path);
         let rel_path_owned = req.rel_path.to_string();
@@ -2080,6 +2153,10 @@ async fn upload_missing_parts_chunked(
                 .acquire_owned()
                 .await
                 .map_err(|_| TransferError::Io(io::Error::other("semaphore closed")))?;
+            let mem_permit = mem_permit_sem
+                .acquire_many_owned(chunk_memory_permits_for_bytes(part.size))
+                .await
+                .map_err(|_| TransferError::Io(io::Error::other("memory semaphore closed")))?;
             let chunk = match read_file_range(&local_path, part.offset, part.size as usize).await {
                 Ok(c) => c,
                 Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
@@ -2116,6 +2193,7 @@ async fn upload_missing_parts_chunked(
                 )
                 .await;
             recycle_chunk_bytes_to_pool(recycle_handle);
+            drop(mem_permit);
             let uploaded = uploaded_res?;
             Ok::<UploadedPart, TransferError>(uploaded)
         });
@@ -3108,18 +3186,33 @@ mod tests {
 
     #[test]
     fn test_effective_part_upload_concurrency_respects_in_flight_byte_budget() {
-        // Small & 8 MiB parts keep full configured concurrency (<= 32 MiB in flight).
+        // Small, 8 MiB, 16 MiB, and 32 MiB parts keep full configured concurrency (<= 128 MiB).
         assert_eq!(effective_part_upload_concurrency(3, 512 * 1024), 3);
         assert_eq!(effective_part_upload_concurrency(2, 512 * 1024), 2);
         assert_eq!(effective_part_upload_concurrency(3, 8 * 1024 * 1024), 3);
-        // 16 MiB parts cap at 2 concurrent (32 MiB in flight).
-        assert_eq!(effective_part_upload_concurrency(3, 16 * 1024 * 1024), 2);
-        // 32 MiB and 64 MiB parts upload 1 at a time to avoid uplink starvation & timeouts.
-        assert_eq!(effective_part_upload_concurrency(3, 32 * 1024 * 1024), 1);
-        assert_eq!(effective_part_upload_concurrency(3, 64 * 1024 * 1024), 1);
+        assert_eq!(effective_part_upload_concurrency(3, 16 * 1024 * 1024), 3);
+        assert_eq!(effective_part_upload_concurrency(3, 32 * 1024 * 1024), 3);
+        // 64 MiB parts on multi-GB files drive 2 parallel PUT streams (128 MiB per file),
+        // while >= 128 MiB parts run 1 stream at a time.
+        assert_eq!(effective_part_upload_concurrency(3, 64 * 1024 * 1024), 2);
+        assert_eq!(effective_part_upload_concurrency(3, 128 * 1024 * 1024), 1);
         // Never returns 0 even for invalid inputs.
         assert_eq!(effective_part_upload_concurrency(0, 64 * 1024 * 1024), 1);
         assert_eq!(effective_part_upload_concurrency(3, 0), 3);
+
+        // Lookahead shrinks from 2 to 1 on >= 16 MiB parts to avoid piling up 64 MiB buffers.
+        assert_eq!(effective_single_pass_lookahead(8 * 1024 * 1024), 2);
+        assert_eq!(effective_single_pass_lookahead(16 * 1024 * 1024), 1);
+        assert_eq!(effective_single_pass_lookahead(64 * 1024 * 1024), 1);
+
+        // Global chunk RAM permits round up to 1 MiB and clamp cleanly to the process-wide cap.
+        assert_eq!(chunk_memory_permits_for_bytes(1), 1);
+        assert_eq!(chunk_memory_permits_for_bytes(8 * 1024 * 1024), 8);
+        assert_eq!(chunk_memory_permits_for_bytes(64 * 1024 * 1024), 64);
+        assert_eq!(
+            chunk_memory_permits_for_bytes(1024 * 1024 * 1024),
+            MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB
+        );
     }
 
     #[test]

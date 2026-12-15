@@ -225,6 +225,20 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
             pub_status.api_retries_total.unwrap_or(0)
         );
     }
+    if let Some(uploaded) = pub_status.upload_bytes_total.filter(|&b| b > 0) {
+        let rate_suffix = match pub_status.upload_bytes_per_sec.filter(|&bps| bps > 0) {
+            Some(bps) => format!(
+                " ({}/s)",
+                openboxsync_core::transfers::format_human_bytes(bps)
+            ),
+            None => String::new(),
+        };
+        println!(
+            "  Uploaded This Run:{}{}",
+            openboxsync_core::transfers::format_human_bytes(uploaded),
+            rate_suffix
+        );
+    }
     if let Some(ref root) = pub_status.active_root {
         let stage = pub_status.active_stage.as_deref().unwrap_or("syncing");
         let batch_prog = match (pub_status.progress_done, pub_status.progress_total) {
@@ -261,7 +275,16 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
         }
     }
     if pub_status.warnings_count > 0 {
-        println!("  Warnings Count:   {}", pub_status.warnings_count);
+        if let Some(ref cats) = pub_status.warning_categories {
+            let parts: Vec<String> = cats.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            println!(
+                "  Warnings Count:   {} ({})",
+                pub_status.warnings_count,
+                parts.join(", ")
+            );
+        } else {
+            println!("  Warnings Count:   {}", pub_status.warnings_count);
+        }
     }
     if pub_status.alert_email_verified.is_some() || pub_status.open_alert_incidents > 0 {
         let verified_txt = match pub_status.alert_email_verified {
@@ -269,10 +292,18 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
             Some(false) => "unverified",
             None => "unknown",
         };
-        println!(
-            "  Alert Email:      {verified_txt} (open_incidents={})",
-            pub_status.open_alert_incidents
-        );
+        let incident_detail = match pub_status.open_alert_incidents_by_kind.as_ref() {
+            Some(by_kind) if !by_kind.is_empty() => {
+                let parts: Vec<String> = by_kind.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                format!(
+                    "open_incidents={}: {}",
+                    pub_status.open_alert_incidents,
+                    parts.join(", ")
+                )
+            }
+            _ => format!("open_incidents={}", pub_status.open_alert_incidents),
+        };
+        println!("  Alert Email:      {verified_txt} ({incident_detail})");
     }
     if let Some(deletes) = pub_status.circuit_breaker_deletes {
         println!(

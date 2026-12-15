@@ -215,12 +215,29 @@ pub struct AlertIncident {
     pub updated_at: String,
 }
 
+/// Sentinel value stored in `alert_incidents.snoozed_until` when an administrator acknowledges
+/// an open incident until its summary/details change (for example, accepting known permanent
+/// case-collision skips without receiving daily repeat emails unless new ones appear).
+pub const ALERT_SNOOZE_UNTIL_CHANGED: &str = "until_changed";
+
+/// Returns `true` if `raw` requests an "until-changed" incident acknowledgement instead of a
+/// timed snooze duration.
+pub fn is_snooze_until_changed_token(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "until-changed" | "until_changed" | "untilchanged" | "changed"
+    )
+}
+
 impl AlertIncident {
     pub fn is_snoozed_at(&self, now: DateTime<Utc>) -> bool {
-        self.snoozed_until
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|until| now < until.with_timezone(&Utc))
+        match self.snoozed_until.as_deref() {
+            Some(ALERT_SNOOZE_UNTIL_CHANGED) => true,
+            Some(s) => DateTime::parse_from_rfc3339(s)
+                .ok()
+                .is_some_and(|until| now < until.with_timezone(&Utc)),
+            None => false,
+        }
     }
 
     pub fn is_due_at(&self, now: DateTime<Utc>) -> bool {
@@ -669,7 +686,8 @@ pub fn compose_alert_email_message(
         "Recommended next steps:\n\
          - Inspect live sync health:   openboxsync status\n\
          - List active alert issues:   openboxsync alerts incidents\n\
-         - Snooze a known issue:       openboxsync alerts ack <KEY> --for 7d\n\n\
+         - Snooze a known issue:       openboxsync alerts ack <KEY> --for 7d\n\
+         - Quiet until issue changes:  openboxsync alerts ack <KEY> --until-changed\n\n\
          OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved.\n\n\
          --\n\
          {}\n",

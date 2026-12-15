@@ -357,6 +357,12 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             api_requests_total: Some(0),
             api_rate_limited_total: Some(0),
             api_retries_total: Some(0),
+            upload_bytes_total: Some(0),
+            upload_bytes_per_sec: None,
+            warning_categories: None,
+            open_alert_incidents_by_kind: prev_pub
+                .as_ref()
+                .and_then(|p| p.open_alert_incidents_by_kind.clone()),
             circuit_breaker_root: None,
             circuit_breaker_deletes: None,
             circuit_breaker_limit: None,
@@ -669,6 +675,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         alert_transport_override: config.alert_transport_override.clone(),
         enforce_headless_alert_email_on_setup,
         last_box_user_login: Arc::new(StdMutex::new(None)),
+        last_public_upload_sample: Arc::new(StdMutex::new(None)),
     });
 
     let mut tasks = Vec::new();
@@ -1091,6 +1098,14 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                 &AlertIncidentKind::DaemonUnreachable.global_key(),
                 Utc::now(),
             );
+            if let Ok(pruned) = store_boot.prune_ignored_rejected_uploads_all_roots() {
+                if pruned > 0 {
+                    tracing::info!(
+                        pruned,
+                        "pruned stale rejected upload record(s) matched by active ignore rules on startup"
+                    );
+                }
+            }
         })
         .await;
     }
@@ -1818,6 +1833,37 @@ impl DaemonController {
         let allow_standalone = self.allow_standalone_self_update();
         let enforce_headless_alert = self.enforce_headless_alert_email_on_setup;
         let uptime_secs = self.started_at.elapsed().as_secs();
+        let upload_bytes_per_sec = if system_mode {
+            api_telemetry
+                .map(|t| t.upload_bytes_total)
+                .and_then(|cur_bytes| {
+                    let now_inst = Instant::now();
+                    let mut guard = self
+                        .last_public_upload_sample
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match *guard {
+                        Some((prev_at, prev_bytes)) => {
+                            let dt = now_inst.saturating_duration_since(prev_at).as_secs_f64();
+                            if dt >= 2.0 {
+                                let delta = cur_bytes.saturating_sub(prev_bytes);
+                                *guard = Some((now_inst, cur_bytes));
+                                Some((delta as f64 / dt).round() as u64)
+                            } else if uptime_secs > 0 && cur_bytes > 0 {
+                                Some(cur_bytes / uptime_secs)
+                            } else {
+                                None
+                            }
+                        }
+                        None => {
+                            *guard = Some((now_inst, cur_bytes));
+                            (uptime_secs > 0 && cur_bytes > 0).then(|| cur_bytes / uptime_secs)
+                        }
+                    }
+                })
+        } else {
+            None
+        };
 
         if let Ok(status) = tokio::task::spawn_blocking(move || {
             let roots = store.list_sync_roots().unwrap_or_default();
@@ -1986,7 +2032,19 @@ impl DaemonController {
                 } else {
                     std::collections::BTreeMap::new()
                 };
-                pub_status = pub_status.with_backup_telemetry(unit_progress, rejected_by_reason);
+                let mut open_incidents_by_kind = std::collections::BTreeMap::new();
+                if open_alert_incidents > 0 {
+                    if let Ok(open_incs) = store.list_open_alert_incidents() {
+                        for inc in open_incs {
+                            *open_incidents_by_kind
+                                .entry(inc.kind.as_str().to_string())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+                pub_status = pub_status
+                    .with_backup_telemetry(unit_progress, rejected_by_reason)
+                    .with_public_observability(upload_bytes_per_sec, open_incidents_by_kind);
                 let _ = pub_status.write_to_app_paths(&paths);
             }
             status

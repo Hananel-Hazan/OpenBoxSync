@@ -2360,6 +2360,7 @@ impl IpcBridge {
                 &IpcRequest::AckAlertIncident {
                     incident_key,
                     snooze_secs: Some(snooze_secs),
+                    until_changed: false,
                 },
             )
             .await

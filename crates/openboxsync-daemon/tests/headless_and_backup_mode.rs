@@ -1757,6 +1757,10 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
 
     let mut reasons = BTreeMap::new();
     reasons.insert("invalid_name".to_string(), 14);
+    let mut warn_cats = BTreeMap::new();
+    warn_cats.insert("alert_email_unverified".to_string(), 1);
+    let mut inc_kinds = BTreeMap::new();
+    inc_kinds.insert("rejected_uploads".to_string(), 2);
     let pub_snap = SystemBackupPublicStatus {
         version: Some("0.5.18".to_string()),
         pid: std::process::id(),
@@ -1774,7 +1778,7 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
         heavy_in_flight: 4,
         pending_conflicts: 0,
         rejected_uploads_count: 14,
-        warnings_count: 0,
+        warnings_count: 1,
         active_root: Some("data1".to_string()),
         active_stage: Some("uploading_files".to_string()),
         progress_done: Some(120),
@@ -1786,12 +1790,16 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
         api_requests_total: Some(155_000),
         api_rate_limited_total: Some(2),
         api_retries_total: Some(4),
+        upload_bytes_total: Some(1024 * 1024 * 1024),
+        upload_bytes_per_sec: Some(25 * 1024 * 1024),
+        warning_categories: Some(warn_cats),
+        open_alert_incidents_by_kind: Some(inc_kinds),
         circuit_breaker_root: None,
         circuit_breaker_deletes: None,
         circuit_breaker_limit: None,
         pause_reason: None,
-        alert_email_verified: None,
-        open_alert_incidents: 0,
+        alert_email_verified: Some(false),
+        open_alert_incidents: 2,
         last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
         updated_at: "2026-12-13T20:00:00Z".to_string(),
     };
@@ -1815,6 +1823,40 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
         assert!(stdout_txt.contains("OpenBoxSync System Backup Status"));
         assert!(stdout_txt.contains("data1"));
         assert!(stdout_txt.contains("2026-12-13T07:43:34Z"));
+        assert!(stdout_txt.contains("Uploaded This Run:"));
+        assert!(stdout_txt.contains("1.00 GiB (25.0 MiB/s)"));
+        assert!(stdout_txt.contains("alert_email_unverified=1"));
+        assert!(stdout_txt.contains("open_incidents=2: rejected_uploads=2"));
+
+        // Non-root admin commands against a restricted `--system` directory must emit a clear
+        // sudo/administrator hint instead of a raw OS permission error.
+        let restricted_state = tmp.path().join("restricted-system-state");
+        fs::create_dir_all(&restricted_state).unwrap();
+        fs::write(restricted_state.join("state.sqlite"), b"").unwrap();
+        fs::set_permissions(
+            restricted_state.join("state.sqlite"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        fs::set_permissions(&restricted_state, fs::Permissions::from_mode(0o555)).unwrap();
+        let admin_err_out = headless_cli_cmd(&restricted_state, "http://127.0.0.1:9")
+            .args(["--system", "alerts", "status"])
+            .output()
+            .await
+            .unwrap();
+        // Restore permissions immediately so tempdir cleanup succeeds cleanly.
+        let _ = fs::set_permissions(&restricted_state, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(
+            restricted_state.join("state.sqlite"),
+            fs::Permissions::from_mode(0o600),
+        );
+        assert!(!admin_err_out.status.success());
+        let admin_stderr = String::from_utf8_lossy(&admin_err_out.stderr);
+        assert!(
+            admin_stderr.contains("Administrator access is required")
+                && admin_stderr.contains("sudo"),
+            "expected friendly --system admin hint, got: {admin_stderr}"
+        );
 
         let check_out = headless_cli_cmd(&state_dir, "http://127.0.0.1:9")
             .args(["--system", "status", "--check", "--json"])

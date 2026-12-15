@@ -397,6 +397,7 @@ pub struct DaemonController {
     pub(super) alert_transport_override: Option<Arc<dyn AlertEmailTransport>>,
     pub(super) enforce_headless_alert_email_on_setup: bool,
     pub(super) last_box_user_login: Arc<StdMutex<Option<String>>>,
+    pub(super) last_public_upload_sample: Arc<StdMutex<Option<(Instant, u64)>>>,
 }
 
 pub struct DaemonHandle {

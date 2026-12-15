@@ -685,6 +685,14 @@ pub struct SystemBackupPublicStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_retries_total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bytes_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bytes_per_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_categories: Option<BTreeMap<String, usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_alert_incidents_by_kind: Option<BTreeMap<String, usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker_deletes: Option<usize>,
@@ -742,6 +750,20 @@ fn is_rejected_upload_warning_line(w: &str) -> bool {
     })
 }
 
+fn classify_public_warning_category(w: &str) -> &'static str {
+    if w.starts_with("[Alert Email]") {
+        "alert_email_unverified"
+    } else if w.starts_with("[inotify Limit]") {
+        "inotify_limit"
+    } else if w.starts_with("[FUSE Unavailable]") {
+        "fuse_unavailable"
+    } else if w.starts_with("[read-only]") {
+        "read_only_folder"
+    } else {
+        "other"
+    }
+}
+
 impl SystemBackupPublicStatus {
     pub fn from_daemon_status(status: &DaemonStatus) -> Self {
         let (active_root, active_stage, progress_done, progress_total) =
@@ -758,15 +780,28 @@ impl SystemBackupPublicStatus {
                 }
                 None => (None, None, None, None),
             };
-        let (api_requests_total, api_rate_limited_total, api_retries_total) =
+        let (api_requests_total, api_rate_limited_total, api_retries_total, upload_bytes_total) =
             match status.api_telemetry.as_ref() {
                 Some(t) => (
                     Some(t.requests_total),
                     Some(t.rate_limited_total),
                     Some(t.retries_total),
+                    Some(t.upload_bytes_total),
                 ),
-                None => (None, None, None),
+                None => (None, None, None, None),
             };
+        let mut warning_cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for w in status
+            .warnings
+            .iter()
+            .filter(|w| !is_rejected_upload_warning_line(w))
+        {
+            *warning_cat_counts
+                .entry(classify_public_warning_category(w).to_string())
+                .or_insert(0) += 1;
+        }
+        let warnings_count: usize = warning_cat_counts.values().sum();
+        let warning_categories = (!warning_cat_counts.is_empty()).then_some(warning_cat_counts);
         let (circuit_breaker_root, circuit_breaker_deletes, circuit_breaker_limit) =
             match status.circuit_breaker.as_ref() {
                 Some(cb) => (
@@ -826,11 +861,7 @@ impl SystemBackupPublicStatus {
             heavy_in_flight: status.queue.heavy_in_flight,
             pending_conflicts: status.pending_conflicts,
             rejected_uploads_count: status.rejected_uploads_count,
-            warnings_count: status
-                .warnings
-                .iter()
-                .filter(|w| !is_rejected_upload_warning_line(w))
-                .count(),
+            warnings_count,
             active_root,
             active_stage,
             progress_done,
@@ -842,6 +873,10 @@ impl SystemBackupPublicStatus {
             api_requests_total,
             api_rate_limited_total,
             api_retries_total,
+            upload_bytes_total,
+            upload_bytes_per_sec: None,
+            warning_categories,
+            open_alert_incidents_by_kind: None,
             circuit_breaker_root,
             circuit_breaker_deletes,
             circuit_breaker_limit,
@@ -870,6 +905,20 @@ impl SystemBackupPublicStatus {
         }
         if !rejected_by_reason.is_empty() {
             self.rejected_uploads_by_reason = Some(rejected_by_reason);
+        }
+        self
+    }
+
+    /// Enriches the sanitized snapshot with path-free rolling upload throughput (`bytes/sec`) and
+    /// open alert incident counts grouped strictly by incident kind (zero paths or emails).
+    pub fn with_public_observability(
+        mut self,
+        upload_bytes_per_sec: Option<u64>,
+        open_incidents_by_kind: BTreeMap<String, usize>,
+    ) -> Self {
+        self.upload_bytes_per_sec = upload_bytes_per_sec;
+        if !open_incidents_by_kind.is_empty() {
+            self.open_alert_incidents_by_kind = Some(open_incidents_by_kind);
         }
         self
     }
@@ -1182,6 +1231,7 @@ mod tests {
                 requests_total: 12_345,
                 rate_limited_total: 2,
                 retries_total: 4,
+                upload_bytes_total: 512 * 1024 * 1024,
             }),
             alert_email: None,
             last_sync_at: None,
@@ -1191,8 +1241,11 @@ mod tests {
         let mut reason_counts = BTreeMap::new();
         reason_counts.insert("invalid_name".to_string(), 10);
         reason_counts.insert("file_size_limit".to_string(), 2);
+        let mut inc_by_kind = BTreeMap::new();
+        inc_by_kind.insert("rejected_uploads".to_string(), 2);
         let pub_status = SystemBackupPublicStatus::from_daemon_status(&status)
-            .with_backup_telemetry(Some((5, Some(10))), reason_counts);
+            .with_backup_telemetry(Some((5, Some(10))), reason_counts)
+            .with_public_observability(Some(42 * 1024 * 1024), inc_by_kind);
         assert_eq!(pub_status.active_root.as_deref(), Some("home"));
         assert_eq!(pub_status.active_stage.as_deref(), Some("uploading_files"));
         assert_eq!(pub_status.progress_done, Some(2500));
@@ -1210,6 +1263,22 @@ mod tests {
         assert_eq!(
             pub_status.warnings_count, 1,
             "public status warnings_count must exclude rejected-upload summary lines already tallied in rejected_uploads_count"
+        );
+        assert_eq!(
+            pub_status
+                .warning_categories
+                .as_ref()
+                .and_then(|m| m.get("read_only_folder")),
+            Some(&1)
+        );
+        assert_eq!(pub_status.upload_bytes_total, Some(512 * 1024 * 1024));
+        assert_eq!(pub_status.upload_bytes_per_sec, Some(42 * 1024 * 1024));
+        assert_eq!(
+            pub_status
+                .open_alert_incidents_by_kind
+                .as_ref()
+                .and_then(|m| m.get("rejected_uploads")),
+            Some(&2)
         );
         assert_eq!(pub_status.api_requests_total, Some(12_345));
         assert_eq!(pub_status.api_rate_limited_total, Some(2));
@@ -1283,6 +1352,10 @@ mod tests {
             api_requests_total: Some(500),
             api_rate_limited_total: Some(0),
             api_retries_total: Some(0),
+            upload_bytes_total: None,
+            upload_bytes_per_sec: None,
+            warning_categories: None,
+            open_alert_incidents_by_kind: None,
             circuit_breaker_root: None,
             circuit_breaker_deletes: None,
             circuit_breaker_limit: None,

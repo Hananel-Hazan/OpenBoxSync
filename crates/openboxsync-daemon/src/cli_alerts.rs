@@ -7,11 +7,12 @@ use chrono::Utc;
 use clap::{Args, Subcommand, ValueEnum};
 use openboxsync_core::alerts::{
     build_alert_email_status_dto, configure_alert_email_in_paths, format_duration_brief,
-    list_alert_incidents_dto, parse_recipient_list, parse_snooze_duration_secs,
-    send_alert_verification_codes_in_paths, send_test_alert_email_in_paths,
-    verify_alert_email_code_in_paths, AlertEmailConfigureRequest, AlertEmailStatusDto,
-    AlertIncidentDto, AlertTransportConfig, HttpEmailConfig, HttpEmailProvider, SendmailConfig,
-    SmtpConfig, SmtpProviderPreset, SmtpSecurityMode, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    is_snooze_until_changed_token, list_alert_incidents_dto, parse_recipient_list,
+    parse_snooze_duration_secs, send_alert_verification_codes_in_paths,
+    send_test_alert_email_in_paths, verify_alert_email_code_in_paths, AlertEmailConfigureRequest,
+    AlertEmailStatusDto, AlertIncidentDto, AlertTransportConfig, HttpEmailConfig,
+    HttpEmailProvider, SendmailConfig, SmtpConfig, SmtpProviderPreset, SmtpSecurityMode,
+    ALERT_SNOOZE_UNTIL_CHANGED, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
 };
 use openboxsync_core::auth::probe::probe_box_api_with_as_user;
 use openboxsync_core::auth::resolve_configured_api_urls;
@@ -212,9 +213,13 @@ pub struct AlertsAckArgs {
     /// Exact incident key from `openboxsync alerts incidents` (e.g. `rejected_uploads:root:1`)
     pub incident_key: String,
 
-    /// Snooze duration (`2h`, `24h`, `7d`, `30d`; default `24h`)
+    /// Snooze duration (`2h`, `24h`, `7d`, `30d`, or `until-changed`; default `24h`)
     #[arg(long = "for", default_value = "24h")]
     pub duration: String,
+
+    /// Acknowledge this incident until its summary or affected items change (stops daily repeat emails unless new items appear)
+    #[arg(long)]
+    pub until_changed: bool,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -763,14 +768,22 @@ pub async fn run_alerts_command(
             Ok(())
         }
         AlertsSubcommand::Ack(ack) => {
-            let snooze_secs =
-                parse_snooze_duration_secs(&ack.duration).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let until_changed = ack.until_changed || is_snooze_until_changed_token(&ack.duration);
+            let snooze_secs = if until_changed {
+                None
+            } else {
+                Some(
+                    parse_snooze_duration_secs(&ack.duration)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                )
+            };
             let (incident, message) = if daemon_live {
                 match IpcClient::send_with_timeout(
                     &sock,
                     &IpcRequest::AckAlertIncident {
                         incident_key: ack.incident_key.clone(),
-                        snooze_secs: Some(snooze_secs),
+                        snooze_secs,
+                        until_changed,
                     },
                     ALERTS_IPC_TIMEOUT,
                 )
@@ -787,13 +800,28 @@ pub async fn run_alerts_command(
             } else {
                 let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
                 let now = Utc::now();
-                let updated = store.snooze_alert_incident(&ack.incident_key, snooze_secs, now)?;
+                let updated = if until_changed {
+                    store.acknowledge_alert_incident_until_changed(&ack.incident_key, now)?
+                } else {
+                    store.snooze_alert_incident(
+                        &ack.incident_key,
+                        snooze_secs.unwrap_or(DEFAULT_ALERT_REMINDER_INTERVAL_SECS),
+                        now,
+                    )?
+                };
                 let dto = AlertIncidentDto::from_incident(updated, now);
-                let msg = format!(
-                    "Snoozed alert incident '{}' until {}.",
-                    dto.incident_key,
-                    dto.snoozed_until.as_deref().unwrap_or("later")
-                );
+                let msg = if until_changed {
+                    format!(
+                        "Acknowledged alert incident '{}' until its details change.",
+                        dto.incident_key
+                    )
+                } else {
+                    format!(
+                        "Snoozed alert incident '{}' until {}.",
+                        dto.incident_key,
+                        dto.snoozed_until.as_deref().unwrap_or("later")
+                    )
+                };
                 (dto, msg)
             };
             if ack.json {
@@ -866,10 +894,11 @@ fn print_alert_incidents(incidents: &[AlertIncidentDto]) {
     println!("OpenBoxSync Alert Incidents ({}):", incidents.len());
     for inc in incidents {
         let snooze_tag = if inc.snoozed {
-            format!(
-                " [SNOOZED until {}]",
-                inc.snoozed_until.as_deref().unwrap_or("?")
-            )
+            match inc.snoozed_until.as_deref() {
+                Some(ALERT_SNOOZE_UNTIL_CHANGED) => " [ACKNOWLEDGED until changed]".to_string(),
+                Some(ts) => format!(" [SNOOZED until {ts}]"),
+                None => " [SNOOZED]".to_string(),
+            }
         } else {
             String::new()
         };

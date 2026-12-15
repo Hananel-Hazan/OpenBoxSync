@@ -323,6 +323,12 @@ impl UploadRejectionReason {
         }
     }
 
+    /// Returns `true` for deterministic local/Box naming incompatibilities (`InvalidName` and
+    /// `CaseCollision`) that cannot succeed on retry without renaming or ignoring the local path.
+    pub fn is_permanent_naming_skip(self) -> bool {
+        matches!(self, Self::InvalidName | Self::CaseCollision)
+    }
+
     pub fn parse(s: &str) -> Result<Self, DbError> {
         match s {
             "forbidden" => Ok(Self::Forbidden),
@@ -1014,6 +1020,19 @@ impl StateStore {
         Ok(val)
     }
 
+    /// Returns the RFC-3339 `updated_at` timestamp for `key` in `meta`, if present (`O(1)` PK lookup).
+    pub fn get_meta_updated_at(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.lock_read_conn();
+        let val = conn
+            .query_row(
+                "SELECT updated_at FROM meta WHERE key = ?1;",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), DbError> {
         let conn = self.lock_conn();
         let now = format_utc(Utc::now());
@@ -1619,6 +1638,33 @@ impl StateStore {
             sub_ignores_by_dir,
         )?;
         self.bulk_delete_rejected_uploads(sync_root_id, &stale)
+    }
+
+    /// Fast startup sweep across all configured roots that removes any stale `rejected_uploads`
+    /// rows newly matched by active ignore presets/rules (for example after upgrading to a newer
+    /// preset generation). `O(1)` no-op when `rejected_uploads` is empty.
+    pub fn prune_ignored_rejected_uploads_all_roots(&self) -> Result<usize, DbError> {
+        if self.count_rejected_uploads()? == 0 {
+            return Ok(0);
+        }
+        let roots = self.list_sync_roots()?;
+        let empty_subs = HashMap::new();
+        let mut total_deleted = 0usize;
+        for root in &roots {
+            if !self.has_rejected_uploads_for_root(root.id)? {
+                continue;
+            }
+            let root_dir = crate::startup::effective_sync_root_path(root);
+            let base_ignore = self.load_root_ignore_filter(root.id, root_dir)?;
+            total_deleted += self.delete_ignored_rejected_uploads_for_prefix(
+                root.id,
+                root_dir,
+                None,
+                &base_ignore,
+                &empty_subs,
+            )?;
+        }
+        Ok(total_deleted)
     }
 
     /// Updates the priority of any queued/preempted pending operation matching `dedup_key`

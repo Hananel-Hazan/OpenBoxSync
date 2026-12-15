@@ -344,6 +344,7 @@ impl DaemonController {
         let store = Arc::clone(&self.store);
         let default_limit = self.reconcile_policy.max_local_deletes_per_batch;
         let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Relaxed) / 1000).max(60);
+        let active_op_label = self.ops.status_snapshot().0.map(|o| o.label);
 
         let had_changes = tokio::task::spawn_blocking(move || {
             reconcile_alert_incidents_sync(
@@ -354,6 +355,7 @@ impl DaemonController {
                 last_error.as_deref(),
                 default_limit,
                 low_freq_secs,
+                active_op_label.as_deref(),
                 Utc::now(),
             )
         })
@@ -456,6 +458,7 @@ fn reconcile_alert_incidents_sync(
     last_error: Option<&str>,
     default_cb_limit: usize,
     low_freq_scan_interval_secs: u64,
+    active_op_label: Option<&str>,
     now: chrono::DateTime<Utc>,
 ) -> bool {
     let mut touched = false;
@@ -623,8 +626,14 @@ fn reconcile_alert_incidents_sync(
     let mut active_rej_keys = std::collections::HashSet::new();
     let mut active_dirty_keys = std::collections::HashSet::new();
     for root in &roots {
-        if let Ok(rejs) = store.list_rejected_uploads_for_root(root.id) {
+        if let Ok(mut rejs) = store.list_rejected_uploads_for_root(root.id) {
             if !rejs.is_empty() {
+                rejs.sort_by(|a, b| {
+                    a.reason
+                        .as_str()
+                        .cmp(b.reason.as_str())
+                        .then_with(|| a.rel_path.cmp(&b.rel_path))
+                });
                 let key = AlertIncidentKind::RejectedUploads.root_key(root.id);
                 let samples: Vec<String> = rejs
                     .iter()
@@ -712,11 +721,17 @@ fn reconcile_alert_incidents_sync(
         touched = true;
     }
 
-    if reconcile_backup_sla_overdue_sync(store, low_freq_scan_interval_secs, None, now) {
+    if reconcile_backup_sla_overdue_sync(store, low_freq_scan_interval_secs, active_op_label, now) {
         touched = true;
     }
 
     touched
+}
+
+fn parse_rfc3339_utc(ts: &str) -> Option<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 fn reconcile_backup_sla_overdue_sync(
@@ -745,14 +760,28 @@ fn reconcile_backup_sla_overdue_sync(
         if actively_running {
             continue;
         }
-        let baseline_ts = root
+        // Treat multi-day initial/resumed backups that are actively advancing their persisted
+        // `backup_scan_checkpoint:<root_id>` as healthy progress even while briefly yielded so a
+        // sibling root can run its scheduled scan.
+        let ckpt_updated = store
+            .get_meta_updated_at(&openboxsync_core::reconciler::backup_checkpoint_meta_key(
+                root.id,
+            ))
+            .ok()
+            .flatten()
+            .and_then(|s| parse_rfc3339_utc(&s));
+        let full_scan_at = root
             .last_full_scan_at
             .as_deref()
-            .unwrap_or(&root.created_at);
-        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(baseline_ts) {
-            let age_secs = now
-                .signed_duration_since(parsed.with_timezone(&Utc))
-                .num_seconds();
+            .and_then(parse_rfc3339_utc);
+        let latest_progress = match (full_scan_at, ckpt_updated) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => parse_rfc3339_utc(&root.created_at),
+        };
+        if let Some(parsed) = latest_progress {
+            let age_secs = now.signed_duration_since(parsed).num_seconds();
             if age_secs > threshold_secs {
                 let key = AlertIncidentKind::BackupSlaOverdue.root_key(root.id);
                 let update = AlertIncidentUpdate::new(
@@ -821,4 +850,151 @@ pub(super) fn pick_non_colliding_copy_rel_path(root_dir: &Path, desired_rel_path
         }
     }
     norm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openboxsync_core::alerts::{
+        AlertIncidentKind, AlertIncidentUpdate, ALERT_SNOOZE_UNTIL_CHANGED,
+    };
+    use openboxsync_core::db::{
+        ItemType, NewRejectedUpload, NewSyncRoot, StateStore, SyncMode, UploadRejectionReason,
+    };
+    use openboxsync_core::ignore::IgnorePresetId;
+    use openboxsync_core::reconciler::backup_checkpoint_meta_key;
+
+    #[test]
+    fn test_backup_sla_overdue_respects_active_checkpoint_and_until_changed_ack_wakes_on_diff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root_dir = tmp.path().join("data1");
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "100".to_string(),
+                name: "data1".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: root_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-data1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // Simulate a multi-day initial backup root created 5 days ago (`last_full_scan_at = NULL`)
+        // whose `backup_scan_checkpoint` is fresh right now: even when another root is active
+        // (or `active_op_label = None`), it must NOT fire `BackupSlaOverdue`.
+        let five_days_ago = Utc::now() - chrono::Duration::days(5);
+        let ckpt_key = backup_checkpoint_meta_key(root.id);
+        store
+            .set_meta(&ckpt_key, r#"{"active_unit":"CalciumSignaling"}"#)
+            .unwrap();
+        let now_plus_10m = Utc::now() + chrono::Duration::minutes(10);
+        reconcile_backup_sla_overdue_sync(&store, 86_400, Some("scan 'data0'"), now_plus_10m);
+        assert!(
+            store.list_open_alert_incidents().unwrap().is_empty(),
+            "fresh checkpoint progress must prevent false BackupSlaOverdue alerts while yielded"
+        );
+
+        // If the checkpoint stops advancing for > 2x scan interval (> 48h), BackupSlaOverdue fires.
+        let three_days_later = Utc::now() + chrono::Duration::days(3);
+        reconcile_backup_sla_overdue_sync(&store, 86_400, None, three_days_later);
+        let open_after_stall = store.list_open_alert_incidents().unwrap();
+        assert_eq!(open_after_stall.len(), 1);
+        assert_eq!(
+            open_after_stall[0].kind,
+            AlertIncidentKind::BackupSlaOverdue
+        );
+
+        // Active syncing label resolves it cleanly.
+        reconcile_backup_sla_overdue_sync(
+            &store,
+            86_400,
+            Some("Scheduled local scan of 'data1'"),
+            three_days_later,
+        );
+        assert!(store.list_open_alert_incidents().unwrap().is_empty());
+
+        // Verify `acknowledge_alert_incident_until_changed` suppresses unchanged updates and
+        // wakes immediately when the incident summary/details change.
+        let rej_key = AlertIncidentKind::RejectedUploads.root_key(root.id);
+        let initial = AlertIncidentUpdate::new(
+            rej_key.clone(),
+            AlertIncidentKind::RejectedUploads,
+            Some(root.id),
+            "3 file(s) rejected by Box in 'data1'".to_string(),
+            "Examples: [Case Collision] a; b; c".to_string(),
+        );
+        store
+            .upsert_open_alert_incident(&initial, five_days_ago)
+            .unwrap();
+        let acked = store
+            .acknowledge_alert_incident_until_changed(&rej_key, Utc::now())
+            .unwrap();
+        assert_eq!(
+            acked.snoozed_until.as_deref(),
+            Some(ALERT_SNOOZE_UNTIL_CHANGED)
+        );
+        assert!(acked.is_snoozed_at(Utc::now() + chrono::Duration::days(365)));
+
+        // Identical upsert stays acknowledged.
+        let still_acked = store
+            .upsert_open_alert_incident(&initial, Utc::now())
+            .unwrap();
+        assert_eq!(
+            still_acked.snoozed_until.as_deref(),
+            Some(ALERT_SNOOZE_UNTIL_CHANGED)
+        );
+
+        // Changed count/examples automatically wakes the incident.
+        let changed = AlertIncidentUpdate::new(
+            rej_key.clone(),
+            AlertIncidentKind::RejectedUploads,
+            Some(root.id),
+            "4 file(s) rejected by Box in 'data1'".to_string(),
+            "Examples: [Case Collision] a; b; c; d".to_string(),
+        );
+        let woke = store
+            .upsert_open_alert_incident(&changed, Utc::now())
+            .unwrap();
+        assert_eq!(woke.snoozed_until, None);
+        assert!(!woke.is_snoozed_at(Utc::now()));
+
+        // Verify `prune_ignored_rejected_uploads_all_roots` drops newly-ignored systemd snap mount
+        // units while keeping non-ignored case collisions.
+        store
+            .set_ignore_preset_enabled(IgnorePresetId::EnvAndSystemCaches, true)
+            .unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: "systemd/system/snap-canonical\\x2dlivepatch-425.mount".to_string(),
+                item_type: ItemType::File,
+                size: 128,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::InvalidName,
+                message: "invalid name".to_string(),
+            })
+            .unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: "alice/videos".to_string(),
+                item_type: ItemType::Folder,
+                size: 0,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::CaseCollision,
+                message: "case collision".to_string(),
+            })
+            .unwrap();
+        let pruned = store.prune_ignored_rejected_uploads_all_roots().unwrap();
+        assert_eq!(pruned, 1);
+        let remaining = store.list_rejected_uploads_for_root(root.id).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].rel_path, "alice/videos");
+    }
 }

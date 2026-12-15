@@ -43,8 +43,9 @@ use openboxsync_core::ipc::{
 };
 use openboxsync_core::logging::{init_daemon_logging_with_format, LogFormat};
 use openboxsync_core::paths::{
-    ensure_not_running_as_root, format_state_root_permission_hint, is_headless_environment,
-    is_system_mode_enabled, spawn_detached_daemon, AppPaths, DetachedDaemonLaunch, RealUserHome,
+    ensure_not_running_as_root, format_state_root_permission_hint,
+    format_system_admin_permission_hint, is_headless_environment, is_system_mode_enabled,
+    spawn_detached_daemon, AppPaths, DetachedDaemonLaunch, RealUserHome,
 };
 use openboxsync_core::startup::{
     active_openboxsync_fuse_mounts, effective_sync_root_path, is_strict_subpath,
@@ -921,7 +922,8 @@ async fn async_main() -> Result<()> {
 
     // Box every subcommand future so `async_main`'s own state machine stays tiny (< 32 KiB)
     // instead of summing every subcommand's unoptimized debug future onto the main thread stack.
-    match cli.command {
+    let state_root_for_hint = paths.root().to_path_buf();
+    let res = match cli.command {
         Some(Commands::AuthTest(args)) => {
             init_stderr_tracing();
             Box::pin(run_auth_test_command(
@@ -1162,7 +1164,8 @@ async fn async_main() -> Result<()> {
             ))
             .await
         }
-    }
+    };
+    res.map_err(|e| attach_permission_hint(e, &state_root_for_hint, system_mode))
 }
 
 fn is_permission_denied_anyhow(err: &anyhow::Error) -> bool {
@@ -1171,13 +1174,29 @@ fn is_permission_denied_anyhow(err: &anyhow::Error) -> bool {
             return io_err.kind() == std::io::ErrorKind::PermissionDenied;
         }
         let msg = cause.to_string().to_ascii_lowercase();
-        msg.contains("permission denied") || msg.contains("readonly database")
+        msg.contains("permission denied")
+            || msg.contains("operation not permitted")
+            || msg.contains("readonly database")
+            || msg.contains("unable to open database file")
     })
 }
 
-fn attach_permission_hint(err: anyhow::Error, state_root: &std::path::Path) -> anyhow::Error {
+fn attach_permission_hint(
+    err: anyhow::Error,
+    state_root: &std::path::Path,
+    system_mode: bool,
+) -> anyhow::Error {
     if is_permission_denied_anyhow(&err) {
-        err.context(format_state_root_permission_hint(state_root))
+        let hint = if system_mode {
+            format_system_admin_permission_hint(state_root)
+        } else {
+            format_state_root_permission_hint(state_root)
+        };
+        if err.to_string().contains(&hint) {
+            err
+        } else {
+            err.context(hint)
+        }
     } else {
         err
     }
@@ -1234,9 +1253,9 @@ async fn run_daemon_entrypoint(
 
     paths
         .ensure_dirs_for_mode(system_mode)
-        .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
+        .map_err(|e| attach_permission_hint(e.into(), paths.root(), system_mode))?;
     init_daemon_logging_with_format(&paths, true, log_format)
-        .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
+        .map_err(|e| attach_permission_hint(e.into(), paths.root(), system_mode))?;
     let env = StartupEnvironment::from_host(paths.clone())?;
 
     let mut cfg = DaemonConfig::new(paths.clone(), env);
@@ -1286,7 +1305,7 @@ async fn run_daemon_entrypoint(
 
     let handle = start_daemon(cfg)
         .await
-        .map_err(|e| attach_permission_hint(e.into(), paths.root()))?;
+        .map_err(|e| attach_permission_hint(e.into(), paths.root(), system_mode))?;
     handle.wait().await;
 
     Ok(())
@@ -4854,13 +4873,31 @@ mod tests {
             std::io::ErrorKind::PermissionDenied,
             "permission denied",
         ));
-        let hinted = attach_permission_hint(io_err, std::path::Path::new("/tmp/obs.AppImage.home"));
+        let hinted = attach_permission_hint(
+            io_err,
+            std::path::Path::new("/tmp/obs.AppImage.home"),
+            false,
+        );
         assert!(hinted.to_string().contains("chown -R"));
+
+        let sys_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "operation not permitted",
+        ));
+        let sys_hinted =
+            attach_permission_hint(sys_err, std::path::Path::new("/var/lib/openboxsync"), true);
+        let sys_msg = sys_hinted.to_string();
+        assert!(sys_msg.contains("Administrator access is required"));
+        assert!(sys_msg.contains("sudo"));
+        assert!(!sys_msg.contains("chown -R"));
 
         let other_err =
             anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
-        let plain =
-            attach_permission_hint(other_err, std::path::Path::new("/tmp/obs.AppImage.home"));
+        let plain = attach_permission_hint(
+            other_err,
+            std::path::Path::new("/tmp/obs.AppImage.home"),
+            false,
+        );
         assert!(!plain.to_string().contains("chown -R"));
     }
 

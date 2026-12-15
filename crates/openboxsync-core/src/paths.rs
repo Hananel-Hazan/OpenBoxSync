@@ -852,6 +852,18 @@ pub fn format_state_root_permission_hint(state_root: &Path) -> String {
     )
 }
 
+/// Returns an actionable error hint when an unprivileged user invokes an administrative
+/// `--system` command against a root/`openboxsync`-owned state directory (such as
+/// `/var/lib/openboxsync`).
+pub fn format_system_admin_permission_hint(state_root: &Path) -> String {
+    format!(
+        "Administrator access is required to run this '--system' command against '{}'. \
+         Re-run with sudo (for example: sudo openboxsync --system ...), or run \
+         'openboxsync --system status' for the read-only public status view.",
+        state_root.display()
+    )
+}
+
 /// Resolved target executable for launching the background `openboxsync` daemon process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonLaunchExecutable {
