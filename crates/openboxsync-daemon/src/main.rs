@@ -606,7 +606,7 @@ struct BadgesInstallArgs {
     #[arg(long)]
     dolphin_plugin_so: Option<PathBuf>,
 
-    /// Skip best-effort desktop service-menu cache refresh (`kbuildsycoca6`)
+    /// Skip best-effort desktop service-menu cache refresh (`kbuildsycoca6` / Explorer `SHChangeNotify`)
     #[arg(long)]
     no_refresh_caches: bool,
 
@@ -617,9 +617,13 @@ struct BadgesInstallArgs {
 
 #[derive(Args, Debug)]
 struct BadgesUninstallArgs {
-    /// Skip best-effort desktop service-menu cache refresh (`kbuildsycoca6`)
+    /// Skip best-effort desktop service-menu cache refresh (`kbuildsycoca6` / Explorer `SHChangeNotify`)
     #[arg(long)]
     no_refresh_caches: bool,
+
+    /// Also cleanly unregister all configured Online-Only cloud sync roots (`CfUnregisterSyncRoot` on Windows / `fusermount3 -uz` on Linux)
+    #[arg(long)]
+    unregister_cloud_roots: bool,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -3137,6 +3141,26 @@ async fn run_badges_command(paths: &AppPaths, args: BadgesCommandArgs) -> Result
             Ok(())
         }
         BadgesSubcommand::Uninstall(uninst) => {
+            if uninst.unregister_cloud_roots {
+                paths.ensure_dirs()?;
+                let store = StateStore::open_in_app_paths(paths)?;
+                if let Ok(roots) = store.list_sync_roots() {
+                    let mut online_roots: Vec<_> = roots
+                        .into_iter()
+                        .filter(|r| r.sync_mode == SyncMode::OnlineOnly)
+                        .collect();
+                    online_roots.sort_by(|a, b| {
+                        effective_sync_root_path(b)
+                            .components()
+                            .count()
+                            .cmp(&effective_sync_root_path(a).components().count())
+                    });
+                    for r in online_roots {
+                        let mp = effective_sync_root_path(&r);
+                        let _ = openboxsync_core::startup::unmount_fuse_mountpoint(mp);
+                    }
+                }
+            }
             if use_daemon_ipc && !uninst.no_refresh_caches {
                 return run_ipc_command(
                     paths,

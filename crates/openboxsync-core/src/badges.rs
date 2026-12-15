@@ -126,6 +126,13 @@ fn badges_config_path(real_home: &RealUserHome) -> PathBuf {
     real_home.path().join(".config/openboxsync/badges.json")
 }
 
+#[cfg(windows)]
+fn windows_explorer_manifest_path(real_home: &RealUserHome) -> PathBuf {
+    real_home
+        .path()
+        .join(".config/openboxsync/windows-explorer-menu.json")
+}
+
 fn emblems_dir(real_home: &RealUserHome) -> PathBuf {
     real_home
         .path()
@@ -538,13 +545,26 @@ pub fn query_file_manager_badges_status(
     let nemo_installed = nemo_py.is_file();
     let caja_installed = caja_py.is_file();
 
-    let any_installed = cfg_path.is_file()
-        || kde_installed
-        || dolphin_so_installed
-        || nautilus_installed
-        || nemo_installed
-        || caja_installed
-        || thunar_installed;
+    let any_installed = {
+        #[cfg(windows)]
+        let win_installed = {
+            let (hkcu_ok, _) = crate::badges_windows::query_windows_explorer_menu_installed_at_root(
+                crate::badges_windows::DEFAULT_WINDOWS_EXPLORER_CLASSES_ROOT,
+            );
+            hkcu_ok || windows_explorer_manifest_path(real_home).is_file()
+        };
+        #[cfg(not(windows))]
+        let win_installed = false;
+
+        cfg_path.is_file()
+            || kde_installed
+            || dolphin_so_installed
+            || nautilus_installed
+            || nemo_installed
+            || caja_installed
+            || thunar_installed
+            || win_installed
+    };
 
     let dolphin_note = if dolphin_so_installed {
         Some("KF6 KOverlayIconPlugin + KDE Service Menu installed".to_string())
@@ -557,6 +577,7 @@ pub fn query_file_manager_badges_status(
         None
     };
 
+    #[cfg(not(windows))]
     let targets = vec![
         BadgeIntegrationTargetDto {
             id: "dolphin".to_string(),
@@ -601,6 +622,40 @@ pub fn query_file_manager_badges_status(
             note: Some("Context menu actions + GIO metadata::emblems helper".to_string()),
         },
     ];
+
+    #[cfg(windows)]
+    let targets = {
+        let (hkcu_installed, hkcu_paths) =
+            crate::badges_windows::query_windows_explorer_menu_installed_at_root(
+                crate::badges_windows::DEFAULT_WINDOWS_EXPLORER_CLASSES_ROOT,
+            );
+        let manifest_present = windows_explorer_manifest_path(real_home).is_file();
+        let _ = (
+            kde_installed,
+            dolphin_note,
+            nautilus_installed,
+            nemo_installed,
+            caja_installed,
+            thunar_installed,
+            &kde_menu,
+            &dolphin_so,
+            &nautilus_py,
+            &nemo_py,
+            &caja_py,
+            &helper_py,
+            &uca,
+        );
+        vec![BadgeIntegrationTargetDto {
+            id: "windows_explorer".to_string(),
+            label: "Windows File Explorer".to_string(),
+            installed: hkcu_installed || manifest_present,
+            paths: hkcu_paths,
+            note: Some(
+                "Native CfApi cloud status badges + per-user HKCU 6-item right-click menu"
+                    .to_string(),
+            ),
+        }]
+    };
 
     BadgesStatusDto {
         enabled: enabled_meta || any_installed,
@@ -705,6 +760,31 @@ pub fn install_file_manager_badges(
     write_file_atomic_preserve_dir(&uca_path, merged_uca.as_bytes(), 0o644)?;
     written_files.push(uca_path);
 
+    // 5b. Windows File Explorer per-user HKCU cascading 6-item right-click menu
+    #[cfg(windows)]
+    {
+        let win_manifest = crate::badges_windows::build_windows_explorer_menu_manifest(
+            crate::badges_windows::DEFAULT_WINDOWS_EXPLORER_CLASSES_ROOT,
+            exec_path,
+            app_paths,
+            real_home,
+        );
+        let win_manifest_path = windows_explorer_manifest_path(real_home);
+        let win_manifest_bytes = serde_json::to_vec_pretty(&win_manifest)?;
+        write_file_atomic_preserve_dir(&win_manifest_path, &win_manifest_bytes, 0o644)?;
+        written_files.push(win_manifest_path);
+
+        if options.refresh_desktop_caches {
+            let _ = crate::badges_windows::install_windows_explorer_menu_at_root(
+                crate::badges_windows::DEFAULT_WINDOWS_EXPLORER_CLASSES_ROOT,
+                exec_path,
+                app_paths,
+                real_home,
+                true,
+            )?;
+        }
+    }
+
     // 6. Runtime discovery config (`~/.config/openboxsync/badges.json`)
     let next_epoch = prev_cfg
         .as_ref()
@@ -779,6 +859,16 @@ pub fn uninstall_file_manager_badges(
             .join(".local/share/icons/hicolor/icon-theme.cache"),
         cfg_path,
     ]);
+    #[cfg(windows)]
+    {
+        managed_files.push(windows_explorer_manifest_path(real_home));
+        if refresh_desktop_caches {
+            let _ = crate::badges_windows::uninstall_windows_explorer_menu_at_root(
+                crate::badges_windows::DEFAULT_WINDOWS_EXPLORER_CLASSES_ROOT,
+                true,
+            );
+        }
+    }
 
     for file_path in managed_files {
         if file_path.exists() {

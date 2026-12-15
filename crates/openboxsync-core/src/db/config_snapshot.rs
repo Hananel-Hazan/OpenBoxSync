@@ -564,7 +564,8 @@ impl StateStore {
                         code: "online_only_fuse_unavailable".to_string(),
                         field: format!("{field_prefix}.sync_mode"),
                         message: format!(
-                            "Folder `{name}` uses Online-Only mode, but FUSE is currently unavailable on this machine."
+                            "Folder `{name}` uses Online-Only mode, but {}.",
+                            crate::startup::online_only_unavailable_message()
                         ),
                     });
                 }

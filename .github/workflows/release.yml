@@ -1,4 +1,4 @@
-name: Release Multi-Arch AppImages
+name: Release Multi-Platform Artifacts
 
 on:
   push:
@@ -244,26 +244,26 @@ jobs:
           OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
         run: cargo test --workspace --no-fail-fast -- --test-threads=4
 
-      - name: Build release binaries and run isolated Windows smoke tests
+      - name: Build Windows portable zip package and run isolated smoke tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --release --workspace
-          $stage = Join-Path $env:RUNNER_TEMP ("obs-win-smoke-" + [guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          try {
-            $tmpHome = Join-Path $stage "smoke.home"
-            & ".\target\release\openboxsync.exe" --version
-            & ".\target\release\openboxsync.exe" --headless --home $tmpHome health-check
-            & ".\target\release\openboxsync.exe" --headless --home $tmpHome cache status
-            & ".\target\release\openboxsync-ui.exe" --home $tmpHome --smoke-check
-            if (-not (Test-Path (Join-Path $tmpHome "state.sqlite"))) {
-              throw "Expected isolated state.sqlite inside $tmpHome"
-            }
-          } finally {
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+          & ".\scripts\build-windows-zip.ps1"
+          if (-not (Test-Path ".\dist\OpenBoxSync-windows-x86_64.zip")) {
+            throw "Expected dist\OpenBoxSync-windows-x86_64.zip"
           }
+          if (-not (Test-Path ".\dist\OpenBoxSync-windows-x86_64.zip.sha256")) {
+            throw "Expected dist\OpenBoxSync-windows-x86_64.zip.sha256"
+          }
+
+      - name: Upload Windows x86_64 portable zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          if-no-files-found: error
+          path: |
+            dist/OpenBoxSync-windows-x86_64.zip
+            dist/OpenBoxSync-windows-x86_64.zip.sha256
 
   publish:
     name: Assemble SHA256SUMS.txt & Publish GitHub Release
@@ -292,11 +292,13 @@ jobs:
             sha256sum -c OpenBoxSync-aarch64.AppImage.sha256
             sha256sum -c openboxsync-headless-x86_64.tar.gz.sha256
             sha256sum -c openboxsync-headless-aarch64.tar.gz.sha256
+            sha256sum -c OpenBoxSync-windows-x86_64.zip.sha256
             sha256sum \
               OpenBoxSync-x86_64.AppImage \
               OpenBoxSync-aarch64.AppImage \
               openboxsync-headless-x86_64.tar.gz \
-              openboxsync-headless-aarch64.tar.gz > SHA256SUMS.txt
+              openboxsync-headless-aarch64.tar.gz \
+              OpenBoxSync-windows-x86_64.zip > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
           ls -lh dist/
@@ -322,11 +324,12 @@ jobs:
           if notes:
               parts.extend([f"## What's New in v{ver}", "", notes, ""])
           parts.extend([
-              "### Downloads & Verification (`Ubuntu 22.04 LTS` / `glibc >= 2.35` baseline)",
-              "- **`OpenBoxSync-x86_64.AppImage`** — Desktop AppImage for 64-bit Intel / AMD (`x86_64` / `amd64`)",
-              "- **`OpenBoxSync-aarch64.AppImage`** — Desktop AppImage for 64-bit ARM (`aarch64` / `arm64`)",
-              "- **`openboxsync-headless-x86_64.tar.gz`** — Standalone headless server/SSH/HPC binary (`x86_64`, zero `libfuse2`/GUI deps)",
-              "- **`openboxsync-headless-aarch64.tar.gz`** — Standalone headless server/SSH/HPC binary (`aarch64`, zero `libfuse2`/GUI deps)",
+              "### Downloads & Verification",
+              "- **`OpenBoxSync-x86_64.AppImage`** — Linux Desktop AppImage (`x86_64` / `amd64`, Ubuntu 22.04 LTS / `glibc >= 2.35` baseline)",
+              "- **`OpenBoxSync-aarch64.AppImage`** — Linux Desktop AppImage (`aarch64` / `arm64`, `glibc >= 2.35` baseline)",
+              "- **`openboxsync-headless-x86_64.tar.gz`** — Standalone Linux headless server/SSH/HPC binary (`x86_64`, zero `libfuse2`/GUI deps)",
+              "- **`openboxsync-headless-aarch64.tar.gz`** — Standalone Linux headless server/SSH/HPC binary (`aarch64`, zero `libfuse2`/GUI deps)",
+              "- **`OpenBoxSync-windows-x86_64.zip`** — Windows 10 (1709+) / Windows 11 portable & standard bundle (`openboxsync.exe` + `openboxsync-ui.exe`, native Cloud Files API `CfApi` Online-Only; unsigned — verify via `SHA256SUMS.txt` before bypassing SmartScreen)",
               "- **`SHA256SUMS.txt`** — SHA-256 checksums (`sha256sum -c SHA256SUMS.txt --ignore-missing`)",
               "",
           ])
@@ -343,6 +346,7 @@ jobs:
             dist/OpenBoxSync-aarch64.AppImage
             dist/openboxsync-headless-x86_64.tar.gz
             dist/openboxsync-headless-aarch64.tar.gz
+            dist/OpenBoxSync-windows-x86_64.zip
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release on v* tag
@@ -357,4 +361,5 @@ jobs:
             dist/OpenBoxSync-aarch64.AppImage
             dist/openboxsync-headless-x86_64.tar.gz
             dist/openboxsync-headless-aarch64.tar.gz
+            dist/OpenBoxSync-windows-x86_64.zip
             dist/SHA256SUMS.txt

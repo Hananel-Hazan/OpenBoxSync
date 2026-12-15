@@ -7,6 +7,15 @@
 
 ---
 
+## [0.6.0] — 2026-12-15
+
+### Highlights
+- **Native Windows `OnlineOnly` Cloud Files API (`CfApi` / `cldapi.dll`) Provider (`virtual_fs/cfapi_protocol.rs`, `platform/windows.rs`, `windows_cfapi/{ffi,provider,mod}.rs`):** Implemented `SyncMode::OnlineOnly` roots and subfolder carve-outs natively on Windows 10 (1709+) and Windows 11 (NTFS) without third-party kernel drivers or administrator elevation, layered directly onto shared `VirtualFsCore` and `HydrationCacheManager`. Serves `0 B` cloud placeholders with accurate cloud sizes, chunked `4 MiB` HTTP `Range` hydration in `4 KiB`-aligned `CfExecute(TransferData)` slices, idle dehydration back to `0 B` aligned with `idle_evict_secs`, dirty-edit dehydration refusal (`STATUS_CLOUD_FILE_IN_USE`), cooperative `CF_CALLBACK_TYPE_CANCEL_FETCH_DATA` stream cancellation, `CF_CALLBACK_INFO.ProcessInfo` anti-hydration-storm protection blocking Windows Defender (`MsMpEng.exe`) and Windows Search (`SearchProtocolHost.exe`, `SearchIndexer.exe`, `SearchFilterHost.exe`, `dllhost.exe`) on large unpinned files, Microsoft Office / Notepad++ atomic temp-rename version preservation (`~WRL*.tmp`, 8-char hex swap files, `*.tmp`), unclean-reboot startup placeholder reconciliation (`CfGetPlaceholderInfo` vs SQLite `dirty_staging_files`) ensuring unsynced edits are never dehydrated or dropped, and quiet replaceable Windows Toast notifications (`OpenBoxSync.Desktop` AUMID, `Tag`/`Group` slot replacement, delay gate, and zero cache-hit popups).
+- **Native Windows File Explorer Cloud Badges, Unified 6-Item Right-Click Menu & Clean Uninstallation (`badges_windows.rs`, `badges.rs`, `main.rs`):** Surfacing native File Explorer cloud status badges via `CfApi` pin and in-sync states plus a strictly opt-in, zero-elevation per-user cascading 6-item File Explorer submenu (`HKCU\Software\Classes\{*,Directory,Directory\Background}\shell\OpenBoxSync`) mirroring Linux Dolphin/Nautilus/Thunar actions (*Keep on This PC*, *Keep Online-Only*, *Unsync from This PC*, *Show Unsynced Box Folders Here...*, *Refresh from Box*, *Open OpenBoxSync Folders & Cache...*). Added `openboxsync badges uninstall --unregister-cloud-roots` for zero-leftover HKCU cleanup and clean `CfUnregisterSyncRoot` unregistration of all configured `OnlineOnly` roots.
+- **Windows Distribution Packaging, Winget Portable Manifest & Multi-Platform Release CI (`scripts/build-windows-zip.ps1`, `packaging/winget/HananelHazan.OpenBoxSync.yaml`, `.github/workflows/{ci,release}.yml`, `docs/INSTALLATION.md`):** Automated building, SHA-256 verification, isolated extracted-zip portable smoke testing (`openboxsync.exe.home\`), and publishing of `OpenBoxSync-windows-x86_64.zip` alongside Linux `.AppImage` and headless `.tar.gz` artifacts in `SHA256SUMS.txt` and GitHub Releases, plus a portable Winget manifest template and SmartScreen / checksum verification & clean-uninstall guide.
+
+---
+
 ## [0.5.25] — 2026-12-14
 
 ### Highlights

@@ -37,6 +37,15 @@ use windows_sys::Win32::Security::{
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     TOKEN_USER,
 };
+use windows_sys::Win32::Storage::CloudFilters::{
+    CfGetPlatformInfo, CfRegisterSyncRoot, CfUnregisterSyncRoot, CF_HARDLINK_POLICY_NONE,
+    CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
+    CF_HYDRATION_POLICY_PARTIAL, CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE,
+    CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME, CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+    CF_PLATFORM_INFO, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
+    CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES,
+    CF_SYNC_REGISTRATION,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetFileInformationByHandle,
     GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, LockFileEx,
@@ -1095,4 +1104,126 @@ pub fn is_process_pid_alive(pid: u32) -> bool {
         CloseHandle(handle);
     }
     ok != 0 && exit_code == (STILL_ACTIVE as u32)
+}
+
+/// Deterministic Windows Cloud Files provider GUID for OpenBoxSync.
+pub const OPENBOXSYNC_CFAPI_PROVIDER_GUID: windows_sys::core::GUID = windows_sys::core::GUID {
+    data1: 0x4f42_5359,
+    data2: 0x4e43,
+    data3: 0x4346,
+    data4: [0x90, 0x10, 0x6f, 0x70, 0x65, 0x6e, 0x62, 0x78],
+};
+
+/// Queries the Windows Cloud Files (`cldapi.dll`) platform version `(build, revision, integration)`.
+pub fn cfapi_platform_info() -> Option<(u32, u32, u32)> {
+    let mut info = CF_PLATFORM_INFO {
+        BuildNumber: 0,
+        RevisionNumber: 0,
+        IntegrationNumber: 0,
+    };
+    let hr = unsafe { CfGetPlatformInfo(&mut info) };
+    if hr >= 0 && info.BuildNumber > 0 {
+        Some((
+            info.BuildNumber,
+            info.RevisionNumber,
+            info.IntegrationNumber,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Unregisters a Windows `CfApi` sync root cleanly (`CfUnregisterSyncRoot`).
+///
+/// Idempotent: returns `Ok(())` when the folder does not exist or is already unregistered.
+pub fn unregister_cfapi_sync_root(path: &Path) -> io::Result<()> {
+    const HR_FILE_NOT_FOUND: i32 = 0x8007_0002_u32 as i32;
+    const HR_PATH_NOT_FOUND: i32 = 0x8007_0003_u32 as i32;
+    const HR_NOT_UNDER_SYNC_ROOT: i32 = 0x8007_0186_u32 as i32;
+    const HR_NOT_FOUND: i32 = 0x8007_0490_u32 as i32;
+
+    let clean = crate::platform::strip_windows_extended_prefix_path(path);
+    let wide = to_wide_null(clean.as_os_str());
+    let hr = unsafe { CfUnregisterSyncRoot(wide.as_ptr()) };
+    if hr >= 0
+        || matches!(
+            hr,
+            HR_FILE_NOT_FOUND | HR_PATH_NOT_FOUND | HR_NOT_UNDER_SYNC_ROOT | HR_NOT_FOUND
+        )
+    {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(hr))
+    }
+}
+
+/// Probes whether the Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) is active and permits
+/// registering user-level sync roots on this Windows host. Cached process-wide after the first check.
+pub fn probe_cfapi_available() -> bool {
+    use std::sync::OnceLock;
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        if cfapi_platform_info().is_none() {
+            return false;
+        }
+        let probe_dir = env::temp_dir().join(format!(
+            "openboxsync-cfapi-probe-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        if fs::create_dir_all(&probe_dir).is_err() {
+            return false;
+        }
+        struct CleanupGuard(PathBuf);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let _ = unregister_cfapi_sync_root(&self.0);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = CleanupGuard(probe_dir.clone());
+
+        let path_w = to_wide_null(probe_dir.as_os_str());
+        let name_w = to_wide_null("OpenBoxSyncProbe");
+        let ver_w = to_wide_null(crate::APP_VERSION);
+        let root_id_bytes = b"probe";
+        let reg = CF_SYNC_REGISTRATION {
+            StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: name_w.as_ptr(),
+            ProviderVersion: ver_w.as_ptr(),
+            SyncRootIdentity: root_id_bytes.as_ptr().cast(),
+            SyncRootIdentityLength: root_id_bytes.len() as u32,
+            FileIdentity: ptr::null(),
+            FileIdentityLength: 0,
+            ProviderId: OPENBOXSYNC_CFAPI_PROVIDER_GUID,
+        };
+        let policies = CF_SYNC_POLICIES {
+            StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as u32,
+            Hydration: CF_HYDRATION_POLICY {
+                Primary: CF_HYDRATION_POLICY_PARTIAL,
+                Modifier: CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
+            },
+            Population: CF_POPULATION_POLICY {
+                Primary: CF_POPULATION_POLICY_FULL,
+                Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
+            },
+            InSync: CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME
+                | CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE,
+            HardLink: CF_HARDLINK_POLICY_NONE,
+            PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+        };
+
+        let hr =
+            unsafe { CfRegisterSyncRoot(path_w.as_ptr(), &reg, &policies, CF_REGISTER_FLAG_NONE) };
+        if hr >= 0 {
+            let _ = unsafe { CfUnregisterSyncRoot(path_w.as_ptr()) };
+            true
+        } else {
+            tracing::debug!(
+                hresult = format_args!("0x{:08X}", hr as u32),
+                "Windows CfApi sync-root probe unavailable on this host"
+            );
+            false
+        }
+    })
 }

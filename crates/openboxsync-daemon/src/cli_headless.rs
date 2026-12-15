@@ -1163,7 +1163,10 @@ pub async fn run_setup_command(
                 .unwrap_or_else(|| default_root.clone());
             let mode: SyncMode = args.mode.into();
             if mode == SyncMode::OnlineOnly && !probe_fuse_available() {
-                bail!("Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)");
+                bail!(
+                    "{}",
+                    openboxsync_core::startup::online_only_unavailable_message()
+                );
             }
             let folder_name = match args.sync_name.clone() {
                 Some(n) => n,
@@ -1669,7 +1672,10 @@ pub async fn run_roots_command(
             }
 
             if mode == SyncMode::OnlineOnly && !probe_fuse_available() {
-                bail!("Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)");
+                bail!(
+                    "{}",
+                    openboxsync_core::startup::online_only_unavailable_message()
+                );
             }
             let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
             if !store.is_initialized()? {

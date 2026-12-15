@@ -10,10 +10,20 @@
 //!   (`/proc`) + Windows (`MsMpEng.exe` / `SearchProtocolHost.exe`) anti-hydration-storm classifiers.
 //! - [`progress`]: Quiet, trailer-seek-safe hydration progress & per-file cancellation tracker.
 
+pub mod cfapi_protocol;
 pub mod meta_cache;
 pub mod overlay_index;
 pub mod policy;
 pub mod progress;
+
+pub use self::cfapi_protocol::{
+    is_windows_atomic_temp_filename, plan_cfapi_transfer_slices, reconcile_placeholder_on_startup,
+    should_reject_cfapi_fetch_for_caller, unix_ns_to_windows_filetime, windows_filetime_to_unix_ns,
+    ActiveCfFetchRegistry, AtomicSaveTracker, CfFileIdentity, CfItemKind, CfPlaceholderPinState,
+    PlaceholderDiskSnapshot, PlaceholderReconcileDecision, PreservedCloudIdentity,
+    CF_IDENTITY_MAGIC, CF_MAX_FILE_IDENTITY_BYTES, CF_TRANSFER_ALIGNMENT_BYTES,
+    DEFAULT_ATOMIC_SAVE_TTL,
+};
 
 pub use self::meta_cache::{
     current_unix_ns, eval_dir_rollup_in_meta, is_rel_at_or_under, is_rel_strictly_under, join_rel,

@@ -134,7 +134,7 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage query-badges <PATH>...  # Alias: path-badges
 ./OpenBoxSync-x86_64.AppImage badges install [--dolphin-plugin-so <PATH>] [--no-refresh-caches]
 ./OpenBoxSync-x86_64.AppImage badges status
-./OpenBoxSync-x86_64.AppImage badges uninstall [--no-refresh-caches]
+./OpenBoxSync-x86_64.AppImage badges uninstall [--no-refresh-caches] [--unregister-cloud-roots]
 ```
 
 ---

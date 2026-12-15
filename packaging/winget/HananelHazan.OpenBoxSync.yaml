@@ -1,0 +1,38 @@
+# Winget Portable Manifest Template (Single-File Schema v1.6)
+# Update PackageVersion, InstallerUrl, and InstallerSha256 from SHA256SUMS.txt on each GitHub Release.
+PackageIdentifier: HananelHazan.OpenBoxSync
+PackageVersion: 0.6.0
+PackageLocale: en-US
+Publisher: Hananel Hazan
+PublisherUrl: https://github.com/Hananel-Hazan/OpenBoxSync
+PublisherSupportUrl: https://github.com/Hananel-Hazan/OpenBoxSync/issues
+PackageName: OpenBoxSync
+PackageUrl: https://github.com/Hananel-Hazan/OpenBoxSync
+License: AGPL-3.0-or-later
+LicenseUrl: https://github.com/Hananel-Hazan/OpenBoxSync/blob/main/LICENSE
+ShortDescription: Unofficial, lightweight, portable Rust sync client for Box with native Windows Cloud Files (CfApi) Online-Only support.
+Description: |-
+  OpenBoxSync is an unofficial, open-source Rust client for Box.com supporting two-way sync,
+  low-frequency clone, one-way upload backup, and native 0 B Online-Only Cloud Files (CfApi)
+  with chunked delta transfers and strict data-safety guardrails.
+  Unofficial - not affiliated with, endorsed by, or sponsored by Box, Inc. Provided AS IS without warranty.
+Tags:
+  - box
+  - cloud-storage
+  - file-sync
+  - backup
+  - cfapi
+  - portable
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: OpenBoxSync-windows-x86_64\openboxsync.exe
+        PortableCommandAlias: openboxsync
+      - RelativeFilePath: OpenBoxSync-windows-x86_64\openboxsync-ui.exe
+        PortableCommandAlias: openboxsync-ui
+    InstallerUrl: https://github.com/Hananel-Hazan/OpenBoxSync/releases/download/v0.6.0/OpenBoxSync-windows-x86_64.zip
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT
+ManifestType: singleton
+ManifestVersion: 1.6.0

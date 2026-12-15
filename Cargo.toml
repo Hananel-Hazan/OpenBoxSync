@@ -7,10 +7,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.25"
+version = "0.6.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Unofficial, lightweight, portable Rust sync client for Box on Linux with 0 B Online-Only FUSE mounts, delta transfers, and data-safety guardrails."
+description = "Unofficial, lightweight, portable Rust sync client for Box on Linux and Windows with 0 B Online-Only FUSE/CfApi virtual mounts, delta transfers, and data-safety guardrails."
 repository = "https://github.com/Hananel-Hazan/OpenBoxSync"
 keywords = ["box", "cloud-storage", "file-sync", "backup", "fuse"]
 categories = ["command-line-utilities", "filesystem", "network-programming"]
@@ -45,8 +45,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_Storage_CloudFilters",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_CorrelationVector",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

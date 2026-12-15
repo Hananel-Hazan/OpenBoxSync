@@ -1467,7 +1467,7 @@ impl DaemonController {
         if sync_mode == SyncMode::OnlineOnly && !probe_fuse_available() {
             return Err((
                 "fuse_unavailable",
-                "Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)".to_string(),
+                openboxsync_core::startup::online_only_unavailable_message().to_string(),
             ));
         }
 
@@ -4333,7 +4333,7 @@ impl DaemonController {
         if !probe_fuse_available() {
             return Err((
                 "fuse_unavailable",
-                "Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)".to_string(),
+                openboxsync_core::startup::online_only_unavailable_message().to_string(),
             ));
         }
         let engine = self.ensure_sync_allowed().await?;
@@ -4372,7 +4372,7 @@ impl DaemonController {
         if !probe_fuse_available() {
             return Err((
                 "fuse_unavailable",
-                "Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)".to_string(),
+                openboxsync_core::startup::online_only_unavailable_message().to_string(),
             ));
         }
         if parent_root.sync_mode == SyncMode::OnlineOnly {

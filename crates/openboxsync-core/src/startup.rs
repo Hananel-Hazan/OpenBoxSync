@@ -598,7 +598,9 @@ pub fn real_seam_tests_required() -> bool {
         })
 }
 
-/// Probes whether rootless Linux `/dev/fuse` + `fusermount3` (or `fusermount`) is available on this host.
+/// Probes whether Online-Only virtual mounts are available on this host:
+/// - Linux/Unix: rootless `/dev/fuse` + `fusermount3` (or `fusermount`).
+/// - Windows: native Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`, Windows 10 1709+ / Windows 11).
 pub fn probe_fuse_available() -> bool {
     #[cfg(unix)]
     {
@@ -607,9 +609,25 @@ pub fn probe_fuse_available() -> bool {
             .unwrap_or(false);
         dev_ok && find_fusermount_binary().is_some()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::platform::probe_cfapi_available()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         false
+    }
+}
+
+/// Platform-appropriate user-facing explanation when Online-Only virtual mounts are unavailable.
+pub const fn online_only_unavailable_message() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Online-Only mode requires the Windows Cloud Files API (Windows 10 1709+ / Windows 11 on NTFS)"
+    }
+    #[cfg(not(windows))]
+    {
+        "Online-Only mode requires Linux FUSE (/dev/fuse + fusermount3)"
     }
 }
 
@@ -681,7 +699,11 @@ pub fn unmount_fuse_mountpoint(mountpoint: &Path) -> io::Result<()> {
 
         Err(last_err.unwrap_or_else(|| io::Error::other("unable to unmount FUSE mountpoint")))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::platform::unregister_cfapi_sync_root(mountpoint)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = mountpoint;
         Ok(())

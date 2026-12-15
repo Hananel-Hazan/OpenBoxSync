@@ -1,0 +1,582 @@
+//! Native Windows Cloud Files API (`CfApi`) virtual filesystem backend for `SyncMode::OnlineOnly`
+//! roots and subfolder carve-outs on Windows 10 1709+ / Windows 11.
+//!
+//! Exposes the exact same `OnlineOnlyMountManager`, `OnlineOnlyMountHandle`, and `FuseMountError`
+//! interface as the Linux `/dev/fuse` backend (`fuse_mount/`) so daemon lifecycle, IPC, badges,
+//! and subfolder carve-outs remain platform-unified.
+
+#![cfg(windows)]
+
+pub mod ffi;
+pub mod provider;
+
+use self::provider::CfApiSyncRootProvider;
+use crate::notifications::Notifier;
+use openboxsync_core::box_api::{BoxApiClient, BoxEvent};
+use openboxsync_core::db::{StateStore, SyncMode, SyncRoot};
+use openboxsync_core::hydration::HydrationCacheManager;
+use openboxsync_core::ignore::IgnoreFilter;
+use openboxsync_core::ipc::PathBadgeStatus;
+use openboxsync_core::paths::AppPaths;
+use openboxsync_core::startup::{effective_sync_root_path, probe_fuse_available};
+pub use openboxsync_core::virtual_fs::{
+    classify_proc_caller_identity, CallerCommResolver, OnlineOnlyMountConfig, OnlineOverlayIndex,
+    DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY, DEFAULT_DIR_CACHE_TTL,
+    DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES, DEFAULT_MAX_METADATA_ENTRIES,
+    DEFAULT_NEW_FILE_FLUSH_COALESCE, VIRTUAL_NOINDEX_FILENAME, XDG_ROBOTS_INDEX_XATTR,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+use windows_sys::Win32::Storage::CloudFilters::CF_CONNECTION_KEY;
+
+/// Daemon-wide metadata entry budget shared across concurrent `OnlineOnly` mounts.
+pub const DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET: usize = 100_000;
+pub const MIN_PER_MOUNT_METADATA_ENTRIES: usize = 2_000;
+
+#[derive(Debug, Error)]
+pub enum FuseMountError {
+    #[error("Windows Cloud Files API (CfApi) is not available on this host")]
+    FuseUnavailable,
+
+    #[error("failed mounting Online-Only CfApi root at {mountpoint}: {reason}")]
+    MountFailed { mountpoint: String, reason: String },
+
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("database error: {0}")]
+    Db(#[from] openboxsync_core::db::DbError),
+}
+
+pub fn read_proc_caller_comm(_pid: u32) -> Option<String> {
+    None
+}
+
+fn effective_per_mount_metadata_budget(
+    configured_per_mount: usize,
+    total_online_mounts: usize,
+) -> usize {
+    if configured_per_mount != DEFAULT_MAX_METADATA_ENTRIES || total_online_mounts <= 2 {
+        return configured_per_mount;
+    }
+    (DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET / total_online_mounts)
+        .clamp(MIN_PER_MOUNT_METADATA_ENTRIES, DEFAULT_MAX_METADATA_ENTRIES)
+}
+
+fn compile_shared_global_ignore(store: &StateStore) -> Option<Arc<IgnoreFilter>> {
+    store
+        .load_global_ignore_config()
+        .ok()
+        .map(|g| Arc::new(IgnoreFilter::from_global_and_exclusion_rules(&g, &[])))
+}
+
+/// Live handle to a single registered and connected Windows `CfApi` sync root.
+pub struct OnlineOnlyMountHandle {
+    root_id: i64,
+    mountpoint: PathBuf,
+    connection_key: CF_CONNECTION_KEY,
+    /// Owned `Arc::into_raw` address kept alive until strictly AFTER `CfDisconnectSyncRoot` returns.
+    callback_ctx_addr: usize,
+    provider: Arc<CfApiSyncRootProvider>,
+    shutdown_tx: watch::Sender<bool>,
+    sweeper_task: JoinHandle<()>,
+}
+
+impl OnlineOnlyMountHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mount_with_shared_ignore(
+        root: SyncRoot,
+        _app_paths: AppPaths,
+        store: Arc<StateStore>,
+        client: Arc<BoxApiClient>,
+        hydration: Arc<HydrationCacheManager>,
+        notifier: Arc<dyn Notifier>,
+        config: OnlineOnlyMountConfig,
+        shared_global_ignore: Option<Arc<IgnoreFilter>>,
+    ) -> Result<Self, FuseMountError> {
+        if !probe_fuse_available() {
+            return Err(FuseMountError::FuseUnavailable);
+        }
+
+        let mountpoint = effective_sync_root_path(&root).to_path_buf();
+        fs::create_dir_all(&mountpoint)?;
+
+        let rt_handle = tokio::runtime::Handle::current();
+        let root_id = root.id;
+        let box_folder_id = root.box_folder_id.clone();
+        let provider = CfApiSyncRootProvider::new(
+            root,
+            mountpoint.clone(),
+            store,
+            client,
+            hydration,
+            notifier,
+            config,
+            shared_global_ignore,
+            rt_handle,
+        );
+
+        let ctx_ptr = Arc::into_raw(Arc::clone(&provider));
+        let ctx_addr = ctx_ptr as usize;
+        let mp_for_connect = mountpoint.clone();
+
+        let connect_res = tokio::task::spawn_blocking(move || -> io::Result<CF_CONNECTION_KEY> {
+            ffi::register_sync_root(&mp_for_connect, root_id, &box_folder_id)?;
+            let callbacks = CfApiSyncRootProvider::callback_table();
+            ffi::connect_sync_root(&mp_for_connect, &callbacks, ctx_addr as *const c_void)
+        })
+        .await
+        .map_err(|e| FuseMountError::MountFailed {
+            mountpoint: mountpoint.display().to_string(),
+            reason: e.to_string(),
+        })?;
+
+        let connection_key = match connect_res {
+            Ok(key) => key,
+            Err(err) => {
+                // Balance `Arc::into_raw` cleanly when `CfConnectSyncRoot` fails.
+                unsafe {
+                    drop(Arc::from_raw(ctx_addr as *const CfApiSyncRootProvider));
+                }
+                return Err(FuseMountError::MountFailed {
+                    mountpoint: mountpoint.display().to_string(),
+                    reason: err.to_string(),
+                });
+            }
+        };
+
+        // Reconcile unclean-reboot placeholders first (never dehydrating dirty edits), then
+        // populate top-level `0 B` cloud placeholders.
+        provider.reconcile_startup_placeholders().await;
+        provider.populate_root_placeholders().await;
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let provider_sweep = Arc::clone(&provider);
+        let sweeper_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate tick right after startup reconciliation.
+            let _ = interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        provider_sweep.dehydrate_idle_clean_placeholders().await;
+                    }
+                }
+            }
+        });
+
+        tracing::info!(
+            root_id,
+            mountpoint = %mountpoint.display(),
+            "connected native Windows CfApi OnlineOnly sync root"
+        );
+
+        Ok(Self {
+            root_id,
+            mountpoint,
+            connection_key,
+            callback_ctx_addr: ctx_addr,
+            provider,
+            shutdown_tx,
+            sweeper_task,
+        })
+    }
+
+    pub fn root_id(&self) -> i64 {
+        self.root_id
+    }
+
+    pub fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
+
+    pub async fn apply_box_events(&self, events: &[BoxEvent], full_invalidation: bool) {
+        self.provider
+            .apply_box_events(events, full_invalidation)
+            .await;
+    }
+
+    pub async fn invalidate_all_metadata(&self) {
+        self.provider.apply_box_events(&[], true).await;
+    }
+
+    pub fn refresh_overlay(&self) {
+        self.provider.refresh_overlay();
+    }
+
+    pub async fn invalidate_for_ignore_change_with_shared(
+        &self,
+        shared_global_ignore: Option<Arc<IgnoreFilter>>,
+    ) {
+        self.provider
+            .invalidate_for_ignore_change_with_shared(shared_global_ignore)
+            .await;
+    }
+
+    pub async fn update_max_metadata_entries(&self, max_entries: usize) {
+        self.provider.update_max_metadata_entries(max_entries).await;
+    }
+
+    pub async fn cancel_hydration(&self, box_file_id: &str) -> bool {
+        self.provider.cancel_hydration(box_file_id).await
+    }
+
+    pub async fn cached_inode_count(&self) -> usize {
+        self.provider.cached_inode_count().await
+    }
+
+    pub async fn disconnect(self, also_unregister: bool) -> io::Result<()> {
+        let _ = self.shutdown_tx.send(true);
+        self.provider.active_fetches.cancel_all();
+        self.provider.core.progress.cancel_all();
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.sweeper_task).await;
+
+        let conn_key = self.connection_key;
+        let ctx_addr = self.callback_ctx_addr;
+        let mp = self.mountpoint.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let disc_res = ffi::disconnect_sync_root(conn_key);
+            // SAFETY: `CfDisconnectSyncRoot` guarantees all active callbacks have exited before
+            // returning, so releasing the callback context `Arc` now is strictly sound.
+            unsafe {
+                drop(Arc::from_raw(ctx_addr as *const CfApiSyncRootProvider));
+            }
+            if also_unregister {
+                let unreg_res = ffi::unregister_sync_root(&mp);
+                return disc_res.and(unreg_res);
+            }
+            disc_res
+        })
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
+    }
+}
+
+/// Manages active Windows `CfApi` `OnlineOnly` sync roots across the daemon (mirroring Linux's
+/// `OnlineOnlyMountManager` API 1:1).
+pub struct OnlineOnlyMountManager {
+    app_paths: AppPaths,
+    store: Arc<StateStore>,
+    notifier: Arc<dyn Notifier>,
+    config: OnlineOnlyMountConfig,
+    lifecycle_lock: Mutex<()>,
+    shutting_down: AtomicBool,
+    initial_mounts_ready: AtomicBool,
+    mounts: Mutex<HashMap<i64, OnlineOnlyMountHandle>>,
+}
+
+impl OnlineOnlyMountManager {
+    pub fn new(
+        app_paths: AppPaths,
+        store: Arc<StateStore>,
+        notifier: Arc<dyn Notifier>,
+        config: OnlineOnlyMountConfig,
+    ) -> Self {
+        Self {
+            app_paths,
+            store,
+            notifier,
+            config,
+            lifecycle_lock: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            initial_mounts_ready: AtomicBool::new(false),
+            mounts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn mark_initial_mounts_ready(&self) {
+        self.initial_mounts_ready.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_initial_mounts_ready(&self) -> bool {
+        self.initial_mounts_ready.load(Ordering::SeqCst)
+    }
+
+    pub async fn mounted_root_ids(&self) -> Vec<i64> {
+        let guard = self.mounts.lock().await;
+        let mut ids: Vec<i64> = guard.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub async fn is_mounted(&self, root_id: i64) -> bool {
+        self.mounts.lock().await.contains_key(&root_id)
+    }
+
+    pub async fn cached_inode_count(&self, root_id: i64) -> Option<usize> {
+        let guard = self.mounts.lock().await;
+        match guard.get(&root_id) {
+            Some(h) => Some(h.cached_inode_count().await),
+            None => None,
+        }
+    }
+
+    pub async fn sync_mounts(
+        &self,
+        roots: &[SyncRoot],
+        allow_mounts: bool,
+        client_and_hydration: Option<(Arc<BoxApiClient>, Arc<HydrationCacheManager>)>,
+    ) -> Result<(), FuseMountError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let desired: HashMap<i64, SyncRoot> = if allow_mounts && client_and_hydration.is_some() {
+            roots
+                .iter()
+                .filter(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
+                .map(|r| (r.id, r.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let to_unmount: Vec<OnlineOnlyMountHandle> = {
+            let mut guard = self.mounts.lock().await;
+            let stale_ids: Vec<i64> = guard
+                .iter()
+                .filter(|(rid, handle)| match desired.get(rid) {
+                    None => true,
+                    Some(want) => effective_sync_root_path(want) != handle.mountpoint(),
+                })
+                .map(|(&rid, _)| rid)
+                .collect();
+            stale_ids
+                .into_iter()
+                .filter_map(|rid| guard.remove(&rid))
+                .collect()
+        };
+
+        disconnect_handles_deepest_first(to_unmount, true).await;
+
+        let Some((client, hydration)) = client_and_hydration else {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        };
+        if !allow_mounts || desired.is_empty() {
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        if !probe_fuse_available() {
+            tracing::warn!("skipping OnlineOnly CfApi mount: Windows Cloud Files API unavailable");
+            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let total_desired = desired.len();
+        let per_mount_meta_budget =
+            effective_per_mount_metadata_budget(self.config.max_metadata_entries, total_desired);
+
+        let already_mounted: HashSet<i64> = {
+            let guard = self.mounts.lock().await;
+            for h in guard.values() {
+                h.update_max_metadata_entries(per_mount_meta_budget).await;
+            }
+            guard.keys().copied().collect()
+        };
+
+        let mut by_depth: BTreeMap<usize, Vec<(i64, SyncRoot)>> = BTreeMap::new();
+        for (rid, root) in desired {
+            if already_mounted.contains(&rid) {
+                continue;
+            }
+            let depth = effective_sync_root_path(&root).components().count();
+            by_depth.entry(depth).or_default().push((rid, root));
+        }
+
+        let shared_global_ignore = if by_depth.is_empty() {
+            None
+        } else {
+            let store_c = Arc::clone(&self.store);
+            tokio::task::spawn_blocking(move || compile_shared_global_ignore(&store_c))
+                .await
+                .unwrap_or(None)
+        };
+
+        let mut first_err: Option<FuseMountError> = None;
+        for (_depth, mut tier) in by_depth {
+            tier.sort_by_key(|(rid, _)| *rid);
+            for (rid, root) in tier {
+                let mut config = self.config.clone();
+                config.max_metadata_entries = per_mount_meta_budget;
+                match OnlineOnlyMountHandle::mount_with_shared_ignore(
+                    root,
+                    self.app_paths.clone(),
+                    Arc::clone(&self.store),
+                    Arc::clone(&client),
+                    Arc::clone(&hydration),
+                    Arc::clone(&self.notifier),
+                    config,
+                    shared_global_ignore.clone(),
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        if self.shutting_down.load(Ordering::SeqCst) {
+                            let _ = handle.disconnect(false).await;
+                            self.initial_mounts_ready.store(true, Ordering::SeqCst);
+                            return Ok(());
+                        }
+                        self.mounts.lock().await.insert(rid, handle);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            root_id = rid,
+                            error = %err,
+                            "Windows CfApi mount failed for root; continuing remaining mounts"
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.initial_mounts_ready.store(true, Ordering::SeqCst);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub async fn unmount_root(&self, root_id: i64) -> io::Result<bool> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let removed = self.mounts.lock().await.remove(&root_id);
+        if let Some(h) = removed {
+            h.disconnect(true).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Temporarily disconnects all active `CfApi` sync roots without deleting registration metadata
+    /// or placeholders on disk so restarts/drive recovery reconnect seamlessly.
+    pub async fn unmount_all_temporary(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let all: Vec<OnlineOnlyMountHandle> = {
+            let mut guard = self.mounts.lock().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        disconnect_handles_deepest_first(all, false).await;
+    }
+
+    /// Final daemon-shutdown disconnect (preserves placeholders and dirty edits safely across restarts).
+    pub async fn unmount_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let all: Vec<OnlineOnlyMountHandle> = {
+            let mut guard = self.mounts.lock().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        disconnect_handles_deepest_first(all, false).await;
+    }
+
+    pub async fn invalidate_root(&self, root_id: i64) {
+        let guard = self.mounts.lock().await;
+        if let Some(h) = guard.get(&root_id) {
+            h.invalidate_all_metadata().await;
+        }
+    }
+
+    pub async fn refresh_all_overlays(&self) {
+        let guard = self.mounts.lock().await;
+        for h in guard.values() {
+            h.refresh_overlay();
+        }
+    }
+
+    pub async fn invalidate_for_ignore_change(&self, target_root_id: Option<i64>) {
+        let store_c = Arc::clone(&self.store);
+        let shared_global_ignore =
+            tokio::task::spawn_blocking(move || compile_shared_global_ignore(&store_c))
+                .await
+                .unwrap_or(None);
+        let guard = self.mounts.lock().await;
+        for (&rid, h) in guard.iter() {
+            if target_root_id.is_none_or(|tid| tid == rid) {
+                h.invalidate_for_ignore_change_with_shared(shared_global_ignore.clone())
+                    .await;
+            }
+        }
+    }
+
+    pub async fn apply_remote_events(&self, events: &[BoxEvent], full_invalidation: bool) {
+        let guard = self.mounts.lock().await;
+        for h in guard.values() {
+            h.apply_box_events(events, full_invalidation).await;
+        }
+    }
+
+    pub async fn cancel_hydration(&self, root_id: i64, box_file_id: &str) -> bool {
+        let guard = self.mounts.lock().await;
+        if let Some(h) = guard.get(&root_id) {
+            h.cancel_hydration(box_file_id).await
+        } else {
+            false
+        }
+    }
+
+    pub async fn query_rel_path_badge(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+    ) -> Option<Result<(PathBadgeStatus, bool, bool, Option<String>), i32>> {
+        let provider = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.provider))
+        }?;
+        Some(provider.query_rel_path_badge(rel_path).await)
+    }
+
+    pub async fn set_rel_path_pinned(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+        pinned: bool,
+    ) -> Option<Result<(PathBadgeStatus, bool, bool), i32>> {
+        let provider = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.provider))
+        }?;
+        Some(provider.set_rel_path_pinned(rel_path, pinned).await)
+    }
+}
+
+async fn disconnect_handles_deepest_first(
+    handles: Vec<OnlineOnlyMountHandle>,
+    also_unregister: bool,
+) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut by_depth: BTreeMap<usize, Vec<OnlineOnlyMountHandle>> = BTreeMap::new();
+    for h in handles {
+        let depth = h.mountpoint().components().count();
+        by_depth.entry(depth).or_default().push(h);
+    }
+    for (_depth, tier) in by_depth.into_iter().rev() {
+        for h in tier {
+            let _ = h.disconnect(also_unregister).await;
+        }
+    }
+}

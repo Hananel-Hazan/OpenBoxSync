@@ -1,7 +1,10 @@
 pub mod daemon;
 #[cfg(target_os = "linux")]
 pub mod fuse_mount;
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[path = "windows_cfapi/mod.rs"]
+pub mod fuse_mount;
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "fuse_mount_stub.rs"]
 pub mod fuse_mount;
 pub mod ipc_server;

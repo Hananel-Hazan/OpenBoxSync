@@ -224,23 +224,14 @@ jobs:
           OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
         run: cargo test --workspace --no-fail-fast -- --test-threads=4
 
-      - name: Build release binaries and run isolated Windows smoke tests
+      - name: Build Windows portable zip package and run isolated smoke tests
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --release --workspace
-          $stage = Join-Path $env:RUNNER_TEMP ("obs-win-smoke-" + [guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          try {
-            $tmpHome = Join-Path $stage "smoke.home"
-            & ".\target\release\openboxsync.exe" --version
-            & ".\target\release\openboxsync.exe" --headless --home $tmpHome health-check
-            & ".\target\release\openboxsync.exe" --headless --home $tmpHome cache status
-            & ".\target\release\openboxsync-ui.exe" --home $tmpHome --smoke-check
-            if (-not (Test-Path (Join-Path $tmpHome "state.sqlite"))) {
-              throw "Expected isolated state.sqlite inside $tmpHome"
-            }
-          } finally {
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+          & ".\scripts\build-windows-zip.ps1"
+          if (-not (Test-Path ".\dist\OpenBoxSync-windows-x86_64.zip")) {
+            throw "Expected dist\OpenBoxSync-windows-x86_64.zip"
+          }
+          if (-not (Test-Path ".\dist\OpenBoxSync-windows-x86_64.zip.sha256")) {
+            throw "Expected dist\OpenBoxSync-windows-x86_64.zip.sha256"
           }

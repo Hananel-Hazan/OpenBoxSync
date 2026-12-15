@@ -3,6 +3,7 @@ pub mod alerts;
 pub mod archive;
 pub mod auth;
 pub mod badges;
+pub mod badges_windows;
 pub mod box_api;
 pub mod db;
 pub mod desktop_args;
