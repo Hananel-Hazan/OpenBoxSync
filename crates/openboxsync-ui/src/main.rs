@@ -407,6 +407,9 @@ impl OpenBoxSyncUiApp {
                                 _ => false,
                             }
                         });
+                    if let Some(ref ts) = status.transfer_settings {
+                        self.state.transfer_pacing_ui.sync_from_dto(ts, false);
+                    }
                     self.state.daemon_status = Some(status);
                     self.state.daemon_starting_until = None;
                     self.state.daemon_stopped_by_user = false;
@@ -1327,6 +1330,29 @@ impl OpenBoxSyncUiApp {
                         }
                         Err(err) => {
                             self.state.activity_dashboard_ui.feedback = Some((
+                                false,
+                                friendly_action_error(None, &err, self.state.show_technical()),
+                            ));
+                        }
+                    }
+                }
+                UiEvent::TransferSettingsUpdated(res) => {
+                    self.state.transfer_pacing_ui.busy = false;
+                    match res {
+                        Ok(dto) => {
+                            self.state.transfer_pacing_ui.sync_from_dto(&dto, true);
+                            if let Some(ref mut st) = self.state.daemon_status {
+                                st.transfer_settings = Some(*dto);
+                            }
+                            self.state.transfer_pacing_ui.feedback = Some((
+                                true,
+                                "Speed, schedule, and power settings saved and applied live."
+                                    .to_string(),
+                            ));
+                            self.bridge.refresh_status();
+                        }
+                        Err(err) => {
+                            self.state.transfer_pacing_ui.feedback = Some((
                                 false,
                                 friendly_action_error(None, &err, self.state.show_technical()),
                             ));

@@ -28,6 +28,11 @@ use openboxsync_core::ipc::{
     RecoveryAction, RootStatusSummary, TransferSettingsDto,
 };
 use openboxsync_core::logging::LogFormat;
+use openboxsync_core::pacing::{
+    format_minute_hhmm, parse_hhmm_minute, AdaptivePacingPolicy, BandwidthScheduleRule,
+    PacingConditionAction, ScheduleDays, SystemPacingEnvironment, MAX_LOW_BATTERY_THRESHOLD_PCT,
+    MIN_LOW_BATTERY_THRESHOLD_PCT,
+};
 use openboxsync_core::paths::{write_file_atomic_preserve_dir, AppPaths, RealUserHome};
 use openboxsync_core::platform::is_process_pid_alive;
 use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
@@ -1101,6 +1106,7 @@ pub async fn run_setup_command(
                     max_upload_kbps,
                     max_download_kbps,
                     low_freq_scan_interval_secs: low_freq_interval_secs,
+                    pacing: None,
                 },
             )
             .await;
@@ -2703,8 +2709,55 @@ pub fn run_service_command(
 }
 
 // ============================================================================
-// 10. `openboxsync bandwidth status|set`
+// 10. `openboxsync bandwidth status|set|schedule`
 // ============================================================================
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacingConditionActionArg {
+    Ignore,
+    Throttle,
+    Pause,
+}
+
+impl From<PacingConditionActionArg> for PacingConditionAction {
+    fn from(v: PacingConditionActionArg) -> Self {
+        match v {
+            PacingConditionActionArg::Ignore => PacingConditionAction::Ignore,
+            PacingConditionActionArg::Throttle => PacingConditionAction::Throttle,
+            PacingConditionActionArg::Pause => PacingConditionAction::Pause,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleDaysArg {
+    #[value(name = "every-day", alias = "everyday", alias = "daily")]
+    EveryDay,
+    #[value(name = "weekdays", alias = "mon-fri")]
+    Weekdays,
+    #[value(name = "weekends", alias = "sat-sun")]
+    Weekends,
+}
+
+impl From<ScheduleDaysArg> for ScheduleDays {
+    fn from(v: ScheduleDaysArg) -> Self {
+        match v {
+            ScheduleDaysArg::EveryDay => ScheduleDays::EveryDay,
+            ScheduleDaysArg::Weekdays => ScheduleDays::Weekdays,
+            ScheduleDaysArg::Weekends => ScheduleDays::Weekends,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedulePresetArg {
+    /// Weekdays 09:00-17:00 throttled (500 KiB/s up, 1000 KiB/s down)
+    #[value(name = "work-hours")]
+    WorkHours,
+    /// Every day 22:00-06:00 unlimited upload & download
+    #[value(name = "overnight-unlimited")]
+    OvernightUnlimited,
+}
 
 #[derive(Args, Debug)]
 pub struct BandwidthCommandArgs {
@@ -2714,19 +2767,94 @@ pub struct BandwidthCommandArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum BandwidthSubcommand {
-    /// Show active upload/download bandwidth limits and low-frequency scan interval
+    /// Show active upload/download bandwidth limits, schedules, power/metered pacing, and scan interval
     Status(RootsListArgs),
-    /// Update upload/download bandwidth limits (in KiB/s; `0` = unlimited) and/or low-frequency scan interval
+    /// Update base bandwidth limits, low-frequency scan interval, and metered/battery pacing rules
     Set(BandwidthSetArgs),
+    /// Manage time-of-day bandwidth schedule windows (`list|add|remove|clear`)
+    Schedule(BandwidthScheduleArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct BandwidthScheduleArgs {
+    #[command(subcommand)]
+    pub action: BandwidthScheduleSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BandwidthScheduleSubcommand {
+    /// List configured time-of-day bandwidth schedule rules
+    List(RootsListArgs),
+    /// Add a time-of-day schedule window (supports overnight wrap-around such as `--start 22:00 --end 06:00`)
+    Add(BandwidthScheduleAddArgs),
+    /// Remove a schedule rule by its 1-based index from `openboxsync bandwidth schedule list`
+    Remove(BandwidthScheduleRemoveArgs),
+    /// Remove all configured time-of-day schedule rules
+    Clear(RootsListArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct BandwidthScheduleAddArgs {
+    /// Add a built-in preset instead of specifying `--start`/`--end` manually
+    #[arg(long, value_enum)]
+    pub preset: Option<SchedulePresetArg>,
+
+    /// Days when this window applies (`every-day`, `weekdays`, or `weekends`)
+    #[arg(long, value_enum, default_value = "every-day")]
+    pub days: ScheduleDaysArg,
+
+    /// Window start time in 24-hour local `HH:MM` format (e.g. `09:00` or `22:00`)
+    #[arg(long)]
+    pub start: Option<String>,
+
+    /// Window end time in 24-hour local `HH:MM` format (e.g. `17:00` or `06:00`)
+    #[arg(long)]
+    pub end: Option<String>,
+
+    /// Upload cap during this window in KiB/s (`0` = unlimited)
+    #[arg(long, default_value_t = 0)]
+    pub upload_kbps: u64,
+
+    /// Download cap during this window in KiB/s (`0` = unlimited)
+    #[arg(long, default_value_t = 0)]
+    pub download_kbps: u64,
+
+    /// Auto-pause background sync during this window
+    #[arg(long)]
+    pub pause: bool,
+
+    /// Optional human-readable label (e.g. "Work hours")
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Create the rule in disabled state
+    #[arg(long)]
+    pub disabled: bool,
+
+    /// Keep the master schedule toggle disabled instead of auto-enabling it
+    #[arg(long)]
+    pub keep_schedule_disabled: bool,
+
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct BandwidthScheduleRemoveArgs {
+    /// 1-based rule index from `openboxsync bandwidth schedule list`
+    pub index: usize,
+
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct BandwidthSetArgs {
-    /// Maximum upload rate in KiB/s (`0` = unlimited)
+    /// Maximum base upload rate in KiB/s (`0` = unlimited)
     #[arg(long)]
     pub max_upload_kbps: Option<u64>,
 
-    /// Maximum download rate in KiB/s (`0` = unlimited)
+    /// Maximum base download rate in KiB/s (`0` = unlimited)
     #[arg(long)]
     pub max_download_kbps: Option<u64>,
 
@@ -2734,12 +2862,130 @@ pub struct BandwidthSetArgs {
     #[arg(long)]
     pub low_freq_interval_secs: Option<u64>,
 
-    /// Remove both upload and download rate limits (`max_upload_kbps = 0`, `max_download_kbps = 0`)
+    /// Remove both base upload and download rate limits (`max_upload_kbps = 0`, `max_download_kbps = 0`)
     #[arg(long)]
     pub unlimited: bool,
 
+    /// Enable time-of-day bandwidth schedules
+    #[arg(long, conflicts_with = "schedule_disable")]
+    pub schedule_enable: bool,
+
+    /// Disable time-of-day bandwidth schedules (keeps saved rules intact)
+    #[arg(long, conflicts_with = "schedule_enable")]
+    pub schedule_disable: bool,
+
+    /// Behavior on metered networks (e.g. mobile hotspot): `ignore`, `throttle`, or `pause`
+    #[arg(long, value_enum)]
+    pub metered: Option<PacingConditionActionArg>,
+
+    /// Upload cap in KiB/s when `--metered throttle` is active (`0` = unlimited)
+    #[arg(long)]
+    pub metered_upload_kbps: Option<u64>,
+
+    /// Download cap in KiB/s when `--metered throttle` is active (`0` = unlimited)
+    #[arg(long)]
+    pub metered_download_kbps: Option<u64>,
+
+    /// Behavior on battery power: `ignore`, `throttle`, or `pause`
+    #[arg(long, value_enum)]
+    pub low_battery: Option<PacingConditionActionArg>,
+
+    /// Battery percentage threshold (`5..=95`, default `20`) for `--low-battery` when threshold mode is active
+    #[arg(long)]
+    pub low_battery_pct: Option<u8>,
+
+    /// Apply `--low-battery` whenever discharging on battery (regardless of battery percentage)
+    #[arg(long, conflicts_with = "on_battery_threshold_only")]
+    pub on_battery_always: bool,
+
+    /// Apply `--low-battery` only when discharging at or below `--low-battery-pct`
+    #[arg(long, conflicts_with = "on_battery_always")]
+    pub on_battery_threshold_only: bool,
+
+    /// Upload cap in KiB/s when `--low-battery throttle` is active (`0` = unlimited)
+    #[arg(long)]
+    pub battery_upload_kbps: Option<u64>,
+
+    /// Download cap in KiB/s when `--low-battery throttle` is active (`0` = unlimited)
+    #[arg(long)]
+    pub battery_download_kbps: Option<u64>,
+
     #[arg(long)]
     pub json: bool,
+}
+
+async fn load_current_transfer_settings_dto(
+    paths: &AppPaths,
+    system_mode: bool,
+) -> Result<(TransferSettingsDto, bool)> {
+    let sock = paths.socket_path();
+    if is_socket_alive(&sock).await {
+        match IpcClient::send(&sock, &IpcRequest::GetTransferSettings).await? {
+            IpcResponse::Ok(IpcPayload::TransferSettings(t)) => Ok((t, true)),
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            other => bail!("unexpected IPC payload: {other:?}"),
+        }
+    } else {
+        let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+        let rt = store.transfer_runtime_settings()?;
+        let env = SystemPacingEnvironment::default();
+        Ok((TransferSettingsDto::from_runtime_with_env(&rt, env), false))
+    }
+}
+
+async fn apply_transfer_settings_update(
+    paths: &AppPaths,
+    system_mode: bool,
+    max_upload_kbps: Option<u64>,
+    max_download_kbps: Option<u64>,
+    low_freq_scan_interval_secs: Option<u64>,
+    pacing: Option<AdaptivePacingPolicy>,
+) -> Result<TransferSettingsDto> {
+    let normalized_pacing = match pacing {
+        Some(pol) => Some(
+            pol.normalized()
+                .map_err(|msg| anyhow::anyhow!("invalid pacing settings: {msg}"))?,
+        ),
+        None => None,
+    };
+    let sock = paths.socket_path();
+    if is_socket_alive(&sock).await {
+        match IpcClient::send(
+            &sock,
+            &IpcRequest::UpdateTransferSettings {
+                max_upload_kbps,
+                max_download_kbps,
+                low_freq_scan_interval_secs,
+                pacing: normalized_pacing,
+            },
+        )
+        .await?
+        {
+            IpcResponse::Ok(IpcPayload::TransferSettings(t)) => Ok(t),
+            IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
+            other => bail!("unexpected IPC payload: {other:?}"),
+        }
+    } else {
+        let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+        let mut cur = store.transfer_runtime_settings()?;
+        if let Some(u) = max_upload_kbps {
+            cur.max_upload_kbps = u;
+        }
+        if let Some(d) = max_download_kbps {
+            cur.max_download_kbps = d;
+        }
+        if let Some(iv) = low_freq_scan_interval_secs {
+            cur.low_freq_scan_interval_secs = iv;
+        }
+        if let Some(pol) = normalized_pacing {
+            cur.pacing = pol;
+        }
+        let rt = store.set_transfer_runtime_settings(&cur)?;
+        Ok(TransferSettingsDto::from_runtime_with_env(
+            &rt,
+            SystemPacingEnvironment::default(),
+        ))
+    }
 }
 
 pub async fn run_bandwidth_command(
@@ -2747,26 +2993,9 @@ pub async fn run_bandwidth_command(
     system_mode: bool,
     args: BandwidthCommandArgs,
 ) -> Result<()> {
-    let sock = paths.socket_path();
     match args.action {
         BandwidthSubcommand::Status(st_args) => {
-            let dto = if is_socket_alive(&sock).await {
-                match IpcClient::send(&sock, &IpcRequest::GetTransferSettings).await? {
-                    IpcResponse::Ok(IpcPayload::TransferSettings(t)) => t,
-                    IpcResponse::Error { code, message } => {
-                        bail!("daemon error [{code}]: {message}");
-                    }
-                    other => bail!("unexpected IPC payload: {other:?}"),
-                }
-            } else {
-                let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
-                let rt = store.transfer_runtime_settings()?;
-                TransferSettingsDto {
-                    max_upload_kbps: rt.max_upload_kbps,
-                    max_download_kbps: rt.max_download_kbps,
-                    low_freq_scan_interval_secs: rt.low_freq_scan_interval_secs,
-                }
-            };
+            let (dto, _live) = load_current_transfer_settings_dto(paths, system_mode).await?;
             print_transfer_settings(&dto, st_args.json)?;
             Ok(())
         }
@@ -2782,50 +3011,201 @@ pub async fn run_bandwidth_command(
                 set_args.max_download_kbps
             };
             let interval = set_args.low_freq_interval_secs;
-            if up.is_none() && down.is_none() && interval.is_none() {
+            let has_pacing_flag = set_args.schedule_enable
+                || set_args.schedule_disable
+                || set_args.metered.is_some()
+                || set_args.metered_upload_kbps.is_some()
+                || set_args.metered_download_kbps.is_some()
+                || set_args.low_battery.is_some()
+                || set_args.low_battery_pct.is_some()
+                || set_args.on_battery_always
+                || set_args.on_battery_threshold_only
+                || set_args.battery_upload_kbps.is_some()
+                || set_args.battery_download_kbps.is_some();
+
+            if up.is_none() && down.is_none() && interval.is_none() && !has_pacing_flag {
                 bail!(
-                    "pass at least one of --max-upload-kbps, --max-download-kbps, --low-freq-interval-secs, or --unlimited"
+                    "pass at least one bandwidth, interval, metered, battery, or schedule flag (run `openboxsync bandwidth set --help` for options)"
                 );
             }
-            let dto = if is_socket_alive(&sock).await {
-                match IpcClient::send(
-                    &sock,
-                    &IpcRequest::UpdateTransferSettings {
-                        max_upload_kbps: up,
-                        max_download_kbps: down,
-                        low_freq_scan_interval_secs: interval,
-                    },
-                )
-                .await?
-                {
-                    IpcResponse::Ok(IpcPayload::TransferSettings(t)) => t,
-                    IpcResponse::Error { code, message } => {
-                        bail!("daemon error [{code}]: {message}");
+
+            let updated_pacing = if has_pacing_flag {
+                let (cur_dto, _) = load_current_transfer_settings_dto(paths, system_mode).await?;
+                let mut pol = cur_dto.pacing;
+                if set_args.schedule_enable {
+                    pol.schedule_enabled = true;
+                }
+                if set_args.schedule_disable {
+                    pol.schedule_enabled = false;
+                }
+                if let Some(act) = set_args.metered {
+                    pol.metered_network_action = act.into();
+                }
+                if let Some(v) = set_args.metered_upload_kbps {
+                    pol.metered_upload_kbps = v;
+                }
+                if let Some(v) = set_args.metered_download_kbps {
+                    pol.metered_download_kbps = v;
+                }
+                if let Some(act) = set_args.low_battery {
+                    pol.low_battery_action = act.into();
+                }
+                if let Some(pct) = set_args.low_battery_pct {
+                    if !(MIN_LOW_BATTERY_THRESHOLD_PCT..=MAX_LOW_BATTERY_THRESHOLD_PCT)
+                        .contains(&pct)
+                    {
+                        bail!(
+                            "--low-battery-pct must be between {} and {}",
+                            MIN_LOW_BATTERY_THRESHOLD_PCT,
+                            MAX_LOW_BATTERY_THRESHOLD_PCT
+                        );
                     }
-                    other => bail!("unexpected IPC payload: {other:?}"),
+                    pol.low_battery_threshold_pct = pct;
                 }
+                if set_args.on_battery_always {
+                    pol.on_battery_always_apply = true;
+                }
+                if set_args.on_battery_threshold_only {
+                    pol.on_battery_always_apply = false;
+                }
+                if let Some(v) = set_args.battery_upload_kbps {
+                    pol.battery_upload_kbps = v;
+                }
+                if let Some(v) = set_args.battery_download_kbps {
+                    pol.battery_download_kbps = v;
+                }
+                Some(pol)
             } else {
-                let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
-                let mut cur = store.transfer_runtime_settings()?;
-                if let Some(u) = up {
-                    cur.max_upload_kbps = u;
-                }
-                if let Some(d) = down {
-                    cur.max_download_kbps = d;
-                }
-                if let Some(iv) = interval {
-                    cur.low_freq_scan_interval_secs = iv;
-                }
-                let rt = store.set_transfer_runtime_settings(&cur)?;
-                TransferSettingsDto {
-                    max_upload_kbps: rt.max_upload_kbps,
-                    max_download_kbps: rt.max_download_kbps,
-                    low_freq_scan_interval_secs: rt.low_freq_scan_interval_secs,
-                }
+                None
             };
+
+            let dto = apply_transfer_settings_update(
+                paths,
+                system_mode,
+                up,
+                down,
+                interval,
+                updated_pacing,
+            )
+            .await?;
             print_transfer_settings(&dto, set_args.json)?;
             Ok(())
         }
+        BandwidthSubcommand::Schedule(sched_args) => match sched_args.action {
+            BandwidthScheduleSubcommand::List(list_args) => {
+                let (dto, _) = load_current_transfer_settings_dto(paths, system_mode).await?;
+                if list_args.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schedule_enabled": dto.pacing.schedule_enabled,
+                            "rules": dto.pacing.schedule_rules,
+                        }))?
+                    );
+                } else {
+                    print_schedule_rules(&dto.pacing);
+                }
+                Ok(())
+            }
+            BandwidthScheduleSubcommand::Add(add_args) => {
+                let rule = if let Some(preset) = add_args.preset {
+                    let mut r = match preset {
+                        SchedulePresetArg::WorkHours => {
+                            let up = if add_args.upload_kbps > 0 {
+                                add_args.upload_kbps
+                            } else {
+                                500
+                            };
+                            let down = if add_args.download_kbps > 0 {
+                                add_args.download_kbps
+                            } else {
+                                1000
+                            };
+                            BandwidthScheduleRule::preset_work_hours(up, down)
+                        }
+                        SchedulePresetArg::OvernightUnlimited => {
+                            BandwidthScheduleRule::preset_overnight_unlimited()
+                        }
+                    };
+                    if let Some(lbl) = add_args.label {
+                        r.label = lbl;
+                    }
+                    if add_args.disabled {
+                        r.enabled = false;
+                    }
+                    r
+                } else {
+                    let start_raw = add_args
+                        .start
+                        .as_deref()
+                        .context("--start HH:MM is required unless --preset is provided")?;
+                    let end_raw = add_args
+                        .end
+                        .as_deref()
+                        .context("--end HH:MM is required unless --preset is provided")?;
+                    let start_minute = parse_hhmm_minute(start_raw, false)
+                        .map_err(|e| anyhow::anyhow!("--start: {e}"))?;
+                    let end_minute = parse_hhmm_minute(end_raw, true)
+                        .map_err(|e| anyhow::anyhow!("--end: {e}"))?;
+                    BandwidthScheduleRule {
+                        label: add_args.label.unwrap_or_default(),
+                        days: add_args.days.into(),
+                        start_minute,
+                        end_minute,
+                        max_upload_kbps: add_args.upload_kbps,
+                        max_download_kbps: add_args.download_kbps,
+                        pause_sync: add_args.pause,
+                        enabled: !add_args.disabled,
+                    }
+                };
+                if let Err(msg) = rule.validate() {
+                    bail!("invalid schedule rule: {msg}");
+                }
+                let (cur_dto, _) = load_current_transfer_settings_dto(paths, system_mode).await?;
+                let mut pol = cur_dto.pacing;
+                let auto_enable = rule.enabled && !add_args.keep_schedule_disabled;
+                pol.schedule_rules.push(rule);
+                if auto_enable {
+                    pol.schedule_enabled = true;
+                }
+                let dto =
+                    apply_transfer_settings_update(paths, system_mode, None, None, None, Some(pol))
+                        .await?;
+                print_transfer_settings(&dto, add_args.json)?;
+                Ok(())
+            }
+            BandwidthScheduleSubcommand::Remove(rm_args) => {
+                if rm_args.index == 0 {
+                    bail!("schedule index is 1-based (pass 1 or greater)");
+                }
+                let (cur_dto, _) = load_current_transfer_settings_dto(paths, system_mode).await?;
+                let mut pol = cur_dto.pacing;
+                let idx = rm_args.index - 1;
+                if idx >= pol.schedule_rules.len() {
+                    bail!(
+                        "schedule index {} out of range (have {} rule(s))",
+                        rm_args.index,
+                        pol.schedule_rules.len()
+                    );
+                }
+                pol.schedule_rules.remove(idx);
+                let dto =
+                    apply_transfer_settings_update(paths, system_mode, None, None, None, Some(pol))
+                        .await?;
+                print_transfer_settings(&dto, rm_args.json)?;
+                Ok(())
+            }
+            BandwidthScheduleSubcommand::Clear(clear_args) => {
+                let (cur_dto, _) = load_current_transfer_settings_dto(paths, system_mode).await?;
+                let mut pol = cur_dto.pacing;
+                pol.schedule_rules.clear();
+                let dto =
+                    apply_transfer_settings_update(paths, system_mode, None, None, None, Some(pol))
+                        .await?;
+                print_transfer_settings(&dto, clear_args.json)?;
+                Ok(())
+            }
+        },
     }
 }
 
@@ -3112,31 +3492,142 @@ fn print_service_status(dto: &ServiceStatusDto, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn fmt_kbps_label(kbps: u64) -> String {
+    if kbps == 0 {
+        "unlimited".to_string()
+    } else {
+        format!("{kbps} KiB/s")
+    }
+}
+
+fn print_schedule_rules(policy: &AdaptivePacingPolicy) {
+    println!(
+        "Bandwidth Schedule: {} ({} rule(s))",
+        if policy.schedule_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        policy.schedule_rules.len()
+    );
+    if policy.schedule_rules.is_empty() {
+        println!(
+            "  (none — add one with `openboxsync bandwidth schedule add --preset work-hours`)"
+        );
+        return;
+    }
+    for (idx, rule) in policy.schedule_rules.iter().enumerate() {
+        let state = if rule.enabled { "on" } else { "off" };
+        let effect = if rule.pause_sync {
+            "PAUSE sync".to_string()
+        } else {
+            format!(
+                "up={}, down={}",
+                fmt_kbps_label(rule.max_upload_kbps),
+                fmt_kbps_label(rule.max_download_kbps)
+            )
+        };
+        println!(
+            "  [{}] [{}] {} ({} {}–{}): {}",
+            idx + 1,
+            state,
+            rule.display_name(),
+            rule.days.label(),
+            format_minute_hhmm(rule.start_minute),
+            format_minute_hhmm(rule.end_minute),
+            effect
+        );
+    }
+}
+
 fn print_transfer_settings(dto: &TransferSettingsDto, as_json: bool) -> Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(dto)?);
         return Ok(());
     }
-    let fmt_rate = |kbps: u64| {
-        if kbps == 0 {
-            "unlimited".to_string()
-        } else {
-            format!("{kbps} KiB/s")
-        }
-    };
-    println!("OpenBoxSync Bandwidth & Scan Settings:");
+    println!("OpenBoxSync Bandwidth, Schedule & Power Settings:");
     println!(
-        "  Max Upload Rate:        {}",
-        fmt_rate(dto.max_upload_kbps)
+        "  Base Max Upload Rate:   {}",
+        fmt_kbps_label(dto.max_upload_kbps)
     );
     println!(
-        "  Max Download Rate:      {}",
-        fmt_rate(dto.max_download_kbps)
+        "  Base Max Download Rate: {}",
+        fmt_kbps_label(dto.max_download_kbps)
     );
+    if dto.effective_upload_kbps != dto.max_upload_kbps
+        || dto.effective_download_kbps != dto.max_download_kbps
+        || dto.pacing_active_reason.is_some()
+    {
+        println!(
+            "  Effective Upload Rate:  {}",
+            fmt_kbps_label(dto.effective_upload_kbps)
+        );
+        println!(
+            "  Effective Download Rate:{}",
+            fmt_kbps_label(dto.effective_download_kbps)
+        );
+    }
     println!(
         "  Low-Freq Scan Interval: {}s",
         dto.low_freq_scan_interval_secs
     );
+    if let Some(ref reason) = dto.pacing_active_reason {
+        let mode_lbl = if dto.pacing_auto_paused {
+            "Auto-paused"
+        } else {
+            "Active"
+        };
+        println!("  Active Pacing Rule:     {mode_lbl} — {reason}");
+    }
+    let mut env_parts: Vec<String> = Vec::new();
+    if let Some(metered) = dto.environment.metered_network {
+        env_parts.push(if metered {
+            "Metered network".to_string()
+        } else {
+            "Unmetered network".to_string()
+        });
+    }
+    if let Some(on_bat) = dto.environment.on_battery {
+        if on_bat {
+            if let Some(pct) = dto.environment.battery_percent {
+                env_parts.push(format!("On battery ({pct}%)"));
+            } else {
+                env_parts.push("On battery".to_string());
+            }
+        } else {
+            env_parts.push("On AC power".to_string());
+        }
+    }
+    if !env_parts.is_empty() {
+        println!("  Detected Environment:   {}", env_parts.join(" • "));
+    }
+    let metered_desc = match dto.pacing.metered_network_action {
+        PacingConditionAction::Ignore => "Ignore".to_string(),
+        PacingConditionAction::Pause => "Pause sync".to_string(),
+        PacingConditionAction::Throttle => format!(
+            "Throttle (up={}, down={})",
+            fmt_kbps_label(dto.pacing.metered_upload_kbps),
+            fmt_kbps_label(dto.pacing.metered_download_kbps)
+        ),
+    };
+    println!("  Metered Network Rule:   {metered_desc}");
+
+    let battery_scope = if dto.pacing.on_battery_always_apply {
+        "anytime on battery".to_string()
+    } else {
+        format!("battery <= {}%", dto.pacing.low_battery_threshold_pct)
+    };
+    let battery_desc = match dto.pacing.low_battery_action {
+        PacingConditionAction::Ignore => "Ignore".to_string(),
+        PacingConditionAction::Pause => format!("Pause sync ({battery_scope})"),
+        PacingConditionAction::Throttle => format!(
+            "Throttle ({battery_scope}; up={}, down={})",
+            fmt_kbps_label(dto.pacing.battery_upload_kbps),
+            fmt_kbps_label(dto.pacing.battery_download_kbps)
+        ),
+    };
+    println!("  Battery Rule:           {battery_desc}");
+    print_schedule_rules(&dto.pacing);
     Ok(())
 }
 

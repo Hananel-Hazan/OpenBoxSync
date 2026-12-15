@@ -107,6 +107,7 @@ pub struct TraySnapshot {
     pub update_available_version: Option<String>,
     pub active_transfers: Vec<ActiveTransferSummary>,
     pub recent_transfers: Vec<RecentTransferSummary>,
+    pub pacing_active_reason: Option<String>,
 }
 
 impl Default for TraySnapshot {
@@ -131,6 +132,7 @@ impl Default for TraySnapshot {
             update_available_version: None,
             active_transfers: Vec::new(),
             recent_transfers: Vec::new(),
+            pacing_active_reason: None,
         }
     }
 }
@@ -174,6 +176,10 @@ impl From<&DaemonStatus> for TraySnapshot {
                 .map(|r| r.version.clone()),
             active_transfers: s.active_transfers.clone(),
             recent_transfers: s.recent_transfers.clone(),
+            pacing_active_reason: s
+                .transfer_settings
+                .as_ref()
+                .and_then(|t| t.pacing_active_reason.clone()),
         }
     }
 }
@@ -273,6 +279,8 @@ impl TraySnapshot {
                     } else {
                         format!("Waiting for drive ({})…", self.waiting_mounts.join(", "))
                     }
+                } else if let Some(ref reason) = self.pacing_active_reason {
+                    format!("Paused ({reason})")
                 } else {
                     "Paused".to_string()
                 }

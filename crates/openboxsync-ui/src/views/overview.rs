@@ -157,6 +157,58 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 });
             });
 
+            // Active adaptive pacing callout (when throttled by schedule or auto-paused on metered/battery)
+            if let Some(ref ts) = status.transfer_settings {
+                if let Some(ref reason) = ts.pacing_active_reason {
+                    ui.add_space(density.section_gap());
+                    let callout_tone = if ts.pacing_auto_paused {
+                        Tone::Warning
+                    } else {
+                        Tone::Info
+                    };
+                    callout_frame(palette, density, callout_tone).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.vertical(|ui| {
+                                let title = if ts.pacing_auto_paused {
+                                    "⏸ Syncing Auto-Paused by Speed & Power Rule"
+                                } else {
+                                    "⏱ Speed & Power Pacing Active"
+                                };
+                                ui.label(egui::RichText::new(title).strong());
+                                ui.label(reason);
+                                if !ts.pacing_auto_paused {
+                                    let fmt_rate = |kbps: u64| {
+                                        if kbps == 0 {
+                                            "Unlimited".to_string()
+                                        } else {
+                                            format!("{kbps} KiB/s")
+                                        }
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Current limit: Upload {} • Download {}",
+                                            fmt_rate(ts.effective_upload_kbps),
+                                            fmt_rate(ts.effective_download_kbps)
+                                        ))
+                                        .color(palette.text_muted)
+                                        .small(),
+                                    );
+                                }
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Speed & Power Settings").clicked() {
+                                        state.active_tab = ActiveTab::Settings;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+            }
+
             // Prominent bulk-deletion safety callout when circuit breaker is active
             if let Some(ref cb) = status.circuit_breaker {
                 ui.add_space(density.section_gap());

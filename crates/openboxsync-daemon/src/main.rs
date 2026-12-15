@@ -1502,6 +1502,28 @@ fn print_status(status: &DaemonStatus) {
         status.phase.label(),
         status.paused
     );
+    if let Some(ref ts) = status.transfer_settings {
+        if let Some(ref reason) = ts.pacing_active_reason {
+            let mode_lbl = if ts.pacing_auto_paused {
+                "Auto-paused"
+            } else {
+                "Active"
+            };
+            let up_txt = if ts.effective_upload_kbps == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{} KiB/s", ts.effective_upload_kbps)
+            };
+            let down_txt = if ts.effective_download_kbps == 0 {
+                "unlimited".to_string()
+            } else {
+                format!("{} KiB/s", ts.effective_download_kbps)
+            };
+            println!(
+                "  Bandwidth Pacing: {mode_lbl} ({reason}; effective up={up_txt}, down={down_txt})"
+            );
+        }
+    }
     println!("  Auth Configured:  {}", status.auth_configured);
     println!("  Auth Health:      {:?}", status.auth_health);
     if let Some(ref alert) = status.alert_email {
@@ -5104,6 +5126,31 @@ mod tests {
             panic!("expected Bandwidth");
         };
         assert!(matches!(bw_args.action, BandwidthSubcommand::Set(_)));
+
+        let p_bw_sched = Cli::try_parse_from([
+            "openboxsync",
+            "bandwidth",
+            "schedule",
+            "add",
+            "--days",
+            "weekdays",
+            "--start",
+            "09:00",
+            "--end",
+            "17:00",
+            "--upload-kbps",
+            "500",
+            "--download-kbps",
+            "1000",
+        ])
+        .unwrap();
+        let Some(Commands::Bandwidth(bw_sched_args)) = p_bw_sched.command else {
+            panic!("expected Bandwidth schedule");
+        };
+        assert!(matches!(
+            bw_sched_args.action,
+            BandwidthSubcommand::Schedule(_)
+        ));
 
         let p_chk = Cli::try_parse_from([
             "openboxsync",

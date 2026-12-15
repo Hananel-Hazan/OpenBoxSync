@@ -28,8 +28,14 @@ use openboxsync_core::ipc::{
     ActivityHistoryFilter, ActivityHistorySnapshotDto, AppConfigSnapshot, BadgesStatusDto,
     BoxFolderItemDto, BoxFolderListing, ConfigImportDryRunReport, ConflictSummary, DaemonStatus,
     HydrationStatusDto, IgnorePathTestResultDto, IgnoreRulesSnapshotDto, NoisyFolderAdvisorDto,
-    PathBadgeEntry, RootStatusSummary, SystemCheckInfo, UnsyncedRemoteFoldersDto,
-    MAX_BADGE_QUERY_PATHS,
+    PathBadgeEntry, RootStatusSummary, SystemCheckInfo, TransferSettingsDto,
+    UnsyncedRemoteFoldersDto, MAX_BADGE_QUERY_PATHS,
+};
+use openboxsync_core::pacing::{
+    parse_hhmm_minute, AdaptivePacingPolicy, BandwidthScheduleRule, ScheduleDays,
+    DEFAULT_BATTERY_DOWNLOAD_KBPS, DEFAULT_BATTERY_UPLOAD_KBPS, DEFAULT_LOW_BATTERY_THRESHOLD_PCT,
+    DEFAULT_METERED_DOWNLOAD_KBPS, DEFAULT_METERED_UPLOAD_KBPS, MAX_BANDWIDTH_SCHEDULE_RULES,
+    MAX_LOW_BATTERY_THRESHOLD_PCT, MIN_LOW_BATTERY_THRESHOLD_PCT,
 };
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::startup::{
@@ -2007,6 +2013,187 @@ impl OpsToolsUiState {
     }
 }
 
+/// UI state for the Speed, Schedules & Power settings card.
+#[derive(Debug, Clone)]
+pub struct TransferPacingUiState {
+    pub initialized: bool,
+    pub dirty: bool,
+    pub busy: bool,
+    pub base_upload_kbps_input: String,
+    pub base_download_kbps_input: String,
+    pub policy: AdaptivePacingPolicy,
+    pub metered_up_input: String,
+    pub metered_down_input: String,
+    pub low_battery_pct_input: String,
+    pub battery_up_input: String,
+    pub battery_down_input: String,
+    pub new_rule_label: String,
+    pub new_rule_days: ScheduleDays,
+    pub new_rule_start: String,
+    pub new_rule_end: String,
+    pub new_rule_up_kbps: String,
+    pub new_rule_down_kbps: String,
+    pub new_rule_pause: bool,
+    pub feedback: Option<(bool, String)>,
+}
+
+impl Default for TransferPacingUiState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            dirty: false,
+            busy: false,
+            base_upload_kbps_input: "0".to_string(),
+            base_download_kbps_input: "0".to_string(),
+            policy: AdaptivePacingPolicy::default(),
+            metered_up_input: DEFAULT_METERED_UPLOAD_KBPS.to_string(),
+            metered_down_input: DEFAULT_METERED_DOWNLOAD_KBPS.to_string(),
+            low_battery_pct_input: DEFAULT_LOW_BATTERY_THRESHOLD_PCT.to_string(),
+            battery_up_input: DEFAULT_BATTERY_UPLOAD_KBPS.to_string(),
+            battery_down_input: DEFAULT_BATTERY_DOWNLOAD_KBPS.to_string(),
+            new_rule_label: String::new(),
+            new_rule_days: ScheduleDays::Weekdays,
+            new_rule_start: "08:00".to_string(),
+            new_rule_end: "18:00".to_string(),
+            new_rule_up_kbps: "500".to_string(),
+            new_rule_down_kbps: "1000".to_string(),
+            new_rule_pause: false,
+            feedback: None,
+        }
+    }
+}
+
+impl TransferPacingUiState {
+    /// Syncs form inputs from a live [`TransferSettingsDto`] without clobbering unsaved user
+    /// edits unless `force` is `true` (e.g. Discard Changes or post-save confirmation).
+    pub fn sync_from_dto(&mut self, dto: &TransferSettingsDto, force: bool) {
+        if self.initialized && !force && (self.dirty || self.busy) {
+            return;
+        }
+        self.initialized = true;
+        self.dirty = false;
+        self.base_upload_kbps_input = dto.max_upload_kbps.to_string();
+        self.base_download_kbps_input = dto.max_download_kbps.to_string();
+        self.policy = dto.pacing.clone();
+        self.metered_up_input = dto.pacing.metered_upload_kbps.to_string();
+        self.metered_down_input = dto.pacing.metered_download_kbps.to_string();
+        self.low_battery_pct_input = dto.pacing.low_battery_threshold_pct.to_string();
+        self.battery_up_input = dto.pacing.battery_upload_kbps.to_string();
+        self.battery_down_input = dto.pacing.battery_download_kbps.to_string();
+    }
+
+    pub fn add_work_hours_preset(&mut self) {
+        if self.policy.schedule_rules.len() >= MAX_BANDWIDTH_SCHEDULE_RULES {
+            self.feedback = Some((
+                false,
+                format!("You can add up to {MAX_BANDWIDTH_SCHEDULE_RULES} schedule windows."),
+            ));
+            return;
+        }
+        self.policy
+            .schedule_rules
+            .push(BandwidthScheduleRule::preset_work_hours(500, 1000));
+        self.policy.schedule_enabled = true;
+        self.dirty = true;
+        self.feedback = None;
+    }
+
+    pub fn add_overnight_unlimited_preset(&mut self) {
+        if self.policy.schedule_rules.len() >= MAX_BANDWIDTH_SCHEDULE_RULES {
+            self.feedback = Some((
+                false,
+                format!("You can add up to {MAX_BANDWIDTH_SCHEDULE_RULES} schedule windows."),
+            ));
+            return;
+        }
+        self.policy
+            .schedule_rules
+            .push(BandwidthScheduleRule::preset_overnight_unlimited());
+        self.policy.schedule_enabled = true;
+        self.dirty = true;
+        self.feedback = None;
+    }
+
+    pub fn remove_schedule_rule(&mut self, idx: usize) {
+        if idx < self.policy.schedule_rules.len() {
+            self.policy.schedule_rules.remove(idx);
+            self.dirty = true;
+        }
+    }
+
+    pub fn add_draft_schedule_rule(&mut self) -> Result<(), String> {
+        if self.policy.schedule_rules.len() >= MAX_BANDWIDTH_SCHEDULE_RULES {
+            return Err(format!(
+                "You can add at most {MAX_BANDWIDTH_SCHEDULE_RULES} schedule windows."
+            ));
+        }
+        let start_minute = parse_hhmm_minute(&self.new_rule_start, false)?;
+        let end_minute = parse_hhmm_minute(&self.new_rule_end, true)?;
+        let (max_upload_kbps, max_download_kbps) = if self.new_rule_pause {
+            (0, 0)
+        } else {
+            let up = parse_u64_kbps(&self.new_rule_up_kbps, "Schedule upload limit")?;
+            let down = parse_u64_kbps(&self.new_rule_down_kbps, "Schedule download limit")?;
+            (up, down)
+        };
+        let rule = BandwidthScheduleRule {
+            label: self.new_rule_label.trim().to_string(),
+            enabled: true,
+            days: self.new_rule_days,
+            start_minute,
+            end_minute,
+            max_upload_kbps,
+            max_download_kbps,
+            pause_sync: self.new_rule_pause,
+        };
+        rule.validate()?;
+        self.policy.schedule_rules.push(rule);
+        self.policy.schedule_enabled = true;
+        self.new_rule_label.clear();
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn build_update_payload(&self) -> Result<(u64, u64, AdaptivePacingPolicy), String> {
+        let base_up = parse_u64_kbps(&self.base_upload_kbps_input, "Default upload limit")?;
+        let base_down = parse_u64_kbps(&self.base_download_kbps_input, "Default download limit")?;
+        let metered_up = parse_u64_kbps(&self.metered_up_input, "Metered upload limit")?;
+        let metered_down = parse_u64_kbps(&self.metered_down_input, "Metered download limit")?;
+        let battery_up = parse_u64_kbps(&self.battery_up_input, "Battery upload limit")?;
+        let battery_down = parse_u64_kbps(&self.battery_down_input, "Battery download limit")?;
+
+        let bat_pct_trimmed = self.low_battery_pct_input.trim();
+        let bat_pct: u8 = bat_pct_trimmed.parse().map_err(|_| {
+            format!(
+                "Battery threshold must be a whole number between {MIN_LOW_BATTERY_THRESHOLD_PCT} and {MAX_LOW_BATTERY_THRESHOLD_PCT}."
+            )
+        })?;
+        if !(MIN_LOW_BATTERY_THRESHOLD_PCT..=MAX_LOW_BATTERY_THRESHOLD_PCT).contains(&bat_pct) {
+            return Err(format!(
+                "Battery threshold must be between {MIN_LOW_BATTERY_THRESHOLD_PCT}% and {MAX_LOW_BATTERY_THRESHOLD_PCT}%."
+            ));
+        }
+
+        let mut pol = self.policy.clone();
+        pol.metered_upload_kbps = metered_up;
+        pol.metered_download_kbps = metered_down;
+        pol.low_battery_threshold_pct = bat_pct;
+        pol.battery_upload_kbps = battery_up;
+        pol.battery_download_kbps = battery_down;
+        let normalized = pol.normalized()?;
+        Ok((base_up, base_down, normalized))
+    }
+}
+
+fn parse_u64_kbps(raw: &str, field_name: &str) -> Result<u64, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(0);
+    }
+    t.parse::<u64>()
+        .map_err(|_| format!("{field_name} must be a whole number in KiB/s (0 for unlimited)."))
+}
+
 /// UI state for the upgraded searchable Activity & Errors dashboard.
 #[derive(Debug, Clone, Default)]
 pub struct ActivityDashboardUiState {
@@ -2033,6 +2220,7 @@ pub struct UiAppState {
     pub ignore_ui: IgnoreRulesUiState,
     pub alert_email_ui: AlertEmailUiState,
     pub ops_tools_ui: OpsToolsUiState,
+    pub transfer_pacing_ui: TransferPacingUiState,
     pub activity_dashboard_ui: ActivityDashboardUiState,
     pub badges_status: Option<BadgesStatusDto>,
     pub path_badges: HashMap<String, PathBadgeEntry>,
@@ -2137,6 +2325,7 @@ impl UiAppState {
                     .map(|rh| rh.path().to_path_buf())
                     .as_deref(),
             ),
+            transfer_pacing_ui: TransferPacingUiState::default(),
             activity_dashboard_ui: ActivityDashboardUiState::default(),
             badges_status: None,
             path_badges: HashMap::new(),
@@ -5037,5 +5226,66 @@ mod tests {
         let req = ui_state.build_configure_request().unwrap();
         assert_eq!(req.preferred_digest_hour_local, Some(8));
         assert_eq!(req.recipients, vec!["researcher@example.edu"]);
+    }
+
+    #[test]
+    fn test_transfer_pacing_ui_state_sync_dirty_presets_and_validation() {
+        let mut ui = TransferPacingUiState::default();
+        let dto = TransferSettingsDto {
+            max_upload_kbps: 1500,
+            max_download_kbps: 3000,
+            low_freq_scan_interval_secs: 86_400,
+            pacing: AdaptivePacingPolicy {
+                metered_network_action: openboxsync_core::pacing::PacingConditionAction::Pause,
+                low_battery_threshold_pct: 30,
+                ..AdaptivePacingPolicy::default()
+            },
+            effective_upload_kbps: 1500,
+            effective_download_kbps: 3000,
+            pacing_auto_paused: false,
+            pacing_active_reason: None,
+            environment: openboxsync_core::pacing::SystemPacingEnvironment::default(),
+        };
+        ui.sync_from_dto(&dto, false);
+        assert!(ui.initialized);
+        assert!(!ui.dirty);
+        assert_eq!(ui.base_upload_kbps_input, "1500");
+        assert_eq!(ui.low_battery_pct_input, "30");
+
+        // User edits form -> periodic status poll with `force = false` must NOT clobber draft.
+        ui.base_upload_kbps_input = "750".to_string();
+        ui.dirty = true;
+        ui.sync_from_dto(&dto, false);
+        assert_eq!(ui.base_upload_kbps_input, "750");
+
+        // Presets append valid rules and auto-enable schedule.
+        ui.add_work_hours_preset();
+        ui.add_overnight_unlimited_preset();
+        assert!(ui.policy.schedule_enabled);
+        assert_eq!(ui.policy.schedule_rules.len(), 2);
+
+        // Invalid HH:MM draft rejected cleanly.
+        ui.new_rule_start = "25:99".to_string();
+        assert!(ui.add_draft_schedule_rule().is_err());
+
+        // Valid custom overnight pause window accepted.
+        ui.new_rule_start = "23:30".to_string();
+        ui.new_rule_end = "05:30".to_string();
+        ui.new_rule_pause = true;
+        ui.new_rule_label = "Quiet night".to_string();
+        ui.add_draft_schedule_rule().unwrap();
+        assert_eq!(ui.policy.schedule_rules.len(), 3);
+        assert!(ui.policy.schedule_rules[2].pause_sync);
+
+        // Out-of-range battery percentage rejected cleanly.
+        ui.low_battery_pct_input = "2".to_string();
+        assert!(ui.build_update_payload().is_err());
+
+        ui.low_battery_pct_input = "25".to_string();
+        let (up, down, pol) = ui.build_update_payload().unwrap();
+        assert_eq!(up, 750);
+        assert_eq!(down, 3000);
+        assert_eq!(pol.low_battery_threshold_pct, 25);
+        assert_eq!(pol.schedule_rules.len(), 3);
     }
 }

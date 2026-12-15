@@ -364,6 +364,7 @@ async fn test_config_export_and_dry_run_import_validation_and_zero_secrets() {
             max_upload_kbps: 2048,
             max_download_kbps: 4096,
             low_freq_scan_interval_secs: 7200,
+            pacing: Default::default(),
         })
         .unwrap();
     src_store

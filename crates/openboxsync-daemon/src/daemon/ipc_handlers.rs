@@ -23,40 +23,62 @@ pub(super) fn compact_preview_within_ipc_limit(preview: &AdoptionPreview) -> Ado
 }
 
 impl DaemonController {
-    pub(super) fn current_transfer_settings_dto(&self) -> TransferSettingsDto {
+    pub(super) async fn current_transfer_settings_dto(&self) -> TransferSettingsDto {
         let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Acquire) / 1000).max(1);
+        let eff_up_kbps = self.bandwidth_limiter.max_upload_bytes_per_sec() / 1024;
+        let eff_down_kbps = self.bandwidth_limiter.max_download_bytes_per_sec() / 1024;
+        let st = self.state.lock().await;
         TransferSettingsDto {
-            max_upload_kbps: self.bandwidth_limiter.max_upload_bytes_per_sec() / 1024,
-            max_download_kbps: self.bandwidth_limiter.max_download_bytes_per_sec() / 1024,
+            max_upload_kbps: st.transfer_settings.max_upload_kbps,
+            max_download_kbps: st.transfer_settings.max_download_kbps,
             low_freq_scan_interval_secs: low_freq_secs,
+            pacing: st.transfer_settings.pacing.clone(),
+            effective_upload_kbps: eff_up_kbps,
+            effective_download_kbps: eff_down_kbps,
+            pacing_auto_paused: st.pacing_paused,
+            pacing_active_reason: st.pacing_active_reason.clone(),
+            environment: st.pacing_env,
         }
     }
 
-    pub(super) fn update_transfer_settings(
+    pub(super) async fn update_transfer_settings(
         &self,
         max_upload_kbps: Option<u64>,
         max_download_kbps: Option<u64>,
         low_freq_scan_interval_secs: Option<u64>,
+        pacing: Option<openboxsync_core::pacing::AdaptivePacingPolicy>,
     ) -> Result<TransferSettingsDto, (&'static str, String)> {
-        let mut cur = self
-            .store
-            .transfer_runtime_settings()
-            .map_err(|e| ("db_error", e.to_string()))?;
-        if let Some(up) = max_upload_kbps {
-            cur.max_upload_kbps = up;
-        }
-        if let Some(down) = max_download_kbps {
-            cur.max_download_kbps = down;
-        }
-        if let Some(secs) = low_freq_scan_interval_secs {
-            cur.low_freq_scan_interval_secs = secs;
-        }
-        let updated = self
-            .store
-            .set_transfer_runtime_settings(&cur)
-            .map_err(|e| ("db_error", e.to_string()))?;
-        self.bandwidth_limiter
-            .set_limits_kbps(updated.max_upload_kbps, updated.max_download_kbps);
+        let normalized_pacing = match pacing {
+            Some(pol) => Some(
+                pol.normalized()
+                    .map_err(|msg| ("invalid_pacing_policy", msg))?,
+            ),
+            None => None,
+        };
+        let store = Arc::clone(&self.store);
+        let updated = tokio::task::spawn_blocking(move || {
+            let mut cur = store
+                .transfer_runtime_settings()
+                .map_err(|e| ("db_error", e.to_string()))?;
+            if let Some(up) = max_upload_kbps {
+                cur.max_upload_kbps = up;
+            }
+            if let Some(down) = max_download_kbps {
+                cur.max_download_kbps = down;
+            }
+            if let Some(secs) = low_freq_scan_interval_secs {
+                cur.low_freq_scan_interval_secs = secs;
+            }
+            if let Some(pol) = normalized_pacing {
+                cur.pacing = pol;
+            }
+            store
+                .set_transfer_runtime_settings(&cur)
+                .map_err(|e| ("db_error", e.to_string()))
+        })
+        .await
+        .map_err(|e| ("internal_error", e.to_string()))??;
+
         if low_freq_scan_interval_secs.is_some() {
             self.low_freq_scan_interval_ms.store(
                 updated
@@ -66,7 +88,16 @@ impl DaemonController {
                 Ordering::Release,
             );
         }
-        Ok(self.current_transfer_settings_dto())
+        {
+            let mut st = self.state.lock().await;
+            st.transfer_settings = updated;
+            // New explicit transfer/pacing settings take immediate effect without stale Resume override.
+            st.pacing_override_until_clear = false;
+        }
+        self.nm_unavailable.store(false, Ordering::Relaxed);
+        let _ = self.evaluate_and_apply_pacing().await;
+        self.pacing_wake.notify_one();
+        Ok(self.current_transfer_settings_dto().await)
     }
 
     pub async fn handle_ipc_request(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
@@ -836,17 +867,22 @@ impl DaemonController {
                 }
             }
             IpcRequest::GetTransferSettings => IpcResponse::Ok(IpcPayload::TransferSettings(
-                self.current_transfer_settings_dto(),
+                self.current_transfer_settings_dto().await,
             )),
             IpcRequest::UpdateTransferSettings {
                 max_upload_kbps,
                 max_download_kbps,
                 low_freq_scan_interval_secs,
-            } => match self.update_transfer_settings(
-                max_upload_kbps,
-                max_download_kbps,
-                low_freq_scan_interval_secs,
-            ) {
+                pacing,
+            } => match self
+                .update_transfer_settings(
+                    max_upload_kbps,
+                    max_download_kbps,
+                    low_freq_scan_interval_secs,
+                    pacing,
+                )
+                .await
+            {
                 Ok(dto) => {
                     self.refresh_tray().await;
                     IpcResponse::Ok(IpcPayload::TransferSettings(dto))
@@ -1098,6 +1134,8 @@ impl DaemonController {
             let mut st = self.state.lock().await;
             st.paused = true;
             st.user_paused = true;
+            st.pacing_paused = false;
+            st.pacing_override_until_clear = false;
             if st.recovery_issues.is_empty()
                 && !matches!(
                     st.phase,
@@ -1187,8 +1225,13 @@ impl DaemonController {
                     ),
                 ));
             }
+            let was_pacing_condition = st.pacing_paused || st.pacing_pause_condition_active;
             st.paused = false;
             st.user_paused = false;
+            st.pacing_paused = false;
+            if was_pacing_condition {
+                st.pacing_override_until_clear = true;
+            }
             st.last_error = None;
             st.phase = compute_active_phase(
                 &st.auth_health,
@@ -1199,6 +1242,7 @@ impl DaemonController {
         self.executor.resume();
         self.sync_watcher_from_store_async().await;
         self.ops.wake();
+        let _ = self.evaluate_and_apply_pacing().await;
         self.refresh_tray().await;
         Ok("Sync resumed".to_string())
     }

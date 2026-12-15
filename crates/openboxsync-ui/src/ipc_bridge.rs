@@ -24,11 +24,13 @@ use openboxsync_core::ipc::{
     HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation, IgnoreRulesSnapshotDto,
     IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
     NoisyFolderAdvisorDto, NotificationMode, PathBadgeEntry, RecoveryAction, RootStatusSummary,
-    SystemCheckInfo, UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto, UpdateStatusDto,
+    SystemCheckInfo, TransferSettingsDto, UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto,
+    UpdateStatusDto,
 };
 pub use openboxsync_core::ipc::{
     send_ui_activation_signal, UiActivationSignal, UI_ACTIVATE_FILENAME, UI_INSTANCE_LOCK_FILENAME,
 };
+use openboxsync_core::pacing::AdaptivePacingPolicy;
 use openboxsync_core::paths::{
     open_url_on_host, sanitize_host_command_env, spawn_detached_daemon, AppPaths,
     DetachedDaemonLaunch, RealUserHome,
@@ -274,6 +276,7 @@ pub enum UiEvent {
     DiagnosticBundleExported(Result<DiagnosticBundleReport, String>),
     ActivityHistoryLoaded(Result<Box<ActivityHistorySnapshotDto>, String>),
     RetryFailedItemsCompleted(Result<(usize, usize, String), String>),
+    TransferSettingsUpdated(Result<Box<TransferSettingsDto>, String>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1060,6 +1063,29 @@ impl IpcBridge {
 
     pub fn set_notification_mode(&self, mode: NotificationMode) {
         self.spawn_ipc(IpcRequest::SetNotificationMode { mode }, map_ack_feedback);
+    }
+
+    pub fn update_transfer_settings(
+        &self,
+        max_upload_kbps: Option<u64>,
+        max_download_kbps: Option<u64>,
+        low_freq_scan_interval_secs: Option<u64>,
+        pacing: Option<AdaptivePacingPolicy>,
+    ) {
+        self.spawn_ipc(
+            IpcRequest::UpdateTransferSettings {
+                max_upload_kbps,
+                max_download_kbps,
+                low_freq_scan_interval_secs,
+                pacing,
+            },
+            |res| {
+                UiEvent::TransferSettingsUpdated(res.and_then(|p| match p {
+                    IpcPayload::TransferSettings(dto) => Ok(Box::new(dto)),
+                    other => Err(format!("unexpected transfer_settings payload: {other:?}")),
+                }))
+            },
+        );
     }
 
     pub fn list_unsynced_remote_folders(&self, path: String) {

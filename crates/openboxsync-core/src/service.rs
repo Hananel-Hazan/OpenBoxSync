@@ -836,7 +836,16 @@ impl SystemBackupPublicStatus {
         } else if status.phase == DaemonPhase::Error {
             Some("Sync error occurred (inspect daemon log or status)".to_string())
         } else if status.paused {
-            Some("Paused by administrator".to_string())
+            if let Some(reason) = status
+                .transfer_settings
+                .as_ref()
+                .filter(|t| t.pacing_auto_paused)
+                .and_then(|t| t.pacing_active_reason.as_ref())
+            {
+                Some(format!("Auto-paused by pacing rule ({reason})"))
+            } else {
+                Some("Paused by administrator".to_string())
+            }
         } else {
             None
         };

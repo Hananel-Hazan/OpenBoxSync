@@ -4,6 +4,7 @@ pub mod events;
 pub mod ipc_handlers;
 pub mod lifecycle;
 pub mod ops_tools;
+pub mod pacing;
 pub mod scheduler;
 
 pub use self::lifecycle::{resolve_auth_provider, resolve_ui_binary_path, start_daemon};
@@ -54,8 +55,9 @@ use openboxsync_core::box_api::{
 use openboxsync_core::db::{
     format_utc, ActivityLevel, BackupDeletePolicy, DirtyStagingState, ExclusionRule,
     ExclusionRuleType, ItemType, NewActivityEntry, PendingOperation, RootScanPriority, StateStore,
-    SyncMode, SyncRoot, SyncState, OP_PRIORITY_BACKGROUND_MAX, OP_PRIORITY_HEAVY_BACKGROUND,
-    OP_PRIORITY_HEAVY_BACKGROUND_LOW, OP_PRIORITY_HEAVY_BACKGROUND_NORMAL, OP_PRIORITY_INTERACTIVE,
+    SyncMode, SyncRoot, SyncState, TransferRuntimeSettings, OP_PRIORITY_BACKGROUND_MAX,
+    OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_HEAVY_BACKGROUND_LOW,
+    OP_PRIORITY_HEAVY_BACKGROUND_NORMAL, OP_PRIORITY_INTERACTIVE,
 };
 use openboxsync_core::hydration::{
     validate_cache_path_not_in_sync_roots, HydrationCacheManager, HydrationConfig, HydrationError,
@@ -126,6 +128,12 @@ use tokio::task::JoinHandle;
 pub(super) const MAX_CONCURRENT_BADGE_QUERIES: usize = 4;
 pub(super) const BADGE_QUERY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Shared synthetic OS power/network environment hook for deterministic adaptive pacing tests.
+pub type PacingEnvOverride =
+    Arc<StdMutex<Option<openboxsync_core::pacing::SystemPacingEnvironment>>>;
+/// Shared synthetic local `(weekday, minute_of_day)` clock hook for deterministic schedule tests.
+pub type PacingClockOverride = Arc<StdMutex<Option<(chrono::Weekday, u16)>>>;
+
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error("IPC server error: {0}")]
@@ -194,6 +202,13 @@ pub struct DaemonConfig {
     /// When `true` (default in `--headless` and `--system` modes), `CompleteSetup` requires a
     /// verified alert email configuration before finishing first-run initialization.
     pub enforce_headless_alert_email_on_setup: Option<bool>,
+    /// Optional synthetic power/network environment override (for deterministic pacing tests).
+    pub pacing_env_override: Option<PacingEnvOverride>,
+    /// Optional synthetic `(weekday, minute_of_day)` local-clock override (for schedule tests).
+    pub pacing_clock_override: Option<PacingClockOverride>,
+    /// Poll interval when metered-network or battery rules are enabled (`30s` default; parked with
+    /// zero timer wakeups when no adaptive pacing rules are active).
+    pub pacing_poll_interval: Duration,
 }
 
 impl DaemonConfig {
@@ -233,6 +248,9 @@ impl DaemonConfig {
             alert_dispatch_interval: Duration::from_secs(15),
             alert_transport_override: None,
             enforce_headless_alert_email_on_setup: None,
+            pacing_env_override: None,
+            pacing_clock_override: None,
+            pacing_poll_interval: Duration::from_secs(30),
         }
     }
 }
@@ -243,6 +261,19 @@ pub(super) struct RuntimeState {
     /// Tracks whether the user explicitly paused syncing, so automatic drive reconnect
     /// returns to `Paused` instead of overriding a manual pause.
     pub(super) user_paused: bool,
+    /// Tracks whether syncing is currently auto-paused by a schedule, metered network, or battery rule.
+    pub(super) pacing_paused: bool,
+    /// True whenever the latest adaptive pacing evaluation wants background sync paused.
+    pub(super) pacing_pause_condition_active: bool,
+    /// Set when the user explicitly clicks Resume while an adaptive pause condition is active;
+    /// automatically cleared once the triggering condition ends.
+    pub(super) pacing_override_until_clear: bool,
+    /// Human-readable reason for the active schedule/metered/battery throttle or pause.
+    pub(super) pacing_active_reason: Option<String>,
+    /// Latest probed OS power & metered-network state.
+    pub(super) pacing_env: openboxsync_core::pacing::SystemPacingEnvironment,
+    /// Cached base transfer settings (synced with SQLite on startup, IPC updates, and config import).
+    pub(super) transfer_settings: TransferRuntimeSettings,
     pub(super) auth_configured: bool,
     pub(super) auth_health: AuthHealth,
     pub(super) recovery_issues: Vec<RecoveryIssue>,
@@ -398,6 +429,11 @@ pub struct DaemonController {
     pub(super) enforce_headless_alert_email_on_setup: bool,
     pub(super) last_box_user_login: Arc<StdMutex<Option<String>>>,
     pub(super) last_public_upload_sample: Arc<StdMutex<Option<(Instant, u64)>>>,
+    pub(super) pacing_wake: Arc<Notify>,
+    pub(super) nm_unavailable: Arc<AtomicBool>,
+    pub(super) pacing_env_override: Option<PacingEnvOverride>,
+    pub(super) pacing_clock_override: Option<PacingClockOverride>,
+    pub(super) pacing_poll_interval: Duration,
 }
 
 pub struct DaemonHandle {

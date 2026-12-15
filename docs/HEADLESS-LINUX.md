@@ -294,9 +294,20 @@ openboxsync bandwidth set \
 
 # Remove bandwidth caps (0 = unlimited)
 openboxsync bandwidth set --unlimited
+
+# Throttle during weekday business hours (08:00-18:00 local) and run full speed overnight (22:00-06:00)
+openboxsync bandwidth schedule add --preset work-hours
+openboxsync bandwidth schedule add --preset overnight-unlimited
+openboxsync bandwidth schedule list
+
+# Or add a custom schedule window (supports overnight wrap-around and --pause)
+openboxsync bandwidth schedule add --days weekdays --start 09:00 --end 17:00 --upload-kbps 1024 --download-kbps 2048 --label "Lab daytime"
+
+# Automatically pause on metered networks and throttle when laptop battery drops to <= 25%
+openboxsync bandwidth set --metered pause --low-battery throttle --low-battery-pct 25 --battery-upload-kbps 512 --battery-download-kbps 1024
 ```
 
-Settings persist in SQLite `meta` across restarts and take effect immediately on a running daemon without dropping in-flight transfers. You can also pass `--max-upload-kbps`, `--max-download-kbps`, and `--low-freq-interval-secs` directly on the daemon command line.
+Settings persist in SQLite `meta` across restarts (and export/import cleanly via `openboxsync config export|import`) and take effect immediately on a running daemon without dropping in-flight transfers. When no schedules, metered rules, or battery rules are enabled, the pacing monitor parks with zero background timer wakeups. You can also pass `--max-upload-kbps`, `--max-download-kbps`, and `--low-freq-interval-secs` directly on the daemon command line.
 
 ---
 

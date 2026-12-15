@@ -49,10 +49,6 @@ impl DaemonController {
             Ok(Ok(report)) => {
                 if !dry_run && report.applied {
                     self.notifier.set_mode(snap_for_live.notification_mode);
-                    self.bandwidth_limiter.set_limits_kbps(
-                        snap_for_live.transfer_settings.max_upload_kbps,
-                        snap_for_live.transfer_settings.max_download_kbps,
-                    );
                     self.low_freq_scan_interval_ms.store(
                         snap_for_live
                             .transfer_settings
@@ -61,6 +57,26 @@ impl DaemonController {
                             .saturating_mul(1000),
                         Ordering::Release,
                     );
+                    {
+                        let mut st = self.state.lock().await;
+                        st.transfer_settings = openboxsync_core::db::TransferRuntimeSettings {
+                            max_upload_kbps: snap_for_live.transfer_settings.max_upload_kbps,
+                            max_download_kbps: snap_for_live.transfer_settings.max_download_kbps,
+                            low_freq_scan_interval_secs: snap_for_live
+                                .transfer_settings
+                                .low_freq_scan_interval_secs,
+                            pacing: snap_for_live
+                                .transfer_settings
+                                .pacing
+                                .clone()
+                                .normalized()
+                                .unwrap_or_else(|_| snap_for_live.transfer_settings.pacing.clone()),
+                        };
+                        st.pacing_override_until_clear = false;
+                    }
+                    self.nm_unavailable.store(false, Ordering::Relaxed);
+                    let _ = self.evaluate_and_apply_pacing().await;
+                    self.pacing_wake.notify_one();
                     self.refresh_tray().await;
                 }
                 IpcResponse::Ok(IpcPayload::ConfigImportReport(Box::new(report)))

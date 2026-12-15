@@ -736,14 +736,12 @@ pub fn export_diagnostic_bundle_zip(
             transfer_settings: live_status
                 .and_then(|s| s.transfer_settings.clone())
                 .or_else(|| {
-                    store
-                        .transfer_runtime_settings()
-                        .ok()
-                        .map(|t| TransferSettingsDto {
-                            max_upload_kbps: t.max_upload_kbps,
-                            max_download_kbps: t.max_download_kbps,
-                            low_freq_scan_interval_secs: t.low_freq_scan_interval_secs,
-                        })
+                    store.transfer_runtime_settings().ok().map(|t| {
+                        TransferSettingsDto::from_runtime_with_env(
+                            &t,
+                            crate::pacing::SystemPacingEnvironment::default(),
+                        )
+                    })
                 }),
             api_telemetry: live_status.and_then(|s| s.api_telemetry),
             hydration_max_cache_bytes: hyd_cfg.as_ref().map_or(0, |h| h.max_cache_bytes),

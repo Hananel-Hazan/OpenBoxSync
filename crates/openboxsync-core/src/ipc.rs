@@ -21,6 +21,10 @@ use crate::ignore::{
     GlobalIgnoreRule, IgnoreFilter, IgnorePathEvaluation, IgnorePresetId, BOXIGNORE_FILENAME,
     PROTECTED_BUILTIN_PATTERNS,
 };
+pub use crate::pacing::{
+    AdaptivePacingPolicy, BandwidthScheduleRule, PacingConditionAction, ScheduleDays,
+    SystemPacingEnvironment,
+};
 use crate::paths::write_file_atomic_preserve_dir;
 use crate::platform::{
     connect_ipc_stream, probe_ipc_endpoint_alive, split_ipc_client_stream, AdvisoryFileLock,
@@ -911,12 +915,60 @@ pub struct UnsyncedRemoteFoldersDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferSettingsDto {
-    /// Maximum upload rate in KiB/s (`0` = unlimited).
+    /// Configured base maximum upload rate in KiB/s (`0` = unlimited).
     pub max_upload_kbps: u64,
-    /// Maximum download rate in KiB/s (`0` = unlimited).
+    /// Configured base maximum download rate in KiB/s (`0` = unlimited).
     pub max_download_kbps: u64,
     /// Periodic scan interval in seconds for `LowFreqClone` and `BackupUploadOnly` roots.
     pub low_freq_scan_interval_secs: u64,
+    /// Configured bandwidth schedules, metered-network, and laptop battery pacing policy.
+    #[serde(default)]
+    pub pacing: AdaptivePacingPolicy,
+    /// Currently active upload cap in KiB/s (`0` = unlimited) after applying schedule/metered/battery rules.
+    #[serde(default)]
+    pub effective_upload_kbps: u64,
+    /// Currently active download cap in KiB/s (`0` = unlimited) after applying schedule/metered/battery rules.
+    #[serde(default)]
+    pub effective_download_kbps: u64,
+    /// `true` when background syncing is currently auto-paused by a schedule, metered network, or low battery.
+    #[serde(default)]
+    pub pacing_auto_paused: bool,
+    /// Human-readable description of any currently active schedule, metered-network, or battery rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing_active_reason: Option<String>,
+    /// Latest OS metered-network and battery probe reading.
+    #[serde(default)]
+    pub environment: SystemPacingEnvironment,
+}
+
+impl TransferSettingsDto {
+    /// Builds a [`TransferSettingsDto`] offline from persisted [`crate::db::TransferRuntimeSettings`]
+    /// using local wall-clock time and default/unprobed environment (or supplied environment).
+    pub fn from_runtime_with_env(
+        rt: &crate::db::TransferRuntimeSettings,
+        env: SystemPacingEnvironment,
+    ) -> Self {
+        let (weekday, minute, _) = crate::pacing::current_local_clock_minute();
+        let dec = crate::pacing::evaluate_effective_pacing(
+            rt.max_upload_kbps,
+            rt.max_download_kbps,
+            &rt.pacing,
+            env,
+            weekday,
+            minute,
+        );
+        Self {
+            max_upload_kbps: rt.max_upload_kbps,
+            max_download_kbps: rt.max_download_kbps,
+            low_freq_scan_interval_secs: rt.low_freq_scan_interval_secs,
+            pacing: rt.pacing.clone(),
+            effective_upload_kbps: dec.effective_upload_kbps,
+            effective_download_kbps: dec.effective_download_kbps,
+            pacing_auto_paused: dec.auto_pause,
+            pacing_active_reason: dec.active_reason,
+            environment: env,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2034,6 +2086,8 @@ pub enum IpcRequest {
         max_download_kbps: Option<u64>,
         #[serde(default)]
         low_freq_scan_interval_secs: Option<u64>,
+        #[serde(default)]
+        pacing: Option<AdaptivePacingPolicy>,
     },
     GetAlertEmailStatus,
     ConfigureAlertEmail {

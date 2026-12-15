@@ -1652,6 +1652,7 @@ fn test_app_config_snapshot_round_trip_and_zero_secret_export() {
             max_upload_kbps: 2048,
             max_download_kbps: 4096,
             low_freq_scan_interval_secs: 7200,
+            pacing: Default::default(),
         })
         .unwrap();
     src_store

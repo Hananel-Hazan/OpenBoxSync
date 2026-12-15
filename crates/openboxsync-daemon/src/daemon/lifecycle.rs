@@ -103,6 +103,24 @@ impl DaemonHandle {
         self.controller.build_status().await
     }
 
+    /// Forces an immediate adaptive pacing re-evaluation (useful in deterministic tests after
+    /// mutating synthetic power/network or clock overrides).
+    pub async fn evaluate_pacing_now(&self) {
+        let _ = self.controller.evaluate_and_apply_pacing().await;
+    }
+
+    /// Returns the live effective `(upload_kbps, download_kbps)` currently configured on the GCRA
+    /// `BandwidthLimiter`.
+    pub fn effective_bandwidth_limits_kbps(&self) -> (u64, u64) {
+        (
+            self.controller.bandwidth_limiter.max_upload_bytes_per_sec() / 1024,
+            self.controller
+                .bandwidth_limiter
+                .max_download_bytes_per_sec()
+                / 1024,
+        )
+    }
+
     pub fn shutdown(&self) {
         self.controller.shutdown_cancel.cancel();
         self.controller.ops.cancel_active_for_shutdown();
@@ -638,6 +656,12 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             phase: initial_phase,
             paused: initial_paused,
             user_paused: false,
+            pacing_paused: false,
+            pacing_pause_condition_active: false,
+            pacing_override_until_clear: false,
+            pacing_active_reason: None,
+            pacing_env: openboxsync_core::pacing::SystemPacingEnvironment::default(),
+            transfer_settings: persisted_transfer_settings.clone(),
             auth_configured: auth.is_some(),
             auth_health: report.auth_health.clone(),
             recovery_issues: recovery_issues.clone(),
@@ -676,6 +700,11 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         enforce_headless_alert_email_on_setup,
         last_box_user_login: Arc::new(StdMutex::new(None)),
         last_public_upload_sample: Arc::new(StdMutex::new(None)),
+        pacing_wake: Arc::new(Notify::new()),
+        nm_unavailable: Arc::new(AtomicBool::new(false)),
+        pacing_env_override: config.pacing_env_override.clone(),
+        pacing_clock_override: config.pacing_clock_override.clone(),
+        pacing_poll_interval: config.pacing_poll_interval,
     });
 
     let mut tasks = Vec::new();
@@ -1148,6 +1177,19 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         }));
     }
 
+    // 11. Event-driven adaptive bandwidth schedule, metered-network, and battery pacing monitor
+    //     (parks with 0 timer wakeups when no schedules or power/network rules are active).
+    let _ = controller.evaluate_and_apply_pacing().await;
+    {
+        let ctrl_for_pacing = Arc::clone(&controller);
+        let pacing_shutdown = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            ctrl_for_pacing
+                .run_pacing_monitor_loop(pacing_shutdown)
+                .await;
+        }));
+    }
+
     if controller.system_mode {
         let _ = controller.build_status().await;
     }
@@ -1613,6 +1655,7 @@ impl DaemonController {
                     }
                     self.sync_watcher_from_store_async().await;
                     let _ = self.sync_online_only_mounts().await;
+                    let _ = self.evaluate_and_apply_pacing().await;
                     self.refresh_tray().await;
                     tracing::info!(
                         phase = ?next_phase,
@@ -1758,6 +1801,7 @@ impl DaemonController {
                     }
                     self.sync_watcher_from_store_async().await;
                     let _ = self.sync_online_only_mounts().await;
+                    let _ = self.evaluate_and_apply_pacing().await;
                     self.refresh_tray().await;
                 }
             }
@@ -1820,7 +1864,7 @@ impl DaemonController {
         let (active_operation, queued_operations, queued_operations_total) =
             self.ops.status_snapshot();
         let queue_dto = QueueMetricsDto::from(self.executor.metrics());
-        let transfer_settings = Some(self.current_transfer_settings_dto());
+        let transfer_settings = Some(self.current_transfer_settings_dto().await);
 
         let store = Arc::clone(&self.store);
         let watcher = Arc::clone(&self.watcher);
@@ -3154,12 +3198,15 @@ impl DaemonController {
                 }
             }
         }
-        let was_user_paused = self.state.lock().await.user_paused;
+        let was_paused = {
+            let st = self.state.lock().await;
+            st.user_paused || st.pacing_paused
+        };
         self.executor.pause();
         let mut update_guard = SelfUpdateGuard {
             flag: Arc::clone(&self.self_update_in_progress),
             exec: self.executor.clone(),
-            resume_on_drop: !was_user_paused,
+            resume_on_drop: !was_paused,
         };
 
         // Ensure no active OnlineOnly staging file is currently mid-upload or active transfer in flight.

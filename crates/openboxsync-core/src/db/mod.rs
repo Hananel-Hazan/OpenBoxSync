@@ -62,12 +62,15 @@ pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// Minimum allowed periodic scan interval (`60s`).
 pub const MIN_LOW_FREQ_SCAN_INTERVAL_SECS: u64 = 60;
 
-/// Persisted bandwidth rate limits (`0` = unlimited, in KiB/s) and `LowFreqClone` scan interval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Persisted bandwidth rate limits (`0` = unlimited, in KiB/s), `LowFreqClone` scan interval,
+/// and adaptive pacing policy (time-of-day schedules, metered-network, and battery rules).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferRuntimeSettings {
     pub max_upload_kbps: u64,
     pub max_download_kbps: u64,
     pub low_freq_scan_interval_secs: u64,
+    #[serde(default)]
+    pub pacing: crate::pacing::AdaptivePacingPolicy,
 }
 
 impl Default for TransferRuntimeSettings {
@@ -76,6 +79,7 @@ impl Default for TransferRuntimeSettings {
             max_upload_kbps: 0,
             max_download_kbps: 0,
             low_freq_scan_interval_secs: DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS,
+            pacing: crate::pacing::AdaptivePacingPolicy::default(),
         }
     }
 }
@@ -1176,7 +1180,8 @@ impl StateStore {
         )
     }
 
-    /// Loads persisted bandwidth limits (`0` = unlimited, KiB/s) and `LowFreqClone` scan interval.
+    /// Loads persisted bandwidth limits (`0` = unlimited, KiB/s), `LowFreqClone` scan interval,
+    /// and adaptive pacing policy.
     pub fn transfer_runtime_settings(&self) -> Result<TransferRuntimeSettings, DbError> {
         let max_upload_kbps = self
             .get_meta("max_upload_kbps")?
@@ -1191,14 +1196,21 @@ impl StateStore {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(|v| v.max(MIN_LOW_FREQ_SCAN_INTERVAL_SECS))
             .unwrap_or(DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS);
+        let pacing = self
+            .get_meta("transfer_pacing_policy_json")?
+            .and_then(|raw| serde_json::from_str::<crate::pacing::AdaptivePacingPolicy>(&raw).ok())
+            .and_then(|p| p.normalized().ok())
+            .unwrap_or_default();
         Ok(TransferRuntimeSettings {
             max_upload_kbps,
             max_download_kbps,
             low_freq_scan_interval_secs,
+            pacing,
         })
     }
 
-    /// Persists bandwidth limits (`0` = unlimited, KiB/s) and `LowFreqClone` scan interval.
+    /// Persists bandwidth limits (`0` = unlimited, KiB/s), `LowFreqClone` scan interval, and
+    /// adaptive pacing policy.
     pub fn set_transfer_runtime_settings(
         &self,
         settings: &TransferRuntimeSettings,
@@ -1206,13 +1218,20 @@ impl StateStore {
         let clamped_interval = settings
             .low_freq_scan_interval_secs
             .max(MIN_LOW_FREQ_SCAN_INTERVAL_SECS);
+        let normalized_pacing = settings.pacing.clone().normalized().map_err(|msg| {
+            DbError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        })?;
+        let pacing_json = serde_json::to_string(&normalized_pacing)
+            .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))?;
         self.set_meta("max_upload_kbps", &settings.max_upload_kbps.to_string())?;
         self.set_meta("max_download_kbps", &settings.max_download_kbps.to_string())?;
         self.set_meta("low_freq_scan_interval_secs", &clamped_interval.to_string())?;
+        self.set_meta("transfer_pacing_policy_json", &pacing_json)?;
         Ok(TransferRuntimeSettings {
             max_upload_kbps: settings.max_upload_kbps,
             max_download_kbps: settings.max_download_kbps,
             low_freq_scan_interval_secs: clamped_interval,
+            pacing: normalized_pacing,
         })
     }
 

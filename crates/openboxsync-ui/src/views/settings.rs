@@ -212,7 +212,12 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
             ui.add_space(density.section_gap());
 
-            // 3. Temporary Cache (Online-Only Files)
+            // 3. Speed, Schedules & Power
+            crate::views::settings_pacing::render_settings_pacing_card(ui, state, bridge);
+
+            ui.add_space(density.section_gap());
+
+            // 4. Temporary Cache (Online-Only Files)
             render_temporary_cache_card(ui, state, bridge);
 
             ui.add_space(density.section_gap());

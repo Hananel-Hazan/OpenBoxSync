@@ -398,6 +398,15 @@ impl StateStore {
             });
         }
 
+        if let Err(err) = snapshot.transfer_settings.pacing.clone().normalized() {
+            issues.push(ConfigImportValidationIssue {
+                severity: ConfigImportIssueSeverity::Error,
+                code: "invalid_pacing_policy".to_string(),
+                field: "transfer_settings.pacing".to_string(),
+                message: format!("Invalid bandwidth schedule or power pacing policy: {err}"),
+            });
+        }
+
         for (idx, pat) in snapshot.global_ignore_patterns.iter().enumerate() {
             let trimmed = pat.trim();
             if trimmed.is_empty() {

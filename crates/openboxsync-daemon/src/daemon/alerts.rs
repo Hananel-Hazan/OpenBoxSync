@@ -161,6 +161,7 @@ impl DaemonController {
         let unpaused = {
             let mut st = self.state.lock().await;
             if !st.user_paused
+                && !st.pacing_paused
                 && st.recovery_issues.is_empty()
                 && st.paused
                 && st.phase == DaemonPhase::Error
@@ -182,6 +183,7 @@ impl DaemonController {
             self.ensure_active_roots_watched_if_missing().await;
             let _ = self.sync_online_only_mounts().await;
             self.ops.wake();
+            self.pacing_wake.notify_one();
             self.refresh_tray().await;
         }
         Some(reason)
