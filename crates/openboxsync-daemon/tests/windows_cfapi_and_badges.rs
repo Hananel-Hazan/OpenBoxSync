@@ -301,11 +301,14 @@ async fn test_windows_real_cfapi_placeholder_hydration_pin_dehydrate_and_clean_u
         fn provider_name(&self) -> &'static str {
             "TestStatic"
         }
-        async fn get_access_token(&self) -> Result<String, AuthError> {
+        async fn access_token(&self) -> Result<String, AuthError> {
             Ok("test-token".to_string())
         }
         async fn force_refresh(&self) -> Result<String, AuthError> {
             Ok("test-token".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
         }
     }
 
