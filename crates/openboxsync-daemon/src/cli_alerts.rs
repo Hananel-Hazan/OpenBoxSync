@@ -480,9 +480,19 @@ pub async fn run_alerts_command(
                         auth_header_value: setup.http_auth_header_value.clone(),
                     })
                 }
-                AlertTransportCliArg::Sendmail => AlertTransportConfig::Sendmail(SendmailConfig {
-                    binary_path: setup.sendmail_bin.clone(),
-                }),
+                AlertTransportCliArg::Sendmail => {
+                    if system_mode && !setup.json {
+                        eprintln!(
+                            "Warning: `openboxsync-system.service` runs with `ProtectSystem=strict` and `NoNewPrivileges=yes`, which blocks local sendmail/Postfix `postdrop` from writing to `/var/spool/postfix/maildrop`."
+                        );
+                        eprintln!(
+                            "Hint: On `--system` servers, prefer `--transport http --http-provider resend` (or `brevo`), `--transport smtp --preset gmail` (with a 16-char Google App Password), or `--transport smtp --preset local-relay` (localhost:25)."
+                        );
+                    }
+                    AlertTransportConfig::Sendmail(SendmailConfig {
+                        binary_path: setup.sendmail_bin.clone(),
+                    })
+                }
             };
 
             let default_from = match &transport {
@@ -514,7 +524,7 @@ pub async fn run_alerts_command(
                 send_resolved_emails: !setup.no_resolved_emails,
             };
 
-            let status_dto = if daemon_live {
+            let mut status_dto = if daemon_live {
                 match IpcClient::send_with_timeout(
                     &sock,
                     &IpcRequest::ConfigureAlertEmail {
@@ -575,6 +585,30 @@ pub async fn run_alerts_command(
                         })?
                 };
                 sent_info = Some(sent);
+
+                // Refresh status after sending so `Last Delivery` reflects this send and any prior
+                // failed attempt's `Last Error` is cleared cleanly from the printed summary.
+                if daemon_live {
+                    if let Ok(IpcResponse::Ok(IpcPayload::AlertEmailStatus(fresh))) =
+                        IpcClient::send_with_timeout(
+                            &sock,
+                            &IpcRequest::GetAlertEmailStatus,
+                            ALERTS_IPC_TIMEOUT,
+                        )
+                        .await
+                    {
+                        status_dto = *fresh;
+                    }
+                } else if let Ok(store) = StateStore::open_in_app_paths_for_mode(paths, system_mode)
+                {
+                    status_dto = build_alert_email_status_dto(
+                        paths,
+                        &store,
+                        headless_required,
+                        None,
+                        Utc::now(),
+                    );
+                }
             }
 
             if setup.json {
@@ -588,15 +622,18 @@ pub async fn run_alerts_command(
                 });
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
+                let verify_cmd = if system_mode {
+                    "sudo openboxsync --system alerts verify"
+                } else {
+                    "openboxsync alerts verify"
+                };
                 print_alert_status(&status_dto);
                 if let Some((_, _, ref msg)) = sent_info {
                     println!("\n{msg}");
-                    println!(
-                        "Next step: check your inbox and run `openboxsync alerts verify <6-DIGIT-CODE>`."
-                    );
+                    println!("Next step: check your inbox and run `{verify_cmd} <6-DIGIT-CODE>`.");
                 } else if !status_dto.verified {
                     println!(
-                        "\nNext step: run `openboxsync alerts verify --resend` to send a 6-digit code, then `openboxsync alerts verify <CODE>`."
+                        "\nNext step: run `{verify_cmd} --resend` to send a 6-digit code, then `{verify_cmd} <CODE>`."
                     );
                 }
             }

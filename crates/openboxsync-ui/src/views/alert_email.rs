@@ -279,7 +279,7 @@ fn render_alert_config_form(
             muted_text(
                 ui,
                 palette,
-                "Recommended on cloud VMs, HPC clusters, and campus networks where outbound SMTP ports (25/465/587) are blocked. Uses standard HTTPS port 443.",
+                "Recommended on servers, cloud VMs, HPC clusters, and campus networks where outbound SMTP is blocked or filtered. Uses standard HTTPS port 443 (Resend offers a free tier with zero domain setup using onboarding@resend.dev to your signup email; Brevo offers 300/day free).",
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -354,7 +354,7 @@ fn render_alert_config_form(
             muted_text(
                 ui,
                 palette,
-                "Uses the Linux host's local `sendmail` or `msmtp` binary directly (zero passwords stored in OpenBoxSync).",
+                "Uses the Linux host's local `sendmail` or `msmtp` binary directly (zero passwords stored in OpenBoxSync). Note: hardened `--system` backup services (`ProtectSystem=strict`) block Postfix's mail spool — use HTTPS Email API or SMTP Local Relay (`127.0.0.1:25`) on `--system` servers.",
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {

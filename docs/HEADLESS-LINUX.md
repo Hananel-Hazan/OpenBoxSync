@@ -31,7 +31,7 @@ openboxsync --version
 ### State Directory Modes on Servers & Shared Clusters
 
 - **Standard user mode (default):** Stores `auth/`, `state.sqlite`, `run.sock`, and `logs/` inside `~/.local/share/openboxsync` (`0700`).
-- **Custom / HPC scratch or home-quota-safe mode (`--home` / `OPENBOXSYNC_HOME`):** Point state to any private directory (note: SQLite `WAL` mode requires a local or POSIX-locking filesystem, so keep `--home` on a node-local or POSIX home path even when syncing folders on `/scratch` orGPFS/Lustre):
+- **Custom / HPC scratch or home-quota-safe mode (`--home` / `OPENBOXSYNC_HOME`):** Point state to any private directory (note: SQLite `WAL` mode requires a local or POSIX-locking filesystem, so keep `--home` on a node-local or POSIX home path even when syncing folders on `/scratch` or GPFS/Lustre):
   ```bash
   export OPENBOXSYNC_HOME="/srv/box-state/alice"
   openboxsync health-check
@@ -109,11 +109,14 @@ Every setup, folder management, conflict, and recovery workflow available in the
 
 ```bash
 # 0. Configure and verify a Box-independent error alert email (mandatory before first-run headless setup)
+#    Recommended on servers & university networks: HTTPS Email API over port 443 (Resend / Brevo)
 openboxsync --headless alerts setup \
   --to ops@example.com \
-  --transport smtp --preset gmail --smtp-user ops@example.com --smtp-pass-stdin \
+  --from onboarding@resend.dev \
+  --transport http --http-provider resend \
   --send-code
 openboxsync --headless alerts verify <6-DIGIT-CODE>
+openboxsync --headless alerts test
 
 # 1. One-shot headless first-run setup (saves auth + initializes sync root)
 openboxsync --headless setup \
@@ -150,6 +153,70 @@ openboxsync recovery apply accept-new-machine-id
 openboxsync recovery apply relink-root --root-id 1 --new-path /mnt/storage/Box
 openboxsync circuit-breaker restore --root-id 1
 ```
+
+### Choosing an Alert Email Transport (`alerts setup`)
+
+Unattended headless and `--system` installs require a **verified** Box-independent alert email (proven with a 6-digit inbox code) so expired credentials, missing drives, quota limits, or crashed daemons never go unnoticed. OpenBoxSync supports three built-in delivery transports — pick whichever fits your network:
+
+| Transport | Best For | Ports & Setup Notes |
+| :--- | :--- | :--- |
+| **HTTPS Email API (`--transport http`)** *(Recommended)* | Lab servers, universities, cloud VMs, HPC clusters | Uses standard outbound **HTTPS (`443`)** — works even when outbound SMTP (`25`/`465`/`587`) is blocked or university mail filters drop local relays. Supports **Resend**, **Brevo**, **Mailgun**, **Postmark**, **SendGrid**, and custom JSON **webhooks**. |
+| **SMTP with App Password (`--transport smtp`)** | Personal Gmail, iCloud, Fastmail, or authenticated campus SMTP | Uses pure-Rust TLS (`465` SMTPS / `587` STARTTLS). Requires a dedicated **App Password** on Gmail/iCloud/Fastmail (regular passwords fail with `535`). Most university Microsoft 365/Outlook tenants disable basic SMTP AUTH due to MFA/SSO. |
+| **Local SMTP Relay (`--preset local-relay`)** | Servers with a working campus smarthost on `127.0.0.1:25` | Talks directly over TCP `127.0.0.1:25` (works inside `openboxsync-system.service`'s read-only sandbox). Plain unauthenticated workstation Postfix relays without SPF/DKIM are often silently dropped by Gmail/Microsoft 365. |
+| **Local Mailer (`--transport sendmail`)** | Unsandboxed user-mode hosts with `msmtp` / `sendmail` | **Not recommended for `--system` mode:** `openboxsync-system.service` enforces `ProtectSystem=strict` and `NoNewPrivileges=yes`, which blocks Postfix's `postdrop` from writing to `/var/spool/postfix/maildrop`. |
+
+#### Option 1 (Recommended): HTTPS Email API over Port 443 (Resend or Brevo)
+
+- **Resend** (`https://resend.com` — free tier up to `3,000` emails/month): no custom domain or DNS setup is required when sending from `onboarding@resend.dev` to your own Resend signup email address (verify a domain later if you need to email multiple admin addresses):
+  ```bash
+  # Prompts securely for your Resend API key (or pipe via --http-api-key-stdin / --http-api-key-env)
+  openboxsync alerts setup \
+    --to you@example.com \
+    --from onboarding@resend.dev \
+    --transport http --http-provider resend \
+    --send-code
+
+  # Confirm delivery with the 6-digit code from your inbox, then send a test email
+  openboxsync alerts verify <6-DIGIT-CODE>
+  openboxsync alerts test
+  ```
+- **Brevo** (`https://www.brevo.com` — free tier up to `300` emails/day): verify any single sender address in Brevo without owning a custom domain, then pass `--transport http --http-provider brevo --from you@example.com --send-code`.
+- **Mailgun / Postmark / SendGrid / Webhook:** Pass `--http-provider mailgun --http-url https://api.mailgun.net/v3/<domain>/messages`, `--http-provider postmark`, `--http-provider sendgrid`, or `--http-provider webhook --http-url <URL>`.
+
+#### Option 2: Gmail with a 16-Character Google App Password (SMTP `465`)
+
+Google retired *regular account passwords* for SMTP, **not** App Passwords. If you use a personal Gmail account:
+
+1. Turn on **2-Step Verification** in your Google Account.
+2. Create a 16-character App Password at `https://myaccount.google.com/apppasswords` (e.g. labeled `OpenBoxSync`).
+3. Configure OpenBoxSync (you can send alerts *from* your Gmail address *to* any work or university inbox):
+   ```bash
+   openboxsync alerts setup \
+     --to admin@university.edu \
+     --from you@gmail.com \
+     --transport smtp --preset gmail \
+     --smtp-user you@gmail.com \
+     --send-code
+   openboxsync alerts verify <6-DIGIT-CODE>
+   ```
+
+> **Microsoft 365 / University Outlook note:** Most university and corporate Microsoft 365 accounts block legacy SMTP AUTH because of MFA/SSO (Duo/Okta/Entra). If `--preset microsoft365` fails to authenticate, use **Option 1 (Resend/Brevo over HTTPS `443`)** or **Option 2 (Gmail App Password)** to deliver alerts into your university inbox.
+
+#### Option 3: Local / Campus SMTP Relay (`127.0.0.1:25`)
+
+If your server already relays outbound mail through an IT-approved campus smarthost listening on loopback port `25`, use `--transport smtp --preset local-relay` instead of `--transport sendmail`:
+
+```bash
+openboxsync alerts setup \
+  --to ops@university.edu \
+  --from openboxsync@server.university.edu \
+  --transport smtp --preset local-relay \
+  --send-code
+```
+
+If the 6-digit verification code never arrives in your inbox (or lands in spam), your campus mail receiver is likely filtering unauthenticated mail from the server's IP — switch to **Option 1 (HTTPS Email API)** or **Option 2 (Gmail App Password)**.
+
+> **Silencing accepted static skips:** If a root has known permanent skips (such as a Linux case-only filename collision you intentionally leave alone), silence daily repeat reminders until the affected set changes with `openboxsync alerts ack <INCIDENT_KEY> --until-changed`.
 
 ---
 
@@ -269,7 +336,16 @@ sudo -u openboxsync /usr/local/bin/openboxsync --system auth-test \
   --subject-type enterprise \
   --subject-id "<ENTERPRISE_ID>"
 
-# 4. Complete system setup and register one or more read-only backup roots
+# 4. Configure and verify a Box-independent alert email (use --transport http or --transport smtp;
+#    avoid --transport sendmail because openboxsync-system.service runs with ProtectSystem=strict)
+sudo /usr/local/bin/openboxsync --system alerts setup \
+  --to you@example.com \
+  --from onboarding@resend.dev \
+  --transport http --http-provider resend \
+  --send-code
+sudo /usr/local/bin/openboxsync --system alerts verify <6-DIGIT-CODE>
+
+# 5. Complete system setup and register one or more read-only backup roots
 sudo -u openboxsync /usr/local/bin/openboxsync --system setup \
   --default-root /home \
   --sync-box-folder-id "<BOX_BACKUP_FOLDER_ID>" \
@@ -277,11 +353,11 @@ sudo -u openboxsync /usr/local/bin/openboxsync --system setup \
   --sync-name "Workstation Homes" \
   --mode backup-upload-only
 
-# 5. Install and start /etc/systemd/system/openboxsync-system.service
-sudo /usr/local/bin/openboxsync --system service install
+# 6. Install and start /etc/systemd/system/openboxsync-system.service (+ crash/health watchdog timer)
+sudo /usr/local/bin/openboxsync --system service install --with-watchdog
 sudo chown -R openboxsync:openboxsync /var/lib/openboxsync
 sudo systemctl daemon-reload
-sudo systemctl enable --now openboxsync-system.service
+sudo systemctl enable --now openboxsync-system.service openboxsync-system-watchdog.timer
 ```
 
 ### Security Isolation of `openboxsync-system.service`

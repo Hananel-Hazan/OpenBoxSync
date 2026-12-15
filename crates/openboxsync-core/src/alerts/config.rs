@@ -216,11 +216,11 @@ impl SmtpProviderPreset {
 
     pub fn setup_hint(self) -> &'static str {
         match self {
-            Self::Gmail => "Turn on 2-Step Verification in your Google Account, create a 16-character App Password, and enter that App Password here (your normal Google password will be rejected with 535).",
-            Self::Microsoft365 => "Use your full Outlook/Microsoft 365 email as the username. If your university disables SMTP AUTH or uses Duo/SSO, use an HTTPS Email API (port 443) or a Gmail App Password instead.",
+            Self::Gmail => "Turn on 2-Step Verification in your Google Account, create a 16-character App Password at myaccount.google.com/apppasswords, and enter it here (Google blocks regular account passwords for SMTP with 535).",
+            Self::Microsoft365 => "Use your full Outlook/Microsoft 365 email as the username. Most university/enterprise Microsoft 365 accounts disable basic SMTP AUTH due to MFA/SSO — use an HTTPS Email API (port 443, e.g. Resend/Brevo) or a Gmail App Password instead.",
             Self::ICloud => "Generate an app-specific password at appleid.apple.com and use your full iCloud address as the username.",
             Self::Fastmail => "Create a dedicated SMTP app password in Fastmail Settings -> Privacy & Security -> Integrations.",
-            Self::LocalRelay => "Sends directly through an unauthenticated local or campus mail relay (for example 127.0.0.1:25) without a username or password.",
+            Self::LocalRelay => "Sends directly through an unauthenticated local or campus mail relay (for example 127.0.0.1:25) without a username or password. Note: university/corporate filters often drop unauthenticated workstation mail unless forwarded through a campus smarthost.",
             Self::Custom => "Enter your mail server hostname, port (465 for SMTPS, 587 for STARTTLS, or 25 for a local relay), and credentials if required.",
         }
     }

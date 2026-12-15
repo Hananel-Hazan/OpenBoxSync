@@ -47,8 +47,13 @@ Append `--json` to any command for machine-readable scripting output:
 # Status & monitoring exit codes (0=OK, 2=unreachable, 3=setup/auth, 4=recovery, 5=conflicts)
 ./OpenBoxSync-x86_64.AppImage status [--check] [--email-on-failure] [--alert-cmd <CMD>] [--json]
 
-# Verified error-alert emails & persistent daily reminders (SMTP over TLS, HTTPS Email API, or sendmail)
-./OpenBoxSync-x86_64.AppImage alerts setup --to <EMAIL[,EMAIL2]> --transport <smtp|http|sendmail> [--preset gmail|microsoft365|icloud|fastmail|local-relay|custom] [--send-code] [--json]
+# Verified error-alert emails & persistent daily reminders (HTTPS Email API, SMTP over TLS, or sendmail)
+# Recommended for servers/universities (port 443, zero SMTP): Resend (`onboarding@resend.dev` -> signup email) or Brevo
+./OpenBoxSync-x86_64.AppImage alerts setup --to <EMAIL> --from onboarding@resend.dev --transport http --http-provider resend --send-code
+# Personal Gmail (16-char Google App Password with 2-Step Verification; Microsoft 365 SSO accounts usually block SMTP AUTH)
+./OpenBoxSync-x86_64.AppImage alerts setup --to <EMAIL[,EMAIL2]> --transport smtp --preset gmail --smtp-user <GMAIL> --smtp-pass-stdin --send-code
+# Local/campus SMTP relay on 127.0.0.1:25 (prefer this over `--transport sendmail` under `--system` ProtectSystem=strict)
+./OpenBoxSync-x86_64.AppImage alerts setup --to <EMAIL> --from <SENDER> --transport smtp --preset local-relay --send-code
 ./OpenBoxSync-x86_64.AppImage alerts verify <6-DIGIT-CODE> [--recipient <EMAIL>] [--resend] [--json]
 ./OpenBoxSync-x86_64.AppImage alerts status [--json]
 ./OpenBoxSync-x86_64.AppImage alerts test [--json]
