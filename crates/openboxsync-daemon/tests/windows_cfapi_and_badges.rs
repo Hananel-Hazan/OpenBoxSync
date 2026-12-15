@@ -413,7 +413,7 @@ async fn test_windows_real_cfapi_placeholder_hydration_pin_dehydrate_and_clean_u
         OnlineOnlyMountConfig::default(),
     );
     manager
-        .sync_mounts(&[root.clone()], true, Some((client, hydration)))
+        .sync_mounts(std::slice::from_ref(&root), true, Some((client, hydration)))
         .await
         .expect("Windows CfApi sync_mounts must register, connect, and populate root");
     assert!(manager.is_mounted(root.id).await);
