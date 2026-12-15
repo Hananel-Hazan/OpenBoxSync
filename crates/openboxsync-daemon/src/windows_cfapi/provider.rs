@@ -860,7 +860,7 @@ impl CfApiSyncRootProvider {
             return;
         }
 
-        let staged = match self
+        if let Err(err) = self
             .hydration
             .adopt_scratch_into_dirty_staging(
                 self.root.id,
@@ -871,18 +871,15 @@ impl CfApiSyncRootProvider {
             )
             .await
         {
-            Ok(row) => row,
-            Err(err) => {
-                tracing::warn!(
-                    root_id = self.root.id,
-                    rel_path = %norm_rel,
-                    error = %err,
-                    "failed staging modified Windows CfApi file for upload"
-                );
-                let _ = fs::remove_file(&scratch_path);
-                return;
-            }
-        };
+            tracing::warn!(
+                root_id = self.root.id,
+                rel_path = %norm_rel,
+                error = %err,
+                "failed staging modified Windows CfApi file for upload"
+            );
+            let _ = fs::remove_file(&scratch_path);
+            return;
+        }
         self.refresh_overlay();
 
         // Flush immediately in the background and update placeholder in-sync metadata once uploaded.
@@ -890,7 +887,11 @@ impl CfApiSyncRootProvider {
         let full_owned = full_path.to_path_buf();
         let rel_owned = norm_rel.clone();
         self.rt_handle.spawn(async move {
-            match this.hydration.flush_dirty_file(staged.id).await {
+            match this
+                .hydration
+                .flush_dirty_file(this.root.id, &rel_owned)
+                .await
+            {
                 Ok(DirtyFlushOutcome::Uploaded { entry, .. }) => {
                     let mod_ns = box_entry_modified_ns(&entry);
                     let new_size = entry.size.unwrap_or(0);

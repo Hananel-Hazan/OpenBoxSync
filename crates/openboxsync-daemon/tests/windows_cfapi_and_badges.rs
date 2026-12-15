@@ -394,7 +394,7 @@ async fn test_windows_real_cfapi_placeholder_hydration_pin_dehydrate_and_clean_u
         upload_base_url: server.uri(),
         ..BoxApiConfig::default()
     };
-    let client = Arc::new(BoxApiClient::new(api_cfg, Arc::new(StaticAuth)).unwrap());
+    let client = Arc::new(BoxApiClient::new(Arc::new(StaticAuth), api_cfg).unwrap());
     let hydration = HydrationCacheManager::open(
         app_paths.clone(),
         Arc::clone(&store),
