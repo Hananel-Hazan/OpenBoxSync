@@ -228,7 +228,11 @@ pub fn unregister_sync_root(mountpoint: &Path) -> io::Result<()> {
 }
 
 /// Connects callback handlers to an active registered `CfApi` sync root.
-pub fn connect_sync_root(
+///
+/// # Safety
+/// `context` must remain valid for all callback invocations until after `CfDisconnectSyncRoot`
+/// returns on the resulting `CF_CONNECTION_KEY`.
+pub(crate) unsafe fn connect_sync_root(
     mountpoint: &Path,
     callbacks: &[CF_CALLBACK_REGISTRATION],
     context: *const c_void,

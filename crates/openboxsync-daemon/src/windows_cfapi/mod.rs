@@ -132,7 +132,11 @@ impl OnlineOnlyMountHandle {
         let connect_res = tokio::task::spawn_blocking(move || -> io::Result<CF_CONNECTION_KEY> {
             ffi::register_sync_root(&mp_for_connect, root_id, &box_folder_id)?;
             let callbacks = CfApiSyncRootProvider::callback_table();
-            ffi::connect_sync_root(&mp_for_connect, &callbacks, ctx_addr as *const c_void)
+            // SAFETY: `ctx_addr` comes from `Arc::into_raw(provider)` and is only freed strictly
+            // after `disconnect_sync_root` returns (or immediately on connect error below).
+            unsafe {
+                ffi::connect_sync_root(&mp_for_connect, &callbacks, ctx_addr as *const c_void)
+            }
         })
         .await
         .map_err(|e| FuseMountError::MountFailed {
