@@ -7,6 +7,15 @@
 
 ---
 
+## [0.6.3] — 2026-12-16
+
+### Highlights
+- **Per-Root Mass-Deletion Pause Isolation (`db/mod.rs`, `ipc.rs`, `service.rs`, `daemon/{alerts,lifecycle,scheduler,events,ipc_handlers}.rs`, `tray.rs`, `main.rs`, `cli_headless.rs`, `openboxsync-ui/src/views/{overview,recovery}.rs`):** Persisted mass-deletion circuit-breaker reports per sync root (`circuit_breaker_report_json:<root_id>` with seamless legacy migration) and isolated pauses to affected roots whenever healthy sibling roots exist, so one paused folder no longer stalls unrelated backup drives or sync folders. Surfaced every active paused root across `DaemonStatus::circuit_breakers`, `SystemBackupPublicStatus`, per-root alert incidents (`circuit_breaker_tripped:root:<id>`), `openboxsync circuit-breaker status`, tray, and desktop Safety & Overview views while preserving strict global pause semantics for single-root deployments.
+- **Size-Aware `smart` Backup Deletion Guard (`db/mod.rs`, `ipc.rs`, `reconciler/{mod,planner,backup_chunked}.rs`, `cli_headless.rs`, `docs/{HEADLESS-LINUX,CLI-AND-CONFIG}.md`):** Added `BackupDeletePolicy::MirrorWithSmartGuard` (`roots set-delete-policy <ID> smart` or `smart:<MAX>:<PCT>%`, defaulting to up to `5%` of tracked items capped at `2,000` files per scan with a `50`-file floor) backed by a unified `effective_delete_limit` helper and invariant `StreamingDeleteBudget`, allowing normal cleanups on large multi-user volumes to move cleanly into Box Trash without false alarms while still blocking catastrophic deletions.
+- **Expanded AI-Tool Cache Ignores (`EnvAndSystemCaches` `v8`) & Box Edge/WAF `403` Sanitization (`ignore.rs`, `box_api.rs`, `reconciler/executor.rs`, `docs/CLI-AND-CONFIG.md`):** Expanded `EnvAndSystemCaches` (`CURRENT_IGNORE_PRESET_GENERATION = "v8"`) to skip ephemeral auto-pruned AI-tool transcripts, plugin caches, and scratch directories (`**/.claude/{projects,paste-cache,telemetry,ide,tasks,plugins/cache,plugins/marketplaces}/`, `**/.codex/{tmp,shell_snapshots}/`, `**/.gemini/tmp/`, `**/.gemini/antigravity/brain/*/.system_generated/`) while preserving user configuration, skills, agents, and plans. Sanitized non-JSON HTML error responses in `box_api.rs` and labeled Box upload firewall HTML `403 Forbidden` responses clearly instead of misreporting them as read-only folders.
+
+---
+
 ## [0.6.2] — 2026-12-16
 
 ### Highlights
