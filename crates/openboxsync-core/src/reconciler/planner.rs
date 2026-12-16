@@ -1730,13 +1730,7 @@ impl SyncEngine {
         };
 
         let mut effective_policy = self.policy.clone();
-        if root.sync_mode == SyncMode::BackupUploadOnly
-            && effective_policy.max_local_deletes_per_batch != usize::MAX
-        {
-            if let BackupDeletePolicy::MirrorWithLimit(limit) = backup_delete_policy {
-                effective_policy.max_local_deletes_per_batch = limit.max(1);
-            }
-        }
+        effective_policy.max_local_deletes_per_batch = self.resolve_root_delete_limit(root);
 
         let (outcome, baseline, local, remote) = self
             .reconcile_three_way_blocking_with_policy(
@@ -2474,13 +2468,7 @@ impl SyncEngine {
 
         // 4. Run 3-way reconcile on the exact changed set (preserving move matching & delete guard).
         let mut effective_policy = self.policy.clone();
-        if root.sync_mode == SyncMode::BackupUploadOnly
-            && effective_policy.max_local_deletes_per_batch != usize::MAX
-        {
-            if let BackupDeletePolicy::MirrorWithLimit(limit) = backup_delete_policy {
-                effective_policy.max_local_deletes_per_batch = limit.max(1);
-            }
-        }
+        effective_policy.max_local_deletes_per_batch = self.resolve_root_delete_limit(root);
         let (outcome, scoped_baseline, scoped_local_opt, remote_entries) = self
             .reconcile_three_way_blocking_with_policy(
                 root.id,

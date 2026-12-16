@@ -2044,12 +2044,18 @@ impl eframe::App for OpenBoxSyncUiApp {
             .daemon_status
             .as_ref()
             .is_some_and(|s| s.phase == DaemonPhase::WaitingForDrive);
-        let circuit_breaker_count = usize::from(
-            self.state
-                .daemon_status
-                .as_ref()
-                .is_some_and(|s| s.circuit_breaker.is_some()),
-        );
+        let circuit_breaker_count = self
+            .state
+            .daemon_status
+            .as_ref()
+            .map(|s| {
+                if !s.circuit_breakers.is_empty() {
+                    s.circuit_breakers.len()
+                } else {
+                    usize::from(s.circuit_breaker.is_some())
+                }
+            })
+            .unwrap_or(0);
         let recovery_count = self
             .state
             .daemon_status

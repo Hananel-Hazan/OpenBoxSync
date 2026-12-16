@@ -18,9 +18,27 @@ impl DaemonController {
             .store
             .list_sync_roots()
             .map_err(|e| SyncOpError::User("db_error", e.to_string()))?;
+        let cb_paused_ids: std::collections::HashSet<i64> =
+            load_circuit_breaker_reports(&self.store)
+                .into_iter()
+                .map(|r| r.sync_root_id)
+                .collect();
+        if let Some(explicit_id) = root_id {
+            if let Some(cb) = load_circuit_breaker_report_for_root(&self.store, explicit_id) {
+                return Err(SyncOpError::User(
+                    "circuit_breaker_active",
+                    format!(
+                        "Sync folder '{}' is safety-paused by mass-deletion guard ({} missing files > limit {}). Review with `openboxsync circuit-breaker status`.",
+                        cb.root_name, cb.detected_file_deletes, cb.limit
+                    ),
+                ));
+            }
+        }
         let targets: Vec<SyncRoot> = all_roots
             .into_iter()
-            .filter(|r| r.enabled && root_id.is_none_or(|id| r.id == id))
+            .filter(|r| {
+                r.enabled && !cb_paused_ids.contains(&r.id) && root_id.is_none_or(|id| r.id == id)
+            })
             .collect();
         if targets.is_empty() {
             return Ok("No enabled sync roots to sync".to_string());
@@ -207,9 +225,27 @@ impl DaemonController {
             .store
             .list_sync_roots()
             .map_err(|e| SyncOpError::User("db_error", e.to_string()))?;
+        let cb_paused_ids: std::collections::HashSet<i64> =
+            load_circuit_breaker_reports(&self.store)
+                .into_iter()
+                .map(|r| r.sync_root_id)
+                .collect();
+        if let Some(explicit_id) = root_id {
+            if let Some(cb) = load_circuit_breaker_report_for_root(&self.store, explicit_id) {
+                return Err(SyncOpError::User(
+                    "circuit_breaker_active",
+                    format!(
+                        "Sync folder '{}' is safety-paused by mass-deletion guard ({} missing files > limit {}). Review with `openboxsync circuit-breaker status`.",
+                        cb.root_name, cb.detected_file_deletes, cb.limit
+                    ),
+                ));
+            }
+        }
         let targets: Vec<SyncRoot> = all_roots
             .into_iter()
-            .filter(|r| r.enabled && root_id.is_none_or(|id| r.id == id))
+            .filter(|r| {
+                r.enabled && !cb_paused_ids.contains(&r.id) && root_id.is_none_or(|id| r.id == id)
+            })
             .collect();
         if targets.is_empty() {
             return Ok("No enabled sync roots to scan".to_string());
@@ -292,7 +328,10 @@ impl DaemonController {
         let Ok(Some(root)) = self.store.get_sync_root(root_id) else {
             return CoordinatedOutcome::BackgroundCompleted;
         };
-        if !root.enabled || root.sync_mode == SyncMode::OnlineOnly {
+        if !root.enabled
+            || root.sync_mode == SyncMode::OnlineOnly
+            || load_circuit_breaker_report_for_root(&self.store, root_id).is_some()
+        {
             return CoordinatedOutcome::BackgroundCompleted;
         }
 
@@ -550,11 +589,19 @@ impl DaemonController {
         fallback_two_way_policy.low_freq_scan_interval = dyn_policy
             .low_freq_scan_interval
             .min(Duration::from_secs(300));
+        let cb_paused_ids: std::collections::HashSet<i64> =
+            load_circuit_breaker_reports(&self.store)
+                .into_iter()
+                .map(|r| r.sync_root_id)
+                .collect();
         let now = Utc::now();
         let due_roots: Vec<SyncRoot> = roots
             .into_iter()
             .filter(|r| {
-                if !r.enabled || self.ops.is_low_freq_scan_active(r.id) {
+                if !r.enabled
+                    || cb_paused_ids.contains(&r.id)
+                    || self.ops.is_low_freq_scan_active(r.id)
+                {
                     return false;
                 }
                 match r.sync_mode {
@@ -605,6 +652,7 @@ impl DaemonController {
             guard.watch_limit_exhausted() || !guard.watched_root_ids().contains(&root.id)
         };
         if !root.enabled
+            || load_circuit_breaker_report_for_root(&self.store, root_id).is_some()
             || (!matches!(
                 root.sync_mode,
                 SyncMode::LowFreqClone | SyncMode::BackupUploadOnly

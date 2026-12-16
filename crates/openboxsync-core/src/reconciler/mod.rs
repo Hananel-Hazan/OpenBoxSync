@@ -953,6 +953,32 @@ impl SyncEngine {
         self.mount_table_override = mount_table;
     }
 
+    /// Computes the effective per-scan mass-deletion limit for `root`, honoring one-shot
+    /// confirmed-delete overrides (`usize::MAX`) and per-root [`BackupDeletePolicy`] (including
+    /// size-aware [`BackupDeletePolicy::MirrorWithSmartGuard`] using an `O(1)` tracked count).
+    pub(super) fn resolve_root_delete_limit(&self, root: &SyncRoot) -> usize {
+        if self.policy.max_local_deletes_per_batch == usize::MAX {
+            return usize::MAX;
+        }
+        if root.sync_mode == SyncMode::BackupUploadOnly {
+            let policy = self
+                .store
+                .get_root_backup_delete_policy(root.id)
+                .unwrap_or_default();
+            let tracked = if matches!(policy, BackupDeletePolicy::MirrorWithSmartGuard { .. }) {
+                self.store
+                    .count_tracked_items_for_root(root.id)
+                    .unwrap_or(0) as usize
+            } else {
+                0
+            };
+            return policy
+                .effective_delete_limit(self.policy.max_local_deletes_per_batch, tracked)
+                .unwrap_or(self.policy.max_local_deletes_per_batch.max(1));
+        }
+        self.policy.max_local_deletes_per_batch.max(1)
+    }
+
     pub(super) fn root_supports_posix_inodes(&self, root_dir: &Path) -> bool {
         if let Some(ref mt) = self.mount_table_override {
             return mt.supports_reliable_posix_inodes(root_dir);
@@ -960,6 +986,41 @@ impl SyncEngine {
         MountTable::from_proc_mountinfo()
             .ok()
             .is_none_or(|mt| mt.supports_reliable_posix_inodes(root_dir))
+    }
+}
+
+/// Captures a scan's initial configured mass-delete limit and tracks remaining budget across
+/// streaming backup windows so `configured_limit` stays invariant even as slices delete items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StreamingDeleteBudget {
+    pub configured_limit: usize,
+    pub remaining: usize,
+}
+
+impl StreamingDeleteBudget {
+    pub(super) const fn new(limit: usize) -> Self {
+        Self {
+            configured_limit: limit,
+            remaining: limit,
+        }
+    }
+
+    pub(super) const fn is_unlimited(self) -> bool {
+        self.configured_limit == usize::MAX || self.remaining == usize::MAX
+    }
+
+    pub(super) const fn consumed(self) -> usize {
+        if self.is_unlimited() {
+            0
+        } else {
+            self.configured_limit.saturating_sub(self.remaining)
+        }
+    }
+
+    pub(super) fn record_deleted(&mut self, deleted_files: usize) {
+        if !self.is_unlimited() {
+            self.remaining = self.remaining.saturating_sub(deleted_files);
+        }
     }
 }
 

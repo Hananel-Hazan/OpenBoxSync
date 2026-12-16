@@ -1330,3 +1330,222 @@ async fn test_stale_circuit_breaker_auto_clears_across_restart_policy_ignore_and
     daemon5.shutdown();
     daemon5.wait().await;
 }
+
+#[tokio::test]
+async fn test_per_root_circuit_breaker_isolates_paused_root_while_siblings_sync_and_smart_guard_auto_clears(
+) {
+    use openboxsync_core::db::BackupDeletePolicy;
+    use openboxsync_core::ipc::{
+        load_circuit_breaker_report_for_root, load_circuit_breaker_reports,
+        save_circuit_breaker_report, CircuitBreakerFolderSummary, CircuitBreakerReport,
+        DaemonPhase,
+    };
+    use openboxsync_core::service::{evaluate_daemon_health_check, HEALTH_EXIT_RECOVERY_NEEDED};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
+    let real_home = tmp.path().join("real-home");
+    let home_dir = tmp.path().join("home_root");
+    let ex_dir = tmp.path().join("data1_root");
+    fs::create_dir_all(&real_home).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&ex_dir).unwrap();
+    fs::write(ex_dir.join("new_experiment.txt"), b"hello-from-sibling").unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-per-root-cb").unwrap();
+
+    let mounts = MountTable::from_mount_points(["/"]);
+    let home_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "box-home",
+        "home",
+        SyncMode::BackupUploadOnly,
+        &home_dir,
+        None,
+    )
+    .unwrap();
+    let ex_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "box-data1",
+        "data1",
+        SyncMode::BackupUploadOnly,
+        &ex_dir,
+        None,
+    )
+    .unwrap();
+
+    // Seed 2,500 tracked files on `home` where 60 files under `student_a/old_run` are missing on
+    // disk (exceeding default 50-file guard, while under `smart` 5% of 2,500 = 125!).
+    let now_s = format_utc(Utc::now());
+    fs::create_dir_all(home_dir.join("student_a/kept")).unwrap();
+    let mut rows = Vec::with_capacity(2_500);
+    for i in 0..60 {
+        rows.push(TrackedItem {
+            box_id: format!("miss-{i}"),
+            sync_root_id: home_root.id,
+            parent_box_id: Some("box-home".to_string()),
+            item_type: ItemType::File,
+            rel_path: format!("student_a/old_run/f{i:03}.txt"),
+            name: format!("f{i:03}.txt"),
+            size: 100,
+            sha1: Some("a".repeat(40)),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(1_000),
+            local_dev: Some(1),
+            local_ino: Some(i as i64 + 1),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+        });
+    }
+    for i in 0..2_440 {
+        rows.push(TrackedItem {
+            box_id: format!("kept-{i}"),
+            sync_root_id: home_root.id,
+            parent_box_id: Some("box-home".to_string()),
+            item_type: ItemType::File,
+            rel_path: format!("student_a/kept/k{i:04}.txt"),
+            name: format!("k{i:04}.txt"),
+            size: 10,
+            sha1: Some("b".repeat(40)),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(1_000),
+            local_dev: Some(1),
+            local_ino: Some(10_000 + i as i64),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+        });
+    }
+    store.bulk_upsert_tracked_items(&rows).unwrap();
+
+    let home_cb = CircuitBreakerReport {
+        sync_root_id: home_root.id,
+        root_name: home_root.name.clone(),
+        local_root_path: home_dir.display().to_string(),
+        detected_file_deletes: 60,
+        already_deleted_before_trip: 0,
+        total_bytes: 6_000,
+        limit: 50,
+        tripped_at: now_s.clone(),
+        topmost_missing_prefixes: vec!["student_a/old_run".to_string()],
+        folder_summaries: vec![CircuitBreakerFolderSummary {
+            folder_path: "student_a/old_run".to_string(),
+            file_count: 60,
+            total_bytes: 6_000,
+        }],
+        sample_paths: vec!["student_a/old_run/f000.txt".to_string()],
+    };
+    save_circuit_breaker_report(&store, &home_cb).unwrap();
+    drop(store);
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/box-data1/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "entries": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "entries": [{
+                "id": "up-ex-1",
+                "type": "file",
+                "name": "new_experiment.txt",
+                "size": 18,
+                "sha1": "0000000000000000000000000000000000000000",
+                "etag": "e1",
+                "parent": { "id": "box-data1", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let env = make_test_env(
+        paths.clone(),
+        RealUserHome::from_path(&real_home),
+        "machine-per-root-cb",
+    );
+    let daemon = start_daemon(make_daemon_cfg(paths.clone(), env, &server.uri()))
+        .await
+        .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // 1. Multi-root daemon MUST NOT globally pause when `data1` is healthy, while still
+    //    surfacing `home` in `circuit_breakers` and flagging health check as `circuit_breaker_tripped`.
+    let st = daemon.status().await;
+    assert!(!st.paused, "healthy sibling root must keep daemon unpaused");
+    assert_ne!(st.phase, DaemonPhase::Error);
+    assert_eq!(st.circuit_breakers.len(), 1);
+    assert_eq!(st.circuit_breakers[0].sync_root_id, home_root.id);
+    let verdict = evaluate_daemon_health_check(&st);
+    assert!(!verdict.healthy);
+    assert_eq!(verdict.exit_code, HEALTH_EXIT_RECOVERY_NEEDED);
+    assert_eq!(verdict.status_code, "circuit_breaker_tripped");
+
+    // 2. Explicit scan on paused `home` is blocked with `circuit_breaker_active`.
+    let home_scan = IpcClient::send(
+        &sock,
+        &IpcRequest::Scan {
+            root_id: Some(home_root.id),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&home_scan, IpcResponse::Error { code, .. } if code == "circuit_breaker_active"),
+        "expected circuit_breaker_active on paused root, got {home_scan:?}"
+    );
+
+    // 3. Scanning all roots (`root_id: None`) skips paused `home` and uploads `data1`'s new file!
+    let all_scan = IpcClient::send(&sock, &IpcRequest::Scan { root_id: None })
+        .await
+        .unwrap();
+    assert!(
+        matches!(all_scan, IpcResponse::Ok(IpcPayload::Ack { .. })),
+        "expected healthy sibling scan to succeed, got {all_scan:?}"
+    );
+    {
+        let db = StateStore::open_in_app_paths(&paths).unwrap();
+        assert!(
+            db.get_tracked_item_by_rel_path(ex_root.id, "new_experiment.txt")
+                .unwrap()
+                .is_some(),
+            "healthy sibling root data1 must have uploaded new_experiment.txt while home was paused"
+        );
+        assert!(load_circuit_breaker_report_for_root(&db, home_root.id).is_some());
+    }
+
+    // 4. Switching `home` to size-aware `smart` guard (5% of 2,500 = 125 >= 60) auto-clears
+    //    `home`'s safety pause cleanly!
+    let smart_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::SetBackupDeletePolicy {
+            root_id: home_root.id,
+            policy: BackupDeletePolicy::smart_default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(smart_resp, IpcResponse::Ok(IpcPayload::Ack { .. })),
+        "unexpected smart policy response: {smart_resp:?}"
+    );
+    let st_after = daemon.status().await;
+    assert!(st_after.circuit_breakers.is_empty());
+    assert!(st_after.circuit_breaker.is_none());
+    {
+        let db = StateStore::open_in_app_paths(&paths).unwrap();
+        assert!(load_circuit_breaker_reports(&db).is_empty());
+    }
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

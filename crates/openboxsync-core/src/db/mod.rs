@@ -437,6 +437,11 @@ impl RootScanPriority {
     }
 }
 
+/// Default maximum file-deletion ceiling for size-aware [`BackupDeletePolicy::MirrorWithSmartGuard`].
+pub const DEFAULT_SMART_DELETE_MAX_FILES: usize = 2_000;
+/// Default maximum percentage of tracked items for size-aware [`BackupDeletePolicy::MirrorWithSmartGuard`].
+pub const DEFAULT_SMART_DELETE_MAX_PERCENT: u8 = 5;
+
 /// Per-root local deletion handling policy for `BackupUploadOnly` roots (persisted in SQLite `meta`
 /// under `backup_delete_policy:<root_id>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -450,14 +455,59 @@ pub enum BackupDeletePolicy {
     KeepOnBox,
     /// Mirror local deletions to Box Trash with a custom per-root bulk-delete safety limit.
     MirrorWithLimit(usize),
+    /// Size-aware mirrored deletion guard: allows up to `max_percent`% of tracked items on this
+    /// root, capped at `max_files` (and floored at `min(default_limit, max_files)` so small roots
+    /// keep strict protection while huge multi-user drives allow normal cleanups to move cleanly
+    /// to Box Trash without false pauses).
+    MirrorWithSmartGuard { max_files: usize, max_percent: u8 },
 }
 
 impl BackupDeletePolicy {
+    pub const fn smart_default() -> Self {
+        Self::MirrorWithSmartGuard {
+            max_files: DEFAULT_SMART_DELETE_MAX_FILES,
+            max_percent: DEFAULT_SMART_DELETE_MAX_PERCENT,
+        }
+    }
+
+    /// Computes the effective per-scan mass-deletion limit for this policy given the workspace
+    /// default guard (`default_limit`, typically `50`) and current `tracked_items` on the root.
+    /// Returns `None` for [`BackupDeletePolicy::KeepOnBox`] (no remote deletes performed).
+    pub fn effective_delete_limit(
+        self,
+        default_limit: usize,
+        tracked_items: usize,
+    ) -> Option<usize> {
+        match self {
+            Self::KeepOnBox => None,
+            Self::MirrorWithGuard => Some(default_limit.max(1)),
+            Self::MirrorWithLimit(limit) => Some(limit.max(1)),
+            Self::MirrorWithSmartGuard {
+                max_files,
+                max_percent,
+            } => {
+                let cap = max_files.max(1);
+                let pct = max_percent.clamp(1, 50) as u128;
+                let pct_limit = ((tracked_items as u128)
+                    .saturating_mul(pct)
+                    .saturating_add(99)
+                    / 100)
+                    .min(cap as u128) as usize;
+                let floor = default_limit.max(1).min(cap);
+                Some(pct_limit.max(floor).min(cap).max(1))
+            }
+        }
+    }
+
     pub fn as_meta_string(self) -> String {
         match self {
             Self::MirrorWithGuard => "mirror".to_string(),
             Self::KeepOnBox => "keep_on_box".to_string(),
             Self::MirrorWithLimit(limit) => format!("limit:{}", limit.max(1)),
+            Self::MirrorWithSmartGuard {
+                max_files,
+                max_percent,
+            } => format!("smart:{}:{}", max_files.max(1), max_percent.clamp(1, 50)),
         }
     }
 
@@ -466,6 +516,14 @@ impl BackupDeletePolicy {
             Self::MirrorWithGuard => "mirror (50-file guard)".to_string(),
             Self::KeepOnBox => "keep-on-box (archive)".to_string(),
             Self::MirrorWithLimit(limit) => format!("mirror (limit {limit})"),
+            Self::MirrorWithSmartGuard {
+                max_files,
+                max_percent,
+            } => format!(
+                "smart (up to {}%, max {} files)",
+                max_percent.clamp(1, 50),
+                max_files.max(1)
+            ),
         }
     }
 
@@ -477,7 +535,68 @@ impl BackupDeletePolicy {
             }
             "keep" | "keep_on_box" | "keep-on-box" | "archive" | "append" | "append-only"
             | "append_only" => Some(Self::KeepOnBox),
+            "smart" | "auto" | "mirror_with_smart_guard" | "mirror-with-smart-guard" => {
+                Some(Self::smart_default())
+            }
             _ => {
+                if let Some(rest) = norm
+                    .strip_prefix("smart:")
+                    .or_else(|| norm.strip_prefix("smart="))
+                {
+                    let parts: Vec<&str> = rest
+                        .split([':', ',', '/'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    return match parts.as_slice() {
+                        [one] => {
+                            if let Some(pct_str) = one.strip_suffix('%') {
+                                let pct = pct_str.trim().parse::<u8>().ok()?;
+                                ((1..=50).contains(&pct)).then_some(Self::MirrorWithSmartGuard {
+                                    max_files: DEFAULT_SMART_DELETE_MAX_FILES,
+                                    max_percent: pct,
+                                })
+                            } else {
+                                let max_files = one.parse::<usize>().ok()?;
+                                (max_files >= 1).then_some(Self::MirrorWithSmartGuard {
+                                    max_files,
+                                    max_percent: DEFAULT_SMART_DELETE_MAX_PERCENT,
+                                })
+                            }
+                        }
+                        [first, second] => {
+                            let (max_files, pct) = if let Some(pct_str) = first.strip_suffix('%') {
+                                (
+                                    second.parse::<usize>().ok()?,
+                                    pct_str.trim().parse::<u8>().ok()?,
+                                )
+                            } else {
+                                (
+                                    first.parse::<usize>().ok()?,
+                                    second.trim_end_matches('%').trim().parse::<u8>().ok()?,
+                                )
+                            };
+                            (max_files >= 1 && (1..=50).contains(&pct)).then_some(
+                                Self::MirrorWithSmartGuard {
+                                    max_files,
+                                    max_percent: pct,
+                                },
+                            )
+                        }
+                        _ => None,
+                    };
+                }
+                if let Some(pct_raw) = norm
+                    .strip_prefix("percent:")
+                    .or_else(|| norm.strip_prefix("percent="))
+                    .or_else(|| norm.strip_suffix('%'))
+                {
+                    let pct = pct_raw.trim().trim_end_matches('%').parse::<u8>().ok()?;
+                    return ((1..=50).contains(&pct)).then_some(Self::MirrorWithSmartGuard {
+                        max_files: DEFAULT_SMART_DELETE_MAX_FILES,
+                        max_percent: pct,
+                    });
+                }
                 let num_str = norm
                     .strip_prefix("limit:")
                     .or_else(|| norm.strip_prefix("limit="))
@@ -1068,6 +1187,35 @@ impl StateStore {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM meta WHERE key = ?1;", [key])?;
         Ok(changed > 0)
+    }
+
+    /// Lists all `(key, value)` pairs in `meta` whose key starts with `prefix` (ordered by `key`).
+    pub fn list_meta_by_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, DbError> {
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT key, value
+             FROM meta
+             WHERE substr(key, 1, length(?1)) = ?1
+             ORDER BY key ASC;",
+        )?;
+        let rows = stmt.query_map([prefix], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes all `meta` rows whose key starts with `prefix`, returning the count removed.
+    pub fn delete_meta_by_prefix(&self, prefix: &str) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1;",
+            [prefix],
+        )?;
+        Ok(changed)
     }
 
     pub fn is_initialized(&self) -> Result<bool, DbError> {

@@ -209,26 +209,42 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 }
             }
 
-            // Prominent bulk-deletion safety callout when circuit breaker is active
-            if let Some(ref cb) = status.circuit_breaker {
+            // Prominent bulk-deletion safety callout when one or more roots are safety-paused
+            let active_cbs: Vec<&openboxsync_core::ipc::CircuitBreakerReport> =
+                if !status.circuit_breakers.is_empty() {
+                    status.circuit_breakers.iter().collect()
+                } else {
+                    status.circuit_breaker.iter().collect()
+                };
+            if let Some(cb) = active_cbs.first() {
                 ui.add_space(density.section_gap());
                 callout_frame(palette, density, Tone::Danger).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.vertical(|ui| {
+                            let extra_roots = if active_cbs.len() > 1 {
+                                format!(" (+{} other paused folder(s))", active_cbs.len() - 1)
+                            } else {
+                                String::new()
+                            };
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "⚠ Safety Pause — {} Local Files Missing ({})",
+                                    "⚠ Safety Pause — {} Local Files Missing ({}){extra_roots}",
                                     cb.detected_file_deletes,
                                     format_bytes(cb.total_bytes as i64)
                                 ))
                                 .color(palette.danger)
                                 .strong(),
                             );
+                            let sibling_note = if !status.paused {
+                                " Other synced folders are still running normally."
+                            } else {
+                                ""
+                            };
                             ui.label(
                                 format!(
-                                    "OpenBoxSync paused before deleting >{} files from '{}' so nothing has been removed from Box yet.",
-                                    cb.limit, cb.root_name
+                                    "OpenBoxSync paused '{}' before deleting >{} files so nothing has been removed from Box yet.{sibling_note}",
+                                    cb.root_name, cb.limit
                                 ),
                             );
                             if let Some(top) = cb.folder_summaries.first() {

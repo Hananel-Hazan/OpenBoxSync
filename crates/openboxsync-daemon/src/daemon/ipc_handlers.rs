@@ -1181,39 +1181,18 @@ impl DaemonController {
             self.ops.wake();
             return Ok(msg);
         }
-        match self.evaluate_circuit_breaker_async().await {
-            CircuitBreakerValidity::StillActive {
-                report,
-                remaining_missing_files,
-                effective_limit,
-            } => {
+        let (active_cbs, _) = self.sweep_and_partition_circuit_breakers("resume").await;
+        let active_ids: Vec<i64> = active_cbs.iter().map(|(r, _, _)| r.sync_root_id).collect();
+        if super::alerts::should_globally_pause_for_circuit_breakers(&self.store, &active_ids) {
+            if let Some((report, remaining_missing_files, effective_limit)) = active_cbs.first() {
                 return Err((
                     "circuit_breaker_active",
                     format!(
-                        "Mass deletion safety guard is still active on '{}' ({remaining_missing_files} missing file(s) > limit {effective_limit}). Review with `openboxsync circuit-breaker approve|restore|skip` or `openboxsync recovery apply clear-circuit-breaker`.",
+                        "Mass deletion safety guard is still active on '{}' ({remaining_missing_files} missing file(s) > limit {effective_limit}). Review with `openboxsync circuit-breaker status` and choose approve, restore, or skip (or `openboxsync recovery apply clear-circuit-breaker`).",
                         report.root_name
                     ),
                 ));
             }
-            CircuitBreakerValidity::Stale { report, reason } => {
-                let _ = clear_circuit_breaker_report(&self.store);
-                tracing::info!(
-                    root_id = report.sync_root_id,
-                    root = %report.root_name,
-                    reason = %reason,
-                    "cleared outdated mass-deletion safety pause during resume"
-                );
-                let _ = self.store.log_activity(&NewActivityEntry {
-                    level: ActivityLevel::Info,
-                    category: "circuit_breaker_auto_cleared".to_string(),
-                    sync_root_id: Some(report.sync_root_id),
-                    box_id: None,
-                    rel_path: None,
-                    message: format!("Cleared outdated safety pause on resume: {reason}"),
-                    details_json: None,
-                });
-            }
-            CircuitBreakerValidity::None => {}
         }
         {
             let mut st = self.state.lock().await;

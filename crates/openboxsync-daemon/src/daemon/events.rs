@@ -112,7 +112,15 @@ impl DaemonController {
         let Ok(roots) = self.store.list_sync_roots() else {
             return CoordinatedOutcome::BackgroundCompleted;
         };
-        let enabled: Vec<SyncRoot> = roots.into_iter().filter(root_needs_remote_events).collect();
+        let cb_paused_ids: std::collections::HashSet<i64> =
+            load_circuit_breaker_reports(&self.store)
+                .into_iter()
+                .map(|r| r.sync_root_id)
+                .collect();
+        let enabled: Vec<SyncRoot> = roots
+            .into_iter()
+            .filter(|r| !cb_paused_ids.contains(&r.id) && root_needs_remote_events(r))
+            .collect();
         if enabled.is_empty() {
             return CoordinatedOutcome::BackgroundCompleted;
         }

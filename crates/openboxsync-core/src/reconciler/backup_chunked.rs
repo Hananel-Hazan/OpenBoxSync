@@ -1059,20 +1059,8 @@ impl SyncEngine {
         };
         let mut actions_at_last_unit_sync_refresh = pre_untracked_actions;
         let mut last_unit_sync_refresh: Option<std::time::Instant> = None;
-        let backup_delete_policy = self
-            .store
-            .get_root_backup_delete_policy(root.id)
-            .unwrap_or_default();
-        let mut remaining_delete_budget = if self.policy.max_local_deletes_per_batch == usize::MAX {
-            usize::MAX
-        } else {
-            match backup_delete_policy {
-                BackupDeletePolicy::MirrorWithGuard | BackupDeletePolicy::KeepOnBox => {
-                    self.policy.max_local_deletes_per_batch
-                }
-                BackupDeletePolicy::MirrorWithLimit(limit) => limit.max(1),
-            }
-        };
+        let mut remaining_delete_budget =
+            StreamingDeleteBudget::new(self.resolve_root_delete_limit(root));
 
         for ignored_dir in ignored_top_dirs {
             check_cancelled(cancel)?;
@@ -1483,7 +1471,7 @@ impl SyncEngine {
         dir_rel: &str,
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -1582,7 +1570,7 @@ impl SyncEngine {
         rel_path: &str,
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<(bool, SyncRunReport), ReconcileError> {
@@ -1666,16 +1654,8 @@ impl SyncEngine {
             .get_root_backup_delete_policy(root.id)
             .unwrap_or_default();
         let keep_deleted_on_box = backup_delete_policy == BackupDeletePolicy::KeepOnBox;
-        let mut remaining_delete_budget = if self.policy.max_local_deletes_per_batch == usize::MAX {
-            usize::MAX
-        } else {
-            match backup_delete_policy {
-                BackupDeletePolicy::MirrorWithGuard | BackupDeletePolicy::KeepOnBox => {
-                    self.policy.max_local_deletes_per_batch
-                }
-                BackupDeletePolicy::MirrorWithLimit(limit) => limit.max(1),
-            }
-        };
+        let mut remaining_delete_budget =
+            StreamingDeleteBudget::new(self.resolve_root_delete_limit(root));
         let window_limit = self.backup_streaming_window_size.max(1);
         let mut totals = SyncRunTotals::default();
 
@@ -1963,7 +1943,7 @@ impl SyncEngine {
         base_ignore: &IgnoreFilter,
         checkpoint: &mut BackupScanCheckpoint,
         ckpt_key: Option<&str>,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
@@ -2736,7 +2716,7 @@ impl SyncEngine {
         ckpt_key: Option<&str>,
         stream_state: &mut StreamingUnitProgressState,
         pipeline: &mut BackupHeavyTransferPipeline,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         force_save: bool,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
@@ -2909,7 +2889,7 @@ impl SyncEngine {
         dir_rel: &str,
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<(Option<String>, SyncRunReport), ReconcileError> {
@@ -3033,7 +3013,7 @@ impl SyncEngine {
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
         dir_rel: &str,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -3130,13 +3110,11 @@ impl SyncEngine {
                 let (file_count, total_bytes, sample_paths) = self
                     .store
                     .summarize_tracked_files_under_prefix(root.id, dir_rel, 25)?;
-                if *remaining_delete_budget != usize::MAX && file_count > *remaining_delete_budget {
-                    let configured_limit = match backup_delete_policy {
-                        BackupDeletePolicy::MirrorWithLimit(limit) => limit.max(1),
-                        _ => self.policy.max_local_deletes_per_batch,
-                    };
-                    let cumulative_so_far =
-                        configured_limit.saturating_sub(*remaining_delete_budget);
+                if !remaining_delete_budget.is_unlimited()
+                    && file_count > remaining_delete_budget.remaining
+                {
+                    let configured_limit = remaining_delete_budget.configured_limit;
+                    let cumulative_so_far = remaining_delete_budget.consumed();
                     let folder_summaries = vec![CircuitBreakerFolderSummary {
                         folder_path: dir_rel.to_string(),
                         file_count,
@@ -3166,10 +3144,7 @@ impl SyncEngine {
                         let _ = self
                             .store
                             .delete_tracked_items_by_prefix(root.id, dir_rel)?;
-                        if *remaining_delete_budget != usize::MAX {
-                            *remaining_delete_budget =
-                                remaining_delete_budget.saturating_sub(file_count);
-                        }
+                        remaining_delete_budget.record_deleted(file_count);
                         let _ = self.store.log_activity(&NewActivityEntry {
                             level: ActivityLevel::Info,
                             category: "delete".to_string(),
@@ -3245,7 +3220,7 @@ impl SyncEngine {
         ckpt_key: Option<&str>,
         pipeline: &mut BackupHeavyTransferPipeline,
         final_dir_cursor: Option<BackupScanCheckpoint>,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
@@ -3466,7 +3441,7 @@ impl SyncEngine {
         folder_scope: FolderMapScope<'_>,
         rejected_scope: RejectedScope<'_>,
         case_collisions_skipped: usize,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -3504,7 +3479,7 @@ impl SyncEngine {
         folder_scope: FolderMapScope<'_>,
         rejected_scope: RejectedScope<'_>,
         case_collisions_skipped: usize,
-        remaining_delete_budget: &mut usize,
+        remaining_delete_budget: &mut StreamingDeleteBudget,
         deferred_heavy_sink: Option<&mut DeferredHeavySliceSink>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
@@ -3763,7 +3738,7 @@ impl SyncEngine {
         remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
         let mut effective_policy = self.policy.clone();
-        effective_policy.max_local_deletes_per_batch = *remaining_delete_budget;
+        effective_policy.max_local_deletes_per_batch = remaining_delete_budget.remaining;
 
         let (outcome, scoped_baseline, scoped_local_opt, remote_entries) = self
             .reconcile_three_way_blocking_with_policy(
@@ -3792,15 +3767,8 @@ impl SyncEngine {
                 folder_summaries,
                 sample_paths,
             } => {
-                let configured_limit = match backup_delete_policy {
-                    BackupDeletePolicy::MirrorWithLimit(limit) => limit.max(1),
-                    _ => self.policy.max_local_deletes_per_batch,
-                };
-                let cumulative_so_far = if configured_limit == usize::MAX {
-                    0
-                } else {
-                    configured_limit.saturating_sub(*remaining_delete_budget)
-                };
+                let configured_limit = remaining_delete_budget.configured_limit;
+                let cumulative_so_far = remaining_delete_budget.consumed();
                 Ok(self.record_circuit_breaker(
                     root,
                     cumulative_so_far + detected_file_deletes,
@@ -3895,10 +3863,7 @@ impl SyncEngine {
                         progress,
                     )
                     .await?;
-                if *remaining_delete_budget != usize::MAX {
-                    *remaining_delete_budget =
-                        remaining_delete_budget.saturating_sub(planned_remote_file_deletes);
-                }
+                remaining_delete_budget.record_deleted(planned_remote_file_deletes);
                 trim_allocator_heap();
                 Ok(report)
             }

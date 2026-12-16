@@ -1797,6 +1797,7 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
         circuit_breaker_root: None,
         circuit_breaker_deletes: None,
         circuit_breaker_limit: None,
+        circuit_breaker_paused_roots: Vec::new(),
         pause_reason: None,
         alert_email_verified: Some(false),
         open_alert_incidents: 2,

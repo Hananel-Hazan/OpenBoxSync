@@ -3966,6 +3966,18 @@ pub(super) fn order_remote_moves(remote_moves: &mut [SyncAction]) {
     }
 }
 
+fn format_forbidden_upload_reason(
+    code: Option<&str>,
+    message: &str,
+    default_label: &str,
+) -> String {
+    if code == Some(crate::box_api::BOX_EDGE_WAF_BLOCKED_CODE) {
+        message.to_string()
+    } else {
+        format!("{default_label} (HTTP 403: {message})")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_single_transfer_action(
     client: &BoxApiClient,
@@ -4027,13 +4039,17 @@ pub(super) async fn execute_single_transfer_action(
                         clear_rejected_rel,
                     })
                 }
-                Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
+                Err(TransferError::Api(BoxApiError::Forbidden { code, message, .. })) => {
                     let snap =
                         snapshot_single_local_with_inodes(&local_path, &rel_path, trust_inodes)
                             .unwrap_or(local);
-                    let warn_msg = format!(
-                        "Cannot upload '{rel_path}': Box folder is read-only (HTTP 403: {message}). Local file kept untouched."
+                    let detail = format_forbidden_upload_reason(
+                        code.as_deref(),
+                        &message,
+                        "Box folder is read-only",
                     );
+                    let warn_msg =
+                        format!("Cannot upload '{rel_path}': {detail}. Local file kept untouched.");
                     record_upload_rejection(
                         store,
                         root_id,
@@ -4415,15 +4431,22 @@ pub(super) async fn execute_single_transfer_action(
                             ))?;
                             Ok(TransferOutcomeKind::Uploaded)
                         }
-                        Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
+                        Err(TransferError::Api(BoxApiError::Forbidden {
+                            code, message, ..
+                        })) => {
                             let snap = snapshot_single_local_with_inodes(
                                 &local_path,
                                 &rel_path,
                                 trust_inodes,
                             )
                             .unwrap_or(local);
+                            let detail = format_forbidden_upload_reason(
+                                code.as_deref(),
+                                &message,
+                                "Box folder is read-only",
+                            );
                             let warn_msg = format!(
-                                "Cannot re-upload '{rel_path}' after remote deletion: Box folder is read-only (HTTP 403: {message}). Local file kept untouched."
+                                "Cannot re-upload '{rel_path}' after remote deletion: {detail}. Local file kept untouched."
                             );
                             record_upload_rejection(
                                 store,
@@ -4500,13 +4523,18 @@ pub(super) async fn execute_single_transfer_action(
                         Err(err) => Err(ReconcileError::Transfer(err)),
                     }
                 }
-                Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
+                Err(TransferError::Api(BoxApiError::Forbidden { code, message, .. })) => {
                     if sync_mode == SyncMode::BackupUploadOnly {
                         let snap =
                             snapshot_single_local_with_inodes(&local_path, &rel_path, trust_inodes)
                                 .unwrap_or(local);
+                        let detail = format_forbidden_upload_reason(
+                            code.as_deref(),
+                            &message,
+                            "Box file is read-only",
+                        );
                         let warn_msg = format!(
-                            "Cannot upload new version of '{rel_path}': Box file is read-only (HTTP 403: {message}). Local backup file kept untouched."
+                            "Cannot upload new version of '{rel_path}': {detail}. Local backup file kept untouched."
                         );
                         record_upload_rejection(
                             store,
@@ -4728,15 +4756,24 @@ pub(super) async fn execute_single_transfer_action(
                                 ))?;
                                 Ok(TransferOutcomeKind::Uploaded)
                             }
-                            Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
+                            Err(TransferError::Api(BoxApiError::Forbidden {
+                                code,
+                                message,
+                                ..
+                            })) => {
                                 let snap = snapshot_single_local_with_inodes(
                                     &local_path,
                                     &rel_path,
                                     trust_inodes,
                                 )
                                 .unwrap_or(local);
+                                let detail = format_forbidden_upload_reason(
+                                    code.as_deref(),
+                                    &message,
+                                    "Box file is read-only",
+                                );
                                 let warn_msg = format!(
-                                    "Cannot upload new version of '{rel_path}': Box file is read-only (HTTP 403: {message}). Local backup file kept untouched."
+                                    "Cannot upload new version of '{rel_path}': {detail}. Local backup file kept untouched."
                                 );
                                 record_upload_rejection(
                                     store,

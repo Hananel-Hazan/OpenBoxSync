@@ -79,6 +79,44 @@ pub struct BoxConflictItem {
     pub name: Option<String>,
 }
 
+/// Synthetic `BoxApiError::Forbidden` code emitted when Box's edge/WAF security filter rejects
+/// a request with a non-JSON HTML `403 Forbidden` page (e.g. an upload body containing `<?php`),
+/// allowing callers to distinguish firewall content blocks from Box read-only folder permissions.
+pub const BOX_EDGE_WAF_BLOCKED_CODE: &str = "box_edge_waf_blocked";
+
+fn looks_like_html_error_body(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    let prefix = crate::truncate_utf8(trimmed, 64).to_ascii_lowercase();
+    prefix.starts_with("<!doctype html") || prefix.starts_with("<html")
+}
+
+fn sanitize_non_json_error_body(status: StatusCode, body: &str) -> (Option<String>, String) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return (
+            None,
+            status.canonical_reason().unwrap_or("error").to_string(),
+        );
+    }
+    if looks_like_html_error_body(trimmed) {
+        if status == StatusCode::FORBIDDEN {
+            return (
+                Some(BOX_EDGE_WAF_BLOCKED_CODE.to_string()),
+                "Blocked by Box upload security filter (edge HTTP 403 HTML response; file content or name triggered a firewall rule, not a folder permission error)".to_string(),
+            );
+        }
+        return (
+            None,
+            format!(
+                "HTTP {} {} (HTML error response)",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("error")
+            ),
+        );
+    }
+    (None, crate::truncate_utf8(trimmed, 240))
+}
+
 fn fmt_request_id_suffix(request_id: &Option<String>) -> String {
     match request_id.as_deref() {
         Some(id) if !id.trim().is_empty() => format!(" [request_id={id}]"),
@@ -2802,7 +2840,7 @@ pub(crate) fn map_error_status_with_request_id(
     header_request_id: Option<String>,
 ) -> BoxApiError {
     let parsed: Option<BoxErrorBody> = serde_json::from_str(body).ok();
-    let code = parsed
+    let mut code = parsed
         .as_ref()
         .and_then(|p| p.code.clone())
         .filter(|c| !c.trim().is_empty());
@@ -2823,16 +2861,19 @@ pub(crate) fn map_error_status_with_request_id(
             BoxConflictsField::One(one) => vec![one],
         })
         .unwrap_or_default();
-    let message = parsed
+    let message = match parsed
         .and_then(|p| p.message)
         .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| {
-            if body.is_empty() {
-                status.canonical_reason().unwrap_or("error").to_string()
-            } else {
-                crate::truncate_utf8(body, 240)
+    {
+        Some(m) => m,
+        None => {
+            let (fallback_code, sanitized) = sanitize_non_json_error_body(status, body);
+            if code.is_none() {
+                code = fallback_code;
             }
-        });
+            sanitized
+        }
+    };
 
     if let Some(code_lc) = code.as_deref().map(|c| c.trim().to_ascii_lowercase()) {
         match code_lc.as_str() {
@@ -4361,5 +4402,29 @@ mod tests {
                 guard.upload_write_learned_floor
             );
         }
+    }
+
+    #[test]
+    fn test_html_403_waf_response_classified_cleanly_without_raw_html() {
+        let html_403 = "<!doctype html><meta charset=\"utf-8\"><meta name=viewport content=\"width=device-width\"><title>403</title>403 Forbidden";
+        let err = map_error_status(StatusCode::FORBIDDEN, html_403, None);
+        match err {
+            BoxApiError::Forbidden { code, message, .. } => {
+                assert_eq!(code.as_deref(), Some(BOX_EDGE_WAF_BLOCKED_CODE));
+                assert!(
+                    !message.contains("<!doctype") && !message.contains("<title>"),
+                    "HTML tags must be stripped from error message: {message}"
+                );
+                assert!(
+                    message.contains("security filter"),
+                    "HTML 403 must be clearly labeled as a Box upload security filter block: {message}"
+                );
+            }
+            other => panic!("expected Forbidden with WAF code, got {other:?}"),
+        }
+
+        let html_502 = "<html><body><h1>502 Bad Gateway</h1></body></html>";
+        let err_502 = map_error_status(StatusCode::BAD_GATEWAY, html_502, None);
+        assert!(!err_502.to_string().contains("<html>"));
     }
 }

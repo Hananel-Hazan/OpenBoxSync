@@ -28,9 +28,12 @@ pub fn render_safety_and_log(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
         .daemon_status
         .as_ref()
         .map(|s| {
-            s.recovery_issues.len()
-                + usize::from(s.circuit_breaker.is_some())
-                + s.move_rejections.len()
+            let cb_count = if !s.circuit_breakers.is_empty() {
+                s.circuit_breakers.len()
+            } else {
+                usize::from(s.circuit_breaker.is_some())
+            };
+            s.recovery_issues.len() + cb_count + s.move_rejections.len()
         })
         .unwrap_or(0);
 
@@ -110,8 +113,18 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
             return;
         };
 
-        if let Some(ref cb) = status.circuit_breaker {
-            render_circuit_breaker_panel(ui, state, bridge, cb);
+        let active_cbs: Vec<&CircuitBreakerReport> = if !status.circuit_breakers.is_empty() {
+            status.circuit_breakers.iter().collect()
+        } else {
+            status.circuit_breaker.iter().collect()
+        };
+        if !active_cbs.is_empty() {
+            for (idx, cb) in active_cbs.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(density.row_gap());
+                }
+                render_circuit_breaker_panel(ui, state, bridge, cb, !status.paused);
+            }
             ui.add_space(density.row_gap());
         } else if status.phase == DaemonPhase::Error && status.paused {
             callout_frame(palette, density, Tone::Danger).show(ui, |ui| {
@@ -135,7 +148,7 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
             ui.add_space(density.row_gap());
         }
 
-        if status.recovery_issues.is_empty() && status.circuit_breaker.is_none() {
+        if status.recovery_issues.is_empty() && active_cbs.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 status_pill(ui, palette, Tone::Success, "✔ Healthy");
                 ui.label("All drives, folders, and safety checks look good.");
@@ -280,6 +293,7 @@ fn render_circuit_breaker_panel(
     state: &mut UiAppState,
     bridge: &IpcBridge,
     cb: &CircuitBreakerReport,
+    siblings_still_syncing: bool,
 ) {
     let palette = state.palette();
     let density = state.density();
@@ -306,8 +320,13 @@ fn render_circuit_breaker_panel(
                 .strong()
                 .color(palette.text_primary),
         );
+        let scope_sentence = if siblings_still_syncing {
+            "Only this folder is paused — your other synced folders continue running normally, and nothing has been deleted on Box yet."
+        } else {
+            "Syncing paused automatically to protect your cloud data — nothing has been deleted on Box yet."
+        };
         ui.label(format!(
-            "OpenBoxSync detected {} files ({}) missing from '{}' ({}), which exceeds the safety limit of {} files per sync. Syncing paused automatically to protect your cloud data — nothing has been deleted on Box yet.",
+            "OpenBoxSync detected {} files ({}) missing from '{}' ({}), which exceeds the safety limit of {} files per sync. {scope_sentence}",
             cb.detected_file_deletes,
             format_bytes(cb.total_bytes as i64),
             bidi_display(&cb.root_name),

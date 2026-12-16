@@ -163,7 +163,7 @@ impl From<&DaemonStatus> for TraySnapshot {
             pending_conflicts: s.pending_conflicts,
             rejected_uploads_count: s.rejected_uploads_count,
             recovery_issues_count: s.recovery_issues.len(),
-            circuit_breaker_active: s.circuit_breaker.is_some(),
+            circuit_breaker_active: s.circuit_breaker.is_some() || !s.circuit_breakers.is_empty(),
             waiting_mounts,
             last_error: s.last_error.clone(),
             active_operation_label,

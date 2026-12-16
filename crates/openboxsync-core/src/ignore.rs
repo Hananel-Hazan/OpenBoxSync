@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v7";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v8";
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -269,8 +269,19 @@ impl IgnorePresetId {
                 "**/.claude/sessions/",
                 "**/.claude/statsig/",
                 "**/.claude/todos/",
+                "**/.claude/projects/",
+                "**/.claude/paste-cache/",
+                "**/.claude/telemetry/",
+                "**/.claude/ide/",
+                "**/.claude/tasks/",
+                "**/.claude/plugins/cache/",
+                "**/.claude/plugins/marketplaces/",
                 "**/.codex/sessions/",
                 "**/.codex/log/",
+                "**/.codex/tmp/",
+                "**/.codex/shell_snapshots/",
+                "**/.gemini/tmp/",
+                "**/.gemini/antigravity/brain/*/.system_generated/",
             ],
         }
     }
@@ -1653,6 +1664,26 @@ build/
             ("alice/.pyenv/versions/3.12.0/bin/python", false),
             ("alice/.nvm/versions/node/v22.0.0/bin/node", false),
             ("alice/.sdkman/candidates/java/21/bin/java", false),
+            (
+                "alice/.claude/projects/-home-alice-repo/session-1.jsonl",
+                false,
+            ),
+            ("alice/.claude/paste-cache/clip-01.txt", false),
+            ("alice/.claude/telemetry/events.json", false),
+            ("alice/.claude/ide/9999.lock", false),
+            ("alice/.claude/tasks/task-1.json", false),
+            ("alice/.claude/plugins/cache/official/foo/index.js", false),
+            (
+                "alice/.claude/plugins/marketplaces/official/README.md",
+                false,
+            ),
+            ("alice/.codex/tmp/scratch.txt", false),
+            ("alice/.codex/shell_snapshots/snap1.sh", false),
+            ("alice/.gemini/tmp/run.log", false),
+            (
+                "alice/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl",
+                false,
+            ),
         ] {
             assert!(
                 filter.should_ignore_local(path, is_dir),
@@ -1675,7 +1706,12 @@ build/
             ("alice/.claude/CLAUDE.md", false),
             ("alice/.claude/settings.json", false),
             ("alice/.claude/skills/custom/SKILL.md", false),
+            ("alice/.claude/agents/reviewer.md", false),
+            ("alice/.claude/plans/architecture.md", false),
+            ("alice/.claude/plugins/installed_plugins.json", false),
             ("alice/.codex/config.toml", false),
+            ("alice/.gemini/GEMINI.md", false),
+            ("alice/.gemini/antigravity/brain/conv-1/plan.md", false),
             ("alice/.local/share/notes/journal.sqlite", false),
             ("alice/.cargo/config.toml", false),
             ("alice/.mozilla/firefox/abcd.default/places.sqlite", false),

@@ -73,13 +73,24 @@ pub fn evaluate_daemon_health_check(status: &DaemonStatus) -> HealthCheckVerdict
         };
     }
 
-    if let Some(ref cb) = status.circuit_breaker {
+    let active_cbs: Vec<&crate::ipc::CircuitBreakerReport> = if !status.circuit_breakers.is_empty()
+    {
+        status.circuit_breakers.iter().collect()
+    } else {
+        status.circuit_breaker.iter().collect()
+    };
+    if let Some(cb) = active_cbs.first() {
+        let extra = if active_cbs.len() > 1 {
+            format!(" (+{} other paused folder(s))", active_cbs.len() - 1)
+        } else {
+            String::new()
+        };
         return HealthCheckVerdict {
             healthy: false,
             exit_code: HEALTH_EXIT_RECOVERY_NEEDED,
             status_code: "circuit_breaker_tripped".to_string(),
             reason: format!(
-                "Mass deletion circuit breaker tripped on '{}' ({} missing files > limit {})",
+                "Mass deletion circuit breaker tripped on '{}' ({} missing files > limit {}){extra}",
                 cb.root_name, cb.detected_file_deletes, cb.limit
             ),
         };
@@ -698,6 +709,8 @@ pub struct SystemBackupPublicStatus {
     pub circuit_breaker_deletes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_breaker_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub circuit_breaker_paused_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -804,8 +817,14 @@ impl SystemBackupPublicStatus {
         }
         let warnings_count: usize = warning_cat_counts.values().sum();
         let warning_categories = (!warning_cat_counts.is_empty()).then_some(warning_cat_counts);
+        let active_cbs: Vec<&crate::ipc::CircuitBreakerReport> =
+            if !status.circuit_breakers.is_empty() {
+                status.circuit_breakers.iter().collect()
+            } else {
+                status.circuit_breaker.iter().collect()
+            };
         let (circuit_breaker_root, circuit_breaker_deletes, circuit_breaker_limit) =
-            match status.circuit_breaker.as_ref() {
+            match active_cbs.first() {
                 Some(cb) => (
                     Some(cb.root_name.clone()),
                     Some(cb.detected_file_deletes),
@@ -813,12 +832,29 @@ impl SystemBackupPublicStatus {
                 ),
                 None => (None, None, None),
             };
+        let circuit_breaker_paused_roots: Vec<String> =
+            active_cbs.iter().map(|cb| cb.root_name.clone()).collect();
         // Strictly path-free summary of why syncing is paused/errored (never includes local paths).
-        let pause_reason = if let Some(ref cb) = status.circuit_breaker {
-            Some(format!(
-                "Mass deletion safety guard paused sync on '{}' ({} missing files > limit {})",
-                cb.root_name, cb.detected_file_deletes, cb.limit
-            ))
+        let pause_reason = if let Some(cb) = active_cbs.first() {
+            let suffix = if !status.paused {
+                "; other folders still syncing"
+            } else {
+                ""
+            };
+            if active_cbs.len() > 1 {
+                Some(format!(
+                    "Mass deletion safety guard paused {} folders (including '{}': {} missing files > limit {}{suffix})",
+                    active_cbs.len(),
+                    cb.root_name,
+                    cb.detected_file_deletes,
+                    cb.limit
+                ))
+            } else {
+                Some(format!(
+                    "Mass deletion safety guard paused sync on '{}' ({} missing files > limit {}{suffix})",
+                    cb.root_name, cb.detected_file_deletes, cb.limit
+                ))
+            }
         } else if status.phase == DaemonPhase::AuthRequired
             || matches!(
                 status.auth_health,
@@ -891,6 +927,7 @@ impl SystemBackupPublicStatus {
             circuit_breaker_root,
             circuit_breaker_deletes,
             circuit_breaker_limit,
+            circuit_breaker_paused_roots,
             pause_reason,
             alert_email_verified: status.alert_email.as_ref().map(|a| a.verified),
             open_alert_incidents: status
@@ -1148,6 +1185,7 @@ mod tests {
             warnings: Vec::new(),
             recovery_issues: Vec::new(),
             circuit_breaker: None,
+            circuit_breakers: Vec::new(),
             move_rejections: Vec::new(),
             update_status: None,
             transfer_settings: None,
@@ -1244,6 +1282,7 @@ mod tests {
             ],
             recovery_issues: Vec::new(),
             circuit_breaker: None,
+            circuit_breakers: Vec::new(),
             move_rejections: Vec::new(),
             update_status: None,
             transfer_settings: None,
@@ -1380,6 +1419,7 @@ mod tests {
             circuit_breaker_root: None,
             circuit_breaker_deletes: None,
             circuit_breaker_limit: None,
+            circuit_breaker_paused_roots: Vec::new(),
             pause_reason: None,
             alert_email_verified: None,
             open_alert_incidents: 0,

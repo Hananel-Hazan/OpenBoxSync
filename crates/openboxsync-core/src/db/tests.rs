@@ -1873,3 +1873,108 @@ fn test_dedicated_readonly_wal_readers_never_block_behind_active_writer_and_hint
     hint.clear_if_unchanged(tok_clean);
     assert!(!hint.may_have());
 }
+
+#[test]
+fn test_smart_backup_delete_policy_parsing_scaling_and_meta_prefix_queries() {
+    assert_eq!(
+        BackupDeletePolicy::parse("smart"),
+        Some(BackupDeletePolicy::smart_default())
+    );
+    assert_eq!(
+        BackupDeletePolicy::parse("auto"),
+        Some(BackupDeletePolicy::smart_default())
+    );
+    assert_eq!(
+        BackupDeletePolicy::parse("5%"),
+        Some(BackupDeletePolicy::MirrorWithSmartGuard {
+            max_files: DEFAULT_SMART_DELETE_MAX_FILES,
+            max_percent: 5,
+        })
+    );
+    assert_eq!(
+        BackupDeletePolicy::parse("percent:10"),
+        Some(BackupDeletePolicy::MirrorWithSmartGuard {
+            max_files: DEFAULT_SMART_DELETE_MAX_FILES,
+            max_percent: 10,
+        })
+    );
+    assert_eq!(
+        BackupDeletePolicy::parse("smart:5000:5%"),
+        Some(BackupDeletePolicy::MirrorWithSmartGuard {
+            max_files: 5000,
+            max_percent: 5,
+        })
+    );
+    assert_eq!(
+        BackupDeletePolicy::parse("smart:10%:1500"),
+        Some(BackupDeletePolicy::MirrorWithSmartGuard {
+            max_files: 1500,
+            max_percent: 10,
+        })
+    );
+    assert_eq!(BackupDeletePolicy::parse("0%"), None);
+    assert_eq!(BackupDeletePolicy::parse("51%"), None);
+    assert_eq!(BackupDeletePolicy::parse("smart:0:5%"), None);
+
+    let smart = BackupDeletePolicy::smart_default();
+    assert_eq!(smart.effective_delete_limit(50, 0), Some(50));
+    assert_eq!(smart.effective_delete_limit(50, 500), Some(50));
+    assert_eq!(smart.effective_delete_limit(50, 2_500), Some(125));
+    assert_eq!(smart.effective_delete_limit(50, 42_341), Some(2_000));
+    assert_eq!(smart.effective_delete_limit(50, 225_477), Some(2_000));
+
+    let tight = BackupDeletePolicy::MirrorWithSmartGuard {
+        max_files: 25,
+        max_percent: 10,
+    };
+    assert_eq!(tight.effective_delete_limit(50, 10_000), Some(25));
+    assert_eq!(
+        BackupDeletePolicy::KeepOnBox.effective_delete_limit(50, 10_000),
+        None
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "box-smart".to_string(),
+            name: "home".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: tmp.path().join("home").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-smart".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    let custom_smart = BackupDeletePolicy::MirrorWithSmartGuard {
+        max_files: 3_000,
+        max_percent: 5,
+    };
+    store
+        .set_root_backup_delete_policy(root.id, custom_smart)
+        .unwrap();
+    assert_eq!(
+        store.get_root_backup_delete_policy(root.id).unwrap(),
+        custom_smart
+    );
+
+    store.set_meta("cb_test:1", "one").unwrap();
+    store.set_meta("cb_test:2", "two").unwrap();
+    store.set_meta("other_key", "keep").unwrap();
+    let listed = store.list_meta_by_prefix("cb_test:").unwrap();
+    assert_eq!(
+        listed,
+        vec![
+            ("cb_test:1".to_string(), "one".to_string()),
+            ("cb_test:2".to_string(), "two".to_string()),
+        ]
+    );
+    assert_eq!(store.delete_meta_by_prefix("cb_test:").unwrap(), 2);
+    assert!(store.list_meta_by_prefix("cb_test:").unwrap().is_empty());
+    assert_eq!(
+        store.get_meta("other_key").unwrap().as_deref(),
+        Some("keep")
+    );
+}

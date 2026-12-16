@@ -320,8 +320,22 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
         println!("  Alert Email:      {verified_txt} ({incident_detail})");
     }
     if let Some(deletes) = pub_status.circuit_breaker_deletes {
+        let extra = if pub_status.circuit_breaker_paused_roots.len() > 1 {
+            format!(
+                " (+{} other paused: {})",
+                pub_status.circuit_breaker_paused_roots.len() - 1,
+                pub_status.circuit_breaker_paused_roots[1..].join(", ")
+            )
+        } else {
+            String::new()
+        };
+        let scope_note = if !pub_status.paused {
+            " [other roots still syncing]"
+        } else {
+            ""
+        };
         println!(
-            "  Circuit Breaker:  {} missing file(s) in '{}' (limit={})",
+            "  Circuit Breaker:  {} missing file(s) in '{}' (limit={}){extra}{scope_note}",
             deletes,
             pub_status
                 .circuit_breaker_root
@@ -1484,7 +1498,7 @@ pub enum RootsSubcommand {
     SetMode(RootsSetModeArgs),
     /// Set scheduled backup/scan priority (`high`, `normal`, or `low`) for a sync root
     SetPriority(RootsSetPriorityArgs),
-    /// Set local deletion policy for a `backup-upload-only` root (`mirror`, `keep-on-box`, or `limit:<N>`)
+    /// Set local deletion policy for a `backup-upload-only` root (`mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, or `limit:<N>`)
     #[command(visible_alias = "delete-policy")]
     SetDeletePolicy(RootsSetDeletePolicyArgs),
 }
@@ -1521,7 +1535,7 @@ pub struct RootsAddArgs {
     #[arg(long, value_enum, default_value_t = RootPriorityCliArg::Normal)]
     pub priority: RootPriorityCliArg,
 
-    /// Optional deletion policy for `backup-upload-only` roots (`mirror`, `keep-on-box`, or `limit:<N>`)
+    /// Optional deletion policy for `backup-upload-only` roots (`mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, or `limit:<N>`)
     #[arg(long)]
     pub delete_policy: Option<String>,
 
@@ -1597,7 +1611,7 @@ pub struct RootsSetDeletePolicyArgs {
     /// Sync root ID (e.g. `1`) or local path
     pub root: String,
 
-    /// Backup deletion policy: `mirror` (default 50-file guard), `keep-on-box` (append-only archive), or `limit:<N>` (custom delete limit)
+    /// Backup deletion policy: `mirror` (default 50-file guard), `smart` (size-aware: up to 5%, max 2000 files; or `smart:<MAX>:<PCT>%`), `keep-on-box` (append-only archive), or `limit:<N>` (custom delete limit)
     pub policy: String,
 
     #[arg(long)]
@@ -1675,7 +1689,7 @@ pub async fn run_roots_command(
                             openboxsync_core::db::BackupDeletePolicy::parse(raw_pol).ok_or_else(
                                 || {
                                     anyhow::anyhow!(
-                                        "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `keep-on-box`, or `limit:<N>`."
+                                        "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, or `limit:<N>`."
                                     )
                                 },
                             )?,
@@ -1748,7 +1762,7 @@ pub async fn run_roots_command(
                 let pol = openboxsync_core::db::BackupDeletePolicy::parse(raw_pol).ok_or_else(
                     || {
                         anyhow::anyhow!(
-                            "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `keep-on-box`, or `limit:<N>`."
+                            "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, or `limit:<N>`."
                         )
                     },
                 )?;
@@ -1968,7 +1982,7 @@ pub async fn run_roots_command(
             let policy = openboxsync_core::db::BackupDeletePolicy::parse(&dp_args.policy)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Invalid backup delete policy '{}'. Use `mirror` (default 50-file guard), `keep-on-box` (append-only archive), or `limit:<N>` (e.g. `limit:500`).",
+                        "Invalid backup delete policy '{}'. Use `mirror` (default 50-file guard), `smart` (up to 5%, max 2000 files; or `smart:<MAX>:<PCT>%`), `keep-on-box` (append-only archive), or `limit:<N>` (e.g. `limit:500`).",
                         dp_args.policy
                     )
                 })?;

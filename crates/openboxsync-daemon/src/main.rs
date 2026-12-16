@@ -1598,6 +1598,25 @@ fn print_status(status: &DaemonStatus) {
     if let Some(ref err) = status.last_error {
         println!("  Last Error:       {err}");
     }
+    let active_cbs: Vec<&openboxsync_core::ipc::CircuitBreakerReport> =
+        if !status.circuit_breakers.is_empty() {
+            status.circuit_breakers.iter().collect()
+        } else {
+            status.circuit_breaker.iter().collect()
+        };
+    if !active_cbs.is_empty() {
+        let scope_note = if !status.paused {
+            " [other folders still syncing]"
+        } else {
+            ""
+        };
+        for cb in active_cbs {
+            println!(
+                "  Circuit Breaker:  '{}' (id={}) paused ({} missing file(s) > limit {}){scope_note}",
+                cb.root_name, cb.sync_root_id, cb.detected_file_deletes, cb.limit
+            );
+        }
+    }
     if !status.move_rejections.is_empty() {
         println!(
             "  Shared Move Notices: {} (Box kept shared item(s) at original location)",
@@ -3891,93 +3910,128 @@ async fn run_circuit_breaker_command(
 ) -> Result<()> {
     let sock = paths.socket_path();
     if args.action == CircuitBreakerResolutionArg::Status {
-        let cb_opt = if is_socket_alive(&sock).await {
+        let mut cbs = if is_socket_alive(&sock).await {
             match IpcClient::send(&sock, &IpcRequest::Status).await? {
-                IpcResponse::Ok(IpcPayload::Status(st)) => st.circuit_breaker,
+                IpcResponse::Ok(IpcPayload::Status(st)) => {
+                    if !st.circuit_breakers.is_empty() {
+                        st.circuit_breakers
+                    } else {
+                        st.circuit_breaker.into_iter().collect()
+                    }
+                }
                 IpcResponse::Error { code, message } => bail!("[{code}] {message}"),
                 other => bail!("unexpected status response: {other:?}"),
             }
         } else {
             let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
-            openboxsync_core::ipc::load_circuit_breaker_report(&store)
+            openboxsync_core::ipc::load_circuit_breaker_reports(&store)
         };
+        if let Some(filter_id) = args.root_id {
+            cbs.retain(|cb| cb.sync_root_id == filter_id);
+        }
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&cb_opt)?);
+            println!("{}", serde_json::to_string_pretty(&cbs)?);
             return Ok(());
         }
-        let Some(cb) = cb_opt else {
+        if cbs.is_empty() {
             println!("No active mass-deletion circuit breaker pause.");
             return Ok(());
-        };
+        }
         let cmd = if system_mode {
             "sudo openboxsync --system"
         } else {
             "openboxsync"
         };
-        println!(
-            "Active Mass-Deletion Circuit Breaker on '{}' (root_id={}):",
-            cb.root_name, cb.sync_root_id
-        );
-        println!(
-            "  Missing Files:    {} (limit={}, total_size={})",
-            cb.detected_file_deletes,
-            cb.limit,
-            format_human_bytes(cb.total_bytes)
-        );
-        if cb.already_deleted_before_trip > 0 {
+        for (idx, cb) in cbs.iter().enumerate() {
+            if idx > 0 {
+                println!();
+            }
             println!(
-                "  Prior Slices:     {} file(s) already deleted before tripping",
-                cb.already_deleted_before_trip
+                "Active Mass-Deletion Circuit Breaker on '{}' (root_id={}):",
+                cb.root_name, cb.sync_root_id
             );
-        }
-        println!("  Local Path:       {}", cb.local_root_path);
-        println!("  Tripped At:       {}", cb.tripped_at);
-        if !cb.folder_summaries.is_empty() {
-            println!("  Affected Folders:");
-            for grp in cb.folder_summaries.iter().take(20) {
+            println!(
+                "  Missing Files:    {} (limit={}, total_size={})",
+                cb.detected_file_deletes,
+                cb.limit,
+                format_human_bytes(cb.total_bytes)
+            );
+            if cb.already_deleted_before_trip > 0 {
                 println!(
-                    "    - {} ({} file(s), {})",
-                    grp.folder_path,
-                    grp.file_count,
-                    format_human_bytes(grp.total_bytes)
+                    "  Prior Slices:     {} file(s) already deleted before tripping",
+                    cb.already_deleted_before_trip
                 );
             }
-        }
-        if !cb.sample_paths.is_empty() {
-            println!("  Sample Missing Paths:");
-            for p in cb.sample_paths.iter().take(15) {
-                println!("    - {p}");
+            println!("  Local Path:       {}", cb.local_root_path);
+            println!("  Tripped At:       {}", cb.tripped_at);
+            if !cb.folder_summaries.is_empty() {
+                println!("  Affected Folders:");
+                for grp in cb.folder_summaries.iter().take(20) {
+                    println!(
+                        "    - {} ({} file(s), {})",
+                        grp.folder_path,
+                        grp.file_count,
+                        format_human_bytes(grp.total_bytes)
+                    );
+                }
             }
+            if !cb.sample_paths.is_empty() {
+                println!("  Sample Missing Paths:");
+                for p in cb.sample_paths.iter().take(15) {
+                    println!("    - {p}");
+                }
+            }
+            println!("  Next Steps:");
+            println!(
+                "    - Approve deletes on Box:      {cmd} circuit-breaker approve --root-id {}",
+                cb.sync_root_id
+            );
+            println!(
+                "    - Restore missing files:       {cmd} circuit-breaker restore --root-id {}",
+                cb.sync_root_id
+            );
+            println!(
+                "    - Keep on Box & skip paths:    {cmd} circuit-breaker skip --root-id {}",
+                cb.sync_root_id
+            );
+            println!(
+                "    - Smart size-aware guard:      {cmd} roots set-delete-policy {} smart",
+                cb.sync_root_id
+            );
+            println!(
+                "    - Archive backup (no deletes): {cmd} roots set-delete-policy {} keep-on-box",
+                cb.sync_root_id
+            );
         }
-        println!("  Next Steps:");
-        println!(
-            "    - Approve deletes on Box:      {cmd} circuit-breaker approve --root-id {}",
-            cb.sync_root_id
-        );
-        println!(
-            "    - Restore missing files:       {cmd} circuit-breaker restore --root-id {}",
-            cb.sync_root_id
-        );
-        println!(
-            "    - Keep on Box & skip paths:    {cmd} circuit-breaker skip --root-id {}",
-            cb.sync_root_id
-        );
-        println!(
-            "    - Archive backup (no deletes): {cmd} roots set-delete-policy {} keep-on-box",
-            cb.sync_root_id
-        );
         return Ok(());
     }
 
     let target_root_id = match args.root_id {
         Some(id) => id,
         None => match IpcClient::send(&sock, &IpcRequest::Status).await? {
-            IpcResponse::Ok(IpcPayload::Status(st)) => match st.circuit_breaker {
-                Some(cb) => cb.sync_root_id,
-                None => bail!(
-                    "No active circuit breaker report found; pass --root-id <ID> explicitly if needed"
-                ),
-            },
+            IpcResponse::Ok(IpcPayload::Status(st)) => {
+                let cbs: Vec<_> = if !st.circuit_breakers.is_empty() {
+                    st.circuit_breakers
+                } else {
+                    st.circuit_breaker.into_iter().collect()
+                };
+                if cbs.len() > 1 {
+                    let list: Vec<String> = cbs
+                        .iter()
+                        .map(|cb| format!("{} (id={})", cb.root_name, cb.sync_root_id))
+                        .collect();
+                    bail!(
+                        "Multiple folders have active safety pauses ({}); pass --root-id <ID> explicitly",
+                        list.join(", ")
+                    );
+                }
+                match cbs.into_iter().next() {
+                    Some(cb) => cb.sync_root_id,
+                    None => bail!(
+                        "No active circuit breaker report found; pass --root-id <ID> explicitly if needed"
+                    ),
+                }
+            }
             IpcResponse::Error { code, message } => bail!("[{code}] {message}"),
             other => bail!("unexpected status response: {other:?}"),
         },
@@ -5148,6 +5202,23 @@ mod tests {
         };
         assert!(matches!(
             dp_args.action,
+            RootsSubcommand::SetDeletePolicy(_)
+        ));
+
+        let p_smart_dp = Cli::try_parse_from([
+            "openboxsync",
+            "--system",
+            "roots",
+            "set-delete-policy",
+            "1",
+            "smart:2000:5%",
+        ])
+        .unwrap();
+        let Some(Commands::Roots(smart_dp_args)) = p_smart_dp.command else {
+            panic!("expected Roots smart set-delete-policy");
+        };
+        assert!(matches!(
+            smart_dp_args.action,
             RootsSubcommand::SetDeletePolicy(_)
         ));
 

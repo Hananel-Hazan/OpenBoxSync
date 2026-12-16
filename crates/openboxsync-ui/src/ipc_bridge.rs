@@ -3523,6 +3523,7 @@ sleep 60
                                     warnings: Vec::new(),
                                     recovery_issues: Vec::new(),
                                     circuit_breaker: None,
+                                    circuit_breakers: Vec::new(),
                                     move_rejections: Vec::new(),
                                     update_status: None,
                                     transfer_settings: None,

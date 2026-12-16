@@ -123,44 +123,76 @@ impl DaemonController {
         ))
     }
 
-    pub(super) async fn evaluate_circuit_breaker_async(&self) -> CircuitBreakerValidity {
+    pub(super) async fn evaluate_all_circuit_breakers_async(&self) -> Vec<CircuitBreakerValidity> {
         let store = Arc::clone(&self.store);
         let default_limit = self.reconcile_policy.max_local_deletes_per_batch;
         tokio::task::spawn_blocking(move || {
-            evaluate_persisted_circuit_breaker(&store, default_limit)
+            evaluate_all_persisted_circuit_breakers(&store, default_limit)
         })
         .await
-        .unwrap_or(CircuitBreakerValidity::None)
+        .unwrap_or_default()
     }
 
-    /// Re-evaluates any persisted mass-deletion circuit breaker against current roots, deletion
+    /// Evaluates all persisted circuit breakers, clears stale ones in SQLite + activity log, and
+    /// returns `(active_reports_with_effective_limit, cleared_reasons)`.
+    pub(super) async fn sweep_and_partition_circuit_breakers(
+        &self,
+        log_context: &str,
+    ) -> (Vec<(CircuitBreakerReport, usize, usize)>, Vec<String>) {
+        let all = self.evaluate_all_circuit_breakers_async().await;
+        let mut active = Vec::new();
+        let mut cleared_reasons = Vec::new();
+        for validity in all {
+            match validity {
+                CircuitBreakerValidity::StillActive {
+                    report,
+                    remaining_missing_files,
+                    effective_limit,
+                } => {
+                    active.push((report, remaining_missing_files, effective_limit));
+                }
+                CircuitBreakerValidity::Stale { report, reason } => {
+                    let _ = clear_circuit_breaker_report_for_root(&self.store, report.sync_root_id);
+                    tracing::info!(
+                        root_id = report.sync_root_id,
+                        root = %report.root_name,
+                        reason = %reason,
+                        context = log_context,
+                        "automatically cleared outdated mass-deletion safety pause"
+                    );
+                    let _ = self.store.log_activity(&NewActivityEntry {
+                        level: ActivityLevel::Info,
+                        category: "circuit_breaker_auto_cleared".to_string(),
+                        sync_root_id: Some(report.sync_root_id),
+                        box_id: None,
+                        rel_path: None,
+                        message: format!("Cleared outdated safety pause ({log_context}): {reason}"),
+                        details_json: None,
+                    });
+                    cleared_reasons.push(reason);
+                }
+                CircuitBreakerValidity::None => {}
+            }
+        }
+        (active, cleared_reasons)
+    }
+
+    /// Re-evaluates all persisted mass-deletion circuit breakers against current roots, deletion
     /// policies, ignore rules, and disk state. Automatically clears outdated pauses and resumes
-    /// syncing when the daemon was paused solely for that stale safety stop.
+    /// syncing whenever the daemon was globally paused solely for cleared/non-global pauses.
     pub(super) async fn reconcile_circuit_breaker_state(&self) -> Option<String> {
-        let CircuitBreakerValidity::Stale { report, reason } =
-            self.evaluate_circuit_breaker_async().await
-        else {
+        let (active, cleared_reasons) = self
+            .sweep_and_partition_circuit_breakers("policy/state change")
+            .await;
+        if cleared_reasons.is_empty() {
             return None;
-        };
-        let _ = clear_circuit_breaker_report(&self.store);
-        tracing::info!(
-            root_id = report.sync_root_id,
-            root = %report.root_name,
-            reason = %reason,
-            "automatically cleared outdated mass-deletion safety pause"
-        );
-        let _ = self.store.log_activity(&NewActivityEntry {
-            level: ActivityLevel::Info,
-            category: "circuit_breaker_auto_cleared".to_string(),
-            sync_root_id: Some(report.sync_root_id),
-            box_id: None,
-            rel_path: None,
-            message: format!("Cleared outdated safety pause: {reason}"),
-            details_json: None,
-        });
+        }
+        let active_ids: Vec<i64> = active.iter().map(|(r, _, _)| r.sync_root_id).collect();
+        let globally_paused = should_globally_pause_for_circuit_breakers(&self.store, &active_ids);
         let unpaused = {
             let mut st = self.state.lock().await;
-            if !st.user_paused
+            if !globally_paused
+                && !st.user_paused
                 && !st.pacing_paused
                 && st.recovery_issues.is_empty()
                 && st.paused
@@ -184,9 +216,13 @@ impl DaemonController {
             let _ = self.sync_online_only_mounts().await;
             self.ops.wake();
             self.pacing_wake.notify_one();
-            self.refresh_tray().await;
+        } else if !globally_paused {
+            // Unpaused a previously-isolated root while sibling roots were already syncing.
+            self.ops.wake();
         }
-        Some(reason)
+        self.reconcile_alert_incidents().await;
+        self.refresh_tray().await;
+        Some(cleared_reasons.join("; "))
     }
 
     pub(super) async fn record_sync_error(&self, err_msg: String) {
@@ -247,32 +283,67 @@ impl DaemonController {
                 limit,
                 ..
             } => {
-                tracing::error!(
-                    root_id,
-                    detected_file_deletes,
-                    limit,
-                    "mass deletion circuit breaker tripped; pausing sync pending user review"
-                );
-                self.executor.pause();
-                {
-                    let mut st = self.state.lock().await;
-                    st.paused = true;
-                    st.phase = DaemonPhase::Error;
-                    st.last_error = Some(format!(
-                        "Mass deletion circuit breaker tripped ({detected_file_deletes} deletes > limit {limit})"
-                    ));
+                let root_name = self
+                    .store
+                    .get_sync_root(root_id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.name)
+                    .unwrap_or_else(|| format!("root #{root_id}"));
+                let active_ids: Vec<i64> = load_circuit_breaker_reports(&self.store)
+                    .into_iter()
+                    .map(|r| r.sync_root_id)
+                    .collect();
+                let pause_globally =
+                    should_globally_pause_for_circuit_breakers(&self.store, &active_ids);
+                if pause_globally {
+                    tracing::error!(
+                        root_id,
+                        root = %root_name,
+                        detected_file_deletes,
+                        limit,
+                        "mass deletion circuit breaker tripped; pausing sync pending user review"
+                    );
+                    self.executor.pause();
+                    {
+                        let mut st = self.state.lock().await;
+                        st.paused = true;
+                        st.phase = DaemonPhase::Error;
+                        st.last_error = Some(format!(
+                            "Mass deletion circuit breaker tripped ({detected_file_deletes} deletes > limit {limit})"
+                        ));
+                    }
+                    self.notifier
+                        .notify(
+                            "OpenBoxSync Paused — Mass Deletion Blocked",
+                            &format!(
+                                "Blocked {detected_file_deletes} local deletions in '{root_name}' (limit {limit}). Review before resuming."
+                            ),
+                            NotificationUrgency::Critical,
+                        )
+                        .await;
+                    self.reconcile_alert_incidents().await;
+                    self.reclaim_idle_memory().await;
+                } else {
+                    tracing::error!(
+                        root_id,
+                        root = %root_name,
+                        detected_file_deletes,
+                        limit,
+                        "mass deletion circuit breaker tripped; pausing ONLY affected root while healthy sibling roots continue syncing"
+                    );
+                    self.notifier
+                        .notify(
+                            &format!("OpenBoxSync — '{root_name}' Paused (Mass Deletion Blocked)"),
+                            &format!(
+                                "Blocked {detected_file_deletes} local deletions in '{root_name}' (limit {limit}). Other synced folders continue running normally."
+                            ),
+                            NotificationUrgency::Critical,
+                        )
+                        .await;
+                    self.reconcile_alert_incidents().await;
                 }
-                self.notifier
-                    .notify(
-                        "OpenBoxSync Paused — Mass Deletion Blocked",
-                        &format!(
-                            "Blocked {detected_file_deletes} local deletions (limit {limit}). Review before resuming."
-                        ),
-                        NotificationUrgency::Critical,
-                    )
-                    .await;
-                self.reconcile_alert_incidents().await;
-                self.reclaim_idle_memory().await;
+                self.refresh_tray().await;
                 0
             }
         }
@@ -582,14 +653,39 @@ fn reconcile_alert_incidents_sync(
         }
     }
 
-    // 3. CircuitBreakerTripped
-    let cb_key = AlertIncidentKind::CircuitBreakerTripped.global_key();
-    let cb_active = match evaluate_persisted_circuit_breaker(store, default_cb_limit) {
-        CircuitBreakerValidity::StillActive {
+    // 3. CircuitBreakerTripped (per-root isolated safety pauses)
+    let legacy_cb_key = AlertIncidentKind::CircuitBreakerTripped.global_key();
+    if store
+        .resolve_alert_incident(&legacy_cb_key, now)
+        .unwrap_or(false)
+    {
+        touched = true;
+    }
+    let mut active_cb_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let all_cb_validities = evaluate_all_persisted_circuit_breakers(store, default_cb_limit);
+    let enabled_sync_roots_count = store
+        .list_sync_roots()
+        .map(|rs| {
+            rs.into_iter()
+                .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
+                .count()
+        })
+        .unwrap_or(1);
+    let active_cb_count = all_cb_validities
+        .iter()
+        .filter(|v| matches!(v, CircuitBreakerValidity::StillActive { .. }))
+        .count();
+    let siblings_still_syncing = active_cb_count > 0 && active_cb_count < enabled_sync_roots_count;
+
+    for validity in all_cb_validities {
+        if let CircuitBreakerValidity::StillActive {
             report,
             effective_limit,
             ..
-        } => {
+        } = validity
+        {
+            let cb_key = AlertIncidentKind::CircuitBreakerTripped.root_key(report.sync_root_id);
+            active_cb_keys.insert(cb_key.clone());
             let folder_summary_text = if report.folder_summaries.is_empty() {
                 String::new()
             } else {
@@ -601,6 +697,11 @@ fn reconcile_alert_incidents_sync(
                     .collect();
                 format!("Affected folders: {}. ", top.join("; "))
             };
+            let sibling_note = if siblings_still_syncing {
+                "Other folders are still syncing normally. "
+            } else {
+                ""
+            };
             let is_backup_root = store
                 .get_sync_root(report.sync_root_id)
                 .ok()
@@ -608,14 +709,14 @@ fn reconcile_alert_incidents_sync(
                 .is_some_and(|r| r.sync_mode == SyncMode::BackupUploadOnly);
             let backup_hint = if is_backup_root {
                 format!(
-                    " Or switch this backup root to archival mode with `{admin_cmd} roots set-delete-policy {} keep-on-box` (or `limit:<N>`).",
+                    " Or adjust this backup root's delete guard with `{admin_cmd} roots set-delete-policy {} smart` (or `limit:<N>` / `keep-on-box`).",
                     report.sync_root_id
                 )
             } else {
                 String::new()
             };
             let update = AlertIncidentUpdate::new(
-                cb_key.clone(),
+                cb_key,
                 AlertIncidentKind::CircuitBreakerTripped,
                 Some(report.sync_root_id),
                 format!(
@@ -623,21 +724,27 @@ fn reconcile_alert_incidents_sync(
                     report.root_name, report.detected_file_deletes, effective_limit
                 ),
                 format!(
-                    "{folder_summary_text}Review with `{admin_cmd} circuit-breaker status` and choose approve, restore, or skip.{backup_hint}"
+                    "{sibling_note}{folder_summary_text}Review with `{admin_cmd} circuit-breaker status` and choose approve, restore, or skip.{backup_hint}"
                 ),
             );
             if store.upsert_open_alert_incident(&update, now).is_ok() {
                 touched = true;
             }
-            true
         }
-        _ => {
-            if store.resolve_alert_incident(&cb_key, now).unwrap_or(false) {
+    }
+    if let Ok(open_incs) = store.list_open_alert_incidents() {
+        for inc in open_incs {
+            if inc.kind == AlertIncidentKind::CircuitBreakerTripped
+                && !active_cb_keys.contains(&inc.incident_key)
+                && store
+                    .resolve_alert_incident(&inc.incident_key, now)
+                    .unwrap_or(false)
+            {
                 touched = true;
             }
-            false
         }
-    };
+    }
+    let cb_active = !active_cb_keys.is_empty();
 
     // 4. DaemonError (only when phase == Error and NOT solely caused by circuit breaker)
     let err_key = AlertIncidentKind::DaemonError.global_key();
@@ -914,6 +1021,33 @@ pub(super) fn pick_non_colliding_copy_rel_path(root_dir: &Path, desired_rel_path
         }
     }
     norm
+}
+
+/// Returns `true` when every enabled non-`OnlineOnly` sync root is blocked by an active
+/// mass-deletion circuit breaker (including single-root setups), so the daemon should enter
+/// global `Error`/paused mode. When at least one healthy sibling sync root remains, only the
+/// tripped root(s) stay safety-paused so unrelated backup/sync roots keep running normally.
+pub(super) fn should_globally_pause_for_circuit_breakers(
+    store: &StateStore,
+    active_cb_root_ids: &[i64],
+) -> bool {
+    if active_cb_root_ids.is_empty() {
+        return false;
+    }
+    let Ok(roots) = store.list_sync_roots() else {
+        return true;
+    };
+    let enabled_sync_roots: Vec<i64> = roots
+        .into_iter()
+        .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
+        .map(|r| r.id)
+        .collect();
+    if enabled_sync_roots.is_empty() {
+        return true;
+    }
+    enabled_sync_roots
+        .iter()
+        .all(|id| active_cb_root_ids.contains(id))
 }
 
 #[cfg(test)]
