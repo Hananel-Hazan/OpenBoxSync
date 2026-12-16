@@ -82,8 +82,8 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage bandwidth set [--max-upload-kbps <N>] [--max-download-kbps <N>] [--low-freq-interval-secs <S>] [--unlimited] \
   [--schedule-enable | --schedule-disable] \
   [--metered ignore|throttle|pause] [--metered-upload-kbps <N>] [--metered-download-kbps <N>] \
-  [--low-battery ignore|throttle|pause] [--low-battery-pct <5..95>] [--on-battery-always | --on-battery-threshold-only] \
-  [--battery-upload-kbps <N>] [--battery-download-kbps <N>]
+  [--on-battery ignore|throttle|pause] [--on-battery-upload-kbps <N>] [--on-battery-download-kbps <N>] \
+  [--low-battery ignore|throttle|pause] [--low-battery-pct <5..95>] [--low-battery-upload-kbps <N>] [--low-battery-download-kbps <N>]
 ./OpenBoxSync-x86_64.AppImage bandwidth schedule list [--json]
 ./OpenBoxSync-x86_64.AppImage bandwidth schedule add [--preset work-hours|overnight-unlimited | --days every-day|weekdays|weekends --start HH:MM --end HH:MM [--upload-kbps <N>] [--download-kbps <N>] [--pause]] [--label <NAME>] [--json]
 ./OpenBoxSync-x86_64.AppImage bandwidth schedule remove <INDEX> [--json]

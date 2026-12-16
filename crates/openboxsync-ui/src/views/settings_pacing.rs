@@ -351,9 +351,136 @@ pub fn render_settings_pacing_card(ui: &mut egui::Ui, state: &mut UiAppState, br
         ui.separator();
         ui.add_space(density.row_gap());
 
-        // 3. Metered Network & Battery Power rules
-        ui.strong("Metered Network & Laptop Battery");
-        ui.add_space(4.0);
+        // 3. Laptop Power & Metered Network rules (Plugged in vs. On battery vs. Low battery)
+        ui.strong("Laptop Power & Metered Network");
+        muted_text(
+            ui,
+            palette,
+            "When plugged in (AC power) or on a desktop/server, OpenBoxSync uses your Default Speed Limits and active schedule above. You can set separate rules for normal battery use and low battery.",
+        );
+        ui.add_space(6.0);
+
+        // On battery (normal charge) row
+        let prev_on_bat = state.transfer_pacing_ui.policy.on_battery_action;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("On battery (unplugged):");
+            egui::ComboBox::from_id_salt("pacing_on_battery_action")
+                .selected_text(state.transfer_pacing_ui.policy.on_battery_action.label())
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for action in PacingConditionAction::ALL {
+                        ui.selectable_value(
+                            &mut state.transfer_pacing_ui.policy.on_battery_action,
+                            action,
+                            action.label(),
+                        );
+                    }
+                });
+        });
+        if state.transfer_pacing_ui.policy.on_battery_action != prev_on_bat {
+            state.transfer_pacing_ui.dirty = true;
+        }
+        if state.transfer_pacing_ui.policy.on_battery_action == PacingConditionAction::Throttle {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(16.0);
+                ui.label("On-battery upload (KiB/s):");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(
+                            &mut state.transfer_pacing_ui.on_battery_up_input,
+                        )
+                        .desired_width(76.0),
+                    )
+                    .changed()
+                {
+                    state.transfer_pacing_ui.dirty = true;
+                }
+                ui.label("Download (KiB/s):");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(
+                            &mut state.transfer_pacing_ui.on_battery_down_input,
+                        )
+                        .desired_width(76.0),
+                    )
+                    .changed()
+                {
+                    state.transfer_pacing_ui.dirty = true;
+                }
+            });
+        }
+
+        ui.add_space(6.0);
+
+        // Low battery row (independent stricter tier)
+        let prev_low_bat = state.transfer_pacing_ui.policy.low_battery_action;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("On low battery (at or below");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.transfer_pacing_ui.low_battery_pct_input)
+                        .desired_width(38.0),
+                )
+                .changed()
+            {
+                state.transfer_pacing_ui.dirty = true;
+            }
+            ui.label("%):");
+            egui::ComboBox::from_id_salt("pacing_low_battery_action")
+                .selected_text(state.transfer_pacing_ui.policy.low_battery_action.label())
+                .width(190.0)
+                .show_ui(ui, |ui| {
+                    for action in PacingConditionAction::ALL {
+                        ui.selectable_value(
+                            &mut state.transfer_pacing_ui.policy.low_battery_action,
+                            action,
+                            action.label(),
+                        );
+                    }
+                });
+        });
+        if state.transfer_pacing_ui.policy.low_battery_action != prev_low_bat {
+            state.transfer_pacing_ui.dirty = true;
+        }
+        if state.transfer_pacing_ui.policy.on_battery_action == PacingConditionAction::Pause {
+            muted_text(
+                ui,
+                palette,
+                "Note: Sync is already paused whenever unplugged on battery, including low battery.",
+            );
+        } else if state.transfer_pacing_ui.policy.low_battery_action
+            == PacingConditionAction::Throttle
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(16.0);
+                ui.label("Low-battery upload (KiB/s):");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(
+                            &mut state.transfer_pacing_ui.low_battery_up_input,
+                        )
+                        .desired_width(76.0),
+                    )
+                    .changed()
+                {
+                    state.transfer_pacing_ui.dirty = true;
+                }
+                ui.label("Download (KiB/s):");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(
+                            &mut state.transfer_pacing_ui.low_battery_down_input,
+                        )
+                        .desired_width(76.0),
+                    )
+                    .changed()
+                {
+                    state.transfer_pacing_ui.dirty = true;
+                }
+            });
+        }
+
+        ui.add_space(6.0);
 
         // Metered network row
         let prev_metered = state.transfer_pacing_ui.policy.metered_network_action;
@@ -404,88 +531,6 @@ pub fn render_settings_pacing_card(ui: &mut egui::Ui, state: &mut UiAppState, br
                     state.transfer_pacing_ui.dirty = true;
                 }
             });
-        }
-
-        ui.add_space(6.0);
-
-        // Battery row
-        let prev_bat = state.transfer_pacing_ui.policy.low_battery_action;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("On laptop battery power:");
-            egui::ComboBox::from_id_salt("pacing_battery_action")
-                .selected_text(state.transfer_pacing_ui.policy.low_battery_action.label())
-                .width(190.0)
-                .show_ui(ui, |ui| {
-                    for action in PacingConditionAction::ALL {
-                        ui.selectable_value(
-                            &mut state.transfer_pacing_ui.policy.low_battery_action,
-                            action,
-                            action.label(),
-                        );
-                    }
-                });
-        });
-        if state.transfer_pacing_ui.policy.low_battery_action != prev_bat {
-            state.transfer_pacing_ui.dirty = true;
-        }
-        if state.transfer_pacing_ui.policy.low_battery_action != PacingConditionAction::Ignore {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(16.0);
-                if ui
-                    .checkbox(
-                        &mut state.transfer_pacing_ui.policy.on_battery_always_apply,
-                        "Apply anytime unplugged on battery",
-                    )
-                    .changed()
-                {
-                    state.transfer_pacing_ui.dirty = true;
-                }
-                if !state.transfer_pacing_ui.policy.on_battery_always_apply {
-                    ui.label("Trigger at or below:");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(
-                                &mut state.transfer_pacing_ui.low_battery_pct_input,
-                            )
-                            .desired_width(42.0),
-                        )
-                        .changed()
-                    {
-                        state.transfer_pacing_ui.dirty = true;
-                    }
-                    ui.label("% battery");
-                }
-            });
-            if state.transfer_pacing_ui.policy.low_battery_action == PacingConditionAction::Throttle
-            {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(16.0);
-                    ui.label("Battery upload (KiB/s):");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(
-                                &mut state.transfer_pacing_ui.battery_up_input,
-                            )
-                            .desired_width(76.0),
-                        )
-                        .changed()
-                    {
-                        state.transfer_pacing_ui.dirty = true;
-                    }
-                    ui.label("Download (KiB/s):");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(
-                                &mut state.transfer_pacing_ui.battery_down_input,
-                            )
-                            .desired_width(76.0),
-                        )
-                        .changed()
-                    {
-                        state.transfer_pacing_ui.dirty = true;
-                    }
-                });
-            }
         }
 
         ui.add_space(density.row_gap());

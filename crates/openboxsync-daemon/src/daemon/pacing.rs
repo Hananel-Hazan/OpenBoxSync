@@ -157,10 +157,8 @@ impl DaemonController {
         } else if policy.needs_environment_probe() {
             probe_system_pacing_environment(
                 &self.nm_unavailable,
-                policy.metered_network_action
-                    != openboxsync_core::pacing::PacingConditionAction::Ignore,
-                policy.low_battery_action
-                    != openboxsync_core::pacing::PacingConditionAction::Ignore,
+                policy.needs_metered_probe(),
+                policy.needs_battery_probe(),
             )
             .await
         } else {

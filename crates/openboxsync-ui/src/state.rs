@@ -33,8 +33,9 @@ use openboxsync_core::ipc::{
 };
 use openboxsync_core::pacing::{
     parse_hhmm_minute, AdaptivePacingPolicy, BandwidthScheduleRule, ScheduleDays,
-    DEFAULT_BATTERY_DOWNLOAD_KBPS, DEFAULT_BATTERY_UPLOAD_KBPS, DEFAULT_LOW_BATTERY_THRESHOLD_PCT,
-    DEFAULT_METERED_DOWNLOAD_KBPS, DEFAULT_METERED_UPLOAD_KBPS, MAX_BANDWIDTH_SCHEDULE_RULES,
+    DEFAULT_LOW_BATTERY_DOWNLOAD_KBPS, DEFAULT_LOW_BATTERY_THRESHOLD_PCT,
+    DEFAULT_LOW_BATTERY_UPLOAD_KBPS, DEFAULT_METERED_DOWNLOAD_KBPS, DEFAULT_METERED_UPLOAD_KBPS,
+    DEFAULT_ON_BATTERY_DOWNLOAD_KBPS, DEFAULT_ON_BATTERY_UPLOAD_KBPS, MAX_BANDWIDTH_SCHEDULE_RULES,
     MAX_LOW_BATTERY_THRESHOLD_PCT, MIN_LOW_BATTERY_THRESHOLD_PCT,
 };
 use openboxsync_core::paths::AppPaths;
@@ -2024,9 +2025,11 @@ pub struct TransferPacingUiState {
     pub policy: AdaptivePacingPolicy,
     pub metered_up_input: String,
     pub metered_down_input: String,
+    pub on_battery_up_input: String,
+    pub on_battery_down_input: String,
     pub low_battery_pct_input: String,
-    pub battery_up_input: String,
-    pub battery_down_input: String,
+    pub low_battery_up_input: String,
+    pub low_battery_down_input: String,
     pub new_rule_label: String,
     pub new_rule_days: ScheduleDays,
     pub new_rule_start: String,
@@ -2048,9 +2051,11 @@ impl Default for TransferPacingUiState {
             policy: AdaptivePacingPolicy::default(),
             metered_up_input: DEFAULT_METERED_UPLOAD_KBPS.to_string(),
             metered_down_input: DEFAULT_METERED_DOWNLOAD_KBPS.to_string(),
+            on_battery_up_input: DEFAULT_ON_BATTERY_UPLOAD_KBPS.to_string(),
+            on_battery_down_input: DEFAULT_ON_BATTERY_DOWNLOAD_KBPS.to_string(),
             low_battery_pct_input: DEFAULT_LOW_BATTERY_THRESHOLD_PCT.to_string(),
-            battery_up_input: DEFAULT_BATTERY_UPLOAD_KBPS.to_string(),
-            battery_down_input: DEFAULT_BATTERY_DOWNLOAD_KBPS.to_string(),
+            low_battery_up_input: DEFAULT_LOW_BATTERY_UPLOAD_KBPS.to_string(),
+            low_battery_down_input: DEFAULT_LOW_BATTERY_DOWNLOAD_KBPS.to_string(),
             new_rule_label: String::new(),
             new_rule_days: ScheduleDays::Weekdays,
             new_rule_start: "08:00".to_string(),
@@ -2077,9 +2082,11 @@ impl TransferPacingUiState {
         self.policy = dto.pacing.clone();
         self.metered_up_input = dto.pacing.metered_upload_kbps.to_string();
         self.metered_down_input = dto.pacing.metered_download_kbps.to_string();
+        self.on_battery_up_input = dto.pacing.on_battery_upload_kbps.to_string();
+        self.on_battery_down_input = dto.pacing.on_battery_download_kbps.to_string();
         self.low_battery_pct_input = dto.pacing.low_battery_threshold_pct.to_string();
-        self.battery_up_input = dto.pacing.battery_upload_kbps.to_string();
-        self.battery_down_input = dto.pacing.battery_download_kbps.to_string();
+        self.low_battery_up_input = dto.pacing.low_battery_upload_kbps.to_string();
+        self.low_battery_down_input = dto.pacing.low_battery_download_kbps.to_string();
     }
 
     pub fn add_work_hours_preset(&mut self) {
@@ -2159,8 +2166,11 @@ impl TransferPacingUiState {
         let base_down = parse_u64_kbps(&self.base_download_kbps_input, "Default download limit")?;
         let metered_up = parse_u64_kbps(&self.metered_up_input, "Metered upload limit")?;
         let metered_down = parse_u64_kbps(&self.metered_down_input, "Metered download limit")?;
-        let battery_up = parse_u64_kbps(&self.battery_up_input, "Battery upload limit")?;
-        let battery_down = parse_u64_kbps(&self.battery_down_input, "Battery download limit")?;
+        let on_bat_up = parse_u64_kbps(&self.on_battery_up_input, "On-battery upload limit")?;
+        let on_bat_down = parse_u64_kbps(&self.on_battery_down_input, "On-battery download limit")?;
+        let low_bat_up = parse_u64_kbps(&self.low_battery_up_input, "Low-battery upload limit")?;
+        let low_bat_down =
+            parse_u64_kbps(&self.low_battery_down_input, "Low-battery download limit")?;
 
         let bat_pct_trimmed = self.low_battery_pct_input.trim();
         let bat_pct: u8 = bat_pct_trimmed.parse().map_err(|_| {
@@ -2177,9 +2187,11 @@ impl TransferPacingUiState {
         let mut pol = self.policy.clone();
         pol.metered_upload_kbps = metered_up;
         pol.metered_download_kbps = metered_down;
+        pol.on_battery_upload_kbps = on_bat_up;
+        pol.on_battery_download_kbps = on_bat_down;
         pol.low_battery_threshold_pct = bat_pct;
-        pol.battery_upload_kbps = battery_up;
-        pol.battery_download_kbps = battery_down;
+        pol.low_battery_upload_kbps = low_bat_up;
+        pol.low_battery_download_kbps = low_bat_down;
         let normalized = pol.normalized()?;
         Ok((base_up, base_down, normalized))
     }
@@ -5237,6 +5249,10 @@ mod tests {
             low_freq_scan_interval_secs: 86_400,
             pacing: AdaptivePacingPolicy {
                 metered_network_action: openboxsync_core::pacing::PacingConditionAction::Pause,
+                on_battery_action: openboxsync_core::pacing::PacingConditionAction::Throttle,
+                on_battery_upload_kbps: 800,
+                on_battery_download_kbps: 1600,
+                low_battery_action: openboxsync_core::pacing::PacingConditionAction::Pause,
                 low_battery_threshold_pct: 30,
                 ..AdaptivePacingPolicy::default()
             },
@@ -5250,6 +5266,8 @@ mod tests {
         assert!(ui.initialized);
         assert!(!ui.dirty);
         assert_eq!(ui.base_upload_kbps_input, "1500");
+        assert_eq!(ui.on_battery_up_input, "800");
+        assert_eq!(ui.on_battery_down_input, "1600");
         assert_eq!(ui.low_battery_pct_input, "30");
 
         // User edits form -> periodic status poll with `force = false` must NOT clobber draft.
@@ -5282,9 +5300,11 @@ mod tests {
         assert!(ui.build_update_payload().is_err());
 
         ui.low_battery_pct_input = "25".to_string();
+        ui.on_battery_up_input = "600".to_string();
         let (up, down, pol) = ui.build_update_payload().unwrap();
         assert_eq!(up, 750);
         assert_eq!(down, 3000);
+        assert_eq!(pol.on_battery_upload_kbps, 600);
         assert_eq!(pol.low_battery_threshold_pct, 25);
         assert_eq!(pol.schedule_rules.len(), 3);
     }

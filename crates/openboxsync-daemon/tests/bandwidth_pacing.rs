@@ -344,13 +344,13 @@ async fn test_daemon_metered_network_auto_pause_resume_override_and_manual_pause
 }
 
 #[tokio::test]
-async fn test_daemon_low_battery_throttle_and_ac_restore() {
+async fn test_daemon_three_tier_power_ac_battery_low_battery_and_restore() {
     let tmp = TempDir::new().unwrap();
     let server = MockServer::start().await;
     let env_ov = Arc::new(StdMutex::new(Some(SystemPacingEnvironment {
         metered_network: Some(false),
-        on_battery: Some(true),
-        battery_percent: Some(60),
+        on_battery: Some(false),
+        battery_percent: Some(90),
     })));
     let clock_ov = Arc::new(StdMutex::new(Some((Weekday::Thu, 15 * 60))));
 
@@ -363,12 +363,18 @@ async fn test_daemon_low_battery_throttle_and_ac_restore() {
     let handle = start_daemon(cfg).await.unwrap();
     let sock = paths.socket_path();
 
+    // Three distinct laptop power tiers:
+    // 1. Plugged in (AC): 5000 / 10000 KiB/s
+    // 2. On battery (> 25%): throttled to 1024 / 2048 KiB/s
+    // 3. Low battery (<= 25%): auto-paused completely
     let policy = AdaptivePacingPolicy {
-        low_battery_action: PacingConditionAction::Throttle,
+        on_battery_action: PacingConditionAction::Throttle,
+        on_battery_upload_kbps: 1024,
+        on_battery_download_kbps: 2048,
+        low_battery_action: PacingConditionAction::Pause,
         low_battery_threshold_pct: 25,
-        on_battery_always_apply: false,
-        battery_upload_kbps: 256,
-        battery_download_kbps: 512,
+        low_battery_upload_kbps: 256,
+        low_battery_download_kbps: 512,
         ..AdaptivePacingPolicy::default()
     };
     let resp = IpcClient::send(
@@ -386,35 +392,56 @@ async fn test_daemon_low_battery_throttle_and_ac_restore() {
         resp,
         IpcResponse::Ok(IpcPayload::TransferSettings(_))
     ));
-    // 60% battery is above 25% threshold -> full base speed.
+    // 1. Plugged in -> full AC speed, not paused.
     assert_eq!(handle.effective_bandwidth_limits_kbps(), (5000, 10_000));
+    assert!(!handle.status().await.paused);
 
-    // Drop to 20% battery -> throttled to 256/512 KiB/s.
+    // 2. Unplugged at 60% -> normal on-battery throttle (1024/2048), still active (not paused).
+    *env_ov.lock().unwrap() = Some(SystemPacingEnvironment {
+        metered_network: Some(false),
+        on_battery: Some(true),
+        battery_percent: Some(60),
+    });
+    handle.evaluate_pacing_now().await;
+    assert_eq!(handle.effective_bandwidth_limits_kbps(), (1024, 2048));
+    let st_bat = handle.status().await;
+    assert!(!st_bat.paused);
+    let ts_bat = st_bat.transfer_settings.as_ref().unwrap();
+    assert!(!ts_bat.pacing_auto_paused);
+    assert!(ts_bat
+        .pacing_active_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("On battery (60%)")));
+
+    // 3. Battery drops to 20% (<= 25%) -> escalates from throttle to Low-Battery auto-pause!
     *env_ov.lock().unwrap() = Some(SystemPacingEnvironment {
         metered_network: Some(false),
         on_battery: Some(true),
         battery_percent: Some(20),
     });
     handle.evaluate_pacing_now().await;
-    assert_eq!(handle.effective_bandwidth_limits_kbps(), (256, 512));
     let st_low = handle.status().await;
+    assert!(st_low.paused);
+    assert_eq!(st_low.phase, DaemonPhase::Paused);
     let ts_low = st_low.transfer_settings.as_ref().unwrap();
+    assert!(ts_low.pacing_auto_paused);
     assert!(ts_low
         .pacing_active_reason
         .as_deref()
-        .is_some_and(|r| r.contains("20%")));
+        .is_some_and(|r| r.contains("Low battery (20%)")));
 
-    // Plug back into AC power -> full base speed restored immediately.
+    // 4. Plug back into AC power while still at 20% -> immediately auto-resumes full AC speed!
     *env_ov.lock().unwrap() = Some(SystemPacingEnvironment {
         metered_network: Some(false),
         on_battery: Some(false),
         battery_percent: Some(20),
     });
     handle.evaluate_pacing_now().await;
+    let st_ac = handle.status().await;
+    assert!(!st_ac.paused);
+    assert_eq!(st_ac.phase, DaemonPhase::Idle);
     assert_eq!(handle.effective_bandwidth_limits_kbps(), (5000, 10_000));
-    assert!(handle
-        .status()
-        .await
+    assert!(st_ac
         .transfer_settings
         .as_ref()
         .unwrap()
@@ -449,7 +476,7 @@ fn test_cli_bandwidth_schedule_metered_battery_and_config_snapshot_roundtrip() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
 
-    // Configure base limits, metered pause, and battery throttle offline via CLI.
+    // Configure base AC limits, metered pause, on-battery throttle, and low-battery throttle offline via CLI.
     run_cli(&[
         "bandwidth",
         "set",
@@ -459,13 +486,19 @@ fn test_cli_bandwidth_schedule_metered_battery_and_config_snapshot_roundtrip() {
         "4096",
         "--metered",
         "pause",
+        "--on-battery",
+        "throttle",
+        "--on-battery-upload-kbps",
+        "800",
+        "--on-battery-download-kbps",
+        "1600",
         "--low-battery",
         "throttle",
         "--low-battery-pct",
         "25",
-        "--battery-upload-kbps",
+        "--low-battery-upload-kbps",
         "300",
-        "--battery-download-kbps",
+        "--low-battery-download-kbps",
         "600",
     ]);
 
@@ -498,12 +531,18 @@ fn test_cli_bandwidth_schedule_metered_battery_and_config_snapshot_roundtrip() {
         PacingConditionAction::Pause
     );
     assert_eq!(
+        dto.pacing.on_battery_action,
+        PacingConditionAction::Throttle
+    );
+    assert_eq!(dto.pacing.on_battery_upload_kbps, 800);
+    assert_eq!(dto.pacing.on_battery_download_kbps, 1600);
+    assert_eq!(
         dto.pacing.low_battery_action,
         PacingConditionAction::Throttle
     );
     assert_eq!(dto.pacing.low_battery_threshold_pct, 25);
-    assert_eq!(dto.pacing.battery_upload_kbps, 300);
-    assert_eq!(dto.pacing.battery_download_kbps, 600);
+    assert_eq!(dto.pacing.low_battery_upload_kbps, 300);
+    assert_eq!(dto.pacing.low_battery_download_kbps, 600);
     assert!(dto.pacing.schedule_enabled);
     assert_eq!(dto.pacing.schedule_rules.len(), 2);
 

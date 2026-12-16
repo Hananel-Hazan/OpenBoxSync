@@ -22,10 +22,14 @@ pub const DEFAULT_LOW_BATTERY_THRESHOLD_PCT: u8 = 20;
 pub const DEFAULT_METERED_UPLOAD_KBPS: u64 = 512;
 /// Default metered-network download cap when set to `Throttle` (`1024 KiB/s` = 1 MiB/s).
 pub const DEFAULT_METERED_DOWNLOAD_KBPS: u64 = 1024;
-/// Default low-battery upload cap when set to `Throttle` (`1024 KiB/s` = 1 MiB/s).
-pub const DEFAULT_BATTERY_UPLOAD_KBPS: u64 = 1024;
-/// Default low-battery download cap when set to `Throttle` (`2048 KiB/s` = 2 MiB/s).
-pub const DEFAULT_BATTERY_DOWNLOAD_KBPS: u64 = 2048;
+/// Default on-battery (normal charge) upload cap when set to `Throttle` (`1024 KiB/s` = 1 MiB/s).
+pub const DEFAULT_ON_BATTERY_UPLOAD_KBPS: u64 = 1024;
+/// Default on-battery (normal charge) download cap when set to `Throttle` (`2048 KiB/s` = 2 MiB/s).
+pub const DEFAULT_ON_BATTERY_DOWNLOAD_KBPS: u64 = 2048;
+/// Default low-battery upload cap when set to `Throttle` (`256 KiB/s`).
+pub const DEFAULT_LOW_BATTERY_UPLOAD_KBPS: u64 = 256;
+/// Default low-battery download cap when set to `Throttle` (`512 KiB/s`).
+pub const DEFAULT_LOW_BATTERY_DOWNLOAD_KBPS: u64 = 512;
 
 fn default_true() -> bool {
     true
@@ -43,12 +47,20 @@ fn default_low_battery_threshold_pct() -> u8 {
     DEFAULT_LOW_BATTERY_THRESHOLD_PCT
 }
 
-fn default_battery_upload_kbps() -> u64 {
-    DEFAULT_BATTERY_UPLOAD_KBPS
+fn default_on_battery_upload_kbps() -> u64 {
+    DEFAULT_ON_BATTERY_UPLOAD_KBPS
 }
 
-fn default_battery_download_kbps() -> u64 {
-    DEFAULT_BATTERY_DOWNLOAD_KBPS
+fn default_on_battery_download_kbps() -> u64 {
+    DEFAULT_ON_BATTERY_DOWNLOAD_KBPS
+}
+
+fn default_low_battery_upload_kbps() -> u64 {
+    DEFAULT_LOW_BATTERY_UPLOAD_KBPS
+}
+
+fn default_low_battery_download_kbps() -> u64 {
+    DEFAULT_LOW_BATTERY_DOWNLOAD_KBPS
 }
 
 /// Days of the week a [`BandwidthScheduleRule`] applies to.
@@ -290,7 +302,7 @@ pub fn format_minute_hhmm(minute: u16) -> String {
 }
 
 /// Persisted adaptive pacing policy combining time-of-day schedules, metered-network rules, and
-/// laptop battery rules.
+/// three-tier laptop power rules (plugged in AC vs. on battery vs. low battery).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdaptivePacingPolicy {
     #[serde(default)]
@@ -303,16 +315,28 @@ pub struct AdaptivePacingPolicy {
     pub metered_upload_kbps: u64,
     #[serde(default = "default_metered_download_kbps")]
     pub metered_download_kbps: u64,
+    /// Action when unplugged on battery above `low_battery_threshold_pct` (or when battery % is unknown).
+    #[serde(default)]
+    pub on_battery_action: PacingConditionAction,
+    #[serde(default = "default_on_battery_upload_kbps")]
+    pub on_battery_upload_kbps: u64,
+    #[serde(default = "default_on_battery_download_kbps")]
+    pub on_battery_download_kbps: u64,
+    /// Action when unplugged on battery at or below `low_battery_threshold_pct`.
     #[serde(default)]
     pub low_battery_action: PacingConditionAction,
     #[serde(default = "default_low_battery_threshold_pct")]
     pub low_battery_threshold_pct: u8,
-    #[serde(default)]
-    pub on_battery_always_apply: bool,
-    #[serde(default = "default_battery_upload_kbps")]
-    pub battery_upload_kbps: u64,
-    #[serde(default = "default_battery_download_kbps")]
-    pub battery_download_kbps: u64,
+    #[serde(
+        default = "default_low_battery_upload_kbps",
+        alias = "battery_upload_kbps"
+    )]
+    pub low_battery_upload_kbps: u64,
+    #[serde(
+        default = "default_low_battery_download_kbps",
+        alias = "battery_download_kbps"
+    )]
+    pub low_battery_download_kbps: u64,
 }
 
 impl Default for AdaptivePacingPolicy {
@@ -323,11 +347,13 @@ impl Default for AdaptivePacingPolicy {
             metered_network_action: PacingConditionAction::Ignore,
             metered_upload_kbps: DEFAULT_METERED_UPLOAD_KBPS,
             metered_download_kbps: DEFAULT_METERED_DOWNLOAD_KBPS,
+            on_battery_action: PacingConditionAction::Ignore,
+            on_battery_upload_kbps: DEFAULT_ON_BATTERY_UPLOAD_KBPS,
+            on_battery_download_kbps: DEFAULT_ON_BATTERY_DOWNLOAD_KBPS,
             low_battery_action: PacingConditionAction::Ignore,
             low_battery_threshold_pct: DEFAULT_LOW_BATTERY_THRESHOLD_PCT,
-            on_battery_always_apply: false,
-            battery_upload_kbps: DEFAULT_BATTERY_UPLOAD_KBPS,
-            battery_download_kbps: DEFAULT_BATTERY_DOWNLOAD_KBPS,
+            low_battery_upload_kbps: DEFAULT_LOW_BATTERY_UPLOAD_KBPS,
+            low_battery_download_kbps: DEFAULT_LOW_BATTERY_DOWNLOAD_KBPS,
         }
     }
 }
@@ -342,9 +368,17 @@ impl AdaptivePacingPolicy {
         self.schedule_enabled && self.schedule_rules.iter().any(|r| r.enabled)
     }
 
-    pub fn needs_environment_probe(&self) -> bool {
+    pub fn needs_metered_probe(&self) -> bool {
         self.metered_network_action != PacingConditionAction::Ignore
+    }
+
+    pub fn needs_battery_probe(&self) -> bool {
+        self.on_battery_action != PacingConditionAction::Ignore
             || self.low_battery_action != PacingConditionAction::Ignore
+    }
+
+    pub fn needs_environment_probe(&self) -> bool {
+        self.needs_metered_probe() || self.needs_battery_probe()
     }
 
     pub fn normalized(mut self) -> Result<Self, String> {
@@ -469,30 +503,43 @@ pub fn evaluate_effective_pacing(
         }
     }
 
-    // 3. Laptop battery constraint (strictly tightens or pauses when unplugged).
-    let battery_condition_met = env.on_battery == Some(true)
-        && (policy.on_battery_always_apply
-            || env
-                .battery_percent
-                .is_some_and(|pct| pct <= policy.low_battery_threshold_pct));
-    if battery_condition_met {
+    // 3. Three-tier laptop power constraint:
+    //    - Plugged in (AC power / desktop / server): full base or scheduled speed.
+    //    - On battery (unplugged, above low-battery threshold): applies `on_battery_action`.
+    //    - Low battery (unplugged, at or below `low_battery_threshold_pct`): applies the stricter
+    //      of `low_battery_action` and `on_battery_action` (so low battery can pause while normal
+    //      battery throttles, or tighten caps further).
+    if env.on_battery == Some(true) {
+        let is_low_battery = env
+            .battery_percent
+            .is_some_and(|pct| pct <= policy.low_battery_threshold_pct);
         let pct_label = env
             .battery_percent
             .map(|p| format!(" ({p}%)"))
             .unwrap_or_default();
-        match policy.low_battery_action {
-            PacingConditionAction::Ignore => {}
-            PacingConditionAction::Pause => {
-                battery_triggered = true;
-                auto_pause = true;
-                reasons.push(format!("On battery{pct_label} (sync paused)"));
+
+        if is_low_battery && policy.low_battery_action == PacingConditionAction::Pause {
+            battery_triggered = true;
+            auto_pause = true;
+            reasons.push(format!("Low battery{pct_label} (sync paused)"));
+        } else if policy.on_battery_action == PacingConditionAction::Pause {
+            battery_triggered = true;
+            auto_pause = true;
+            reasons.push(format!("On battery{pct_label} (sync paused)"));
+        } else if is_low_battery && policy.low_battery_action == PacingConditionAction::Throttle {
+            battery_triggered = true;
+            if policy.on_battery_action == PacingConditionAction::Throttle {
+                eff_up = combine_strictest_nonzero(eff_up, policy.on_battery_upload_kbps);
+                eff_down = combine_strictest_nonzero(eff_down, policy.on_battery_download_kbps);
             }
-            PacingConditionAction::Throttle => {
-                battery_triggered = true;
-                eff_up = combine_strictest_nonzero(eff_up, policy.battery_upload_kbps);
-                eff_down = combine_strictest_nonzero(eff_down, policy.battery_download_kbps);
-                reasons.push(format!("On battery{pct_label} (throttled)"));
-            }
+            eff_up = combine_strictest_nonzero(eff_up, policy.low_battery_upload_kbps);
+            eff_down = combine_strictest_nonzero(eff_down, policy.low_battery_download_kbps);
+            reasons.push(format!("Low battery{pct_label} (throttled)"));
+        } else if policy.on_battery_action == PacingConditionAction::Throttle {
+            battery_triggered = true;
+            eff_up = combine_strictest_nonzero(eff_up, policy.on_battery_upload_kbps);
+            eff_down = combine_strictest_nonzero(eff_down, policy.on_battery_download_kbps);
+            reasons.push(format!("On battery{pct_label} (throttled)"));
         }
     }
 
@@ -815,11 +862,13 @@ mod tests {
             metered_network_action: PacingConditionAction::Throttle,
             metered_upload_kbps: 512,
             metered_download_kbps: 1024,
+            on_battery_action: PacingConditionAction::Throttle,
+            on_battery_upload_kbps: 1024,
+            on_battery_download_kbps: 2048,
             low_battery_action: PacingConditionAction::Pause,
             low_battery_threshold_pct: 20,
-            on_battery_always_apply: false,
-            battery_upload_kbps: 1024,
-            battery_download_kbps: 2048,
+            low_battery_upload_kbps: 256,
+            low_battery_download_kbps: 512,
         };
 
         // Daytime weekday with base=10240 -> Work hours rule overrides to 2048/4096.
@@ -867,7 +916,29 @@ mod tests {
         assert!(metered.metered_triggered);
         assert!(!metered.auto_pause);
 
-        // Low battery (18% <= 20%, discharging) triggers Pause.
+        // Normal battery (65% > 20%, discharging) triggers On-Battery Throttle (1024/2048), NOT Pause!
+        let normal_batt = evaluate_effective_pacing(
+            0,
+            0,
+            &policy,
+            SystemPacingEnvironment {
+                metered_network: Some(false),
+                on_battery: Some(true),
+                battery_percent: Some(65),
+            },
+            Weekday::Sat,
+            14 * 60,
+        );
+        assert!(!normal_batt.auto_pause);
+        assert!(normal_batt.battery_triggered);
+        assert_eq!(normal_batt.effective_upload_kbps, 1024);
+        assert_eq!(normal_batt.effective_download_kbps, 2048);
+        assert!(normal_batt
+            .active_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("On battery (65%)")));
+
+        // Low battery (18% <= 20%, discharging) escalates from On-Battery Throttle to Low-Battery Pause.
         let low_batt = evaluate_effective_pacing(
             0,
             0,
@@ -882,8 +953,12 @@ mod tests {
         );
         assert!(low_batt.auto_pause);
         assert!(low_batt.battery_triggered);
+        assert!(low_batt
+            .active_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Low battery (18%)")));
 
-        // Battery at 18% while PLUGGED IN does NOT trigger Pause!
+        // Battery at 18% while PLUGGED IN (AC power) triggers NEITHER battery tier!
         let charging = evaluate_effective_pacing(
             0,
             0,
@@ -898,6 +973,27 @@ mod tests {
         );
         assert!(!charging.auto_pause);
         assert!(!charging.battery_triggered);
+        assert_eq!(charging.effective_upload_kbps, 0);
+        assert_eq!(charging.effective_download_kbps, 0);
+
+        // Low battery set to Throttle tightens strictly below On-Battery Throttle.
+        let mut dual_throttle = policy.clone();
+        dual_throttle.low_battery_action = PacingConditionAction::Throttle;
+        let low_throttled = evaluate_effective_pacing(
+            0,
+            0,
+            &dual_throttle,
+            SystemPacingEnvironment {
+                metered_network: Some(false),
+                on_battery: Some(true),
+                battery_percent: Some(15),
+            },
+            Weekday::Sat,
+            14 * 60,
+        );
+        assert!(!low_throttled.auto_pause);
+        assert_eq!(low_throttled.effective_upload_kbps, 256);
+        assert_eq!(low_throttled.effective_download_kbps, 512);
 
         // Overlapping weekday rule with stricter cap wins over looser cap.
         policy.schedule_rules.push(BandwidthScheduleRule {

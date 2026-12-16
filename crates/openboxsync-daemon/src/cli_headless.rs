@@ -2886,29 +2886,33 @@ pub struct BandwidthSetArgs {
     #[arg(long)]
     pub metered_download_kbps: Option<u64>,
 
-    /// Behavior on battery power: `ignore`, `throttle`, or `pause`
+    /// Behavior when unplugged on normal battery (above `--low-battery-pct`): `ignore`, `throttle`, or `pause`
+    #[arg(long, value_enum)]
+    pub on_battery: Option<PacingConditionActionArg>,
+
+    /// Upload cap in KiB/s when `--on-battery throttle` is active (`0` = unlimited)
+    #[arg(long)]
+    pub on_battery_upload_kbps: Option<u64>,
+
+    /// Download cap in KiB/s when `--on-battery throttle` is active (`0` = unlimited)
+    #[arg(long)]
+    pub on_battery_download_kbps: Option<u64>,
+
+    /// Behavior when unplugged on low battery (at or below `--low-battery-pct`): `ignore`, `throttle`, or `pause`
     #[arg(long, value_enum)]
     pub low_battery: Option<PacingConditionActionArg>,
 
-    /// Battery percentage threshold (`5..=95`, default `20`) for `--low-battery` when threshold mode is active
+    /// Battery percentage threshold (`5..=95`, default `20`) that triggers `--low-battery`
     #[arg(long)]
     pub low_battery_pct: Option<u8>,
 
-    /// Apply `--low-battery` whenever discharging on battery (regardless of battery percentage)
-    #[arg(long, conflicts_with = "on_battery_threshold_only")]
-    pub on_battery_always: bool,
-
-    /// Apply `--low-battery` only when discharging at or below `--low-battery-pct`
-    #[arg(long, conflicts_with = "on_battery_always")]
-    pub on_battery_threshold_only: bool,
-
     /// Upload cap in KiB/s when `--low-battery throttle` is active (`0` = unlimited)
-    #[arg(long)]
-    pub battery_upload_kbps: Option<u64>,
+    #[arg(long, alias = "battery-upload-kbps")]
+    pub low_battery_upload_kbps: Option<u64>,
 
     /// Download cap in KiB/s when `--low-battery throttle` is active (`0` = unlimited)
-    #[arg(long)]
-    pub battery_download_kbps: Option<u64>,
+    #[arg(long, alias = "battery-download-kbps")]
+    pub low_battery_download_kbps: Option<u64>,
 
     #[arg(long)]
     pub json: bool,
@@ -3016,12 +3020,13 @@ pub async fn run_bandwidth_command(
                 || set_args.metered.is_some()
                 || set_args.metered_upload_kbps.is_some()
                 || set_args.metered_download_kbps.is_some()
+                || set_args.on_battery.is_some()
+                || set_args.on_battery_upload_kbps.is_some()
+                || set_args.on_battery_download_kbps.is_some()
                 || set_args.low_battery.is_some()
                 || set_args.low_battery_pct.is_some()
-                || set_args.on_battery_always
-                || set_args.on_battery_threshold_only
-                || set_args.battery_upload_kbps.is_some()
-                || set_args.battery_download_kbps.is_some();
+                || set_args.low_battery_upload_kbps.is_some()
+                || set_args.low_battery_download_kbps.is_some();
 
             if up.is_none() && down.is_none() && interval.is_none() && !has_pacing_flag {
                 bail!(
@@ -3047,6 +3052,15 @@ pub async fn run_bandwidth_command(
                 if let Some(v) = set_args.metered_download_kbps {
                     pol.metered_download_kbps = v;
                 }
+                if let Some(act) = set_args.on_battery {
+                    pol.on_battery_action = act.into();
+                }
+                if let Some(v) = set_args.on_battery_upload_kbps {
+                    pol.on_battery_upload_kbps = v;
+                }
+                if let Some(v) = set_args.on_battery_download_kbps {
+                    pol.on_battery_download_kbps = v;
+                }
                 if let Some(act) = set_args.low_battery {
                     pol.low_battery_action = act.into();
                 }
@@ -3062,17 +3076,11 @@ pub async fn run_bandwidth_command(
                     }
                     pol.low_battery_threshold_pct = pct;
                 }
-                if set_args.on_battery_always {
-                    pol.on_battery_always_apply = true;
+                if let Some(v) = set_args.low_battery_upload_kbps {
+                    pol.low_battery_upload_kbps = v;
                 }
-                if set_args.on_battery_threshold_only {
-                    pol.on_battery_always_apply = false;
-                }
-                if let Some(v) = set_args.battery_upload_kbps {
-                    pol.battery_upload_kbps = v;
-                }
-                if let Some(v) = set_args.battery_download_kbps {
-                    pol.battery_download_kbps = v;
+                if let Some(v) = set_args.low_battery_download_kbps {
+                    pol.low_battery_download_kbps = v;
                 }
                 Some(pol)
             } else {
@@ -3612,21 +3620,38 @@ fn print_transfer_settings(dto: &TransferSettingsDto, as_json: bool) -> Result<(
     };
     println!("  Metered Network Rule:   {metered_desc}");
 
-    let battery_scope = if dto.pacing.on_battery_always_apply {
-        "anytime on battery".to_string()
-    } else {
-        format!("battery <= {}%", dto.pacing.low_battery_threshold_pct)
-    };
-    let battery_desc = match dto.pacing.low_battery_action {
-        PacingConditionAction::Ignore => "Ignore".to_string(),
-        PacingConditionAction::Pause => format!("Pause sync ({battery_scope})"),
+    let on_battery_desc = match dto.pacing.on_battery_action {
+        PacingConditionAction::Ignore => "Ignore (same as plugged in)".to_string(),
+        PacingConditionAction::Pause => "Pause sync".to_string(),
         PacingConditionAction::Throttle => format!(
-            "Throttle ({battery_scope}; up={}, down={})",
-            fmt_kbps_label(dto.pacing.battery_upload_kbps),
-            fmt_kbps_label(dto.pacing.battery_download_kbps)
+            "Throttle (up={}, down={})",
+            fmt_kbps_label(dto.pacing.on_battery_upload_kbps),
+            fmt_kbps_label(dto.pacing.on_battery_download_kbps)
         ),
     };
-    println!("  Battery Rule:           {battery_desc}");
+    println!("  On Battery Rule:        {on_battery_desc}");
+
+    let low_battery_desc = match dto.pacing.low_battery_action {
+        PacingConditionAction::Ignore => {
+            format!(
+                "Ignore (at or below {}%)",
+                dto.pacing.low_battery_threshold_pct
+            )
+        }
+        PacingConditionAction::Pause => {
+            format!(
+                "Pause sync (at or below {}%)",
+                dto.pacing.low_battery_threshold_pct
+            )
+        }
+        PacingConditionAction::Throttle => format!(
+            "Throttle (at or below {}%; up={}, down={})",
+            dto.pacing.low_battery_threshold_pct,
+            fmt_kbps_label(dto.pacing.low_battery_upload_kbps),
+            fmt_kbps_label(dto.pacing.low_battery_download_kbps)
+        ),
+    };
+    println!("  Low Battery Rule:       {low_battery_desc}");
     print_schedule_rules(&dto.pacing);
     Ok(())
 }
