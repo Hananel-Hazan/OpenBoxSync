@@ -1,11 +1,13 @@
 name: Cross-Platform CI Gate
 
+# Automated cross-platform Linux, KF6, and Windows checks run on `v*` release tags
+# in `release.yml`. Run this workflow manually on demand when needed.
 on:
-  push:
-    branches: [main, dev]
-  pull_request:
-    branches: [main, dev]
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
