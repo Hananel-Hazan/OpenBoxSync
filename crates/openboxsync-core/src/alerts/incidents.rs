@@ -612,6 +612,26 @@ pub fn compose_alert_email_message(
     overflow_note: Option<&str>,
     now: DateTime<Utc>,
 ) -> AlertEmailMessage {
+    compose_alert_email_message_with_mode(
+        config,
+        host,
+        incidents,
+        is_reminder,
+        overflow_note,
+        false,
+        now,
+    )
+}
+
+pub fn compose_alert_email_message_with_mode(
+    config: &AlertEmailConfig,
+    host: &str,
+    incidents: &[AlertIncident],
+    is_reminder: bool,
+    overflow_note: Option<&str>,
+    system_mode: bool,
+    now: DateTime<Utc>,
+) -> AlertEmailMessage {
     let has_critical = incidents
         .iter()
         .any(|i| i.severity == AlertIncidentSeverity::Critical);
@@ -682,12 +702,56 @@ pub fn compose_alert_email_message(
         body.push_str(&format!("Note: {note}\n\n"));
     }
 
+    let admin_cmd = if system_mode {
+        "sudo openboxsync --system"
+    } else {
+        "openboxsync"
+    };
+    let status_cmd = if system_mode {
+        "openboxsync status --system"
+    } else {
+        "openboxsync status"
+    };
+    let has_cb = incidents
+        .iter()
+        .any(|i| i.kind == AlertIncidentKind::CircuitBreakerTripped);
+    let has_auth = incidents
+        .iter()
+        .any(|i| i.kind == AlertIncidentKind::AuthRequired);
+    let has_recovery = incidents
+        .iter()
+        .any(|i| i.kind == AlertIncidentKind::PausedNeedsRecovery);
+    let has_conflicts = incidents
+        .iter()
+        .any(|i| i.kind == AlertIncidentKind::ConflictPendingUser);
+
+    body.push_str("Recommended next steps:\n");
+    body.push_str(&format!("- Inspect live sync health:   {status_cmd}\n"));
+    if has_cb {
+        body.push_str(&format!(
+            "- Review blocked deletions:   {admin_cmd} circuit-breaker status\n\
+             - Resolve safety pause:       {admin_cmd} circuit-breaker approve|restore|skip\n"
+        ));
+    }
+    if has_auth {
+        body.push_str(&format!(
+            "- Re-authenticate with Box:   {admin_cmd} auth setup\n"
+        ));
+    }
+    if has_recovery {
+        body.push_str(&format!(
+            "- Inspect recovery issues:    {admin_cmd} recovery status\n"
+        ));
+    }
+    if has_conflicts {
+        body.push_str(&format!(
+            "- Review large conflicts:     {admin_cmd} conflicts list\n"
+        ));
+    }
     body.push_str(&format!(
-        "Recommended next steps:\n\
-         - Inspect live sync health:   openboxsync status\n\
-         - List active alert issues:   openboxsync alerts incidents\n\
-         - Snooze a known issue:       openboxsync alerts ack <KEY> --for 7d\n\
-         - Quiet until issue changes:  openboxsync alerts ack <KEY> --until-changed\n\n\
+        "- List active alert issues:   {admin_cmd} alerts incidents\n\
+         - Snooze a known issue:       {admin_cmd} alerts ack <KEY> --for 7d\n\
+         - Quiet until issue changes:  {admin_cmd} alerts ack <KEY> --until-changed\n\n\
          OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved.\n\n\
          --\n\
          {}\n",
@@ -776,6 +840,19 @@ pub async fn dispatch_due_alert_emails(
     transport_override: Option<Arc<dyn AlertEmailTransport>>,
     now: DateTime<Utc>,
 ) -> Result<AlertDispatchOutcome, AlertDeliveryError> {
+    dispatch_due_alert_emails_with_mode(store, config, host, false, transport_override, now).await
+}
+
+/// Same as [`dispatch_due_alert_emails`], with explicit `system_mode` formatting so headless
+/// `--system` services include `sudo openboxsync --system` commands in alert email instructions.
+pub async fn dispatch_due_alert_emails_with_mode(
+    store: &StateStore,
+    config: &AlertEmailConfig,
+    host: &str,
+    system_mode: bool,
+    transport_override: Option<Arc<dyn AlertEmailTransport>>,
+    now: DateTime<Utc>,
+) -> Result<AlertDispatchOutcome, AlertDeliveryError> {
     if !config.is_verified_and_active() || !store.may_have_pending_alert_work() {
         return Ok(AlertDispatchOutcome::NothingDue);
     }
@@ -821,12 +898,13 @@ pub async fn dispatch_due_alert_emails(
             };
             let keys: Vec<String> = incidents.iter().map(|i| i.incident_key.clone()).collect();
             let delivery_kind = if is_reminder { "reminder" } else { "alert" };
-            let msg = compose_alert_email_message(
+            let msg = compose_alert_email_message_with_mode(
                 config,
                 host,
                 &incidents,
                 is_reminder,
                 overflow_note.as_deref(),
+                system_mode,
                 now,
             );
             match transport.send_email(&msg).await {

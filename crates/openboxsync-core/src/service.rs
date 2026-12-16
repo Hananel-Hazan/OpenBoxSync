@@ -704,6 +704,8 @@ pub struct SystemBackupPublicStatus {
     pub alert_email_verified: Option<bool>,
     #[serde(default)]
     pub open_alert_incidents: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsnoozed_alert_incidents: Option<usize>,
     pub last_sync_at: Option<String>,
     pub updated_at: String,
 }
@@ -896,6 +898,7 @@ impl SystemBackupPublicStatus {
                 .as_ref()
                 .map(|a| a.open_incidents_count)
                 .unwrap_or(0),
+            unsnoozed_alert_incidents: None,
             last_sync_at: status.last_sync_at.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         }
@@ -918,8 +921,9 @@ impl SystemBackupPublicStatus {
         self
     }
 
-    /// Enriches the sanitized snapshot with path-free rolling upload throughput (`bytes/sec`) and
-    /// open alert incident counts grouped strictly by incident kind (zero paths or emails).
+    /// Enriches the sanitized snapshot with path-free rolling upload throughput (`bytes/sec`),
+    /// unsnoozed alert incident count, and open alert incident counts grouped strictly by kind
+    /// (zero paths or emails).
     pub fn with_public_observability(
         mut self,
         upload_bytes_per_sec: Option<u64>,
@@ -929,6 +933,13 @@ impl SystemBackupPublicStatus {
         if !open_incidents_by_kind.is_empty() {
             self.open_alert_incidents_by_kind = Some(open_incidents_by_kind);
         }
+        self
+    }
+
+    /// Sets the number of currently active (unsnoozed) open alert incidents so status output can
+    /// distinguish acknowledged/snoozed incidents from actionable ones.
+    pub fn with_unsnoozed_alert_incidents(mut self, unsnoozed: usize) -> Self {
+        self.unsnoozed_alert_incidents = Some(unsnoozed);
         self
     }
 
@@ -1308,6 +1319,7 @@ mod tests {
             root_name: "home".to_string(),
             local_root_path: "/home".to_string(),
             detected_file_deletes: 563,
+            already_deleted_before_trip: 0,
             total_bytes: 3_600_000,
             limit: 50,
             tripped_at: "2026-12-12T19:39:04Z".to_string(),
@@ -1371,6 +1383,7 @@ mod tests {
             pause_reason: None,
             alert_email_verified: None,
             open_alert_incidents: 0,
+            unsnoozed_alert_incidents: None,
             last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
             updated_at: "2026-12-13T20:00:00Z".to_string(),
         };

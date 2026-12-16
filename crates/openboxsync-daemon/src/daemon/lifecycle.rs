@@ -387,6 +387,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             pause_reason: None,
             alert_email_verified: prev_pub.as_ref().and_then(|p| p.alert_email_verified),
             open_alert_incidents: prev_pub.as_ref().map_or(0, |p| p.open_alert_incidents),
+            unsnoozed_alert_incidents: prev_pub.as_ref().and_then(|p| p.unsnoozed_alert_incidents),
             last_sync_at: prev_pub.and_then(|p| p.last_sync_at),
             updated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         };
@@ -1168,7 +1169,16 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                     _ = interval.tick() => {
                         if last_sla_check.elapsed() >= sla_check_every {
                             last_sla_check = Instant::now();
-                            ctrl_for_alerts.check_backup_sla_overdue().await;
+                            // When a multi-hour or multi-day backup is actively running, reconcile
+                            // full alert incidents (including mid-scan rejected uploads and large
+                            // conflicts) on the 5-minute SLA cadence so admins are alerted promptly
+                            // instead of waiting days for the full root scan to finish. When idle,
+                            // keep the lightweight SLA check only (`0` extra queries when healthy).
+                            if ctrl_for_alerts.ops.status_snapshot().0.is_some() {
+                                ctrl_for_alerts.reconcile_alert_incidents().await;
+                            } else {
+                                ctrl_for_alerts.check_backup_sla_overdue().await;
+                            }
                         }
                         ctrl_for_alerts.run_alert_dispatch_tick().await;
                     }
@@ -2001,7 +2011,7 @@ impl DaemonController {
                 (None, mem_opt) => mem_opt,
             };
 
-            let (open_alert_incidents, _) = store
+            let (open_alert_incidents, unsnoozed_alert_incidents) = store
                 .count_open_alert_incidents(Utc::now())
                 .unwrap_or((0, 0));
             let alert_email_summary = match load_alert_email_config(&paths).ok().flatten() {
@@ -2088,7 +2098,8 @@ impl DaemonController {
                 }
                 pub_status = pub_status
                     .with_backup_telemetry(unit_progress, rejected_by_reason)
-                    .with_public_observability(upload_bytes_per_sec, open_incidents_by_kind);
+                    .with_public_observability(upload_bytes_per_sec, open_incidents_by_kind)
+                    .with_unsnoozed_alert_incidents(unsnoozed_alert_incidents);
                 let _ = pub_status.write_to_app_paths(&paths);
             }
             status

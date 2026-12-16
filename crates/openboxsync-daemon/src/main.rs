@@ -413,6 +413,8 @@ struct UpdateCommandArgs {
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum CircuitBreakerResolutionArg {
+    /// Inspect any active mass-deletion circuit breaker report, affected folders, and sample paths
+    Status,
     /// Confirm the bulk deletion and move those files to Box Trash too (keeps 50-file protection active afterward)
     Approve,
     /// Re-download missing files from Box back onto this PC without deleting anything on Box
@@ -423,7 +425,7 @@ enum CircuitBreakerResolutionArg {
 
 #[derive(Args, Debug)]
 struct CircuitBreakerArgs {
-    /// Resolution action: `approve`, `restore`, or `skip`
+    /// Action: `status`, `approve`, `restore`, or `skip`
     #[arg(value_enum)]
     action: CircuitBreakerResolutionArg,
 
@@ -1144,7 +1146,7 @@ async fn async_main() -> Result<()> {
         }
         Some(Commands::RenameRoot(args)) => Box::pin(run_rename_root_command(&paths, args)).await,
         Some(Commands::CircuitBreaker(args)) => {
-            Box::pin(run_circuit_breaker_command(&paths, args)).await
+            Box::pin(run_circuit_breaker_command(&paths, system_mode, args)).await
         }
         Some(Commands::Ignore(args)) => {
             Box::pin(run_ignore_command(&paths, system_mode, args)).await
@@ -3882,8 +3884,91 @@ fn print_badges_status(dto: &BadgesStatusDto) {
     }
 }
 
-async fn run_circuit_breaker_command(paths: &AppPaths, args: CircuitBreakerArgs) -> Result<()> {
+async fn run_circuit_breaker_command(
+    paths: &AppPaths,
+    system_mode: bool,
+    args: CircuitBreakerArgs,
+) -> Result<()> {
     let sock = paths.socket_path();
+    if args.action == CircuitBreakerResolutionArg::Status {
+        let cb_opt = if is_socket_alive(&sock).await {
+            match IpcClient::send(&sock, &IpcRequest::Status).await? {
+                IpcResponse::Ok(IpcPayload::Status(st)) => st.circuit_breaker,
+                IpcResponse::Error { code, message } => bail!("[{code}] {message}"),
+                other => bail!("unexpected status response: {other:?}"),
+            }
+        } else {
+            let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+            openboxsync_core::ipc::load_circuit_breaker_report(&store)
+        };
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&cb_opt)?);
+            return Ok(());
+        }
+        let Some(cb) = cb_opt else {
+            println!("No active mass-deletion circuit breaker pause.");
+            return Ok(());
+        };
+        let cmd = if system_mode {
+            "sudo openboxsync --system"
+        } else {
+            "openboxsync"
+        };
+        println!(
+            "Active Mass-Deletion Circuit Breaker on '{}' (root_id={}):",
+            cb.root_name, cb.sync_root_id
+        );
+        println!(
+            "  Missing Files:    {} (limit={}, total_size={})",
+            cb.detected_file_deletes,
+            cb.limit,
+            format_human_bytes(cb.total_bytes)
+        );
+        if cb.already_deleted_before_trip > 0 {
+            println!(
+                "  Prior Slices:     {} file(s) already deleted before tripping",
+                cb.already_deleted_before_trip
+            );
+        }
+        println!("  Local Path:       {}", cb.local_root_path);
+        println!("  Tripped At:       {}", cb.tripped_at);
+        if !cb.folder_summaries.is_empty() {
+            println!("  Affected Folders:");
+            for grp in cb.folder_summaries.iter().take(20) {
+                println!(
+                    "    - {} ({} file(s), {})",
+                    grp.folder_path,
+                    grp.file_count,
+                    format_human_bytes(grp.total_bytes)
+                );
+            }
+        }
+        if !cb.sample_paths.is_empty() {
+            println!("  Sample Missing Paths:");
+            for p in cb.sample_paths.iter().take(15) {
+                println!("    - {p}");
+            }
+        }
+        println!("  Next Steps:");
+        println!(
+            "    - Approve deletes on Box:      {cmd} circuit-breaker approve --root-id {}",
+            cb.sync_root_id
+        );
+        println!(
+            "    - Restore missing files:       {cmd} circuit-breaker restore --root-id {}",
+            cb.sync_root_id
+        );
+        println!(
+            "    - Keep on Box & skip paths:    {cmd} circuit-breaker skip --root-id {}",
+            cb.sync_root_id
+        );
+        println!(
+            "    - Archive backup (no deletes): {cmd} roots delete-policy {} keep-on-box",
+            cb.sync_root_id
+        );
+        return Ok(());
+    }
+
     let target_root_id = match args.root_id {
         Some(id) => id,
         None => match IpcClient::send(&sock, &IpcRequest::Status).await? {
@@ -3898,6 +3983,7 @@ async fn run_circuit_breaker_command(paths: &AppPaths, args: CircuitBreakerArgs)
         },
     };
     let recovery = match args.action {
+        CircuitBreakerResolutionArg::Status => unreachable!("handled above"),
         CircuitBreakerResolutionArg::Approve => RecoveryAction::ApproveCircuitBreakerDeletes {
             sync_root_id: target_root_id,
         },
@@ -4796,6 +4882,7 @@ mod tests {
         assert_eq!(rr_args.new_name, "ColdArchive");
 
         for (sub, expected) in [
+            ("status", CircuitBreakerResolutionArg::Status),
             ("approve", CircuitBreakerResolutionArg::Approve),
             ("restore", CircuitBreakerResolutionArg::Restore),
             ("skip", CircuitBreakerResolutionArg::Skip),

@@ -388,6 +388,13 @@ pub struct CircuitBreakerReport {
     pub root_name: String,
     pub local_root_path: String,
     pub detected_file_deletes: usize,
+    /// Number of remote file deletions already executed in earlier streaming slices of the same
+    /// scan before the triggering slice exceeded the remaining safety budget (`0` for single-batch
+    /// trips). Used by [`evaluate_persisted_circuit_breaker`] so cumulative streaming pauses are
+    /// never falsely cleared as stale when the triggering slice alone holds `<= effective_limit`
+    /// remaining missing files.
+    #[serde(default)]
+    pub already_deleted_before_trip: usize,
     pub total_bytes: u64,
     pub limit: usize,
     pub tripped_at: String,
@@ -539,17 +546,31 @@ pub fn evaluate_persisted_circuit_breaker(
         };
     };
 
+    // For cumulative streaming backup trips where `already_deleted_before_trip` files were already
+    // deleted in earlier slices of the same scan, only the remaining budget needs to be exceeded
+    // by still-missing files under `topmost_missing_prefixes` for the safety guard to remain active.
+    let prior_deleted = report.already_deleted_before_trip;
+    let remaining_budget = effective_limit.saturating_sub(prior_deleted);
+    let stop_at = remaining_budget.saturating_add(1);
+
     match store.count_missing_non_ignored_tracked_files_capped(
         root.id,
         root_dir,
         &report.topmost_missing_prefixes,
         &base_ignore,
-        effective_limit.saturating_add(1),
+        stop_at,
     ) {
-        Ok(remaining_missing) if remaining_missing <= effective_limit => {
+        Ok(0) => CircuitBreakerValidity::Stale {
+            reason: format!("No missing tracked files remain in '{}'", root.name),
+            report,
+        },
+        Ok(remaining_missing)
+            if prior_deleted.saturating_add(remaining_missing) <= effective_limit =>
+        {
             CircuitBreakerValidity::Stale {
                 reason: format!(
-                    "Only {remaining_missing} missing tracked file(s) remain in '{}' (limit {effective_limit})",
+                    "Only {} missing tracked file(s) remain in '{}' (limit {effective_limit})",
+                    prior_deleted.saturating_add(remaining_missing),
                     root.name
                 ),
                 report,

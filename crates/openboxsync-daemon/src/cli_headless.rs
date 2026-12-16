@@ -297,16 +297,25 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
             Some(false) => "unverified",
             None => "unknown",
         };
+        let snoozed_suffix = match pub_status.unsnoozed_alert_incidents {
+            Some(unsnoozed) if unsnoozed < pub_status.open_alert_incidents => {
+                format!(", {} snoozed", pub_status.open_alert_incidents - unsnoozed)
+            }
+            _ => String::new(),
+        };
         let incident_detail = match pub_status.open_alert_incidents_by_kind.as_ref() {
             Some(by_kind) if !by_kind.is_empty() => {
                 let parts: Vec<String> = by_kind.iter().map(|(k, v)| format!("{k}={v}")).collect();
                 format!(
-                    "open_incidents={}: {}",
+                    "open_incidents={}{snoozed_suffix}: {}",
                     pub_status.open_alert_incidents,
                     parts.join(", ")
                 )
             }
-            _ => format!("open_incidents={}", pub_status.open_alert_incidents),
+            _ => format!(
+                "open_incidents={}{snoozed_suffix}",
+                pub_status.open_alert_incidents
+            ),
         };
         println!("  Alert Email:      {verified_txt} ({incident_detail})");
     }

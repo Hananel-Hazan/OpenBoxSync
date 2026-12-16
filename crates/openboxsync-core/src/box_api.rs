@@ -535,13 +535,24 @@ enum RateLimitBucket {
 /// and local tests at full speed.
 const INITIAL_UPLOAD_WRITE_MIN_INTERVAL: Duration = Duration::from_millis(255);
 const MAX_UPLOAD_WRITE_MIN_INTERVAL: Duration = Duration::from_millis(1000);
-const UPLOAD_WRITE_LEARNED_FLOOR_CAP: Duration = Duration::from_millis(320);
+/// Upper bound of the single-host Box ~240 uploads/min steady-state pacing regime (`320 ms`).
+/// Floors learned above this ceiling indicate multi-host/shared-account contention (e.g. 2+
+/// servers syncing the same Box account simultaneously) and use proportional floor convergence
+/// up to `UPLOAD_WRITE_LEARNED_FLOOR_CAP` (`1000 ms`) plus faster contention-exit recovery.
+const UPLOAD_WRITE_SINGLE_HOST_FLOOR_CEILING: Duration = Duration::from_millis(320);
+const UPLOAD_WRITE_LEARNED_FLOOR_CAP: Duration = MAX_UPLOAD_WRITE_MIN_INTERVAL;
 const UPLOAD_WRITE_STEP_UP_COOLDOWN: Duration = Duration::from_secs(15);
 const UPLOAD_WRITE_RELAX_AFTER_QUIET: Duration = Duration::from_secs(300);
 const UPLOAD_WRITE_RELAX_STEP_INTERVAL: Duration = Duration::from_secs(120);
 const UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET: Duration = Duration::from_secs(7200);
 const UPLOAD_WRITE_FLOOR_PROBE_MAX_BACKOFF_MULT: u32 = 12; // 12 × 2h = 24h cap
 const UPLOAD_WRITE_PROBE_VERIFY_WINDOW: Duration = Duration::from_secs(1800);
+/// Faster downward probing while `upload_write_learned_floor` is elevated above the single-host
+/// ceiling (`> 320 ms`) due to multi-host contention, so throughput recovers promptly once sibling
+/// hosts finish while still backing off (`15m -> 30m -> 1h -> 2h`) if contention persists.
+const UPLOAD_WRITE_CONTENTION_PROBE_AFTER_QUIET: Duration = Duration::from_secs(900);
+const UPLOAD_WRITE_CONTENTION_PROBE_MAX_BACKOFF_MULT: u32 = 8; // 8 × 15m = 2h cap
+const UPLOAD_WRITE_CONTENTION_PROBE_VERIFY_WINDOW: Duration = Duration::from_secs(600);
 const UPLOAD_WRITE_IDLE_RESET_AFTER: Duration = Duration::from_secs(1800);
 const UPLOAD_WRITE_MIN_RELAX_FLOOR: Duration = Duration::from_millis(50);
 
@@ -950,25 +961,45 @@ impl BoxApiClient {
                 return true;
             }
             // If a recent floor probe survived cleanly past the verification window without
-            // triggering any `429`, commit the lower floor and reset probe backoff to 1x (`2h`).
+            // triggering any `429`, commit the lower floor and reset probe backoff to 1x.
+            let in_contention_regime =
+                guard.upload_write_learned_floor > UPLOAD_WRITE_SINGLE_HOST_FLOOR_CEILING;
+            let verify_window = if in_contention_regime {
+                UPLOAD_WRITE_CONTENTION_PROBE_VERIFY_WINDOW
+            } else {
+                UPLOAD_WRITE_PROBE_VERIFY_WINDOW
+            };
             if guard.upload_write_pre_probe_floor.is_some()
                 && guard
                     .last_upload_write_floor_probe_at
                     .is_some_and(|probe_at| {
-                        now.saturating_duration_since(probe_at) >= UPLOAD_WRITE_PROBE_VERIFY_WINDOW
+                        now.saturating_duration_since(probe_at) >= verify_window
                     })
             {
                 guard.upload_write_pre_probe_floor = None;
                 guard.upload_write_probe_backoff_mult = 1;
             }
-            // Runtime self-adaptation: after an exponentially backed-off quiet window
-            // (`2h -> 4h -> 8h -> 16h -> 24h` on rejected probes) with zero upload-write `429`
-            // responses, gently probe the learned floor down by 5% so future Box quota increases
-            // are discovered automatically without causing 2-hour `429` bounces on 24/7 backups.
+            // Runtime self-adaptation:
+            // - Inside single-host steady regime (`<= 320 ms`), probe gently down by 5% after an
+            //   exponentially backed-off quiet window (`2h -> 4h -> 8h -> 16h -> 24h`) so 24/7
+            //   backups stay virtually 429-free while still discovering Box quota increases.
+            // - Above `320 ms` (multi-host shared-account contention), probe faster (`15m -> 2h`
+            //   backoff, `-10%` per step) so throughput recovers smoothly once sibling hosts stop.
+            let (base_probe_quiet, max_probe_mult) = if in_contention_regime {
+                (
+                    UPLOAD_WRITE_CONTENTION_PROBE_AFTER_QUIET,
+                    UPLOAD_WRITE_CONTENTION_PROBE_MAX_BACKOFF_MULT,
+                )
+            } else {
+                (
+                    UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET,
+                    UPLOAD_WRITE_FLOOR_PROBE_MAX_BACKOFF_MULT,
+                )
+            };
             let probe_backoff = guard
                 .upload_write_probe_backoff_mult
-                .clamp(1, UPLOAD_WRITE_FLOOR_PROBE_MAX_BACKOFF_MULT);
-            let probe_quiet = UPLOAD_WRITE_FLOOR_PROBE_AFTER_QUIET.saturating_mul(probe_backoff);
+                .clamp(1, max_probe_mult);
+            let probe_quiet = base_probe_quiet.saturating_mul(probe_backoff);
             if !guard.upload_write_learned_floor.is_zero()
                 && guard
                     .last_upload_write_429_at
@@ -978,7 +1009,13 @@ impl BoxApiClient {
                     .is_none_or(|prev| now.saturating_duration_since(prev) >= probe_quiet)
             {
                 guard.upload_write_pre_probe_floor = Some(guard.upload_write_learned_floor);
-                let probed_ms = (guard.upload_write_learned_floor.as_millis() as u64) * 19 / 20;
+                let cur_floor_ms = guard.upload_write_learned_floor.as_millis() as u64;
+                let probed_ms = if in_contention_regime {
+                    (cur_floor_ms * 9 / 10)
+                        .max(INITIAL_UPLOAD_WRITE_MIN_INTERVAL.as_millis() as u64)
+                } else {
+                    cur_floor_ms * 19 / 20
+                };
                 guard.upload_write_learned_floor =
                     if probed_ms < UPLOAD_WRITE_MIN_RELAX_FLOOR.as_millis() as u64 {
                         Duration::ZERO
@@ -1073,13 +1110,19 @@ impl BoxApiClient {
                     {
                         guard.next_upload_write_slot = Some(until);
                     }
+                    let verify_window = if guard.upload_write_learned_floor
+                        > UPLOAD_WRITE_SINGLE_HOST_FLOOR_CEILING
+                    {
+                        UPLOAD_WRITE_CONTENTION_PROBE_VERIFY_WINDOW
+                    } else {
+                        UPLOAD_WRITE_PROBE_VERIFY_WINDOW
+                    };
                     let rejected_recent_probe =
                         guard.upload_write_pre_probe_floor.take().filter(|_| {
                             guard
                                 .last_upload_write_floor_probe_at
                                 .is_some_and(|probe_at| {
-                                    now.saturating_duration_since(probe_at)
-                                        < UPLOAD_WRITE_PROBE_VERIFY_WINDOW
+                                    now.saturating_duration_since(probe_at) < verify_window
                                 })
                         });
                     guard.last_upload_write_429_at = Some(now);
@@ -1095,11 +1138,16 @@ impl BoxApiClient {
                                 .max(next_floor.as_millis() as u64 + 10);
                             guard.upload_write_min_interval =
                                 Duration::from_millis(next_ms).min(MAX_UPLOAD_WRITE_MIN_INTERVAL);
+                            let max_mult = if next_floor > UPLOAD_WRITE_SINGLE_HOST_FLOOR_CEILING {
+                                UPLOAD_WRITE_CONTENTION_PROBE_MAX_BACKOFF_MULT
+                            } else {
+                                UPLOAD_WRITE_FLOOR_PROBE_MAX_BACKOFF_MULT
+                            };
                             guard.upload_write_probe_backoff_mult = guard
                                 .upload_write_probe_backoff_mult
                                 .max(1)
                                 .saturating_mul(2)
-                                .min(UPLOAD_WRITE_FLOOR_PROBE_MAX_BACKOFF_MULT);
+                                .min(max_mult);
                             guard.last_upload_write_step_up_at = Some(now);
                         } else if guard.upload_write_min_interval.is_zero() {
                             guard.upload_write_min_interval = INITIAL_UPLOAD_WRITE_MIN_INTERVAL;
@@ -1113,8 +1161,21 @@ impl BoxApiClient {
                             now.saturating_duration_since(prev) >= UPLOAD_WRITE_STEP_UP_COOLDOWN
                         }) {
                             let cur_ms = guard.upload_write_min_interval.as_millis() as u64;
-                            let next_floor = Duration::from_millis(cur_ms.saturating_add(5))
-                                .min(UPLOAD_WRITE_LEARNED_FLOOR_CAP);
+                            // Inside single-host steady bounds (`<= 320 ms`), nudge the learned
+                            // floor tightly (`+5 ms`) to stay close to Box's ~240/min ceiling.
+                            // Above `320 ms` (multi-host shared-account contention), scale floor
+                            // steps proportionally (`+8%`) up to `1000 ms` so competing machines
+                            // converge cleanly in ~6–8 steps instead of colliding every 5 minutes.
+                            let floor_step = if cur_ms
+                                >= UPLOAD_WRITE_SINGLE_HOST_FLOOR_CEILING.as_millis() as u64
+                            {
+                                (cur_ms / 12).max(5)
+                            } else {
+                                5
+                            };
+                            let next_floor =
+                                Duration::from_millis(cur_ms.saturating_add(floor_step))
+                                    .min(UPLOAD_WRITE_LEARNED_FLOOR_CAP);
                             guard.upload_write_learned_floor =
                                 guard.upload_write_learned_floor.max(next_floor);
                             let next_ms = (cur_ms * 115 / 100).max(cur_ms + 10);
@@ -4237,5 +4298,68 @@ mod tests {
             t1.elapsed()
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_multi_host_upload_write_429_converges_above_320ms_and_recovers_on_quiet() {
+        let client = BoxApiClient::new(
+            Arc::new(StaticTestAuth::new("tok", "tok2")),
+            BoxApiConfig::default(),
+        )
+        .expect("client");
+
+        // Simulate sustained multi-host contention (e.g., 2 servers sharing one 240/min Box
+        // account -> ~500 ms each): repeated quota-window 429s must lift the learned floor past
+        // the old 320 ms ceiling cleanly up toward >= 500 ms without clamping at 320 ms.
+        for _ in 0..8 {
+            {
+                let mut guard = client.rate_limit_state.lock().unwrap();
+                guard.last_upload_write_step_up_at = Some(
+                    tokio::time::Instant::now()
+                        .checked_sub(Duration::from_secs(30))
+                        .unwrap_or_else(tokio::time::Instant::now),
+                );
+            }
+            client.record_rate_limit_cooldown_in_bucket(
+                RateLimitBucket::UploadWrite,
+                Duration::from_millis(10),
+                Some(12),
+            );
+        }
+        let contended_floor = {
+            let guard = client.rate_limit_state.lock().unwrap();
+            assert!(
+                guard.upload_write_learned_floor > Duration::from_millis(450),
+                "multi-host contention must lift learned floor above 450 ms (got {:?})",
+                guard.upload_write_learned_floor
+            );
+            assert!(guard.upload_write_learned_floor <= MAX_UPLOAD_WRITE_MIN_INTERVAL);
+            guard.upload_write_learned_floor
+        };
+
+        // Once the competing host finishes, 15 minutes of quiet traffic must probe the elevated
+        // floor downward by 10% (faster than the 2h single-host probe) so throughput recovers.
+        {
+            let mut guard = client.rate_limit_state.lock().unwrap();
+            guard.upload_write_cooldown_until = None;
+            guard.next_upload_write_slot = None;
+            guard.last_upload_write_429_at = Some(
+                tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(960))
+                    .unwrap_or_else(tokio::time::Instant::now),
+            );
+            guard.last_upload_write_floor_probe_at = guard.last_upload_write_429_at;
+            guard.last_upload_write_request_at = Some(tokio::time::Instant::now());
+        }
+        assert!(client.wait_for_upload_write_pacing_slot().await);
+        {
+            let guard = client.rate_limit_state.lock().unwrap();
+            assert!(
+                guard.upload_write_learned_floor < contended_floor,
+                "15m quiet window in multi-host contention regime must probe floor downward ({:?} -> {:?})",
+                contended_floor,
+                guard.upload_write_learned_floor
+            );
+        }
     }
 }

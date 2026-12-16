@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v6";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v7";
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -125,7 +125,7 @@ impl IgnorePresetId {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
             }
             Self::EnvAndSystemCaches => {
-                "Skips reinstallable Conda/Mamba/toolchain installs, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/) and relocated Docker data-roots (engine-id / overlay2+image+containers), ephemeral systemd snap mount units (systemd/system/snap-*.mount), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .cargo/registry/, .gradle/caches/, .m2/repository/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
+                "Skips reinstallable Conda/Mamba/toolchain installs (including uv/pyenv/nvm/sdkman/rustup and user-site Python packages), auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/) and relocated Docker data-roots (engine-id / overlay2+image+containers), ephemeral systemd snap mount units (systemd/system/snap-*.mount), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, sync-client caches (.dropbox.cache/, .dropbox-dist/), remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .yarn/cache/, .bun/install/cache/, go/pkg/mod/, .cargo/registry/, .gradle/caches/, .m2/repository/, .nuget/packages/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
             }
         }
     }
@@ -178,9 +178,15 @@ impl IgnorePresetId {
                 ".cache/",
                 ".vscode-server/",
                 ".antigravity-server/",
+                ".antigravity-hub-server/",
                 ".cursor-server/",
+                ".dropbox-dist/",
+                "**/.dropbox.cache/",
                 ".pnpm-store/",
                 ".npm/",
+                "**/.yarn/cache/",
+                "**/.bun/install/cache/",
+                "**/go/pkg/mod/",
                 ".Trash-*/",
                 "lost+found/",
                 "aquota.user",
@@ -191,6 +197,9 @@ impl IgnorePresetId {
                 "**/systemd/system/*.wants/snap-*.mount",
                 "**/systemd/system/*.wants/snap-*/**/*.mount",
                 "**/.local/share/Trash/",
+                "**/.local/share/uv/python/",
+                "**/.local/share/uv/cache/",
+                "**/.local/lib/python*/site-packages/",
                 "**/.nv/ComputeCache/",
                 "**/.triton/cache/",
                 "**/.nimby/",
@@ -201,10 +210,16 @@ impl IgnorePresetId {
                 "**/.singularity/cache/",
                 "**/.choosenim/toolchains/",
                 "**/.rustup/toolchains/",
+                "**/.pyenv/versions/",
+                "**/.nvm/versions/",
+                "**/.sdkman/candidates/",
                 "**/.cargo/registry/cache/",
                 "**/.cargo/registry/src/",
                 "**/.gradle/caches/",
                 "**/.m2/repository/",
+                "**/.nuget/packages/",
+                "**/.sbt/boot/",
+                "**/.ivy2/cache/",
                 "**/.var/app/*/cache/",
                 "**/.mozilla/firefox/*/cache2/",
                 "**/.vscode/extensions/",
@@ -232,6 +247,7 @@ impl IgnorePresetId {
                 "**/.config/chromium/*/Cache/",
                 "**/.config/chromium/*/Code Cache/",
                 "**/.config/chromium/*/GPUCache/",
+                "**/.config/chromium/*/Service Worker/CacheStorage/",
                 "**/.config/chromium/component_crx_cache/",
                 "**/.config/chromium/Safe Browsing/",
                 "**/.config/chromium/ShaderCache/",
@@ -239,6 +255,7 @@ impl IgnorePresetId {
                 "**/.config/google-chrome/*/Cache/",
                 "**/.config/google-chrome/*/Code Cache/",
                 "**/.config/google-chrome/*/GPUCache/",
+                "**/.config/google-chrome/*/Service Worker/CacheStorage/",
                 "**/.config/google-chrome/component_crx_cache/",
                 "**/.config/google-chrome/Safe Browsing/",
                 "**/.config/google-chrome/ShaderCache/",
@@ -1614,6 +1631,28 @@ build/
                 false,
             ),
             ("alice/.config/google-chrome/ShaderCache/data_0", false),
+            (
+                "alice/.config/google-chrome/Default/Service Worker/CacheStorage/ab/index",
+                false,
+            ),
+            ("Dropbox/.dropbox.cache/old_files/blob", false),
+            ("alice/Dropbox/.dropbox.cache/old_files/blob", false),
+            (".dropbox-dist/dropbox-lnx.x86_64/dropbox", false),
+            (".antigravity-hub-server/bin/server", false),
+            ("go/pkg/mod/github.com/example/pkg@v1.0.0/file.go", false),
+            ("alice/go/pkg/mod/cache/download/mod.zip", false),
+            (".local/share/uv/python/cpython-3.11.14/lib/tk.tcl", false),
+            ("alice/.local/share/uv/cache/wheels-v1/pkg.whl", false),
+            (
+                "alice/.local/lib/python3.10/site-packages/numpy/core.so",
+                false,
+            ),
+            ("alice/.yarn/cache/pkg.zip", false),
+            ("alice/.bun/install/cache/pkg.tgz", false),
+            ("alice/.nuget/packages/pkg/1.0/lib.dll", false),
+            ("alice/.pyenv/versions/3.12.0/bin/python", false),
+            ("alice/.nvm/versions/node/v22.0.0/bin/node", false),
+            ("alice/.sdkman/candidates/java/21/bin/java", false),
         ] {
             assert!(
                 filter.should_ignore_local(path, is_dir),
@@ -1641,6 +1680,10 @@ build/
             ("alice/.cargo/config.toml", false),
             ("alice/.mozilla/firefox/abcd.default/places.sqlite", false),
             ("alice/.var/app/org.mozilla.firefox/config/prefs.ini", false),
+            ("Dropbox/Notes/paper.md", false),
+            ("go/src/mytool/main.go", false),
+            ("alice/go/src/mytool/main.go", false),
+            ("alice/.local/bin/my-script", false),
         ] {
             assert!(
                 !filter.should_ignore_local(path, is_dir),

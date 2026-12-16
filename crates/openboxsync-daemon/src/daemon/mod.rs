@@ -28,9 +28,10 @@ use openboxsync_core::adopt::{
     AdoptionScanOptions, AdoptionScanner, CancelSignal,
 };
 use openboxsync_core::alerts::{
-    build_alert_email_status_dto, configure_alert_email_in_paths, dispatch_due_alert_emails,
-    is_alert_email_verified_in_paths, list_alert_incidents_dto, load_alert_email_config,
-    local_hostname_label, send_alert_verification_codes_in_paths, send_test_alert_email_in_paths,
+    build_alert_email_status_dto, configure_alert_email_in_paths,
+    dispatch_due_alert_emails_with_mode, is_alert_email_verified_in_paths,
+    list_alert_incidents_dto, load_alert_email_config, local_hostname_label,
+    send_alert_verification_codes_in_paths, send_test_alert_email_in_paths,
     verify_alert_email_code_in_paths, AlertEmailTransport, AlertIncidentDto, AlertIncidentKind,
     AlertIncidentUpdate, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
 };

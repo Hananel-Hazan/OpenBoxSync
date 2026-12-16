@@ -897,6 +897,21 @@ impl StateStore {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Advises SQLite to release as much cached page memory as possible across the writer and
+    /// read-only WAL pool connections (used when the daemon pauses or transitions to idle so
+    /// multi-hundred-megabyte backup databases do not retain warm page caches while inactive).
+    pub fn shrink_memory(&self) {
+        {
+            let conn = self.lock_conn();
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
+        for rc in &self.read_conns {
+            if let Ok(conn) = rc.try_lock() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
+    }
+
     /// Returns the parent directory of the opened SQLite file (`<state_root>`), if file-backed.
     pub fn state_root_dir(&self) -> Option<PathBuf> {
         self.db_path

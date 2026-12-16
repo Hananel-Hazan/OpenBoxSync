@@ -4,7 +4,7 @@ use super::config::{
 };
 use super::incidents::{
     compose_test_alert_email_message, compose_verification_email_message,
-    dispatch_due_alert_emails, AlertDispatchOutcome, AlertIncidentDto, AlertIncidentKind,
+    dispatch_due_alert_emails_with_mode, AlertDispatchOutcome, AlertIncidentDto, AlertIncidentKind,
     AlertIncidentUpdate,
 };
 use super::local_hostname_label;
@@ -314,13 +314,18 @@ pub async fn run_watchdog_email_check(
     if verdict.healthy {
         let _ = store.resolve_alert_incident(&unreachable_key, now);
     } else if verdict.exit_code == HEALTH_EXIT_DAEMON_UNREACHABLE {
+        let status_cmd = if system_mode {
+            "openboxsync status --system"
+        } else {
+            "openboxsync status"
+        };
         let mut update = AlertIncidentUpdate::new(
             unreachable_key,
             AlertIncidentKind::DaemonUnreachable,
             None,
             format!("OpenBoxSync daemon is down or unreachable ({})", verdict.status_code),
             format!(
-                "Health check failed: {}. Restart the service or run `openboxsync status` to inspect logs.",
+                "Health check failed: {}. Restart the service or run `{status_cmd}` to inspect logs.",
                 verdict.reason
             ),
         );
@@ -329,7 +334,7 @@ pub async fn run_watchdog_email_check(
         let _ = store.upsert_open_alert_incident(&update, now);
     }
 
-    dispatch_due_alert_emails(&store, &cfg, &host, transport_override, now)
+    dispatch_due_alert_emails_with_mode(&store, &cfg, &host, system_mode, transport_override, now)
         .await
         .ok()
 }

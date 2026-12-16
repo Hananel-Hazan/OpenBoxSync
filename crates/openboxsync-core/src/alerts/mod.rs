@@ -20,14 +20,15 @@ pub use self::config::{
     VERIFICATION_MAX_ATTEMPTS, VERIFICATION_RESEND_COOLDOWN_SECS,
 };
 pub use self::incidents::{
-    compose_alert_email_message, compose_resolved_email_message, compose_test_alert_email_message,
+    compose_alert_email_message, compose_alert_email_message_with_mode,
+    compose_resolved_email_message, compose_test_alert_email_message,
     compose_verification_email_message, compute_next_reminder_at, delivery_retry_backoff_secs,
-    dispatch_due_alert_emails, evaluate_alert_dispatch_plan, format_duration_brief,
-    is_snooze_until_changed_token, parse_snooze_duration_secs, AlertDeliveryRecord,
-    AlertDispatchOutcome, AlertDispatchPlan, AlertIncident, AlertIncidentDto, AlertIncidentKind,
-    AlertIncidentSeverity, AlertIncidentStatus, AlertIncidentUpdate, ALERT_DELIVERY_LOG_MAX_ROWS,
-    ALERT_INCIDENTS_MAX_RESOLVED_ROWS, ALERT_SNOOZE_UNTIL_CHANGED, BATCH_COALESCE_SECS,
-    CRITICAL_COALESCE_SECS, MAX_ALERT_EMAILS_PER_HOUR,
+    dispatch_due_alert_emails, dispatch_due_alert_emails_with_mode, evaluate_alert_dispatch_plan,
+    format_duration_brief, is_snooze_until_changed_token, parse_snooze_duration_secs,
+    AlertDeliveryRecord, AlertDispatchOutcome, AlertDispatchPlan, AlertIncident, AlertIncidentDto,
+    AlertIncidentKind, AlertIncidentSeverity, AlertIncidentStatus, AlertIncidentUpdate,
+    ALERT_DELIVERY_LOG_MAX_ROWS, ALERT_INCIDENTS_MAX_RESOLVED_ROWS, ALERT_SNOOZE_UNTIL_CHANGED,
+    BATCH_COALESCE_SECS, CRITICAL_COALESCE_SECS, MAX_ALERT_EMAILS_PER_HOUR,
 };
 pub use self::ops::{
     build_alert_email_status_dto, configure_alert_email_in_paths, is_alert_email_verified_in_paths,

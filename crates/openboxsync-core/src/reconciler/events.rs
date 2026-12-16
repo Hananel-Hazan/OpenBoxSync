@@ -889,6 +889,7 @@ impl SyncEngine {
             } => Ok(self.record_circuit_breaker(
                 root,
                 detected_file_deletes,
+                0,
                 total_bytes,
                 limit,
                 topmost_missing_prefixes,

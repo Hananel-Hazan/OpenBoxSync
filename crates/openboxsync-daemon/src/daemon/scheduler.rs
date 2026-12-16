@@ -589,6 +589,7 @@ impl DaemonController {
     pub(super) async fn execute_low_freq_scan(
         &self,
         op_id: i64,
+        op_priority: i32,
         root_id: i64,
         cancel: &CancelSignal,
         progress: &SyncProgressCallback,
@@ -627,8 +628,12 @@ impl DaemonController {
             if started.elapsed() < time_slice {
                 return false;
             }
+            // Only yield cooperatively when another runnable operation of equal or higher priority
+            // (`priority <= op_priority`) is waiting. Checking `OP_PRIORITY_BACKGROUND_MAX` caused
+            // higher-priority roots to yield every time-slice for lower-priority roots only to be
+            // immediately re-claimed by `ORDER BY priority ASC`, wasting checkpoint/rescan cycles.
             store_for_yield
-                .has_other_runnable_pending_operation(op_id, OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+                .has_other_runnable_pending_operation(op_id, op_priority, Utc::now())
                 .unwrap_or(false)
         });
 
@@ -714,6 +719,7 @@ impl DaemonController {
         self: Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
+        let mut ran_operation_since_idle = false;
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -751,6 +757,10 @@ impl DaemonController {
             };
 
             let Some(op) = claimed else {
+                if ran_operation_since_idle {
+                    ran_operation_since_idle = false;
+                    self.reclaim_idle_memory().await;
+                }
                 let next_nb = self
                     .store
                     .next_pending_operation_not_before(max_priority)
@@ -806,6 +816,7 @@ impl DaemonController {
             }
 
             let (cancel, progress) = self.ops.begin_active(&op);
+            ran_operation_since_idle = true;
             let outcome = self
                 .execute_coordinated_operation(&op, &cancel, &progress)
                 .await;
@@ -909,6 +920,7 @@ impl DaemonController {
                 CoordinatedOutcome::BackgroundYieldedAtCheckpoint => {
                     let _ = self.store.rotate_pending_operation_to_tail(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    self.reconcile_alert_incidents().await;
                 }
                 CoordinatedOutcome::PreemptedOrCancelled => {
                     let reason = self.ops.finish_active(op.id);
@@ -1027,7 +1039,7 @@ impl DaemonController {
                 self.execute_flush_online_dirty(cancel, progress).await
             }
             DurableOpPayload::LowFreqScan { root_id } => {
-                self.execute_low_freq_scan(op.id, root_id, cancel, progress)
+                self.execute_low_freq_scan(op.id, op.priority, root_id, cancel, progress)
                     .await
             }
             DurableOpPayload::SyncNow { root_id } => {
@@ -1664,5 +1676,56 @@ mod fast_root_priority_tests {
             .unwrap()
             .expect("expected data1");
         assert_eq!(claimed_3.sync_root_id, Some(r_disk.id));
+        store_arc.complete_pending_operation(claimed_3.id).unwrap();
+
+        // Priority-aware cooperative yielding check:
+        // - A High-priority scan (`OP_PRIORITY_HEAVY_BACKGROUND = 3`) must NOT yield for strictly
+        //   lower-priority queued siblings (`Normal = 4` / `Low = 5`), avoiding self-yield churn.
+        // - Equal-priority siblings (`Normal = 4` vs `Normal = 4`) MUST detect each other and
+        //   rotate cleanly round-robin, and a High-priority arrival (`3`) MUST be seen by `4`.
+        let op_high = ops
+            .enqueue_low_freq_scan_with_priority(r_home.id, "home", OP_PRIORITY_HEAVY_BACKGROUND)
+            .unwrap();
+        let _op_norm = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_disk.id,
+                "data1",
+                OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            )
+            .unwrap();
+        let _op_low = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_archive.id,
+                "archive",
+                OP_PRIORITY_HEAVY_BACKGROUND_LOW,
+            )
+            .unwrap();
+        let now = Utc::now();
+        let active_high = store_arc
+            .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(active_high.id, op_high.id);
+        assert!(
+            !store_arc
+                .has_other_runnable_pending_operation(active_high.id, active_high.priority, now)
+                .unwrap(),
+            "High-priority root must not self-yield when only lower-priority siblings are queued"
+        );
+        // Once another High-priority scan (`etc`) arrives, the running High-priority root yields.
+        let op_etc_high = ops
+            .enqueue_low_freq_scan_with_priority(r_etc.id, "etc", OP_PRIORITY_HEAVY_BACKGROUND)
+            .unwrap();
+        assert!(store_arc
+            .has_other_runnable_pending_operation(active_high.id, active_high.priority, now)
+            .unwrap());
+        assert!(store_arc
+            .rotate_pending_operation_to_tail(active_high.id)
+            .unwrap());
+        let next_after_yield = store_arc
+            .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_after_yield.id, op_etc_high.id);
     }
 }

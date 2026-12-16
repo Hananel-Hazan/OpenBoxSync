@@ -225,7 +225,7 @@ pub(super) fn trim_allocator_heap() {
 /// (across all Tokio worker threads via `mi_collect(true)`) and glibc `malloc_trim(0)` to purge
 /// unused segments/arenas back to the OS.
 #[inline]
-pub(super) fn release_idle_transfer_pools_and_trim_heap() {
+pub fn release_idle_transfer_pools_and_trim_heap() {
     let _ = crate::transfers::clear_chunk_buffer_pool();
     if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
         hook(true);

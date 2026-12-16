@@ -211,6 +211,7 @@ impl DaemonController {
                 large_conflicts_flagged,
                 read_only_preserved,
                 read_only_restored,
+                uploads_rejected,
                 ..
             } => {
                 if downloads > 0
@@ -235,6 +236,9 @@ impl DaemonController {
                             NotificationUrgency::Critical,
                         )
                         .await;
+                }
+                if uploads_rejected > 0 || large_conflicts_flagged > 0 {
+                    self.reconcile_alert_incidents().await;
                 }
                 actions_executed
             }
@@ -268,9 +272,21 @@ impl DaemonController {
                     )
                     .await;
                 self.reconcile_alert_incidents().await;
+                self.reclaim_idle_memory().await;
                 0
             }
         }
+    }
+
+    /// Releases idle pooled transfer buffers, SQLite page caches, and allocator arenas back to the
+    /// OS whenever syncing pauses or transitions to completely idle.
+    pub(super) async fn reclaim_idle_memory(&self) {
+        let store = Arc::clone(&self.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            store.shrink_memory();
+            openboxsync_core::reconciler::release_idle_transfer_pools_and_trim_heap();
+        })
+        .await;
     }
 
     pub(super) fn wake_alert_dispatcher(&self) {
@@ -347,6 +363,7 @@ impl DaemonController {
         let default_limit = self.reconcile_policy.max_local_deletes_per_batch;
         let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Relaxed) / 1000).max(60);
         let active_op_label = self.ops.status_snapshot().0.map(|o| o.label);
+        let system_mode = self.system_mode;
 
         let had_changes = tokio::task::spawn_blocking(move || {
             reconcile_alert_incidents_sync(
@@ -358,6 +375,7 @@ impl DaemonController {
                 default_limit,
                 low_freq_secs,
                 active_op_label.as_deref(),
+                system_mode,
                 Utc::now(),
             )
         })
@@ -409,8 +427,15 @@ impl DaemonController {
         }
         let host = local_hostname_label();
         let transport_override = self.alert_transport_override.clone();
-        match dispatch_due_alert_emails(&self.store, &cfg, &host, transport_override, Utc::now())
-            .await
+        match dispatch_due_alert_emails_with_mode(
+            &self.store,
+            &cfg,
+            &host,
+            self.system_mode,
+            transport_override,
+            Utc::now(),
+        )
+        .await
         {
             Ok(openboxsync_core::alerts::AlertDispatchOutcome::SentOpenDigest {
                 incident_keys,
@@ -461,9 +486,15 @@ fn reconcile_alert_incidents_sync(
     default_cb_limit: usize,
     low_freq_scan_interval_secs: u64,
     active_op_label: Option<&str>,
+    system_mode: bool,
     now: chrono::DateTime<Utc>,
 ) -> bool {
     let mut touched = false;
+    let admin_cmd = if system_mode {
+        "sudo openboxsync --system"
+    } else {
+        "openboxsync"
+    };
 
     // 1. AuthRequired — strictly permanent `NeedsReauth` (never transient token refresh blips!).
     let auth_key = AlertIncidentKind::AuthRequired.global_key();
@@ -554,6 +585,30 @@ fn reconcile_alert_incidents_sync(
             effective_limit,
             ..
         } => {
+            let folder_summary_text = if report.folder_summaries.is_empty() {
+                String::new()
+            } else {
+                let top: Vec<String> = report
+                    .folder_summaries
+                    .iter()
+                    .take(5)
+                    .map(|f| format!("{} ({} file(s))", f.folder_path, f.file_count))
+                    .collect();
+                format!("Affected folders: {}. ", top.join("; "))
+            };
+            let is_backup_root = store
+                .get_sync_root(report.sync_root_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.sync_mode == SyncMode::BackupUploadOnly);
+            let backup_hint = if is_backup_root {
+                format!(
+                    " Or switch this backup root to archival mode with `{admin_cmd} roots delete-policy {} keep-on-box` (or `limit:<N>`).",
+                    report.sync_root_id
+                )
+            } else {
+                String::new()
+            };
             let update = AlertIncidentUpdate::new(
                 cb_key.clone(),
                 AlertIncidentKind::CircuitBreakerTripped,
@@ -562,7 +617,9 @@ fn reconcile_alert_incidents_sync(
                     "Mass deletion guard paused '{}' ({} missing files > limit {})",
                     report.root_name, report.detected_file_deletes, effective_limit
                 ),
-                "Review with `openboxsync circuit-breaker status` and choose approve, restore, or skip.".to_string(),
+                format!(
+                    "{folder_summary_text}Review with `{admin_cmd} circuit-breaker status` and choose approve, restore, or skip.{backup_hint}"
+                ),
             );
             if store.upsert_open_alert_incident(&update, now).is_ok() {
                 touched = true;
@@ -998,5 +1055,168 @@ mod tests {
         let remaining = store.list_rejected_uploads_for_root(root.id).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].rel_path, "alice/videos");
+    }
+
+    #[test]
+    fn test_cumulative_streaming_circuit_breaker_stays_active_and_emits_system_mode_alert() {
+        use openboxsync_core::alerts::{
+            compose_alert_email_message_with_mode, AlertEmailConfig, AlertTransportConfig,
+            HttpEmailConfig, HttpEmailProvider,
+        };
+        use openboxsync_core::db::{BackupDeletePolicy, SyncState, TrackedItem};
+        use openboxsync_core::ipc::{
+            evaluate_persisted_circuit_breaker, save_circuit_breaker_report,
+            CircuitBreakerFolderSummary, CircuitBreakerReport, CircuitBreakerValidity,
+        };
+        use openboxsync_core::startup::{initialize_sync_root, MountTable};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "box-home",
+            "home",
+            SyncMode::BackupUploadOnly,
+            &root_dir,
+            None,
+        )
+        .unwrap();
+
+        // Seed 11 missing tracked files under `researcher_a/` simulating a cumulative streaming
+        // backup where 45 deletes already succeeded in earlier slices and 11 more tripped `> 50`.
+        let now_str = format_utc(Utc::now());
+        let mut tracked = Vec::new();
+        for i in 0..11usize {
+            tracked.push(TrackedItem {
+                box_id: format!("f-dh-{i}"),
+                sync_root_id: root.id,
+                parent_box_id: Some("box-home".to_string()),
+                item_type: ItemType::File,
+                rel_path: format!("researcher_a/exp_{i:02}.dat"),
+                name: format!("exp_{i:02}.dat"),
+                size: 1024,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_str.clone()),
+                updated_at: now_str.clone(),
+            });
+        }
+        store.bulk_upsert_tracked_items(&tracked).unwrap();
+
+        let report = CircuitBreakerReport {
+            sync_root_id: root.id,
+            root_name: "home".to_string(),
+            local_root_path: root_dir.display().to_string(),
+            detected_file_deletes: 56,
+            already_deleted_before_trip: 45,
+            total_bytes: 56 * 1024,
+            limit: 50,
+            tripped_at: now_str.clone(),
+            topmost_missing_prefixes: vec!["researcher_a".to_string()],
+            folder_summaries: vec![CircuitBreakerFolderSummary {
+                folder_path: "researcher_a".to_string(),
+                file_count: 11,
+                total_bytes: 11 * 1024,
+            }],
+            sample_paths: vec!["researcher_a/exp_00.dat".to_string()],
+        };
+        save_circuit_breaker_report(&store, &report).unwrap();
+
+        // 1. Cumulative report MUST stay `StillActive` (never falsely `Stale` because 11 <= 50).
+        assert!(matches!(
+            evaluate_persisted_circuit_breaker(&store, 50),
+            CircuitBreakerValidity::StillActive {
+                remaining_missing_files: 6,
+                effective_limit: 50,
+                ..
+            }
+        ));
+
+        // 2. Alert reconciliation in `--system` mode MUST open `CircuitBreakerTripped` (NOT
+        //    `DaemonError`!) with affected folder names and `--system` recovery guidance.
+        let now = Utc::now();
+        reconcile_alert_incidents_sync(
+            &store,
+            DaemonPhase::Error,
+            &AuthHealth::Healthy,
+            &[],
+            Some("Mass deletion circuit breaker tripped (56 deletes > limit 50)"),
+            50,
+            86_400,
+            None,
+            true,
+            now,
+        );
+        let open = store.list_open_alert_incidents().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].kind, AlertIncidentKind::CircuitBreakerTripped);
+        assert!(open[0].summary.contains("'home'"));
+        assert!(open[0].details.contains("researcher_a"));
+        assert!(open[0]
+            .details
+            .contains("sudo openboxsync --system circuit-breaker status"));
+        assert!(open[0].details.contains("keep-on-box"));
+
+        // 3. System-mode email body must use `--system` CLI instructions and circuit-breaker hints.
+        let cfg = AlertEmailConfig {
+            enabled: true,
+            recipients: vec!["admin@example.com".to_string()],
+            from_address: "alerts@example.com".to_string(),
+            from_name: Some("OpenBoxSync".to_string()),
+            transport: AlertTransportConfig::HttpApi(HttpEmailConfig {
+                provider: HttpEmailProvider::Resend,
+                endpoint_url: Some("https://api.resend.com/emails".to_string()),
+                api_key: Some("re_test".to_string()),
+                auth_header_name: None,
+                auth_header_value: None,
+            }),
+            reminder_interval_secs: 86_400,
+            preferred_digest_hour_local: None,
+            send_resolved_emails: true,
+            verified: true,
+            verified_at: Some(now_str),
+            verified_transport_fingerprint: None,
+            recipient_verifications: std::collections::BTreeMap::new(),
+            pending_challenges: std::collections::BTreeMap::new(),
+        };
+        let msg =
+            compose_alert_email_message_with_mode(&cfg, "backup-srv-01", &open, false, None, true, now);
+        assert!(msg.subject.contains("Mass Deletion Safety Guard Triggered"));
+        assert!(msg.body_text.contains("openboxsync status --system"));
+        assert!(msg
+            .body_text
+            .contains("sudo openboxsync --system circuit-breaker status"));
+        assert!(msg
+            .body_text
+            .contains("sudo openboxsync --system alerts incidents"));
+
+        // 4. Raising the root limit past 56 (e.g. `MirrorWithLimit(100)`) or switching to
+        //    `KeepOnBox` cleanly marks the cumulative report `Stale`!
+        store
+            .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorWithLimit(100))
+            .unwrap();
+        assert!(matches!(
+            evaluate_persisted_circuit_breaker(&store, 50),
+            CircuitBreakerValidity::Stale { .. }
+        ));
+        store
+            .set_root_backup_delete_policy(root.id, BackupDeletePolicy::KeepOnBox)
+            .unwrap();
+        assert!(matches!(
+            evaluate_persisted_circuit_breaker(&store, 50),
+            CircuitBreakerValidity::Stale { .. }
+        ));
+
+        // 5. `StateStore::shrink_memory` completes cleanly across writer + read WAL pool.
+        store.shrink_memory();
     }
 }

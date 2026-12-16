@@ -1764,6 +1764,7 @@ impl SyncEngine {
             } => Ok(self.record_circuit_breaker(
                 root,
                 detected_file_deletes,
+                0,
                 total_bytes,
                 limit,
                 topmost_missing_prefixes,
@@ -2509,6 +2510,7 @@ impl SyncEngine {
             } => Ok(self.record_circuit_breaker(
                 root,
                 detected_file_deletes,
+                0,
                 total_bytes,
                 limit,
                 topmost_missing_prefixes,
@@ -3684,6 +3686,7 @@ impl SyncEngine {
             } => Ok(self.record_circuit_breaker(
                 root,
                 detected_file_deletes,
+                0,
                 total_bytes,
                 limit,
                 topmost_missing_prefixes,
@@ -4016,6 +4019,7 @@ impl SyncEngine {
             } => Ok(self.record_circuit_breaker(
                 root,
                 detected_file_deletes,
+                0,
                 total_bytes,
                 limit,
                 topmost_missing_prefixes,
@@ -4053,6 +4057,7 @@ impl SyncEngine {
         &self,
         root: &SyncRoot,
         detected_file_deletes: usize,
+        already_deleted_before_trip: usize,
         total_bytes: u64,
         limit: usize,
         topmost_missing_prefixes: Vec<String>,
@@ -4064,6 +4069,7 @@ impl SyncEngine {
             root_name: root.name.clone(),
             local_root_path: effective_sync_root_path(root).display().to_string(),
             detected_file_deletes,
+            already_deleted_before_trip,
             total_bytes,
             limit,
             tripped_at: format_utc(Utc::now()),

@@ -3145,6 +3145,7 @@ impl SyncEngine {
                     return Ok(self.record_circuit_breaker(
                         root,
                         cumulative_so_far + file_count,
+                        cumulative_so_far,
                         total_bytes,
                         configured_limit,
                         vec![dir_rel.to_string()],
@@ -3803,6 +3804,7 @@ impl SyncEngine {
                 Ok(self.record_circuit_breaker(
                     root,
                     cumulative_so_far + detected_file_deletes,
+                    cumulative_so_far,
                     total_bytes,
                     configured_limit,
                     topmost_missing_prefixes,

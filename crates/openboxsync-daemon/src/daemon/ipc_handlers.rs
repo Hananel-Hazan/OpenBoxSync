@@ -1148,6 +1148,7 @@ impl DaemonController {
             }
         }
         self.refresh_tray().await;
+        self.reclaim_idle_memory().await;
     }
 
     pub(super) async fn resume_sync(&self) -> Result<String, (&'static str, String)> {

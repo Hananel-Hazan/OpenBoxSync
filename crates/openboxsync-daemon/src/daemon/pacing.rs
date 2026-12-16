@@ -279,6 +279,7 @@ impl DaemonController {
                     details_json: None,
                 });
                 self.refresh_tray().await;
+                self.reclaim_idle_memory().await;
             }
             PacingTransition::AutoResumed => {
                 self.executor.resume();
