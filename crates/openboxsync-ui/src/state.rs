@@ -40,10 +40,15 @@ use openboxsync_core::pacing::{
 };
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::startup::{
-    is_path_inside, is_strict_subpath, paths_overlap, sync_root_paths_conflict, RecoveryIssue,
-    LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME,
+    active_openboxsync_fuse_mounts, is_path_inside, is_path_inside_with_fuse_mounts,
+    is_strict_subpath, is_strict_subpath_with_fuse_mounts, normalize_lexical_path,
+    paths_overlap_resolved, resolve_existing_prefix_with_fuse_mounts,
+    sync_root_paths_conflict_with_fuse_mounts, RecoveryIssue, LEGACY_ROOT_MARKER_FILENAME,
+    ROOT_MARKER_FILENAME,
 };
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -1414,6 +1419,25 @@ pub fn friendly_action_error(code: Option<&str>, raw_error: &str, show_technical
                     msg.to_string()
                 };
             }
+            if stripped.contains("GitHub Releases API returned HTTP 404") {
+                let msg = "No public release is available on GitHub yet (the repository may be private or have no published releases).";
+                return if show_technical {
+                    format!("{msg} ({stripped})")
+                } else {
+                    msg.to_string()
+                };
+            }
+            if (stripped.contains("GitHub Releases API returned HTTP 403")
+                || stripped.contains("GitHub Releases API returned HTTP 429"))
+                && stripped.to_ascii_lowercase().contains("rate limit")
+            {
+                let msg = "GitHub temporarily rate-limited update checks — try again later.";
+                return if show_technical {
+                    format!("{msg} ({stripped})")
+                } else {
+                    msg.to_string()
+                };
+            }
             if show_technical {
                 return raw_error.to_string();
             }
@@ -2220,6 +2244,74 @@ pub struct ActivityDashboardUiState {
     pub last_queried_search: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PathValidationCacheKey {
+    HydrationCache {
+        candidate: String,
+    },
+    NotInStateRoot {
+        candidate: String,
+    },
+    SyncPathForMode {
+        candidate: String,
+        sync_mode: u8,
+        self_root_id: Option<i64>,
+        self_box_folder_id: Option<String>,
+    },
+}
+
+const PATH_VALIDATION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const PATH_VALIDATION_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Debug, Default)]
+pub struct PathValidationCache {
+    roots_fingerprint: u64,
+    entries: HashMap<PathValidationCacheKey, (std::time::Instant, Result<(), String>)>,
+}
+
+impl PathValidationCache {
+    fn sync_roots_fingerprint(&mut self, fingerprint: u64) {
+        if self.roots_fingerprint != fingerprint {
+            self.roots_fingerprint = fingerprint;
+            self.entries.clear();
+        }
+    }
+
+    fn get_or_compute<F>(&mut self, key: PathValidationCacheKey, compute: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        let now = std::time::Instant::now();
+        if let Some((cached_at, res)) = self.entries.get(&key) {
+            if now.duration_since(*cached_at) < PATH_VALIDATION_CACHE_TTL {
+                return res.clone();
+            }
+        }
+        let computed = compute();
+        if self.entries.len() >= PATH_VALIDATION_CACHE_MAX_ENTRIES {
+            self.entries
+                .retain(|_, (ts, _)| now.duration_since(*ts) < PATH_VALIDATION_CACHE_TTL);
+            if self.entries.len() >= PATH_VALIDATION_CACHE_MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(key, (now, computed.clone()));
+        computed
+    }
+}
+
+fn compute_roots_validation_fingerprint(roots: &[RootStatusSummary]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    roots.len().hash(&mut hasher);
+    for r in roots {
+        r.id.hash(&mut hasher);
+        (r.sync_mode as u8).hash(&mut hasher);
+        r.box_folder_id.hash(&mut hasher);
+        r.effective_path.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 pub struct UiAppState {
     pub paths: AppPaths,
     pub active_tab: ActiveTab,
@@ -2283,6 +2375,7 @@ pub struct UiAppState {
     pub system_backup_status_in_flight: bool,
     pub dir_non_empty_cache: HashMap<PathBuf, (std::time::Instant, bool, bool)>,
     pub dir_non_empty_in_flight: HashSet<PathBuf>,
+    pub path_validation_cache: PathValidationCache,
     pub selected_activity_detail_id: Option<i64>,
     pub setup: SetupWizardState,
 }
@@ -2385,9 +2478,80 @@ impl UiAppState {
             system_backup_status_in_flight: false,
             dir_non_empty_cache: HashMap::new(),
             dir_non_empty_in_flight: HashSet::new(),
+            path_validation_cache: PathValidationCache::default(),
             selected_activity_detail_id: None,
             setup,
         }
+    }
+
+    /// Memoized per-frame validation for the hydration cache directory (zero `/proc/self/mountinfo`
+    /// or `canonicalize` syscalls during steady-state UI repaints, invalidated immediately whenever
+    /// `candidate` or `daemon_status.roots` changes).
+    pub fn validate_hydration_cache_path_cached(&mut self, candidate: &str) -> Result<(), String> {
+        let roots = self
+            .daemon_status
+            .as_ref()
+            .map(|s| s.roots.as_slice())
+            .unwrap_or(&[]);
+        let fp = compute_roots_validation_fingerprint(roots);
+        self.path_validation_cache.sync_roots_fingerprint(fp);
+        let key = PathValidationCacheKey::HydrationCache {
+            candidate: candidate.to_string(),
+        };
+        let paths = &self.paths;
+        self.path_validation_cache.get_or_compute(key, || {
+            validate_hydration_cache_ui_path(candidate, paths, roots)
+        })
+    }
+
+    /// Memoized per-frame check that `candidate` is an absolute path outside `<state_root>`.
+    pub fn validate_sync_path_not_in_state_root_cached(
+        &mut self,
+        candidate: &str,
+    ) -> Result<(), String> {
+        let key = PathValidationCacheKey::NotInStateRoot {
+            candidate: candidate.to_string(),
+        };
+        let state_root = self.paths.root();
+        self.path_validation_cache.get_or_compute(key, || {
+            validate_sync_path_not_in_state_root(candidate, state_root)
+        })
+    }
+
+    /// Memoized per-frame check that `candidate` is outside `<state_root>` and does not illegally
+    /// overlap any configured sync root for `sync_mode`.
+    pub fn validate_sync_path_for_mode_cached(
+        &mut self,
+        candidate: &str,
+        sync_mode: SyncMode,
+        self_root_id: Option<i64>,
+        self_box_folder_id: Option<&str>,
+    ) -> Result<(), String> {
+        let roots = self
+            .daemon_status
+            .as_ref()
+            .map(|s| s.roots.as_slice())
+            .unwrap_or(&[]);
+        let fp = compute_roots_validation_fingerprint(roots);
+        self.path_validation_cache.sync_roots_fingerprint(fp);
+        let key = PathValidationCacheKey::SyncPathForMode {
+            candidate: candidate.to_string(),
+            sync_mode: sync_mode as u8,
+            self_root_id,
+            self_box_folder_id: self_box_folder_id.map(str::to_string),
+        };
+        let state_root = self.paths.root();
+        self.path_validation_cache.get_or_compute(key, || {
+            validate_sync_path_not_in_state_root(candidate, state_root).and_then(|_| {
+                validate_sync_path_no_root_overlap_for_mode(
+                    candidate,
+                    sync_mode,
+                    roots,
+                    self_root_id,
+                    self_box_folder_id,
+                )
+            })
+        })
     }
 
     /// Returns cached optional `/var/lib/openboxsync/public-status.json` while scheduling a
@@ -2955,8 +3119,14 @@ pub fn validate_hydration_cache_ui_path(
         #[cfg(not(windows))]
         return Err("Please provide an absolute Linux path.".to_string());
     }
+    // Snapshot active FUSE mounts and canonicalize `cand` ONCE for the whole validation pass
+    // instead of re-reading `/proc/self/mountinfo` 4x per root.
+    let fuse_mounts = active_openboxsync_fuse_mounts();
+    let lex_cand = normalize_lexical_path(cand);
+    let res_cand = resolve_existing_prefix_with_fuse_mounts(cand, &fuse_mounts);
+
     let state_root = paths.root();
-    if cand == state_root || is_path_inside(state_root, cand) {
+    if cand == state_root || is_path_inside_with_fuse_mounts(state_root, cand, &fuse_mounts) {
         return Err(format!(
             "Cache path cannot be or enclose the state directory ({}) itself (use `{}` instead).",
             state_root.display(),
@@ -2970,7 +3140,17 @@ pub fn validate_hydration_cache_ui_path(
         paths.db_path(),
         paths.socket_path(),
     ] {
-        if paths_overlap(cand, &reserved) {
+        let lex_res = normalize_lexical_path(&reserved);
+        if lex_cand == lex_res
+            || lex_cand.starts_with(&lex_res)
+            || lex_res.starts_with(&lex_cand)
+            || paths_overlap_resolved(
+                &lex_cand,
+                &res_cand,
+                &lex_res,
+                &resolve_existing_prefix_with_fuse_mounts(&reserved, &fuse_mounts),
+            )
+        {
             return Err(format!(
                 "Cache path cannot overlap reserved state path `{}`.",
                 reserved.display()
@@ -2979,7 +3159,17 @@ pub fn validate_hydration_cache_ui_path(
     }
     for root in roots {
         let rp = Path::new(&root.effective_path);
-        if paths_overlap(cand, rp) {
+        let lex_rp = normalize_lexical_path(rp);
+        if lex_cand == lex_rp
+            || lex_cand.starts_with(&lex_rp)
+            || lex_rp.starts_with(&lex_cand)
+            || paths_overlap_resolved(
+                &lex_cand,
+                &res_cand,
+                &lex_rp,
+                &resolve_existing_prefix_with_fuse_mounts(rp, &fuse_mounts),
+            )
+        {
             return Err(format!(
                 "Cache path cannot be inside or enclose synced folder `{}` ({}).",
                 root.name, root.effective_path
@@ -3080,11 +3270,27 @@ pub fn dir_has_non_ignored_entries(path: &Path) -> bool {
     false
 }
 
-/// Finds the enclosing local disk root (`ActiveTwoWay` or `LowFreqClone`) for a carved-out
-/// `OnlineOnly` root summary, if any.
-pub fn find_enclosing_disk_root_summary<'a>(
+fn is_strict_subpath_with_lazy_mounts(
+    child: &Path,
+    parent: &Path,
+    fuse_mounts_cell: &OnceCell<Vec<PathBuf>>,
+) -> bool {
+    let lex_child = normalize_lexical_path(child);
+    let lex_parent = normalize_lexical_path(parent);
+    if lex_child == lex_parent {
+        return false;
+    }
+    if lex_child.starts_with(&lex_parent) {
+        return true;
+    }
+    let fuse_mounts = fuse_mounts_cell.get_or_init(active_openboxsync_fuse_mounts);
+    is_strict_subpath_with_fuse_mounts(child, parent, fuse_mounts)
+}
+
+fn find_enclosing_disk_root_summary_with_lazy_mounts<'a>(
     roots: &'a [RootStatusSummary],
     child: &RootStatusSummary,
+    fuse_mounts_cell: &OnceCell<Vec<PathBuf>>,
 ) -> Option<&'a RootStatusSummary> {
     if child.sync_mode != SyncMode::OnlineOnly {
         return None;
@@ -3095,17 +3301,34 @@ pub fn find_enclosing_disk_root_summary<'a>(
         .filter(|r| {
             r.id != child.id
                 && r.sync_mode != SyncMode::OnlineOnly
-                && is_strict_subpath(child_path, Path::new(&r.effective_path))
+                && is_strict_subpath_with_lazy_mounts(
+                    child_path,
+                    Path::new(&r.effective_path),
+                    fuse_mounts_cell,
+                )
         })
         .max_by_key(|r| Path::new(&r.effective_path).components().count())
+}
+
+/// Finds the enclosing local disk root (`ActiveTwoWay` or `LowFreqClone`) for a carved-out
+/// `OnlineOnly` root summary, if any.
+pub fn find_enclosing_disk_root_summary<'a>(
+    roots: &'a [RootStatusSummary],
+    child: &RootStatusSummary,
+) -> Option<&'a RootStatusSummary> {
+    let fuse_mounts_cell = OnceCell::new();
+    find_enclosing_disk_root_summary_with_lazy_mounts(roots, child, &fuse_mounts_cell)
 }
 
 /// Returns only top-level mount points (excluding nested `OnlineOnly` subfolders carved out inside
 /// an enclosing local disk mount point).
 pub fn top_level_sync_roots(roots: &[RootStatusSummary]) -> Vec<&RootStatusSummary> {
+    let fuse_mounts_cell = OnceCell::new();
     roots
         .iter()
-        .filter(|r| find_enclosing_disk_root_summary(roots, r).is_none())
+        .filter(|r| {
+            find_enclosing_disk_root_summary_with_lazy_mounts(roots, r, &fuse_mounts_cell).is_none()
+        })
         .collect()
 }
 
@@ -3118,11 +3341,13 @@ pub fn child_online_only_roots<'a>(
     if parent.sync_mode == SyncMode::OnlineOnly {
         return Vec::new();
     }
+    let fuse_mounts_cell = OnceCell::new();
     let mut children: Vec<&RootStatusSummary> = roots
         .iter()
         .filter(|r| {
             r.id != parent.id
-                && find_enclosing_disk_root_summary(roots, r).is_some_and(|p| p.id == parent.id)
+                && find_enclosing_disk_root_summary_with_lazy_mounts(roots, r, &fuse_mounts_cell)
+                    .is_some_and(|p| p.id == parent.id)
         })
         .collect();
     children.sort_by(|a, b| a.effective_path.cmp(&b.effective_path));
@@ -3152,6 +3377,7 @@ pub fn validate_sync_path_no_root_overlap_for_mode(
     let expanded = expand_tilde_ui_path_default(candidate);
     let trimmed = expanded.trim();
     let cand_path = Path::new(trimmed);
+    let fuse_mounts = active_openboxsync_fuse_mounts();
 
     let self_root = self_root_id
         .and_then(|rid| roots.iter().find(|r| r.id == rid))
@@ -3168,7 +3394,11 @@ pub fn validate_sync_path_no_root_overlap_for_mode(
                 .filter(|other| {
                     other.id != sr.id
                         && other.sync_mode == SyncMode::OnlineOnly
-                        && is_strict_subpath(Path::new(&other.effective_path), sr_path)
+                        && is_strict_subpath_with_fuse_mounts(
+                            Path::new(&other.effective_path),
+                            sr_path,
+                            &fuse_mounts,
+                        )
                 })
                 .map(|c| c.id)
                 .collect()
@@ -3186,7 +3416,13 @@ pub fn validate_sync_path_no_root_overlap_for_mode(
             continue;
         }
         let other_path = Path::new(&root.effective_path);
-        if sync_root_paths_conflict(sync_mode, cand_path, root.sync_mode, other_path) {
+        if sync_root_paths_conflict_with_fuse_mounts(
+            sync_mode,
+            cand_path,
+            root.sync_mode,
+            other_path,
+            &fuse_mounts,
+        ) {
             return Err(format!(
                 "Path overlaps existing sync root `{}` ({}). Choose a separate non-overlapping directory.",
                 root.name, root.effective_path
@@ -5310,5 +5546,103 @@ mod tests {
         assert_eq!(pol.on_battery_upload_kbps, 600);
         assert_eq!(pol.low_battery_threshold_pct, 25);
         assert_eq!(pol.schedule_rules.len(), 3);
+    }
+
+    #[test]
+    fn test_path_validation_cache_memoizes_and_invalidates_on_root_change() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_root = tmp.path().join("OpenBoxSync.AppImage.home");
+        let cache_dir = tmp.path().join("custom-cache");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let paths = AppPaths::from_root(&state_root);
+        let mut state = UiAppState::new(paths, ActiveTab::Settings);
+        let cache_str = cache_dir.display().to_string();
+
+        // Initially valid with no roots -> cached.
+        assert!(state
+            .validate_hydration_cache_path_cached(&cache_str)
+            .is_ok());
+        assert_eq!(state.path_validation_cache.entries.len(), 1);
+        assert!(state
+            .validate_hydration_cache_path_cached(&cache_str)
+            .is_ok());
+        assert_eq!(state.path_validation_cache.entries.len(), 1);
+
+        // Once a sync root is added at the same directory, the root fingerprint changes and
+        // immediately invalidates the cached OK result.
+        state.daemon_status = Some(DaemonStatus {
+            version: Some(openboxsync_core::APP_VERSION.to_string()),
+            pid: 1,
+            uptime_secs: 5,
+            state_root: state_root.display().to_string(),
+            phase: openboxsync_core::ipc::DaemonPhase::Idle,
+            paused: false,
+            headless_mode: false,
+            system_mode: false,
+            auth_configured: true,
+            auth_health: openboxsync_core::startup::AuthHealth::Healthy,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            notification_mode: openboxsync_core::ipc::NotificationMode::default(),
+            watched_roots_count: 1,
+            queue: openboxsync_core::ipc::QueueMetricsDto::default(),
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            circuit_breaker: None,
+            circuit_breakers: Vec::new(),
+            move_rejections: Vec::new(),
+            update_status: None,
+            transfer_settings: None,
+            api_telemetry: None,
+            alert_email: None,
+            last_sync_at: None,
+            last_error: None,
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
+            roots: vec![RootStatusSummary {
+                id: 1,
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                effective_path: cache_str.clone(),
+                enabled: true,
+                watched_by_inotify: true,
+                tracked_items: 0,
+                last_full_scan_at: None,
+                excluded_rel_paths: Vec::new(),
+                excluded_box_ids: Vec::new(),
+            }],
+        });
+
+        let err = state
+            .validate_hydration_cache_path_cached(&cache_str)
+            .unwrap_err();
+        assert!(err.contains("cannot be inside or enclose synced folder"));
+    }
+
+    #[test]
+    fn test_friendly_action_error_formats_github_404_and_rate_limit() {
+        let raw_404 =
+            r#"[update_failed] GitHub Releases API returned HTTP 404: {"message":"Not Found"}"#;
+        let plain_404 = friendly_action_error(None, raw_404, false);
+        assert!(plain_404.contains("No public release is available on GitHub yet"));
+        assert!(!plain_404.contains("{\"message\""));
+
+        let tech_404 = friendly_action_error(None, raw_404, true);
+        assert!(tech_404.contains("No public release is available on GitHub yet"));
+        assert!(tech_404.contains("HTTP 404"));
+
+        let raw_rl =
+            "[update_failed] GitHub Releases API returned HTTP 403: GitHub API rate limit reached";
+        let plain_rl = friendly_action_error(None, raw_rl, false);
+        assert!(plain_rl.contains("rate-limited"));
     }
 }

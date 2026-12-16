@@ -864,7 +864,7 @@ pub async fn check_for_updates_for_kind(
         let body = resp.text().await.unwrap_or_default();
         return Err(UpdateError::ApiStatus {
             status: status_code.as_u16(),
-            body: summarize_release_notes(&body, 300),
+            body: format_github_api_error_body(status_code.as_u16(), &body),
         });
     }
 
@@ -1076,7 +1076,7 @@ pub async fn download_verify_and_swap_binary(
         let body = resp.text().await.unwrap_or_default();
         return Err(UpdateError::ApiStatus {
             status: status_code.as_u16(),
-            body: summarize_release_notes(&body, 300),
+            body: format_github_api_error_body(status_code.as_u16(), &body),
         });
     }
 
@@ -1379,7 +1379,7 @@ async fn resolve_expected_sha256(
             let body = resp.text().await.unwrap_or_default();
             return Err(UpdateError::ApiStatus {
                 status: status_code.as_u16(),
-                body: summarize_release_notes(&body, 300),
+                body: format_github_api_error_body(status_code.as_u16(), &body),
             });
         }
         let bytes = resp.bytes().await?;
@@ -1586,6 +1586,35 @@ fn build_updater_http_client(timeout: Duration) -> Result<reqwest::Client, reqwe
         .build()
 }
 
+fn format_github_api_error_body(status: u16, raw_body: &str) -> String {
+    let extracted_msg = serde_json::from_str::<serde_json::Value>(raw_body)
+        .ok()
+        .and_then(|v| {
+            v.get("message")
+                .and_then(|m| m.as_str())
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    if status == 404 {
+        return "no public release found (the repository may be private or have no published releases yet)"
+            .to_string();
+    }
+    if (status == 403 || status == 429)
+        && extracted_msg
+            .as_deref()
+            .unwrap_or(raw_body)
+            .to_ascii_lowercase()
+            .contains("rate limit")
+    {
+        return "GitHub API rate limit reached; try again later".to_string();
+    }
+    if let Some(msg) = extracted_msg {
+        return summarize_release_notes(&msg, 300);
+    }
+    summarize_release_notes(raw_body, 300)
+}
+
 fn create_private_temp_file(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1680,5 +1709,25 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  OpenBoxSync-aa
         )
         .unwrap();
         assert!(verify_appimage_elf_header(&html_err, TargetArch::X86_64, true).is_err());
+    }
+
+    #[test]
+    fn test_format_github_api_error_body_cleans_404_rate_limit_and_json() {
+        let raw_404 = r#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest/releases/releases#get-the-latest-release","status":"404"}"#;
+        let msg_404 = format_github_api_error_body(404, raw_404);
+        assert!(msg_404.contains("no public release found"));
+        assert!(!msg_404.contains("documentation_url"));
+
+        let raw_rl = r#"{"message":"API rate limit exceeded for 1.2.3.4","documentation_url":"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}"#;
+        let msg_rl = format_github_api_error_body(403, raw_rl);
+        assert!(msg_rl.contains("rate limit"));
+        assert!(!msg_rl.contains("documentation_url"));
+
+        let raw_500 =
+            r#"{"message":"Internal Server Error","documentation_url":"https://docs.github.com"}"#;
+        assert_eq!(
+            format_github_api_error_body(500, raw_500),
+            "Internal Server Error"
+        );
     }
 }

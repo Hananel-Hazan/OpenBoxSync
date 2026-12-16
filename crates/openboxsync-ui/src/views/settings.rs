@@ -1,8 +1,7 @@
 use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
-    format_bytes, path_action_key, validate_hydration_cache_ui_path, ActiveTab,
-    IgnorePatternBuilderKind, UiAppState,
+    format_bytes, path_action_key, ActiveTab, IgnorePatternBuilderKind, UiAppState,
 };
 use crate::theme::{
     callout_frame, card_frame, format_friendly_timestamp, muted_text, primary_button,
@@ -570,11 +569,6 @@ fn render_temporary_cache_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge
 
         // Cache Folder Location
         let real_home_opt = state.real_user_home_path();
-        let roots_snapshot: Vec<_> = state
-            .daemon_status
-            .as_ref()
-            .map(|s| s.roots.clone())
-            .unwrap_or_default();
         let default_cache_str = state
             .paths
             .default_hydration_cache_dir()
@@ -589,6 +583,7 @@ fn render_temporary_cache_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge
             }
         });
         ui.add_space(2.0);
+        let mut cache_path_check: Result<(), String> = Ok(());
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
@@ -609,11 +604,7 @@ fn render_temporary_cache_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge
                     PathBuf::from(&expanded_cache_input),
                 );
             }
-            let path_check = validate_hydration_cache_ui_path(
-                &expanded_cache_input,
-                &state.paths,
-                &roots_snapshot,
-            );
+            cache_path_check = state.validate_hydration_cache_path_cached(&expanded_cache_input);
             let move_lbl = if state.move_cache_in_flight {
                 "Moving..."
             } else {
@@ -621,7 +612,7 @@ fn render_temporary_cache_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge
             };
             if ui
                 .add_enabled(
-                    path_check.is_ok() && !state.move_cache_in_flight,
+                    cache_path_check.is_ok() && !state.move_cache_in_flight,
                     egui::Button::new(move_lbl),
                 )
                 .on_hover_text(
@@ -648,13 +639,7 @@ fn render_temporary_cache_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge
                 bridge.move_hydration_cache(default_cache_str);
             }
         });
-        let expanded_for_err = crate::state::expand_tilde_ui_path(
-            state.hydration_form.cache_dir_input.trim(),
-            real_home_opt.as_deref(),
-        );
-        if let Err(cache_err) =
-            validate_hydration_cache_ui_path(&expanded_for_err, &state.paths, &roots_snapshot)
-        {
+        if let Err(cache_err) = cache_path_check {
             ui.colored_label(palette.danger, cache_err);
         }
     });

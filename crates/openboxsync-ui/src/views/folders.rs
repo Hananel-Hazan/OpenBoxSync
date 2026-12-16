@@ -2,8 +2,7 @@ use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
     box_action_key, child_online_only_roots, find_enclosing_disk_root_summary, format_bytes,
-    path_action_key, relative_display_in_parent, top_level_sync_roots,
-    validate_sync_path_no_root_overlap_for_mode, validate_sync_path_not_in_state_root, ActiveTab,
+    path_action_key, relative_display_in_parent, top_level_sync_roots, ActiveTab,
     AdoptionModalState, ConfirmStopSyncModal, CustomSelectModal, FolderChildrenState,
     MountTreeFilter, MoveRootModal, RenameOnlineOnlyModal, StatusActionState, UiAppState,
 };
@@ -2683,21 +2682,12 @@ fn render_move_modal(ctx: &egui::Context, state: &mut UiAppState, bridge: &IpcBr
         );
 
         let expanded_new_path = state.expand_ui_path(&modal.new_path);
-        let roots_slice = state
-            .daemon_status
-            .as_ref()
-            .map(|s| s.roots.as_slice())
-            .unwrap_or(&[]);
-        let check = validate_sync_path_not_in_state_root(&expanded_new_path, state.paths.root())
-            .and_then(|_| {
-                validate_sync_path_no_root_overlap_for_mode(
-                    &expanded_new_path,
-                    modal.sync_mode,
-                    roots_slice,
-                    Some(modal.root_id),
-                    Some(&modal.box_folder_id),
-                )
-            });
+        let check = state.validate_sync_path_for_mode_cached(
+            &expanded_new_path,
+            modal.sync_mode,
+            Some(modal.root_id),
+            Some(&modal.box_folder_id),
+        );
         if let Err(ref err) = check {
             ui.colored_label(palette.danger, err);
         } else if modal.sync_mode != SyncMode::OnlineOnly
@@ -2814,21 +2804,12 @@ fn render_custom_select_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
 
         let expanded_override = state.expand_ui_path(&modal.override_path);
         let expanded_local = state.expand_ui_path(&modal.local_path);
-        let roots_slice = state
-            .daemon_status
-            .as_ref()
-            .map(|s| s.roots.as_slice())
-            .unwrap_or(&[]);
-        let check = validate_sync_path_not_in_state_root(&expanded_override, state.paths.root())
-            .and_then(|_| {
-                validate_sync_path_no_root_overlap_for_mode(
-                    &expanded_override,
-                    modal.sync_mode,
-                    roots_slice,
-                    None,
-                    Some(&modal.box_folder_id),
-                )
-            });
+        let check = state.validate_sync_path_for_mode_cached(
+            &expanded_override,
+            modal.sync_mode,
+            None,
+            Some(&modal.box_folder_id),
+        );
         if let Err(ref err) = check {
             ui.colored_label(palette.danger, err);
         } else if modal.sync_mode != SyncMode::OnlineOnly

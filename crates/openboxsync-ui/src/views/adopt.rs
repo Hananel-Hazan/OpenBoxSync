@@ -2,8 +2,7 @@ use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
     describe_recommendation_reason, format_bytes, format_delta_size_bytes, format_delta_time_secs,
-    format_elapsed_duration, path_action_key, validate_sync_path_no_root_overlap_for_mode,
-    validate_sync_path_not_in_state_root, AdoptionDiffFilter, AdoptionModalState,
+    format_elapsed_duration, path_action_key, AdoptionDiffFilter, AdoptionModalState,
     AdoptionWizardStep, UiAppState,
 };
 use crate::theme::{
@@ -349,7 +348,8 @@ fn render_step_configure(
     let trimmed_dir = expanded_dir.trim();
     let dir_path = Path::new(trimmed_dir);
     let dir_probe = state.probe_dir_cached(bridge, dir_path);
-    let path_check = validate_sync_path_not_in_state_root(trimmed_dir, state.paths.root())
+    let path_check = state
+        .validate_sync_path_not_in_state_root_cached(trimmed_dir)
         .and_then(|_| match dir_probe {
             Some((false, _)) => Err(format!(
                 "Directory `{}` does not exist on disk yet.",
@@ -358,15 +358,9 @@ fn render_step_configure(
             _ => Ok(()),
         })
         .and_then(|_| {
-            let roots = state
-                .daemon_status
-                .as_ref()
-                .map(|s| s.roots.as_slice())
-                .unwrap_or(&[]);
-            validate_sync_path_no_root_overlap_for_mode(
+            state.validate_sync_path_for_mode_cached(
                 trimmed_dir,
                 modal.sync_mode,
-                roots,
                 None,
                 Some(modal.box_folder_id.trim()),
             )
@@ -1254,7 +1248,9 @@ fn render_rename_online_only_modal(
             None
         };
         let parent_err = if modal.move_parent {
-            validate_sync_path_not_in_state_root(&modal.new_parent_path, state.paths.root()).err()
+            state
+                .validate_sync_path_not_in_state_root_cached(&modal.new_parent_path)
+                .err()
         } else {
             None
         };

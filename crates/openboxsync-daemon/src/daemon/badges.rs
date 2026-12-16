@@ -289,6 +289,12 @@ impl DaemonController {
 
         let engine = self.current_engine().await;
         let hyd = self.current_hydration().await;
+        let mounted_online_root_ids: std::collections::HashSet<i64> = self
+            .mount_manager
+            .mounted_root_ids()
+            .await
+            .into_iter()
+            .collect();
 
         enum BatchSlot {
             Resolved(PathBadgeEntry),
@@ -402,7 +408,11 @@ impl DaemonController {
                     }
 
                     if root.sync_mode == SyncMode::OnlineOnly {
-                        online_ids_for_ignore.insert(root.id);
+                        if !mounted_online_root_ids.contains(&root.id)
+                            && !rel_path.trim_matches('/').is_empty()
+                        {
+                            online_ids_for_ignore.insert(root.id);
+                        }
                         slots.push(BatchSlot::PendingOnlineOnly { root, rel_path });
                     } else {
                         disk_ids_for_blocking.insert(root.id);
@@ -481,7 +491,11 @@ impl DaemonController {
                                     },
                                 ));
                             } else if root.sync_mode == SyncMode::OnlineOnly {
-                                online_ids_for_ignore.insert(root.id);
+                                if !mounted_online_root_ids.contains(&root.id)
+                                    && !rel_path.trim_matches('/').is_empty()
+                                {
+                                    online_ids_for_ignore.insert(root.id);
+                                }
                                 symlink_online_out.push((idx, root, rel_path));
                             } else {
                                 disk_ids_for_blocking.insert(root.id);
@@ -780,12 +794,14 @@ impl DaemonController {
                         }
                     } else {
                         let owned_ignore;
-                        let ignore = match online_ignore_cache.get(&root.id) {
-                            Some(cached) => cached,
-                            None => {
-                                owned_ignore = self.load_root_ignore_filter(&root);
-                                &owned_ignore
-                            }
+                        let ignore = if rel_path.trim_matches('/').is_empty() {
+                            owned_ignore = IgnoreFilter::empty();
+                            &owned_ignore
+                        } else if let Some(cached) = online_ignore_cache.get(&root.id) {
+                            cached
+                        } else {
+                            owned_ignore = self.load_root_ignore_filter(&root);
+                            &owned_ignore
                         };
                         if root.enabled
                             && !self.mount_manager.is_initial_mounts_ready()
@@ -868,7 +884,11 @@ impl DaemonController {
                         },
                     };
                 }
-                let ignore = self.load_root_ignore_filter(&root);
+                let ignore = if rel_path.trim_matches('/').is_empty() {
+                    IgnoreFilter::empty()
+                } else {
+                    self.load_root_ignore_filter(&root)
+                };
                 return self
                     .query_online_only_badge_headless(
                         raw_path,

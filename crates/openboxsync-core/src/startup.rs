@@ -229,21 +229,90 @@ pub fn effective_sync_root_path(root: &SyncRoot) -> &Path {
         .unwrap_or_else(|| Path::new(&root.local_path))
 }
 
-/// Returns `true` if `candidate` is equal to or nested inside `container` (lexical + canonical check).
-pub fn is_path_inside(candidate: &Path, container: &Path) -> bool {
-    let norm_candidate = resolve_existing_prefix(candidate);
-    let norm_container = resolve_existing_prefix(container);
-    if norm_candidate == norm_container || norm_candidate.starts_with(&norm_container) {
-        return true;
-    }
+/// Pure in-memory overlap test given already-computed lexical and canonicalized prefixes.
+pub fn paths_overlap_resolved(lex_a: &Path, res_a: &Path, lex_b: &Path, res_b: &Path) -> bool {
+    lex_a == lex_b
+        || lex_a.starts_with(lex_b)
+        || lex_b.starts_with(lex_a)
+        || res_a == res_b
+        || res_a.starts_with(res_b)
+        || res_b.starts_with(res_a)
+}
+
+/// Returns `true` if `candidate` is equal to or nested inside `container` using a caller-supplied
+/// `fuse_mounts` snapshot (checks fast lexical prefix first before issuing any `canonicalize` call).
+pub fn is_path_inside_with_fuse_mounts(
+    candidate: &Path,
+    container: &Path,
+    fuse_mounts: &[PathBuf],
+) -> bool {
     let lex_candidate = normalize_lexical_path(candidate);
     let lex_container = normalize_lexical_path(container);
-    lex_candidate == lex_container || lex_candidate.starts_with(&lex_container)
+    if lex_candidate == lex_container || lex_candidate.starts_with(&lex_container) {
+        return true;
+    }
+    let norm_candidate = resolve_existing_prefix_with_fuse_mounts(candidate, fuse_mounts);
+    let norm_container = resolve_existing_prefix_with_fuse_mounts(container, fuse_mounts);
+    norm_candidate == norm_container || norm_candidate.starts_with(&norm_container)
+}
+
+/// Returns `true` if `candidate` is equal to or nested inside `container` (lexical + canonical check).
+pub fn is_path_inside(candidate: &Path, container: &Path) -> bool {
+    let lex_candidate = normalize_lexical_path(candidate);
+    let lex_container = normalize_lexical_path(container);
+    if lex_candidate == lex_container || lex_candidate.starts_with(&lex_container) {
+        return true;
+    }
+    let fuse_mounts = active_openboxsync_fuse_mounts();
+    let norm_candidate = resolve_existing_prefix_with_fuse_mounts(candidate, &fuse_mounts);
+    let norm_container = resolve_existing_prefix_with_fuse_mounts(container, &fuse_mounts);
+    norm_candidate == norm_container || norm_candidate.starts_with(&norm_container)
+}
+
+/// Returns `true` when `a` and `b` are the same directory or either one is nested inside the other,
+/// reusing a caller-supplied `fuse_mounts` snapshot and resolving each path at most once.
+pub fn paths_overlap_with_fuse_mounts(a: &Path, b: &Path, fuse_mounts: &[PathBuf]) -> bool {
+    let lex_a = normalize_lexical_path(a);
+    let lex_b = normalize_lexical_path(b);
+    if lex_a == lex_b || lex_a.starts_with(&lex_b) || lex_b.starts_with(&lex_a) {
+        return true;
+    }
+    let res_a = resolve_existing_prefix_with_fuse_mounts(a, fuse_mounts);
+    let res_b = resolve_existing_prefix_with_fuse_mounts(b, fuse_mounts);
+    res_a == res_b || res_a.starts_with(&res_b) || res_b.starts_with(&res_a)
 }
 
 /// Returns `true` when `a` and `b` are the same directory or either one is nested inside the other.
 pub fn paths_overlap(a: &Path, b: &Path) -> bool {
-    is_path_inside(a, b) || is_path_inside(b, a)
+    let lex_a = normalize_lexical_path(a);
+    let lex_b = normalize_lexical_path(b);
+    if lex_a == lex_b || lex_a.starts_with(&lex_b) || lex_b.starts_with(&lex_a) {
+        return true;
+    }
+    let fuse_mounts = active_openboxsync_fuse_mounts();
+    let res_a = resolve_existing_prefix_with_fuse_mounts(a, &fuse_mounts);
+    let res_b = resolve_existing_prefix_with_fuse_mounts(b, &fuse_mounts);
+    res_a == res_b || res_a.starts_with(&res_b) || res_b.starts_with(&res_a)
+}
+
+/// Returns `true` when `child` is strictly nested inside `parent` (never equal to `parent`),
+/// reusing a caller-supplied `fuse_mounts` snapshot.
+pub fn is_strict_subpath_with_fuse_mounts(
+    child: &Path,
+    parent: &Path,
+    fuse_mounts: &[PathBuf],
+) -> bool {
+    let lex_child = normalize_lexical_path(child);
+    let lex_parent = normalize_lexical_path(parent);
+    if lex_child == lex_parent {
+        return false;
+    }
+    if lex_child.starts_with(&lex_parent) {
+        return true;
+    }
+    let res_child = resolve_existing_prefix_with_fuse_mounts(child, fuse_mounts);
+    let res_parent = resolve_existing_prefix_with_fuse_mounts(parent, fuse_mounts);
+    res_child != res_parent && res_child.starts_with(&res_parent)
 }
 
 /// Returns `true` when `child` is strictly nested inside `parent` (never equal to `parent`).
@@ -260,6 +329,43 @@ pub fn is_strict_subpath(child: &Path, parent: &Path) -> bool {
     let res_child = resolve_existing_prefix_with_fuse_mounts(child, &fuse_mounts);
     let res_parent = resolve_existing_prefix_with_fuse_mounts(parent, &fuse_mounts);
     res_child != res_parent && res_child.starts_with(&res_parent)
+}
+
+/// Batch-friendly variant of [`sync_root_paths_conflict`] reusing a single `fuse_mounts` snapshot
+/// and resolving each path at most once.
+pub fn sync_root_paths_conflict_with_fuse_mounts(
+    candidate_mode: SyncMode,
+    candidate_path: &Path,
+    other_mode: SyncMode,
+    other_path: &Path,
+    fuse_mounts: &[PathBuf],
+) -> bool {
+    let lex_cand = normalize_lexical_path(candidate_path);
+    let lex_other = normalize_lexical_path(other_path);
+    if lex_cand == lex_other {
+        return true;
+    }
+
+    let lex_overlap = lex_cand.starts_with(&lex_other) || lex_other.starts_with(&lex_cand);
+    let res_cand = resolve_existing_prefix_with_fuse_mounts(candidate_path, fuse_mounts);
+    let res_other = resolve_existing_prefix_with_fuse_mounts(other_path, fuse_mounts);
+    let res_overlap = res_cand == res_other
+        || res_cand.starts_with(&res_other)
+        || res_other.starts_with(&res_cand);
+
+    if !lex_overlap && !res_overlap {
+        return false;
+    }
+    if res_cand == res_other {
+        return true;
+    }
+
+    let cand_strictly_inside_other =
+        lex_cand.starts_with(&lex_other) || res_cand.starts_with(&res_other);
+    let candidate_is_carved_child = candidate_mode == SyncMode::OnlineOnly
+        && matches!(other_mode, SyncMode::ActiveTwoWay | SyncMode::LowFreqClone)
+        && cand_strictly_inside_other;
+    !candidate_is_carved_child
 }
 
 /// Returns `true` when registering or placing a `SyncRoot` with `(candidate_mode, candidate_path)`
@@ -279,19 +385,14 @@ pub fn sync_root_paths_conflict(
     other_mode: SyncMode,
     other_path: &Path,
 ) -> bool {
-    if !paths_overlap(candidate_path, other_path) {
-        return false;
-    }
-    let same_lex = normalize_lexical_path(candidate_path) == normalize_lexical_path(other_path);
-    let same_res = resolve_existing_prefix(candidate_path) == resolve_existing_prefix(other_path);
-    if same_lex || same_res {
-        return true;
-    }
-
-    let candidate_is_carved_child = candidate_mode == SyncMode::OnlineOnly
-        && matches!(other_mode, SyncMode::ActiveTwoWay | SyncMode::LowFreqClone)
-        && is_strict_subpath(candidate_path, other_path);
-    !candidate_is_carved_child
+    let fuse_mounts = active_openboxsync_fuse_mounts();
+    sync_root_paths_conflict_with_fuse_mounts(
+        candidate_mode,
+        candidate_path,
+        other_mode,
+        other_path,
+        &fuse_mounts,
+    )
 }
 
 fn path_depth_key(path: &Path) -> (usize, usize) {
@@ -1681,19 +1782,36 @@ pub fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
         let Ok(content) = fs::read_to_string("/proc/self/mountinfo") else {
             return Vec::new();
         };
-        if !content.contains(FUSE_OPENBOXSYNC_FSTYPE) {
-            return Vec::new();
+        let needle = FUSE_OPENBOXSYNC_FSTYPE.as_bytes();
+        let mut mounts = Vec::new();
+        for line in content.lines() {
+            if !line
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+            {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let Some(raw_mp) = fields.nth(4) else {
+                continue;
+            };
+            // After mount_point (index 4), skip index 5 (mount options) and scan to `-`,
+            // then read the fstype token right after `-`.
+            let fstype_matches = fields
+                .skip(1)
+                .skip_while(|&tok| tok != "-")
+                .nth(1)
+                .map(unescape_mountinfo_field)
+                .is_some_and(|fs| {
+                    fs.to_string_lossy()
+                        .eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE)
+                });
+            if fstype_matches {
+                mounts.push(normalize_lexical_path(&unescape_mountinfo_field(raw_mp)));
+            }
         }
-        MountTable::parse(&content)
-            .entries
-            .into_iter()
-            .filter(|e| {
-                e.fstype
-                    .as_deref()
-                    .is_some_and(|fs| fs.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE))
-            })
-            .map(|e| normalize_lexical_path(&e.mount_point))
-            .collect()
+        mounts
     }
 }
 

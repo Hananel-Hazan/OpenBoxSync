@@ -1,9 +1,6 @@
 use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
-use crate::state::{
-    path_action_key, validate_sync_path_not_in_state_root, AdoptionModalState, AuthMethodTab,
-    UiAppState,
-};
+use crate::state::{path_action_key, AdoptionModalState, AuthMethodTab, UiAppState};
 use crate::theme::{
     callout_frame, card_frame, muted_text, primary_button, section_title, status_pill,
     throttled_activity_indicator, Tone,
@@ -792,7 +789,7 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
 
         let expanded_default_root = state.expand_ui_path(&state.setup.default_root_path);
         let path_validation =
-            validate_sync_path_not_in_state_root(&expanded_default_root, state.paths.root());
+            state.validate_sync_path_not_in_state_root_cached(&expanded_default_root);
         if let Err(ref err) = path_validation {
             ui.colored_label(palette.danger, err);
         } else if state.is_dir_non_empty_cached(bridge, Path::new(expanded_default_root.trim())) {
@@ -941,8 +938,8 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
     ui.add_space(density.section_gap());
     crate::views::alert_email::render_setup_alert_email_optional_card(ui, state, bridge);
 
-    let path_validation =
-        validate_sync_path_not_in_state_root(&state.setup.default_root_path, state.paths.root());
+    let expanded_setup_root = state.expand_ui_path(&state.setup.default_root_path);
+    let path_validation = state.validate_sync_path_not_in_state_root_cached(&expanded_setup_root);
     ui.add_space(density.section_gap());
     ui.horizontal(|ui| {
         if ui.button("<- Back").clicked() {

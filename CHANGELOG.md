@@ -7,6 +7,15 @@
 
 ---
 
+## [0.6.4] — 2026-12-16
+
+### Highlights
+- **60 FPS Multi-Mount Desktop GUI Responsiveness (`startup.rs`, `openboxsync-ui/src/{state.rs, views/{settings,folders,adopt,setup,recovery}.rs}`):** Eliminated per-frame `/proc/self/mountinfo` and `canonicalize()` syscall storms on setups with many `OnlineOnly` mounts. Added a bounded, root-fingerprint-invalidated `PathValidationCache` in `UiAppState`, batch `*_with_fuse_mounts` + `paths_overlap_resolved` helpers in `startup.rs` (checking lexical prefixes first and snapshotting active `fuse.openboxsync` mounts once per validation pass via fast pre-filtered line scanning), and shared lazy `OnceCell` FUSE mount snapshots across root-hierarchy grouping helpers. Drops Settings-tab frame time on 28-mount desktops from `~200 ms` (`< 5 FPS`, `~276` `/proc/self/mountinfo` opens/frame) down to `~0.3 ms` (`60 FPS`, `1` open per 5s TTL) while also removing duplicate path checks and per-frame root clones across Settings, Move Folder, Custom Select, Adopt Folder, Setup Wizard, and Recovery Relink dialogs.
+- **Zero-Recompile Mounted Online-Only Badge Polling (`daemon/badges.rs`):** Checked `mount_manager.mounted_root_ids()` ahead of `spawn_blocking` in `query_path_badges` and skipped compiling `IgnoreFilter` (`GlobSet`) for already-mounted `OnlineOnly` roots and empty root-level `rel_path` queries (which are served directly by the live mount handler or never check ignore patterns), eliminating `~150–190 ms` per-poll overhead on desktops with dozens of `OnlineOnly` mounts.
+- **Plain-English GitHub Update Check Errors (`updater.rs`, `openboxsync-ui/src/state.rs`):** Added `format_github_api_error_body` and friendly UI error mapping so GitHub Releases HTTP `404` (private repository or no published public releases yet) and HTTP `403`/`429` rate-limit responses show clear plain-English guidance instead of dumping raw GitHub JSON payloads and documentation URLs.
+
+---
+
 ## [0.6.3] — 2026-12-16
 
 ### Highlights

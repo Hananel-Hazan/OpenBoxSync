@@ -2,10 +2,7 @@ use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge};
 #[cfg(test)]
 use crate::state::ActivityFilter;
-use crate::state::{
-    describe_recovery_issue, format_bytes, validate_sync_path_not_in_state_root, ActiveTab,
-    UiAppState,
-};
+use crate::state::{describe_recovery_issue, format_bytes, ActiveTab, UiAppState};
 use crate::theme::{
     callout_frame, card_frame, muted_text, primary_button, section_title, status_pill,
     throttled_activity_indicator, Tone,
@@ -199,10 +196,8 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
                                     );
                                 }
                             });
-                            let check = validate_sync_path_not_in_state_root(
-                                &expanded_entry,
-                                state.paths.root(),
-                            );
+                            let check =
+                                state.validate_sync_path_not_in_state_root_cached(&expanded_entry);
                             if let Err(ref err) = check {
                                 ui.colored_label(palette.danger, err);
                             }
