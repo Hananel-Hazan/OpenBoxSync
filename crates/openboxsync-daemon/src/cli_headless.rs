@@ -1485,6 +1485,7 @@ pub enum RootsSubcommand {
     /// Set scheduled backup/scan priority (`high`, `normal`, or `low`) for a sync root
     SetPriority(RootsSetPriorityArgs),
     /// Set local deletion policy for a `backup-upload-only` root (`mirror`, `keep-on-box`, or `limit:<N>`)
+    #[command(visible_alias = "delete-policy")]
     SetDeletePolicy(RootsSetDeletePolicyArgs),
 }
 

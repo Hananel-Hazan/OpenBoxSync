@@ -249,7 +249,7 @@ enum Commands {
     IncludeSubtree(IncludeSubtreeArgs),
     /// Rename (or move) an Online-Only FUSE root cleanly via unmount -> Box PUT -> local rename -> remount
     RenameRoot(RenameRootArgs),
-    /// Review or resolve a tripped mass-deletion circuit breaker (`approve`, `restore`, or `skip`)
+    /// Review or resolve a tripped mass-deletion circuit breaker (`status`, `approve`, `restore`, or `skip`)
     CircuitBreaker(CircuitBreakerArgs),
     /// Manage global and per-folder ignore patterns, presets, and live path testing
     Ignore(IgnoreCommandArgs),
@@ -3963,7 +3963,7 @@ async fn run_circuit_breaker_command(
             cb.sync_root_id
         );
         println!(
-            "    - Archive backup (no deletes): {cmd} roots delete-policy {} keep-on-box",
+            "    - Archive backup (no deletes): {cmd} roots set-delete-policy {} keep-on-box",
             cb.sync_root_id
         );
         return Ok(());
@@ -5133,6 +5133,40 @@ mod tests {
             panic!("expected Roots set-mode");
         };
         assert!(matches!(sm_args.action, RootsSubcommand::SetMode(_)));
+
+        let p_set_dp = Cli::try_parse_from([
+            "openboxsync",
+            "--system",
+            "roots",
+            "set-delete-policy",
+            "1",
+            "limit:200",
+        ])
+        .unwrap();
+        let Some(Commands::Roots(dp_args)) = p_set_dp.command else {
+            panic!("expected Roots set-delete-policy");
+        };
+        assert!(matches!(
+            dp_args.action,
+            RootsSubcommand::SetDeletePolicy(_)
+        ));
+
+        let p_alias_dp = Cli::try_parse_from([
+            "openboxsync",
+            "--system",
+            "roots",
+            "delete-policy",
+            "1",
+            "keep-on-box",
+        ])
+        .unwrap();
+        let Some(Commands::Roots(alias_dp_args)) = p_alias_dp.command else {
+            panic!("expected Roots delete-policy alias");
+        };
+        assert!(matches!(
+            alias_dp_args.action,
+            RootsSubcommand::SetDeletePolicy(_)
+        ));
 
         let p_desel = Cli::try_parse_from([
             "openboxsync",

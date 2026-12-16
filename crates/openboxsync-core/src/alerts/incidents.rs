@@ -735,7 +735,7 @@ pub fn compose_alert_email_message_with_mode(
     }
     if has_auth {
         body.push_str(&format!(
-            "- Re-authenticate with Box:   {admin_cmd} auth setup\n"
+            "- Re-authenticate with Box:   {admin_cmd} auth-test\n"
         ));
     }
     if has_recovery {

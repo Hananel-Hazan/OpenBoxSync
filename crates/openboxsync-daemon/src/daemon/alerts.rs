@@ -495,6 +495,11 @@ fn reconcile_alert_incidents_sync(
     } else {
         "openboxsync"
     };
+    let status_cmd = if system_mode {
+        "openboxsync status --system"
+    } else {
+        "openboxsync status"
+    };
 
     // 1. AuthRequired — strictly permanent `NeedsReauth` (never transient token refresh blips!).
     let auth_key = AlertIncidentKind::AuthRequired.global_key();
@@ -547,8 +552,8 @@ fn reconcile_alert_incidents_sync(
             recovery_issues.len().max(1)
         );
         let details = last_error
-            .unwrap_or("Inspect with `openboxsync recovery status`.")
-            .to_string();
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Inspect with `{admin_cmd} recovery status`."));
         let update = AlertIncidentUpdate::new(
             rec_key,
             AlertIncidentKind::PausedNeedsRecovery,
@@ -603,7 +608,7 @@ fn reconcile_alert_incidents_sync(
                 .is_some_and(|r| r.sync_mode == SyncMode::BackupUploadOnly);
             let backup_hint = if is_backup_root {
                 format!(
-                    " Or switch this backup root to archival mode with `{admin_cmd} roots delete-policy {} keep-on-box` (or `limit:<N>`).",
+                    " Or switch this backup root to archival mode with `{admin_cmd} roots set-delete-policy {} keep-on-box` (or `limit:<N>`).",
                     report.sync_root_id
                 )
             } else {
@@ -637,9 +642,9 @@ fn reconcile_alert_incidents_sync(
     // 4. DaemonError (only when phase == Error and NOT solely caused by circuit breaker)
     let err_key = AlertIncidentKind::DaemonError.global_key();
     if phase == DaemonPhase::Error && !cb_active {
-        let detail = last_error
-            .unwrap_or("Sync daemon entered Error state; inspect logs or `openboxsync status`.")
-            .to_string();
+        let detail = last_error.map(str::to_string).unwrap_or_else(|| {
+            format!("Sync daemon entered Error state; inspect logs or `{status_cmd}`.")
+        });
         let update = AlertIncidentUpdate::new(
             err_key,
             AlertIncidentKind::DaemonError,
@@ -1164,6 +1169,9 @@ mod tests {
         assert!(open[0]
             .details
             .contains("sudo openboxsync --system circuit-breaker status"));
+        assert!(open[0]
+            .details
+            .contains("sudo openboxsync --system roots set-delete-policy"));
         assert!(open[0].details.contains("keep-on-box"));
 
         // 3. System-mode email body must use `--system` CLI instructions and circuit-breaker hints.
