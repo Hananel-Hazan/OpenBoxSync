@@ -7,9 +7,10 @@ use openboxsync_core::adopt::{
     RecommendationReason,
 };
 use openboxsync_core::alerts::{
-    AlertEmailConfigureRequest, AlertEmailStatusDto, AlertIncidentDto, AlertTransportConfig,
-    HttpEmailConfig, HttpEmailProvider, SendmailConfig, SmtpConfig, SmtpProviderPreset,
-    SmtpSecurityMode, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    parse_report_time_hm, AlertEmailConfigureRequest, AlertEmailStatusDto, AlertIncidentDto,
+    AlertTransportConfig, HttpEmailConfig, HttpEmailProvider, ReportWeekday, SendmailConfig,
+    SmtpConfig, SmtpProviderPreset, SmtpSecurityMode, WeeklyReportSchedule,
+    DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
 };
 use openboxsync_core::auth::box_cli::BoxCliVersionInfo;
 use openboxsync_core::auth::oauth2::{
@@ -1788,6 +1789,9 @@ pub struct AlertEmailUiState {
     pub reminder_hours_input: String,
     pub digest_hour_input: String,
     pub send_resolved_emails: bool,
+    pub weekly_report_enabled: bool,
+    pub weekly_report_weekday: ReportWeekday,
+    pub weekly_report_time_input: String,
     pub verify_code_input: String,
     pub feedback: Option<(bool, String)>,
 }
@@ -1823,6 +1827,9 @@ impl Default for AlertEmailUiState {
             reminder_hours_input: "24".to_string(),
             digest_hour_input: String::new(),
             send_resolved_emails: true,
+            weekly_report_enabled: true,
+            weekly_report_weekday: ReportWeekday::Monday,
+            weekly_report_time_input: "07:00".to_string(),
             verify_code_input: String::new(),
             feedback: None,
         }
@@ -1881,6 +1888,9 @@ impl AlertEmailUiState {
                     .map(|h| h.to_string())
                     .unwrap_or_default();
                 self.send_resolved_emails = dto.send_resolved_emails;
+                self.weekly_report_enabled = dto.weekly_report.enabled;
+                self.weekly_report_weekday = dto.weekly_report.weekday;
+                self.weekly_report_time_input = dto.weekly_report.format_time_hm();
             } else if self.recipients_input.trim().is_empty() {
                 if let Some(ref suggested) = dto.suggested_recipient_email {
                     self.recipients_input = suggested.clone();
@@ -1908,6 +1918,17 @@ impl AlertEmailUiState {
             self.smtp_username.clear();
             self.smtp_password.clear();
         }
+    }
+
+    pub fn build_weekly_report_schedule(&self) -> Result<WeeklyReportSchedule, String> {
+        let (hour, minute) =
+            parse_report_time_hm(&self.weekly_report_time_input).map_err(|e| e.to_string())?;
+        Ok(WeeklyReportSchedule {
+            enabled: self.weekly_report_enabled,
+            weekday: self.weekly_report_weekday,
+            hour,
+            minute,
+        })
     }
 
     pub fn build_configure_request(&self) -> Result<AlertEmailConfigureRequest, String> {
@@ -1984,6 +2005,8 @@ impl AlertEmailUiState {
             }),
         };
 
+        let weekly_report = self.build_weekly_report_schedule()?;
+
         Ok(AlertEmailConfigureRequest {
             enabled: self.enabled,
             recipients,
@@ -1994,6 +2017,7 @@ impl AlertEmailUiState {
             reminder_interval_secs,
             preferred_digest_hour_local,
             send_resolved_emails: self.send_resolved_emails,
+            weekly_report: Some(weekly_report),
         })
     }
 }
@@ -5477,6 +5501,24 @@ mod tests {
         let req = ui_state.build_configure_request().unwrap();
         assert_eq!(req.preferred_digest_hour_local, Some(8));
         assert_eq!(req.recipients, vec!["researcher@example.edu"]);
+        assert_eq!(
+            req.weekly_report,
+            Some(WeeklyReportSchedule {
+                enabled: true,
+                weekday: ReportWeekday::Monday,
+                hour: 7,
+                minute: 0,
+            })
+        );
+
+        ui_state.weekly_report_time_input = "99:99".to_string();
+        assert!(ui_state.build_weekly_report_schedule().is_err());
+        ui_state.weekly_report_weekday = ReportWeekday::Friday;
+        ui_state.weekly_report_time_input = "08:30".to_string();
+        let sched = ui_state.build_weekly_report_schedule().unwrap();
+        assert_eq!(sched.weekday, ReportWeekday::Friday);
+        assert_eq!(sched.hour, 8);
+        assert_eq!(sched.minute, 30);
     }
 
     #[test]

@@ -1018,6 +1018,7 @@ mod tests {
             reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
             preferred_digest_hour_local: None,
             send_resolved_emails: true,
+            weekly_report: None,
         }
         .into_merged_config(None)
         .unwrap();

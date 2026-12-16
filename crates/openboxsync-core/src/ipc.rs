@@ -2,6 +2,7 @@ pub use crate::adopt::{AdoptionJobKind, AdoptionJobPhase, AdoptionJobProgress};
 use crate::adopt::{AdoptionPlan, AdoptionPreview, AdoptionReport, AdoptionScanOptions};
 pub use crate::alerts::{
     AlertEmailConfigureRequest, AlertEmailStatusDto, AlertEmailSummaryDto, AlertIncidentDto,
+    BackupStatusReport, WeeklyReportSchedule,
 };
 pub use crate::box_api::BoxApiTelemetrySnapshot;
 use crate::db::{
@@ -2270,6 +2271,11 @@ pub enum IpcRequest {
         #[serde(default)]
         until_changed: bool,
     },
+    GetBackupReport,
+    SendBackupReport,
+    UpdateWeeklyReportSchedule {
+        schedule: WeeklyReportSchedule,
+    },
     ExportConfigSnapshot,
     ImportConfigSnapshot {
         snapshot: Box<AppConfigSnapshot>,
@@ -2441,6 +2447,12 @@ pub enum IpcPayload {
     AlertIncidents(Vec<AlertIncidentDto>),
     AlertIncidentUpdated {
         incident: AlertIncidentDto,
+        message: String,
+    },
+    BackupReport(Box<BackupStatusReport>),
+    BackupReportSent {
+        report: Box<BackupStatusReport>,
+        recipients: Vec<String>,
         message: String,
     },
     ConfigSnapshot(Box<AppConfigSnapshot>),

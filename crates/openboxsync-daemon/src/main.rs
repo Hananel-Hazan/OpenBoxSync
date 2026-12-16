@@ -1,6 +1,7 @@
 mod cli_alerts;
 mod cli_headless;
 mod cli_ops;
+mod cli_report;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -9,6 +10,7 @@ use cli_ops::{
     run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
     ConfigCommandArgs, DiagnosticsCommandArgs,
 };
+use cli_report::{run_report_command, ReportCommandArgs};
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -201,6 +203,8 @@ enum Commands {
     Service(ServiceCommandArgs),
     /// Configure, verify, test, and inspect Box-independent error alert emails and daily reminders
     Alerts(AlertsCommandArgs),
+    /// Show, send on demand, or schedule weekly backup status report emails (default Mon 07:00 local time)
+    Report(ReportCommandArgs),
     /// Export or validate/import a versioned non-secret settings profile JSON
     Config(ConfigCommandArgs),
     /// Export a privacy-scrubbed diagnostic `.zip` bundle for troubleshooting
@@ -1022,6 +1026,9 @@ async fn async_main() -> Result<()> {
                 args,
             ))
             .await
+        }
+        Some(Commands::Report(args)) => {
+            Box::pin(run_report_command(&paths, system_mode, headless_mode, args)).await
         }
         Some(Commands::Config(args)) => {
             Box::pin(run_config_command(&paths, system_mode, args)).await

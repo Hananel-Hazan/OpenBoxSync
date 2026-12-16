@@ -927,7 +927,7 @@ impl DaemonController {
                 .await
                 {
                     Ok(Ok(dto)) => {
-                        self.wake_alert_dispatcher();
+                        self.reset_weekly_report_schedule_cache();
                         self.refresh_tray().await;
                         IpcResponse::Ok(IpcPayload::AlertEmailStatus(Box::new(dto)))
                     }
@@ -983,7 +983,7 @@ impl DaemonController {
                 .await
                 {
                     Ok(Ok((_verified_recip, dto))) => {
-                        self.wake_alert_dispatcher();
+                        self.reset_weekly_report_schedule_cache();
                         self.refresh_tray().await;
                         IpcResponse::Ok(IpcPayload::AlertEmailStatus(Box::new(dto)))
                     }
@@ -1080,6 +1080,99 @@ impl DaemonController {
                     Ok(Err(e)) => IpcResponse::Error {
                         code: "not_found".to_string(),
                         message: e.to_string(),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        code: "internal_error".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::GetBackupReport => {
+                let paths = self.paths.clone();
+                let store = Arc::clone(&self.store);
+                let system_mode = self.system_mode;
+                match tokio::task::spawn_blocking(move || {
+                    let schedule = load_alert_email_config(&paths)
+                        .ok()
+                        .flatten()
+                        .map(|c| c.weekly_report)
+                        .unwrap_or_default();
+                    let host = local_hostname_label();
+                    let now_local = Local::now();
+                    build_backup_status_report(
+                        &store,
+                        &host,
+                        &schedule,
+                        false,
+                        system_mode,
+                        &now_local,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(report)) => IpcResponse::Ok(IpcPayload::BackupReport(Box::new(report))),
+                    Ok(Err(e)) => IpcResponse::Error {
+                        code: "db_error".to_string(),
+                        message: e.to_string(),
+                    },
+                    Err(e) => IpcResponse::Error {
+                        code: "internal_error".to_string(),
+                        message: e.to_string(),
+                    },
+                }
+            }
+            IpcRequest::SendBackupReport => {
+                match send_backup_status_report_now(
+                    &self.paths,
+                    &self.store,
+                    self.system_mode,
+                    self.alert_transport_override.clone(),
+                )
+                .await
+                {
+                    Ok((report, recipients)) => {
+                        let message = format!(
+                            "Backup status report sent to {} verified recipient(s).",
+                            recipients.len()
+                        );
+                        IpcResponse::Ok(IpcPayload::BackupReportSent {
+                            report: Box::new(report),
+                            recipients,
+                            message,
+                        })
+                    }
+                    Err(err) => IpcResponse::Error {
+                        code: err.error_code().to_string(),
+                        message: err.friendly_message(),
+                    },
+                }
+            }
+            IpcRequest::UpdateWeeklyReportSchedule { schedule } => {
+                let paths = self.paths.clone();
+                let store = Arc::clone(&self.store);
+                let required = self.enforce_headless_alert_email_on_setup;
+                let suggested = self.suggested_alert_recipient_email();
+                match tokio::task::spawn_blocking(move || {
+                    update_weekly_report_schedule_in_paths(&paths, schedule)?;
+                    Ok::<_, openboxsync_core::alerts::AlertOperationError>(
+                        build_alert_email_status_dto(
+                            &paths,
+                            &store,
+                            required,
+                            suggested,
+                            Utc::now(),
+                        ),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(dto)) => {
+                        self.reset_weekly_report_schedule_cache();
+                        IpcResponse::Ok(IpcPayload::AlertEmailStatus(Box::new(dto)))
+                    }
+                    Ok(Err(err)) => IpcResponse::Error {
+                        code: err.error_code().to_string(),
+                        message: err.friendly_message(),
                     },
                     Err(e) => IpcResponse::Error {
                         code: "internal_error".to_string(),

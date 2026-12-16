@@ -6,6 +6,7 @@ pub mod config;
 pub mod http;
 pub mod incidents;
 pub mod ops;
+pub mod report;
 pub mod sendmail;
 pub mod smtp;
 pub mod transport;
@@ -14,8 +15,9 @@ pub use self::config::{
     generate_six_digit_code, is_valid_email_address, load_alert_email_config, parse_recipient_list,
     save_alert_email_config, AlertEmailConfig, AlertEmailConfigError, AlertEmailConfigureRequest,
     AlertEmailStatusDto, AlertEmailSummaryDto, AlertTransportConfig, HttpEmailConfig,
-    HttpEmailProvider, PendingVerificationChallenge, RecipientVerificationState, SendmailConfig,
-    SmtpConfig, SmtpProviderPreset, SmtpSecurityMode, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    HttpEmailProvider, PendingVerificationChallenge, RecipientVerificationState, ReportWeekday,
+    SendmailConfig, SmtpConfig, SmtpProviderPreset, SmtpSecurityMode, WeeklyReportSchedule,
+    DEFAULT_ALERT_REMINDER_INTERVAL_SECS, DEFAULT_WEEKLY_REPORT_HOUR,
     MAX_ALERT_REMINDER_INTERVAL_SECS, MIN_ALERT_REMINDER_INTERVAL_SECS, VERIFICATION_CODE_TTL_SECS,
     VERIFICATION_MAX_ATTEMPTS, VERIFICATION_RESEND_COOLDOWN_SECS,
 };
@@ -34,6 +36,19 @@ pub use self::ops::{
     build_alert_email_status_dto, configure_alert_email_in_paths, is_alert_email_verified_in_paths,
     list_alert_incidents_dto, run_watchdog_email_check, send_alert_verification_codes_in_paths,
     send_test_alert_email_in_paths, verify_alert_email_code_in_paths, AlertOperationError,
+};
+pub use self::report::{
+    build_backup_status_report, capture_backup_report_baseline, compose_backup_status_report_email,
+    dispatch_due_weekly_report, ensure_weekly_report_baseline_seeded, format_bytes_delta,
+    format_compact_bytes, format_compact_count, format_count_delta, format_relative_age,
+    is_weekly_report_due, load_weekly_report_baseline, load_weekly_report_last_sent_at,
+    load_weekly_report_next_retry_at, next_weekly_report_at, parse_report_time_hm,
+    parse_report_weekday, render_report_html, render_report_plain_text, scheduled_slots_around,
+    send_backup_status_report_now, update_weekly_report_schedule_in_paths,
+    BackupReportBaselineSnapshot, BackupReportTotals, BackupStatusReport, ReportOpenIssueSummary,
+    RootReportBaseline, RootStatusReportRow, WeeklyReportDispatchOutcome,
+    META_WEEKLY_REPORT_LAST_SENT_AT, META_WEEKLY_REPORT_NEXT_RETRY_AT,
+    META_WEEKLY_REPORT_RETRY_ATTEMPTS, META_WEEKLY_REPORT_SNAPSHOT_JSON,
 };
 pub use self::transport::{
     build_transport, AlertDeliveryError, AlertDeliveryErrorKind, AlertEmailMessage,

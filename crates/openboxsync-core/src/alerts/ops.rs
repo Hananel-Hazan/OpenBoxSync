@@ -8,11 +8,14 @@ use super::incidents::{
     AlertIncidentUpdate,
 };
 use super::local_hostname_label;
+use super::report::{
+    load_weekly_report_baseline, load_weekly_report_last_sent_at, next_weekly_report_at,
+};
 use super::transport::{build_transport, AlertDeliveryError, AlertEmailTransport};
-use crate::db::{DbError, StateStore};
+use crate::db::{format_utc, DbError, StateStore};
 use crate::paths::AppPaths;
 use crate::service::{HealthCheckVerdict, HEALTH_EXIT_DAEMON_UNREACHABLE};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -69,15 +72,36 @@ pub fn build_alert_email_status_dto(
         .filter(|d| !d.succeeded)
         .and_then(|d| d.error_message.clone());
 
+    let last_weekly_sent_dt = load_weekly_report_last_sent_at(store);
+    let baseline_seeded_dt = load_weekly_report_baseline(store).and_then(|b| {
+        DateTime::parse_from_rfc3339(&b.captured_at)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    });
+
     match load_alert_email_config(paths).ok().flatten() {
-        Some(cfg) => cfg.to_status_dto(
-            open_count,
-            unsnoozed_count,
-            last_delivery_at,
-            last_delivery_error,
-            headless_verification_required,
-            suggested_recipient_email,
-        ),
+        Some(cfg) => {
+            let mut dto = cfg.to_status_dto(
+                open_count,
+                unsnoozed_count,
+                last_delivery_at,
+                last_delivery_error,
+                headless_verification_required,
+                suggested_recipient_email,
+            );
+            dto.last_weekly_report_sent_at = last_weekly_sent_dt.map(format_utc);
+            if cfg.is_verified_and_active() && cfg.weekly_report.enabled {
+                let now_local = now.with_timezone(&Local);
+                dto.next_weekly_report_at = next_weekly_report_at(
+                    &now_local,
+                    &cfg.weekly_report,
+                    last_weekly_sent_dt,
+                    baseline_seeded_dt,
+                )
+                .map(format_utc);
+            }
+            dto
+        }
         None => AlertEmailStatusDto::unconfigured(
             open_count,
             unsnoozed_count,

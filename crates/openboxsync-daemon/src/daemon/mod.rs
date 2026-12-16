@@ -21,19 +21,21 @@ use crate::ops::{
 };
 use crate::tray::{spawn_tray, TrayCommand, TrayHandle, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
-use chrono::Utc;
+use chrono::{Local, Utc};
 use openboxsync_core::adopt::{
     rename_case_two_step, AdoptionError, AdoptionExecuteRequest, AdoptionExecutor, AdoptionJobKind,
     AdoptionJobPhase, AdoptionJobProgress, AdoptionPlan, AdoptionPreview, AdoptionReport,
     AdoptionScanOptions, AdoptionScanner, CancelSignal,
 };
 use openboxsync_core::alerts::{
-    build_alert_email_status_dto, configure_alert_email_in_paths,
-    dispatch_due_alert_emails_with_mode, is_alert_email_verified_in_paths,
-    list_alert_incidents_dto, load_alert_email_config, local_hostname_label,
-    send_alert_verification_codes_in_paths, send_test_alert_email_in_paths,
+    build_alert_email_status_dto, build_backup_status_report, configure_alert_email_in_paths,
+    dispatch_due_alert_emails_with_mode, dispatch_due_weekly_report,
+    is_alert_email_verified_in_paths, list_alert_incidents_dto, load_alert_email_config,
+    load_weekly_report_baseline, load_weekly_report_last_sent_at, local_hostname_label,
+    next_weekly_report_at, send_alert_verification_codes_in_paths, send_backup_status_report_now,
+    send_test_alert_email_in_paths, update_weekly_report_schedule_in_paths,
     verify_alert_email_code_in_paths, AlertEmailTransport, AlertIncidentDto, AlertIncidentKind,
-    AlertIncidentUpdate, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    AlertIncidentUpdate, WeeklyReportDispatchOutcome, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
 };
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
@@ -428,6 +430,7 @@ pub struct DaemonController {
     pub(super) adoption_job_seq: AtomicU64,
     pub(super) badge_query_sem: Arc<Semaphore>,
     pub(super) alert_wake: Arc<Notify>,
+    pub(super) next_weekly_report_check_epoch: AtomicI64,
     pub(super) alert_transport_override: Option<Arc<dyn AlertEmailTransport>>,
     pub(super) enforce_headless_alert_email_on_setup: bool,
     pub(super) last_box_user_login: Arc<StdMutex<Option<String>>>,

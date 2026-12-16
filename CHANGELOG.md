@@ -7,6 +7,14 @@
 
 ---
 
+## [0.6.5] — 2026-12-16
+
+### Highlights
+- **Scheduled Weekly Backup Status Report Emails (`alerts/report.rs`, `alerts/config.rs`, `alerts/{transport,http}.rs`, `db/alerts.rs`, `daemon/alerts.rs`):** Added automatic per-machine weekly backup status report emails formatted as a clean HTML table with a plain-text MIME `multipart/alternative` fallback across all email transports (SMTP, Sendmail, Resend, Brevo, Mailgun, Postmark, SendGrid, and generic webhooks). Defaults to **Monday at `07:00` local machine time** once alert email is verified and enabled, and shows each synced/backup folder's backed-up size + weekly growth delta (`↑`/`↓`), file counts + weekly growth delta, completion percentage (or active checkpoint progress), last completed scan, last activity, machine totals, and any open sync issues (rolling up `> 6` `OnlineOnly` mounts into a single tidy summary row). Seeds an initial compact baseline snapshot quietly on first enable/upgrade so it never sends a surprise backlog email, uses a zero-idle-CPU cached atomic wake epoch in the daemon dispatcher, and retries transient delivery failures with durable backoff.
+- **On-Demand Reports & Schedule Controls (`cli_report.rs`, `cli_alerts.rs`, `ipc.rs`, `daemon/ipc_handlers.rs`, `openboxsync-ui/src/{state.rs, ipc_bridge.rs, views/alert_email.rs}`, `docs/{CLI-AND-CONFIG,HEADLESS-LINUX}.md`):** Added `openboxsync report show [--json]`, `openboxsync report send [--json]` (emails an immediate status report without resetting the weekly Monday baseline), and `openboxsync report schedule [--enable|--disable] [--day mon..sun] [--time HH:MM]` (updating the schedule without requiring recipient re-verification), with full live IPC + offline fallback, `--system` support, and matching **Settings → Error Email Alerts** weekly schedule + **Send Status Report Now** controls in the desktop GUI.
+
+---
+
 ## [0.6.4] — 2026-12-16
 
 ### Highlights

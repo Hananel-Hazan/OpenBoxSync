@@ -711,6 +711,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         badge_query_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BADGE_QUERIES)),
         ignore_mutation_lock: Arc::new(Mutex::new(())),
         alert_wake: Arc::new(Notify::new()),
+        next_weekly_report_check_epoch: AtomicI64::new(0),
         alert_transport_override: config.alert_transport_override.clone(),
         enforce_headless_alert_email_on_setup,
         last_box_user_login: Arc::new(StdMutex::new(None)),

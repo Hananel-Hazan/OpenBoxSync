@@ -520,6 +520,157 @@ impl AlertTransportConfig {
     }
 }
 
+/// Default weekly backup status report hour (`7` = 07:00 local machine time).
+pub const DEFAULT_WEEKLY_REPORT_HOUR: u8 = 7;
+
+/// Day of the week for the scheduled weekly backup status report (defaults to `Monday`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportWeekday {
+    #[default]
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+impl ReportWeekday {
+    pub const ALL: &'static [Self] = &[
+        Self::Monday,
+        Self::Tuesday,
+        Self::Wednesday,
+        Self::Thursday,
+        Self::Friday,
+        Self::Saturday,
+        Self::Sunday,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Monday => "monday",
+            Self::Tuesday => "tuesday",
+            Self::Wednesday => "wednesday",
+            Self::Thursday => "thursday",
+            Self::Friday => "friday",
+            Self::Saturday => "saturday",
+            Self::Sunday => "sunday",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Monday => "Mon",
+            Self::Tuesday => "Tue",
+            Self::Wednesday => "Wed",
+            Self::Thursday => "Thu",
+            Self::Friday => "Fri",
+            Self::Saturday => "Sat",
+            Self::Sunday => "Sun",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Monday => "Monday",
+            Self::Tuesday => "Tuesday",
+            Self::Wednesday => "Wednesday",
+            Self::Thursday => "Thursday",
+            Self::Friday => "Friday",
+            Self::Saturday => "Saturday",
+            Self::Sunday => "Sunday",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mon" | "monday" => Some(Self::Monday),
+            "tue" | "tues" | "tuesday" => Some(Self::Tuesday),
+            "wed" | "weds" | "wednesday" => Some(Self::Wednesday),
+            "thu" | "thur" | "thurs" | "thursday" => Some(Self::Thursday),
+            "fri" | "friday" => Some(Self::Friday),
+            "sat" | "saturday" => Some(Self::Saturday),
+            "sun" | "sunday" => Some(Self::Sunday),
+            _ => None,
+        }
+    }
+
+    pub fn to_chrono_weekday(self) -> chrono::Weekday {
+        match self {
+            Self::Monday => chrono::Weekday::Mon,
+            Self::Tuesday => chrono::Weekday::Tue,
+            Self::Wednesday => chrono::Weekday::Wed,
+            Self::Thursday => chrono::Weekday::Thu,
+            Self::Friday => chrono::Weekday::Fri,
+            Self::Saturday => chrono::Weekday::Sat,
+            Self::Sunday => chrono::Weekday::Sun,
+        }
+    }
+}
+
+/// User-configurable weekly backup status report schedule (defaults to Monday at `07:00` local
+/// machine time whenever verified alert email is enabled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeeklyReportSchedule {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub weekday: ReportWeekday,
+    #[serde(default = "default_weekly_report_hour")]
+    pub hour: u8,
+    #[serde(default)]
+    pub minute: u8,
+}
+
+fn default_weekly_report_hour() -> u8 {
+    DEFAULT_WEEKLY_REPORT_HOUR
+}
+
+impl Default for WeeklyReportSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            weekday: ReportWeekday::Monday,
+            hour: DEFAULT_WEEKLY_REPORT_HOUR,
+            minute: 0,
+        }
+    }
+}
+
+impl WeeklyReportSchedule {
+    pub fn validate(&self) -> Result<(), AlertEmailConfigError> {
+        if self.hour > 23 {
+            return Err(AlertEmailConfigError::InvalidConfig(
+                "weekly report hour must be between 0 and 23".to_string(),
+            ));
+        }
+        if self.minute > 59 {
+            return Err(AlertEmailConfigError::InvalidConfig(
+                "weekly report minute must be between 0 and 59".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn format_time_hm(&self) -> String {
+        format!("{:02}:{:02}", self.hour, self.minute)
+    }
+
+    pub fn format_summary(&self) -> String {
+        if !self.enabled {
+            return "Disabled".to_string();
+        }
+        format!(
+            "{} {:02}:{:02} (local time)",
+            self.weekday.short_label(),
+            self.hour,
+            self.minute
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipientVerificationState {
     pub verified_at: String,
@@ -554,6 +705,8 @@ pub struct AlertEmailConfig {
     #[serde(default = "default_true")]
     pub send_resolved_emails: bool,
     #[serde(default)]
+    pub weekly_report: WeeklyReportSchedule,
+    #[serde(default)]
     pub verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_at: Option<String>,
@@ -587,6 +740,7 @@ impl fmt::Debug for AlertEmailConfig {
                 &self.preferred_digest_hour_local,
             )
             .field("send_resolved_emails", &self.send_resolved_emails)
+            .field("weekly_report", &self.weekly_report)
             .field("verified", &self.verified)
             .field("verified_at", &self.verified_at)
             .field(
@@ -697,6 +851,7 @@ impl AlertEmailConfig {
                 MIN_ALERT_REMINDER_INTERVAL_SECS, MAX_ALERT_REMINDER_INTERVAL_SECS
             )));
         }
+        self.weekly_report.validate()?;
         self.transport.validate()
     }
 
@@ -1040,6 +1195,9 @@ impl AlertEmailConfig {
             reminder_interval_secs: self.reminder_interval_secs,
             preferred_digest_hour_local: self.preferred_digest_hour_local,
             send_resolved_emails: self.send_resolved_emails,
+            weekly_report: self.weekly_report.clone(),
+            last_weekly_report_sent_at: None,
+            next_weekly_report_at: None,
             open_incidents_count,
             active_unsnoozed_incidents_count,
             last_delivery_at,
@@ -1079,6 +1237,8 @@ pub struct AlertEmailConfigureRequest {
     pub preferred_digest_hour_local: Option<u8>,
     #[serde(default = "default_true")]
     pub send_resolved_emails: bool,
+    #[serde(default)]
+    pub weekly_report: Option<WeeklyReportSchedule>,
 }
 
 impl fmt::Debug for AlertEmailConfigureRequest {
@@ -1095,6 +1255,7 @@ impl fmt::Debug for AlertEmailConfigureRequest {
                 &self.preferred_digest_hour_local,
             )
             .field("send_resolved_emails", &self.send_resolved_emails)
+            .field("weekly_report", &self.weekly_report)
             .finish()
     }
 }
@@ -1149,6 +1310,11 @@ impl AlertEmailConfigureRequest {
             }
         }
 
+        let weekly_report = self
+            .weekly_report
+            .or_else(|| existing.map(|p| p.weekly_report.clone()))
+            .unwrap_or_default();
+
         let mut cfg = AlertEmailConfig {
             enabled: self.enabled,
             recipients,
@@ -1161,6 +1327,7 @@ impl AlertEmailConfigureRequest {
             reminder_interval_secs: self.reminder_interval_secs,
             preferred_digest_hour_local: self.preferred_digest_hour_local,
             send_resolved_emails: self.send_resolved_emails,
+            weekly_report,
             verified: false,
             verified_at: None,
             verified_transport_fingerprint: None,
@@ -1244,6 +1411,12 @@ pub struct AlertEmailStatusDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_digest_hour_local: Option<u8>,
     pub send_resolved_emails: bool,
+    #[serde(default)]
+    pub weekly_report: WeeklyReportSchedule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_weekly_report_sent_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_weekly_report_at: Option<String>,
     pub open_incidents_count: usize,
     pub active_unsnoozed_incidents_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1287,6 +1460,9 @@ impl AlertEmailStatusDto {
             reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
             preferred_digest_hour_local: None,
             send_resolved_emails: true,
+            weekly_report: WeeklyReportSchedule::default(),
+            last_weekly_report_sent_at: None,
+            next_weekly_report_at: None,
             open_incidents_count,
             active_unsnoozed_incidents_count,
             last_delivery_at: None,
@@ -1410,6 +1586,7 @@ mod tests {
             reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
             preferred_digest_hour_local: Some(8),
             send_resolved_emails: true,
+            weekly_report: None,
         }
     }
 

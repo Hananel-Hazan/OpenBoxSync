@@ -60,6 +60,11 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage alerts incidents [--all] [--limit 50] [--json]
 ./OpenBoxSync-x86_64.AppImage alerts ack <INCIDENT_KEY> [--for 7d | --until-changed] [--json]
 
+# Weekly & on-demand Backup Status Reports (defaults to Monday 07:00 local time once alert email is verified)
+./OpenBoxSync-x86_64.AppImage report show [--json]
+./OpenBoxSync-x86_64.AppImage report send [--json]
+./OpenBoxSync-x86_64.AppImage report schedule [--enable|--disable] [--day mon..sun] [--time HH:MM] [--json]
+
 # Non-interactive setup & remote Box directory listing
 ./OpenBoxSync-x86_64.AppImage setup [--default-root <DIR>] [--sync-box-folder-id <ID>] [--mode <MODE>]
 ./OpenBoxSync-x86_64.AppImage ls [<BOX_FOLDER_ID>] [--all] [--limit 200] [--json]

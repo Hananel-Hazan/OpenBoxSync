@@ -8,7 +8,7 @@ pub mod tracked;
 pub use self::alerts::{
     format_rejection_signature, ActivityEntry, ActivityHistoryFilter, ActivityHistoryItemDto,
     ActivityHistorySnapshotDto, ActivityHistorySource, NewActivityEntry, NewRejectedUpload,
-    RejectedUpload, RetryableItemTarget, SqliteDiagnosticStats,
+    RejectedUpload, RetryableItemTarget, RootReportAggregate, SqliteDiagnosticStats,
 };
 pub use self::config_snapshot::{
     AppConfigSnapshot, ConfigImportDryRunReport, ConfigImportIssueSeverity, ConfigImportRootAction,

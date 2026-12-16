@@ -2350,6 +2350,60 @@ impl IpcBridge {
         });
     }
 
+    pub fn send_backup_report_now(&self) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send_with_timeout(
+                &sock,
+                &IpcRequest::SendBackupReport,
+                LONG_IPC_TIMEOUT,
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::BackupReportSent { message, .. })) => Ok(message),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::AlertTestEmailSent(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn update_weekly_report_schedule(
+        &self,
+        schedule: openboxsync_core::alerts::WeeklyReportSchedule,
+    ) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send_with_timeout(
+                &sock,
+                &IpcRequest::UpdateWeeklyReportSchedule { schedule },
+                LONG_IPC_TIMEOUT,
+            )
+            .await
+            {
+                Ok(IpcResponse::Ok(IpcPayload::AlertEmailStatus(dto))) => Ok(dto),
+                Ok(IpcResponse::Error { message, .. }) => Err(message),
+                Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::AlertEmailConfigured {
+                send_code_after: false,
+                result: res,
+            });
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     pub fn list_alert_incidents(&self, include_resolved: bool, limit: usize) {
         let sock = self.paths.socket_path();
         let tx = self.tx.clone();

@@ -218,6 +218,23 @@ If the 6-digit verification code never arrives in your inbox (or lands in spam),
 
 > **Silencing accepted static skips:** If a root has known permanent skips (such as a Linux case-only filename collision you intentionally leave alone), silence daily repeat reminders until the affected set changes with `openboxsync alerts ack <INCIDENT_KEY> --until-changed`.
 
+### Weekly & On-Demand Backup Status Reports
+
+Once alert email is verified, OpenBoxSync automatically emails a **Backup Status Report** table for that machine every **Monday at 07:00 local machine time** (showing backed-up size + weekly growth, file counts + weekly growth, completion progress, last completed scan, last activity, and any open sync issues).
+
+```bash
+# Preview the current backup status report table in the terminal (or --system on multi-user servers)
+openboxsync report show
+
+# Email an on-demand backup status report right now (does not reset the weekly Monday baseline)
+openboxsync report send
+
+# View or customize the weekly schedule (defaults to Monday 07:00 local time)
+openboxsync report schedule
+openboxsync report schedule --day sun --time 08:30
+openboxsync report schedule --disable
+```
+
 ---
 
 ## 4. Running as a Persistent `systemd --user` Service

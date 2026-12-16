@@ -484,6 +484,7 @@ async fn test_daemon_ipc_6_digit_verification_and_credential_reset() {
                 reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
                 preferred_digest_hour_local: None,
                 send_resolved_emails: true,
+                weekly_report: None,
             }),
         },
     )
@@ -603,6 +604,7 @@ async fn test_daemon_ipc_6_digit_verification_and_credential_reset() {
                 reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
                 preferred_digest_hour_local: None,
                 send_resolved_emails: true,
+                weekly_report: None,
             }),
         },
     )
@@ -650,6 +652,7 @@ async fn test_500_error_burst_coalescing_24h_reminders_restarts_outages_snooze_a
         reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
         preferred_digest_hour_local: None,
         send_resolved_emails: true,
+        weekly_report: None,
     }
     .into_merged_config(None)
     .unwrap();
@@ -1206,4 +1209,250 @@ async fn test_headless_cli_setup_refusal_alerts_flow_watchdog_and_systemd_units(
         std::fs::read_dir(&fake_real_home).unwrap().next().is_none(),
         "service uninstall must cleanly remove main + watchdog units and empty directories"
     );
+}
+
+#[tokio::test]
+async fn test_weekly_backup_report_live_daemon_ipc_schedule_and_cli() {
+    use chrono::{FixedOffset, TimeZone};
+    use openboxsync_core::alerts::{
+        load_weekly_report_baseline, ReportWeekday, WeeklyReportDispatchOutcome,
+        WeeklyReportSchedule,
+    };
+    use openboxsync_core::db::{ItemType, SyncState, TrackedItem};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state.home"));
+    paths.ensure_dirs().unwrap();
+    let backup_dir = tmp.path().join("backup-data");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+
+    // Seed verified alert email config + one BackupUploadOnly root with tracked files.
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "box-root-1".to_string(),
+            name: "data0".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: backup_dir.to_string_lossy().into_owned(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-data0".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    let now_str = openboxsync_core::db::format_utc(Utc::now());
+    store
+        .bulk_upsert_tracked_items(&[TrackedItem {
+            box_id: "f-rep-1".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("box-root-1".to_string()),
+            item_type: ItemType::File,
+            rel_path: "dataset.tar".to_string(),
+            name: "dataset.tar".to_string(),
+            size: 5_000_000,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_str.clone()),
+            updated_at: now_str.clone(),
+        }])
+        .unwrap();
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
+        .unwrap();
+
+    let mut cfg = AlertEmailConfigureRequest {
+        enabled: true,
+        recipients: vec!["ops@example.com".to_string()],
+        from_address: "alerts@example.com".to_string(),
+        from_name: Some("OpenBoxSync Alerts".to_string()),
+        transport: AlertTransportConfig::Sendmail(SendmailConfig::default()),
+        reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+        preferred_digest_hour_local: None,
+        send_resolved_emails: true,
+        weekly_report: None,
+    }
+    .into_merged_config(None)
+    .unwrap();
+    let code = cfg
+        .issue_verification_challenge("ops@example.com", Utc::now())
+        .unwrap();
+    cfg.verify_code(Some("ops@example.com"), &code, Utc::now())
+        .unwrap();
+    openboxsync_core::alerts::save_alert_email_config(&paths, &cfg).unwrap();
+    drop(store);
+
+    let mock_transport = RecordingTransport::default();
+    let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+    env.machine_id = "machine-report-test".to_string();
+    let mut dcfg = DaemonConfig::new(paths.clone(), env);
+    dcfg.headless_mode = true;
+    dcfg.enable_tray = false;
+    dcfg.enable_notifications = false;
+    dcfg.use_live_mount_table = false;
+    dcfg.alert_dispatch_interval = std::time::Duration::from_secs(3600);
+    dcfg.alert_transport_override = Some(Arc::new(mock_transport.clone()));
+    dcfg.auth_override = Some(Arc::new(StaticAuthProvider));
+
+    let handle = start_daemon(dcfg).await.unwrap();
+    let sock = handle.socket_path.clone();
+
+    // 1. Default weekly schedule is Mon 07:00 (enabled=true).
+    let status_resp = IpcClient::send(&sock, &IpcRequest::GetAlertEmailStatus)
+        .await
+        .unwrap();
+    let IpcResponse::Ok(IpcPayload::AlertEmailStatus(st)) = status_resp else {
+        panic!("expected AlertEmailStatus, got {status_resp:?}");
+    };
+    assert!(st.verified);
+    assert_eq!(st.weekly_report, WeeklyReportSchedule::default());
+
+    // 2. GetBackupReport returns live per-root table data.
+    let rep_resp = IpcClient::send(&sock, &IpcRequest::GetBackupReport)
+        .await
+        .unwrap();
+    let IpcResponse::Ok(IpcPayload::BackupReport(rep)) = rep_resp else {
+        panic!("expected BackupReport, got {rep_resp:?}");
+    };
+    assert_eq!(rep.totals.backed_up_files, 1);
+    assert_eq!(rep.totals.backed_up_bytes, 5_000_000);
+    assert_eq!(rep.rows.len(), 1);
+    assert!(rep.rows[0].source_label.contains("data0"));
+
+    // 3. Seed baseline on Wednesday via live controller; no immediate email sent.
+    let est = FixedOffset::west_opt(5 * 3600).unwrap();
+    let wed = est.with_ymd_and_hms(2026, 12, 16, 15, 0, 0).unwrap();
+    let tick_wed = handle.controller.run_weekly_report_tick_at(&wed).await;
+    assert!(matches!(
+        tick_wed,
+        Some(WeeklyReportDispatchOutcome::BaselineSeeded)
+            | Some(WeeklyReportDispatchOutcome::NotDue { .. })
+    ));
+    let baseline_before_manual = {
+        let s = StateStore::open_in_app_paths(&paths).unwrap();
+        load_weekly_report_baseline(&s).expect("baseline must be seeded")
+    };
+
+    // 4. On-demand SendBackupReport delivers HTML + plain-text email WITHOUT changing weekly baseline.
+    let send_resp = IpcClient::send(&sock, &IpcRequest::SendBackupReport)
+        .await
+        .unwrap();
+    let IpcResponse::Ok(IpcPayload::BackupReportSent { recipients, .. }) = send_resp else {
+        panic!("expected BackupReportSent, got {send_resp:?}");
+    };
+    assert_eq!(recipients, vec!["ops@example.com".to_string()]);
+    let sent_after_manual = mock_transport.messages();
+    assert_eq!(sent_after_manual.len(), 1);
+    assert!(sent_after_manual[0].body_html.is_some());
+    assert!(sent_after_manual[0].body_text.contains("data0 (Backup)"));
+    let baseline_after_manual = {
+        let s = StateStore::open_in_app_paths(&paths).unwrap();
+        load_weekly_report_baseline(&s).unwrap()
+    };
+    assert_eq!(
+        baseline_before_manual.captured_at,
+        baseline_after_manual.captured_at
+    );
+
+    // 5. Updating weekly schedule via IPC keeps recipients verified (no re-verification needed).
+    let custom_sched = WeeklyReportSchedule {
+        enabled: true,
+        weekday: ReportWeekday::Friday,
+        hour: 8,
+        minute: 30,
+    };
+    let upd_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::UpdateWeeklyReportSchedule {
+            schedule: custom_sched.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::AlertEmailStatus(st_after)) = upd_resp else {
+        panic!("expected AlertEmailStatus, got {upd_resp:?}");
+    };
+    assert!(st_after.verified);
+    assert_eq!(st_after.weekly_report, custom_sched);
+
+    // 6. When Friday 08:30 arrives, scheduled report sends automatically and does not resend.
+    let fri_after = est.with_ymd_and_hms(2026, 12, 25, 8, 35, 0).unwrap();
+    let tick_fri = handle
+        .controller
+        .run_weekly_report_tick_at(&fri_after)
+        .await;
+    assert!(matches!(
+        tick_fri,
+        Some(WeeklyReportDispatchOutcome::Sent { .. })
+    ));
+    assert_eq!(mock_transport.messages().len(), 2);
+
+    let tick_fri2 = handle
+        .controller
+        .run_weekly_report_tick_at(&fri_after)
+        .await;
+    assert!(matches!(
+        tick_fri2,
+        Some(WeeklyReportDispatchOutcome::NotDue { .. })
+    ));
+    assert_eq!(mock_transport.messages().len(), 2);
+
+    // 7. CLI `report show --json` and `report schedule --day mon --time 07:00 --json` work over IPC.
+    let bin = env!("CARGO_BIN_EXE_openboxsync");
+    let cli_show = Command::new(bin)
+        .env("OPENBOXSYNC_HEADLESS", "1")
+        .args([
+            "--headless",
+            "--home",
+            &paths.root().to_string_lossy(),
+            "report",
+            "show",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_show.status.success(),
+        "cli report show failed: {}",
+        String::from_utf8_lossy(&cli_show.stderr)
+    );
+    let show_json: serde_json::Value = serde_json::from_slice(&cli_show.stdout).unwrap();
+    assert_eq!(show_json["totals"]["backed_up_files"], 1);
+
+    let cli_sched = Command::new(bin)
+        .env("OPENBOXSYNC_HEADLESS", "1")
+        .args([
+            "--headless",
+            "--home",
+            &paths.root().to_string_lossy(),
+            "report",
+            "schedule",
+            "--day",
+            "mon",
+            "--time",
+            "07:00",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_sched.status.success(),
+        "cli report schedule failed: {}",
+        String::from_utf8_lossy(&cli_sched.stderr)
+    );
+    let sched_json: serde_json::Value = serde_json::from_slice(&cli_sched.stdout).unwrap();
+    assert_eq!(sched_json["weekly_report"]["weekday"], "monday");
+    assert_eq!(sched_json["weekly_report"]["hour"], 7);
+    assert_eq!(sched_json["weekly_report"]["minute"], 0);
+    assert_eq!(sched_json["verified"], true);
+
+    handle.shutdown();
+    handle.wait().await;
 }

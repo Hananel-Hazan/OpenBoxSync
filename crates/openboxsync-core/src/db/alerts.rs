@@ -23,6 +23,18 @@ pub fn format_rejection_signature(
     }
 }
 
+/// Per-root SQLite aggregate statistics used to assemble weekly and on-demand backup status reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RootReportAggregate {
+    pub files_count: u64,
+    pub total_bytes: u64,
+    pub pending_conflicts: u64,
+    pub rejected_count: u64,
+    pub last_synced_at: Option<String>,
+    pub last_updated_at: Option<String>,
+    pub last_activity_at: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityEntry {
     pub id: i64,
@@ -1209,6 +1221,100 @@ impl StateStore {
             ],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Collects per-root file counts, backed-up byte totals, pending conflicts, rejected upload
+    /// counts, and latest activity timestamps using the read-only WAL connection so live uploads
+    /// and IPC are never stalled behind report generation.
+    pub fn collect_root_report_aggregates(
+        &self,
+    ) -> Result<HashMap<i64, RootReportAggregate>, DbError> {
+        let conn = self.lock_read_conn();
+        let mut out: HashMap<i64, RootReportAggregate> = HashMap::new();
+
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT
+                    sync_root_id,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN size > 0 THEN size ELSE 0 END), 0),
+                    SUM(CASE WHEN sync_state = 'conflict_pending_user' THEN 1 ELSE 0 END),
+                    MAX(last_synced_at),
+                    MAX(updated_at)
+                 FROM tracked_items
+                 WHERE item_type = 'file'
+                 GROUP BY sync_root_id;",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let root_id: i64 = row.get(0)?;
+                let files_count: i64 = row.get(1)?;
+                let total_bytes: i64 = row.get(2)?;
+                let conflicts: i64 = row.get(3)?;
+                let last_synced_at: Option<String> = row.get(4)?;
+                let last_updated_at: Option<String> = row.get(5)?;
+                Ok((
+                    root_id,
+                    files_count.max(0) as u64,
+                    total_bytes.max(0) as u64,
+                    conflicts.max(0) as u64,
+                    last_synced_at,
+                    last_updated_at,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    root_id,
+                    files_count,
+                    total_bytes,
+                    pending_conflicts,
+                    last_synced_at,
+                    last_updated_at,
+                ) = row?;
+                let entry = out.entry(root_id).or_default();
+                entry.files_count = files_count;
+                entry.total_bytes = total_bytes;
+                entry.pending_conflicts = pending_conflicts;
+                entry.last_synced_at = last_synced_at;
+                entry.last_updated_at = last_updated_at;
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT sync_root_id, COUNT(*)
+                 FROM rejected_uploads
+                 GROUP BY sync_root_id;",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let root_id: i64 = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                Ok((root_id, count.max(0) as u64))
+            })?;
+            for row in rows {
+                let (root_id, count) = row?;
+                out.entry(root_id).or_default().rejected_count = count;
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT sync_root_id, MAX(created_at)
+                 FROM activity_log
+                 WHERE sync_root_id IS NOT NULL
+                 GROUP BY sync_root_id;",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let root_id: i64 = row.get(0)?;
+                let last_act: Option<String> = row.get(1)?;
+                Ok((root_id, last_act))
+            })?;
+            for row in rows {
+                let (root_id, last_act) = row?;
+                out.entry(root_id).or_default().last_activity_at = last_act;
+            }
+        }
+
+        Ok(out)
     }
 
     /// Counts successful operational alert deliveries (`alert`, `reminder`, `resolved`) since `since`

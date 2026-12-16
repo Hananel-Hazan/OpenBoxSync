@@ -478,12 +478,95 @@ impl DaemonController {
         }
     }
 
-    /// Runs one alert email dispatch cycle. Fast-paths with `0` SQLite queries and `0.0%` CPU
-    /// whenever `store.may_have_pending_alert_work()` is `false`.
+    pub(super) fn reset_weekly_report_schedule_cache(&self) {
+        self.next_weekly_report_check_epoch
+            .store(0, Ordering::Relaxed);
+        self.wake_alert_dispatcher();
+    }
+
+    /// Runs one alert email + weekly backup report dispatch cycle. Fast-paths with `0` SQLite
+    /// queries and `0.0%` CPU whenever no operational alert work is pending and the cached
+    /// next weekly-report timestamp has not elapsed.
     pub(super) async fn run_alert_dispatch_tick(&self) {
-        if !self.store.may_have_pending_alert_work() {
-            return;
+        if self.store.may_have_pending_alert_work() {
+            let paths = self.paths.clone();
+            let cfg_opt =
+                tokio::task::spawn_blocking(move || load_alert_email_config(&paths).ok().flatten())
+                    .await
+                    .ok()
+                    .flatten();
+            if let Some(cfg) = cfg_opt {
+                if cfg.is_verified_and_active() {
+                    let host = local_hostname_label();
+                    let transport_override = self.alert_transport_override.clone();
+                    match dispatch_due_alert_emails_with_mode(
+                        &self.store,
+                        &cfg,
+                        &host,
+                        self.system_mode,
+                        transport_override,
+                        Utc::now(),
+                    )
+                    .await
+                    {
+                        Ok(openboxsync_core::alerts::AlertDispatchOutcome::SentOpenDigest {
+                            incident_keys,
+                            is_reminder,
+                        }) => {
+                            tracing::info!(
+                                count = incident_keys.len(),
+                                is_reminder,
+                                "sent verified alert email digest"
+                            );
+                        }
+                        Ok(
+                            openboxsync_core::alerts::AlertDispatchOutcome::SentResolvedAllClear {
+                                incident_keys,
+                            },
+                        ) => {
+                            tracing::info!(
+                                count = incident_keys.len(),
+                                "sent resolved/all-clear alert email"
+                            );
+                        }
+                        Ok(openboxsync_core::alerts::AlertDispatchOutcome::DeliveryFailed {
+                            incident_keys,
+                            error,
+                        }) => {
+                            tracing::warn!(
+                                count = incident_keys.len(),
+                                error = %error,
+                                "alert email delivery failed; scheduled durable retry backoff"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err.friendly_summary(),
+                                "failed to initialize alert email transport"
+                            );
+                        }
+                    }
+                }
+            }
         }
+
+        let now_local = Local::now();
+        let next_epoch = self.next_weekly_report_check_epoch.load(Ordering::Relaxed);
+        if now_local.timestamp() >= next_epoch {
+            let _ = self.run_weekly_report_tick_at(&now_local).await;
+        }
+    }
+
+    /// Evaluates and dispatches any due scheduled weekly backup status report for `now_local`,
+    /// updating the zero-CPU cached wake epoch afterward.
+    pub async fn run_weekly_report_tick_at<Tz: chrono::TimeZone>(
+        &self,
+        now_local: &chrono::DateTime<Tz>,
+    ) -> Option<WeeklyReportDispatchOutcome>
+    where
+        Tz::Offset: std::fmt::Display,
+    {
         let paths = self.paths.clone();
         let cfg_opt =
             tokio::task::spawn_blocking(move || load_alert_email_config(&paths).ok().flatten())
@@ -491,57 +574,89 @@ impl DaemonController {
                 .ok()
                 .flatten();
         let Some(cfg) = cfg_opt else {
-            return;
+            self.next_weekly_report_check_epoch
+                .store(i64::MAX, Ordering::Relaxed);
+            return Some(WeeklyReportDispatchOutcome::NotConfiguredOrUnverified);
         };
         if !cfg.is_verified_and_active() {
-            return;
+            self.next_weekly_report_check_epoch
+                .store(i64::MAX, Ordering::Relaxed);
+            return Some(WeeklyReportDispatchOutcome::NotConfiguredOrUnverified);
         }
+        if !cfg.weekly_report.enabled {
+            self.next_weekly_report_check_epoch
+                .store(i64::MAX, Ordering::Relaxed);
+            return Some(WeeklyReportDispatchOutcome::Disabled);
+        }
+
         let host = local_hostname_label();
-        let transport_override = self.alert_transport_override.clone();
-        match dispatch_due_alert_emails_with_mode(
+        let outcome = dispatch_due_weekly_report(
             &self.store,
             &cfg,
             &host,
             self.system_mode,
-            transport_override,
-            Utc::now(),
+            self.alert_transport_override.clone(),
+            now_local,
         )
-        .await
-        {
-            Ok(openboxsync_core::alerts::AlertDispatchOutcome::SentOpenDigest {
-                incident_keys,
-                is_reminder,
-            }) => {
-                tracing::info!(
-                    count = incident_keys.len(),
-                    is_reminder,
-                    "sent verified alert email digest"
-                );
+        .await;
+
+        match outcome {
+            Ok(ref out) => {
+                let next_epoch = match out {
+                    WeeklyReportDispatchOutcome::NotConfiguredOrUnverified
+                    | WeeklyReportDispatchOutcome::Disabled => i64::MAX,
+                    WeeklyReportDispatchOutcome::BaselineSeeded => {
+                        let last_sent = load_weekly_report_last_sent_at(&self.store);
+                        let seeded = load_weekly_report_baseline(&self.store).and_then(|b| {
+                            chrono::DateTime::parse_from_rfc3339(&b.captured_at)
+                                .ok()
+                                .map(|dt| dt.with_timezone(&Utc))
+                        });
+                        next_weekly_report_at(now_local, &cfg.weekly_report, last_sent, seeded)
+                            .map_or(i64::MAX, |dt| dt.timestamp())
+                    }
+                    WeeklyReportDispatchOutcome::NotDue { next_due_at } => {
+                        next_due_at.map_or(i64::MAX, |dt| dt.timestamp())
+                    }
+                    WeeklyReportDispatchOutcome::Sent {
+                        recipients,
+                        next_due_at,
+                    } => {
+                        tracing::info!(
+                            recipient_count = recipients.len(),
+                            schedule = %cfg.weekly_report.format_summary(),
+                            "sent scheduled weekly backup status report"
+                        );
+                        next_due_at.map_or(i64::MAX, |dt| dt.timestamp())
+                    }
+                    WeeklyReportDispatchOutcome::RetryBackoff { next_retry_at } => {
+                        next_retry_at.timestamp()
+                    }
+                    WeeklyReportDispatchOutcome::DeliveryFailed {
+                        error,
+                        next_retry_at,
+                    } => {
+                        tracing::warn!(
+                            error = %error,
+                            next_retry_at = %format_utc(*next_retry_at),
+                            "weekly backup status report delivery failed; scheduled retry backoff"
+                        );
+                        next_retry_at.timestamp()
+                    }
+                };
+                self.next_weekly_report_check_epoch
+                    .store(next_epoch, Ordering::Relaxed);
+                Some(out.clone())
             }
-            Ok(openboxsync_core::alerts::AlertDispatchOutcome::SentResolvedAllClear {
-                incident_keys,
-            }) => {
-                tracing::info!(
-                    count = incident_keys.len(),
-                    "sent resolved/all-clear alert email"
-                );
-            }
-            Ok(openboxsync_core::alerts::AlertDispatchOutcome::DeliveryFailed {
-                incident_keys,
-                error,
-            }) => {
-                tracing::warn!(
-                    count = incident_keys.len(),
-                    error = %error,
-                    "alert email delivery failed; scheduled durable retry backoff"
-                );
-            }
-            Ok(_) => {}
             Err(err) => {
                 tracing::warn!(
-                    error = %err.friendly_summary(),
-                    "failed to initialize alert email transport"
+                    error = %err.friendly_message(),
+                    "failed to evaluate weekly backup status report"
                 );
+                let retry = now_local.timestamp().saturating_add(300);
+                self.next_weekly_report_check_epoch
+                    .store(retry, Ordering::Relaxed);
+                None
             }
         }
     }
@@ -1324,6 +1439,7 @@ mod tests {
             reminder_interval_secs: 86_400,
             preferred_digest_hour_local: None,
             send_resolved_emails: true,
+            weekly_report: openboxsync_core::alerts::WeeklyReportSchedule::default(),
             verified: true,
             verified_at: Some(now_str),
             verified_transport_fingerprint: None,

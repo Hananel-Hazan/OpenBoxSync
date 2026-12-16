@@ -83,6 +83,7 @@ pub struct AlertEmailMessage {
     pub to: Vec<String>,
     pub subject: String,
     pub body_text: String,
+    pub body_html: Option<String>,
     pub message_id: String,
 }
 
@@ -109,8 +110,19 @@ impl AlertEmailMessage {
             to,
             subject: sanitize_single_line(&subject.into(), 240),
             body_text: redact_sensitive_text(&body_text.into()),
+            body_html: None,
             message_id: msg_id,
         }
+    }
+
+    /// Attaches an HTML alternative body (scrubbed for secrets) so mail clients render rich tables
+    /// while preserving `body_text` as the plain-text fallback.
+    pub fn with_html(mut self, html: impl Into<String>) -> Self {
+        let scrubbed = redact_sensitive_text(&html.into());
+        if !scrubbed.trim().is_empty() {
+            self.body_html = Some(scrubbed);
+        }
+        self
     }
 
     /// Formats a strictly header-injection-safe RFC 5322 plain-text message with `\r\n` line endings.
@@ -158,10 +170,42 @@ impl AlertEmailMessage {
         let subject_header = sanitize_single_line(&self.subject, 240);
         let msg_id_header = sanitize_single_line(&self.message_id, 160);
 
-        let mut normalized_body = String::with_capacity(self.body_text.len() + 32);
-        for line in self.body_text.replace("\r\n", "\n").split('\n') {
-            normalized_body.push_str(line.trim_end_matches('\r'));
-            normalized_body.push_str("\r\n");
+        let normalize_crlf = |raw: &str| -> String {
+            let mut out = String::with_capacity(raw.len() + 32);
+            for line in raw.replace("\r\n", "\n").split('\n') {
+                out.push_str(line.trim_end_matches('\r'));
+                out.push_str("\r\n");
+            }
+            out
+        };
+        let normalized_body = normalize_crlf(&self.body_text);
+
+        if let Some(ref raw_html) = self.body_html {
+            let boundary = format!("openboxsync-alt-{}", Uuid::new_v4().simple());
+            let normalized_html = normalize_crlf(raw_html);
+            return Ok(format!(
+                "From: {from_header}\r\n\
+                 To: {to_header}\r\n\
+                 Date: {date_header}\r\n\
+                 Message-ID: {msg_id_header}\r\n\
+                 Subject: {subject_header}\r\n\
+                 MIME-Version: 1.0\r\n\
+                 Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\
+                 Auto-Submitted: auto-generated\r\n\
+                 X-Auto-Response-Suppress: All\r\n\
+                 \r\n\
+                 --{boundary}\r\n\
+                 Content-Type: text/plain; charset=utf-8\r\n\
+                 Content-Transfer-Encoding: 8bit\r\n\
+                 \r\n\
+                 {normalized_body}\r\n\
+                 --{boundary}\r\n\
+                 Content-Type: text/html; charset=utf-8\r\n\
+                 Content-Transfer-Encoding: 8bit\r\n\
+                 \r\n\
+                 {normalized_html}\r\n\
+                 --{boundary}--\r\n"
+            ));
         }
 
         Ok(format!(

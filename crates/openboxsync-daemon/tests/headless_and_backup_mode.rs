@@ -423,6 +423,7 @@ async fn test_headless_cli_lifecycle_ccg_as_user_service_and_monitoring_exit_cod
             reminder_interval_secs: openboxsync_core::alerts::DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
             preferred_digest_hour_local: None,
             send_resolved_emails: true,
+            weekly_report: None,
         }
         .into_merged_config(None)
         .unwrap();

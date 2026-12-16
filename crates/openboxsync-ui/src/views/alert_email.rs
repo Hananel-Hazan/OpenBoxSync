@@ -5,7 +5,7 @@ use crate::theme::{
     throttled_activity_indicator, Tone,
 };
 use openboxsync_core::alerts::{
-    format_duration_brief, HttpEmailProvider, SmtpProviderPreset, SmtpSecurityMode,
+    format_duration_brief, HttpEmailProvider, ReportWeekday, SmtpProviderPreset, SmtpSecurityMode,
 };
 
 /// Renders the **Settings → Error Email Alerts** card (Box-independent SMTP / HTTPS Email API /
@@ -390,6 +390,113 @@ fn render_alert_config_form(
         &mut state.alert_email_ui.send_resolved_emails,
         "Send a short \"Resolved / All Clear\" email once problems are fixed",
     );
+
+    ui.add_space(density.row_gap());
+    ui.separator();
+    ui.add_space(density.row_gap());
+
+    ui.strong("Weekly Backup Status Report");
+    muted_text(
+        ui,
+        palette,
+        "Sends a weekly summary table for this machine (backed-up size, weekly growth, file counts, progress, and last activity). Defaults to Monday at 07:00 local time.",
+    );
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(
+            &mut state.alert_email_ui.weekly_report_enabled,
+            "Send weekly backup status report",
+        );
+        if state.alert_email_ui.weekly_report_enabled {
+            ui.add_space(6.0);
+            ui.label("Every:");
+            egui::ComboBox::from_id_salt(format!("alert_weekly_day_{id_prefix}"))
+                .selected_text(state.alert_email_ui.weekly_report_weekday.label())
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    for &day in ReportWeekday::ALL {
+                        ui.selectable_value(
+                            &mut state.alert_email_ui.weekly_report_weekday,
+                            day,
+                            day.label(),
+                        );
+                    }
+                });
+            ui.label("at");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.alert_email_ui.weekly_report_time_input)
+                    .hint_text("07:00")
+                    .desired_width(64.0),
+            );
+            ui.label("(local time)");
+        }
+    });
+
+    let is_configured = state
+        .alert_email_ui
+        .status
+        .as_ref()
+        .is_some_and(|s| s.configured);
+    let is_verified_for_report = state
+        .alert_email_ui
+        .status
+        .as_ref()
+        .is_some_and(|s| s.verified);
+    if is_configured {
+        if let Some(ref st) = state.alert_email_ui.status {
+            let mut meta_parts = Vec::new();
+            if let Some(ref next_at) = st.next_weekly_report_at {
+                meta_parts.push(format!(
+                    "Next scheduled: {}",
+                    crate::theme::format_friendly_timestamp(next_at)
+                ));
+            }
+            if let Some(ref last_at) = st.last_weekly_report_sent_at {
+                meta_parts.push(format!(
+                    "Last sent: {}",
+                    crate::theme::format_friendly_timestamp(last_at)
+                ));
+            }
+            if !meta_parts.is_empty() {
+                muted_text(ui, palette, meta_parts.join("  •  "));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new("Save Weekly Schedule"))
+                .on_hover_text(
+                    "Updates only the weekly report day/time without requiring email re-verification.",
+                )
+                .clicked()
+            {
+                match state.alert_email_ui.build_weekly_report_schedule() {
+                    Ok(sched) => {
+                        state.alert_email_ui.busy = true;
+                        state.alert_email_ui.feedback = None;
+                        bridge.update_weekly_report_schedule(sched);
+                    }
+                    Err(err) => {
+                        state.alert_email_ui.feedback = Some((false, err));
+                    }
+                }
+            }
+            if ui
+                .add_enabled(
+                    !busy && is_verified_for_report,
+                    egui::Button::new("Send Status Report Now"),
+                )
+                .on_hover_text(
+                    "Emails a fresh backup status report immediately without changing your weekly schedule.",
+                )
+                .clicked()
+            {
+                state.alert_email_ui.busy = true;
+                state.alert_email_ui.feedback = None;
+                bridge.send_backup_report_now();
+            }
+        });
+    }
 
     ui.add_space(density.row_gap());
 

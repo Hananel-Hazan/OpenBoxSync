@@ -522,6 +522,7 @@ pub async fn run_alerts_command(
                 reminder_interval_secs,
                 preferred_digest_hour_local: setup.digest_hour,
                 send_resolved_emails: !setup.no_resolved_emails,
+                weekly_report: None,
             };
 
             let mut status_dto = if daemon_live {
@@ -908,6 +909,13 @@ fn print_alert_status(dto: &AlertEmailStatusDto) {
             .unwrap_or_default()
     );
     println!("  Resolved Emails:  {}", dto.send_resolved_emails);
+    println!("  Weekly Report:    {}", dto.weekly_report.format_summary());
+    if let Some(ref last_rep) = dto.last_weekly_report_sent_at {
+        println!("  Last Report Sent: {last_rep}");
+    }
+    if let Some(ref next_rep) = dto.next_weekly_report_at {
+        println!("  Next Report At:   {next_rep}");
+    }
     println!(
         "  Open Incidents:   {} ({} active / unsnoozed)",
         dto.open_incidents_count, dto.active_unsnoozed_incidents_count

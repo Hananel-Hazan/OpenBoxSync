@@ -85,12 +85,15 @@ impl AlertEmailTransport for HttpEmailTransport {
         let request = match self.config.provider {
             HttpEmailProvider::Resend => {
                 let api_key = self.require_api_key()?;
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "from": from_display,
                     "to": message.to,
                     "subject": message.subject,
                     "text": message.body_text,
                 });
+                if let (Some(html), Some(obj)) = (&message.body_html, payload.as_object_mut()) {
+                    obj.insert("html".to_string(), serde_json::Value::String(html.clone()));
+                }
                 self.client
                     .post(&endpoint)
                     .bearer_auth(api_key)
@@ -99,12 +102,15 @@ impl AlertEmailTransport for HttpEmailTransport {
             HttpEmailProvider::Mailgun => {
                 let api_key = self.require_api_key()?;
                 let to_csv = message.to.join(",");
-                let form = [
+                let mut form: Vec<(&str, &str)> = vec![
                     ("from", from_display.as_str()),
                     ("to", to_csv.as_str()),
                     ("subject", message.subject.as_str()),
                     ("text", message.body_text.as_str()),
                 ];
+                if let Some(ref html) = message.body_html {
+                    form.push(("html", html.as_str()));
+                }
                 self.client
                     .post(&endpoint)
                     .basic_auth("api", Some(api_key))
@@ -112,12 +118,18 @@ impl AlertEmailTransport for HttpEmailTransport {
             }
             HttpEmailProvider::Postmark => {
                 let api_key = self.require_api_key()?;
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "From": from_display,
                     "To": message.to.join(","),
                     "Subject": message.subject,
                     "TextBody": message.body_text,
                 });
+                if let (Some(html), Some(obj)) = (&message.body_html, payload.as_object_mut()) {
+                    obj.insert(
+                        "HtmlBody".to_string(),
+                        serde_json::Value::String(html.clone()),
+                    );
+                }
                 self.client
                     .post(&endpoint)
                     .header("X-Postmark-Server-Token", api_key)
@@ -138,11 +150,21 @@ impl AlertEmailTransport for HttpEmailTransport {
                     }),
                     _ => serde_json::json!({ "email": message.from_address }),
                 };
+                let mut content = vec![serde_json::json!({
+                    "type": "text/plain",
+                    "value": message.body_text,
+                })];
+                if let Some(ref html) = message.body_html {
+                    content.push(serde_json::json!({
+                        "type": "text/html",
+                        "value": html,
+                    }));
+                }
                 let payload = serde_json::json!({
                     "personalizations": [{ "to": to_objs }],
                     "from": from_obj,
                     "subject": message.subject,
-                    "content": [{ "type": "text/plain", "value": message.body_text }],
+                    "content": content,
                 });
                 self.client
                     .post(&endpoint)
@@ -163,12 +185,18 @@ impl AlertEmailTransport for HttpEmailTransport {
                     }),
                     _ => serde_json::json!({ "email": message.from_address }),
                 };
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "sender": sender_obj,
                     "to": to_objs,
                     "subject": message.subject,
                     "textContent": message.body_text,
                 });
+                if let (Some(html), Some(obj)) = (&message.body_html, payload.as_object_mut()) {
+                    obj.insert(
+                        "htmlContent".to_string(),
+                        serde_json::Value::String(html.clone()),
+                    );
+                }
                 self.client
                     .post(&endpoint)
                     .header("api-key", api_key)
@@ -176,7 +204,7 @@ impl AlertEmailTransport for HttpEmailTransport {
                     .json(&payload)
             }
             HttpEmailProvider::GenericWebhook => {
-                let payload = serde_json::json!({
+                let mut payload = serde_json::json!({
                     "event": "openboxsync_alert",
                     "app": crate::APP_NAME,
                     "version": crate::APP_VERSION,
@@ -189,6 +217,9 @@ impl AlertEmailTransport for HttpEmailTransport {
                     "message_id": message.message_id,
                     "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
                 });
+                if let (Some(html), Some(obj)) = (&message.body_html, payload.as_object_mut()) {
+                    obj.insert("html".to_string(), serde_json::Value::String(html.clone()));
+                }
                 let mut builder = self.client.post(&endpoint).json(&payload);
                 if let Some(api_key) = self
                     .config
