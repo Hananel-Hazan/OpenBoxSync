@@ -5235,6 +5235,7 @@ mod tests {
         ig.apply_snapshot(IgnoreRulesSnapshotDto {
             protected_builtin_patterns: Vec::new(),
             presets: Vec::new(),
+            profile_bundles: Vec::new(),
             global_rules: Vec::new(),
             per_root_rules: Vec::new(),
         });
@@ -5385,6 +5386,7 @@ mod tests {
         ig.apply_snapshot(IgnoreRulesSnapshotDto {
             protected_builtin_patterns: Vec::new(),
             presets: Vec::new(),
+            profile_bundles: Vec::new(),
             global_rules: Vec::new(),
             per_root_rules: vec![openboxsync_core::ipc::RootIgnoreRulesDto {
                 root_id: 1,
@@ -5404,6 +5406,7 @@ mod tests {
         ig.apply_snapshot(IgnoreRulesSnapshotDto {
             protected_builtin_patterns: Vec::new(),
             presets: Vec::new(),
+            profile_bundles: Vec::new(),
             global_rules: Vec::new(),
             per_root_rules: vec![openboxsync_core::ipc::RootIgnoreRulesDto {
                 root_id: 1,

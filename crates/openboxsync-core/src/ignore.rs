@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v9";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v10";
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -59,6 +59,10 @@ pub enum IgnorePresetId {
     LogsAndTemp,
     GitRepositories,
     EnvAndSystemCaches,
+    AiCodingAgents,
+    ScientificAndDataTools,
+    LocalLlmModelCaches,
+    MlExperimentLogs,
 }
 
 impl IgnorePresetId {
@@ -69,6 +73,10 @@ impl IgnorePresetId {
         Self::LogsAndTemp,
         Self::GitRepositories,
         Self::EnvAndSystemCaches,
+        Self::AiCodingAgents,
+        Self::ScientificAndDataTools,
+        Self::LocalLlmModelCaches,
+        Self::MlExperimentLogs,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -79,6 +87,10 @@ impl IgnorePresetId {
             Self::LogsAndTemp => "logs_and_temp",
             Self::GitRepositories => "git_repositories",
             Self::EnvAndSystemCaches => "env_and_system_caches",
+            Self::AiCodingAgents => "ai_coding_agents",
+            Self::ScientificAndDataTools => "scientific_and_data_tools",
+            Self::LocalLlmModelCaches => "local_llm_model_caches",
+            Self::MlExperimentLogs => "ml_experiment_logs",
         }
     }
 
@@ -92,6 +104,26 @@ impl IgnorePresetId {
             "env_and_system_caches" | "server" | "conda" | "caches" | "env-caches" => {
                 Some(Self::EnvAndSystemCaches)
             }
+            "ai_coding_agents" | "ai" | "ai-agents" | "agents" | "claude" | "codex" | "gemini" => {
+                Some(Self::AiCodingAgents)
+            }
+            "scientific_and_data_tools"
+            | "science"
+            | "research"
+            | "r"
+            | "julia"
+            | "latex"
+            | "pixi" => Some(Self::ScientificAndDataTools),
+            "local_llm_model_caches"
+            | "llm"
+            | "llm-caches"
+            | "ollama"
+            | "huggingface"
+            | "hf"
+            | "models" => Some(Self::LocalLlmModelCaches),
+            "ml_experiment_logs" | "ml-logs" | "wandb" | "mlflow" | "tensorboard" => {
+                Some(Self::MlExperimentLogs)
+            }
             _ => None,
         }
     }
@@ -104,6 +136,10 @@ impl IgnorePresetId {
             Self::LogsAndTemp => "Logs, Backups & Temp Files",
             Self::GitRepositories => "Git Repository Internals (.git/)",
             Self::EnvAndSystemCaches => "Conda, Remote IDE & OS Caches (Server/Lab)",
+            Self::AiCodingAgents => "AI Coding Tools (Keep Config & Memory, Skip Caches)",
+            Self::ScientificAndDataTools => "Scientific & Data Toolchains (Conda/R/Julia/LaTeX)",
+            Self::LocalLlmModelCaches => "Local LLM & Model Hub Caches (Ollama/HF/PyTorch)",
+            Self::MlExperimentLogs => "ML Experiment Tracker Logs (W&B/MLflow/TensorBoard)",
         }
     }
 
@@ -125,7 +161,19 @@ impl IgnorePresetId {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
             }
             Self::EnvAndSystemCaches => {
-                "Skips reinstallable Conda/Mamba/toolchain installs (including uv/pyenv/nvm/sdkman/rustup and user-site Python packages), directories carrying standard CACHEDIR.TAG cache markers, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/), standalone pip --target package folders (*.dist-info), relocated Docker/Singularity/Apptainer caches, ephemeral systemd snap mount units (systemd/system/snap-*.mount), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, sync-client caches (.dropbox.cache/, .dropbox-dist/), remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .yarn/cache/, .bun/install/cache/, go/pkg/mod/, .cargo/registry/, .gradle/caches/, .m2/repository/, .nuget/packages/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/binaries/scratch, user trash, and quota/lost+found entries."
+                "Skips reinstallable Conda/Mamba/Pixi/R/Julia/toolchain installs, CACHEDIR.TAG folders, auto-detected custom Python/Conda venvs and pip --target folders, Docker/Singularity/Apptainer caches & temps, ephemeral systemd snap mount units, user .cache/, GPU/ML caches, sync-client caches, remote & desktop IDE extension installs, package stores, browser/RStudio caches, and ephemeral AI-CLI caches/transcripts while keeping configs, skills, and Claude project memory."
+            }
+            Self::AiCodingAgents => {
+                "Skips ephemeral caches, logs, binaries, and raw session transcripts for Claude Code, OpenAI Codex, Gemini/Antigravity, Aider, VS Code, Cursor, and Windsurf while preserving CLAUDE.md, skills, agents, hooks, Claude project memory/, Codex config.toml, GEMINI.md, brain artifacts, and Code/Cursor User settings."
+            }
+            Self::ScientificAndDataTools => {
+                "Skips reinstallable Conda/Mamba/Pixi/uv environments, CACHEDIR.TAG and custom Python/Conda/pip-target folders, R renv/library/ and RStudio caches, Julia compiled/artifacts/packages/logs, and LaTeX auxiliary build files while keeping environment.yml, renv.lock, Project.toml, scripts, .tex, and .pdf files."
+            }
+            Self::LocalLlmModelCaches => {
+                "Skips re-downloadable model hub caches for Ollama, LM Studio, Hugging Face, PyTorch Hub, Whisper, CLIP, timm, and KaggleHub (never skips project-local weights or fine-tuned checkpoints)."
+            }
+            Self::MlExperimentLogs => {
+                "Skips local experiment tracker log folders (wandb/, mlruns/, lightning_logs/, tensorboard_logs/, tb_logs/, ray_results/, and tfevents files). Opt-in only: disable if local tracker runs are your primary results."
             }
         }
     }
@@ -175,6 +223,7 @@ impl IgnorePresetId {
                 "miniforge3/",
                 "micromamba/",
                 ".conda/",
+                "**/.pixi/",
                 ".cache/",
                 ".vscode-server/",
                 ".antigravity-server/",
@@ -208,6 +257,13 @@ impl IgnorePresetId {
                 "**/.local/share/containers/",
                 "**/.apptainer/cache/",
                 "**/.singularity/cache/",
+                "singularity_tmp/",
+                "apptainer_tmp/",
+                "**/renv/library/",
+                "**/.renv/",
+                "**/.julia/compiled/",
+                "**/.julia/artifacts/",
+                "**/.julia/logs/",
                 "**/.choosenim/toolchains/",
                 "**/.rustup/toolchains/",
                 "**/.pyenv/versions/",
@@ -215,6 +271,7 @@ impl IgnorePresetId {
                 "**/.sdkman/candidates/",
                 "**/.cargo/registry/cache/",
                 "**/.cargo/registry/src/",
+                "**/.cargo/git/",
                 "**/.gradle/caches/",
                 "**/.m2/repository/",
                 "**/.nuget/packages/",
@@ -276,11 +333,16 @@ impl IgnorePresetId {
                 "**/.claude/sessions/",
                 "**/.claude/statsig/",
                 "**/.claude/todos/",
-                "**/.claude/projects/",
+                "**/.claude/projects/*/*.jsonl",
+                "**/.claude/projects/*/*/",
+                "!**/.claude/projects/*/memory/",
                 "**/.claude/paste-cache/",
                 "**/.claude/telemetry/",
                 "**/.claude/ide/",
                 "**/.claude/tasks/",
+                "**/.claude/state/",
+                "**/.claude/mcp-needs-auth-cache.json",
+                "**/.claude/*.tmp.*",
                 "**/.claude/plugins/cache/",
                 "**/.claude/plugins/marketplaces/",
                 "**/.codex/sessions/",
@@ -289,8 +351,233 @@ impl IgnorePresetId {
                 "**/.codex/shell_snapshots/",
                 "**/.gemini/tmp/",
                 "**/.gemini/bin/",
+                "**/.gemini/cache/",
+                "**/.gemini/logs/",
                 "**/.gemini/antigravity/scratch/",
+                "**/.gemini/antigravity/crashes/",
+                "**/.gemini/antigravity/log/",
+                "**/.gemini/antigravity/daemon/",
                 "**/.gemini/antigravity/brain/*/.system_generated/",
+            ],
+            Self::AiCodingAgents => &[
+                ".vscode-server/",
+                ".antigravity-server/",
+                ".antigravity-hub-server/",
+                ".cursor-server/",
+                "**/.vscode/extensions/",
+                "**/.vscode-insiders/extensions/",
+                "**/.cursor/extensions/",
+                "**/.windsurf/extensions/",
+                "**/.antigravity/extensions/",
+                "**/.config/Code/Cache/",
+                "**/.config/Code/CachedData/",
+                "**/.config/Code/CachedExtensionVSIXs/",
+                "**/.config/Code/CachedProfilesData/",
+                "**/.config/Code/Code Cache/",
+                "**/.config/Code/DawnCache/",
+                "**/.config/Code/GPUCache/",
+                "**/.config/Code/logs/",
+                "**/.config/Cursor/Cache/",
+                "**/.config/Cursor/CachedData/",
+                "**/.config/Cursor/CachedExtensionVSIXs/",
+                "**/.config/Cursor/CachedProfilesData/",
+                "**/.config/Cursor/Code Cache/",
+                "**/.config/Cursor/DawnCache/",
+                "**/.config/Cursor/GPUCache/",
+                "**/.config/Cursor/logs/",
+                "**/.claude/cache/",
+                "**/.claude/file-history/",
+                "**/.claude/backups/",
+                "**/.claude/debug/",
+                "**/.claude/shell-snapshots/",
+                "**/.claude/session-env/",
+                "**/.claude/sessions/",
+                "**/.claude/statsig/",
+                "**/.claude/todos/",
+                "**/.claude/projects/*/*.jsonl",
+                "**/.claude/projects/*/*/",
+                "!**/.claude/projects/*/memory/",
+                "**/.claude/paste-cache/",
+                "**/.claude/telemetry/",
+                "**/.claude/ide/",
+                "**/.claude/tasks/",
+                "**/.claude/state/",
+                "**/.claude/mcp-needs-auth-cache.json",
+                "**/.claude/*.tmp.*",
+                "**/.claude/plugins/cache/",
+                "**/.claude/plugins/marketplaces/",
+                "**/.codex/sessions/",
+                "**/.codex/log/",
+                "**/.codex/tmp/",
+                "**/.codex/shell_snapshots/",
+                "**/.gemini/tmp/",
+                "**/.gemini/bin/",
+                "**/.gemini/cache/",
+                "**/.gemini/logs/",
+                "**/.gemini/antigravity/scratch/",
+                "**/.gemini/antigravity/crashes/",
+                "**/.gemini/antigravity/log/",
+                "**/.gemini/antigravity/daemon/",
+                "**/.gemini/antigravity/brain/*/.system_generated/",
+                ".aider.chat.history.md",
+                ".aider.input.history",
+                ".aider.tags.cache.v*/",
+            ],
+            Self::ScientificAndDataTools => &[
+                "miniconda3/",
+                "anaconda3/",
+                "mambaforge/",
+                "miniforge3/",
+                "micromamba/",
+                ".conda/",
+                "**/.pixi/",
+                "**/.local/share/uv/python/",
+                "**/.local/share/uv/cache/",
+                "**/.local/lib/python*/site-packages/",
+                "**/renv/library/",
+                "**/.renv/",
+                "**/.Rproj.user/",
+                "**/.config/rstudio/Cache/",
+                "**/.config/rstudio/Code Cache/",
+                "**/.config/rstudio/DawnCache/",
+                "**/.config/rstudio/GPUCache/",
+                "**/.config/rstudio/Crashpad/",
+                "**/.julia/compiled/",
+                "**/.julia/artifacts/",
+                "**/.julia/packages/",
+                "**/.julia/registries/",
+                "**/.julia/logs/",
+                "**/.julia/scratchspaces/",
+                "**/.apptainer/cache/",
+                "**/.singularity/cache/",
+                "singularity_tmp/",
+                "apptainer_tmp/",
+                "*.aux",
+                "*.bbl",
+                "*.blg",
+                "*.fdb_latexmk",
+                "*.fls",
+                "*.synctex.gz",
+                "*.toc",
+                "*.lof",
+                "*.lot",
+                "*.nav",
+                "*.snm",
+                "*.vrb",
+                "*.bcf",
+                "*.run.xml",
+            ],
+            Self::LocalLlmModelCaches => &[
+                "**/.ollama/models/",
+                "**/.cache/lm-studio/",
+                "**/.lmstudio/models/",
+                "**/.cache/huggingface/",
+                "**/.huggingface/hub/",
+                "**/.cache/torch/",
+                "**/.torch/hub/",
+                "**/.cache/whisper/",
+                "**/.cache/clip/",
+                "**/.cache/timm/",
+                "**/.cache/kagglehub/",
+            ],
+            Self::MlExperimentLogs => &[
+                "**/wandb/",
+                "**/.wandb/",
+                "**/.cache/wandb/",
+                "**/.local/share/wandb/",
+                "**/mlruns/",
+                "**/lightning_logs/",
+                "**/tensorboard_logs/",
+                "**/tb_logs/",
+                "**/events.out.tfevents.*",
+                "**/ray_results/",
+            ],
+        }
+    }
+}
+
+/// Curated one-click multi-preset bundles combining complementary "keep config, skip bloat"
+/// ignore profiles without touching `.git/` or user source/datasets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IgnoreProfileBundle {
+    DeveloperWorkstation,
+    ResearchAndMl,
+    ServerBackup,
+}
+
+impl IgnoreProfileBundle {
+    pub const ALL: &'static [Self] = &[
+        Self::DeveloperWorkstation,
+        Self::ResearchAndMl,
+        Self::ServerBackup,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DeveloperWorkstation => "developer",
+            Self::ResearchAndMl => "research",
+            Self::ServerBackup => "server",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "developer" | "developer_workstation" | "dev" | "workstation" | "coding" => {
+                Some(Self::DeveloperWorkstation)
+            }
+            "research" | "research_and_ml" | "ml-research" | "science" | "data-science" => {
+                Some(Self::ResearchAndMl)
+            }
+            "server" | "server_backup" | "lab-server" | "headless" | "hpc" => {
+                Some(Self::ServerBackup)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DeveloperWorkstation => "Developer Workstation",
+            Self::ResearchAndMl => "Research & Machine Learning",
+            Self::ServerBackup => "Server / Lab Backup",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::DeveloperWorkstation => {
+                "Enables AI Coding Tools, Python & ML Caches, Compiled Build Outputs, and Logs/Temp while preserving .git/, project configs, Claude memory/, and source files."
+            }
+            Self::ResearchAndMl => {
+                "Enables AI Coding Tools, Python & ML Caches, Scientific Toolchains (Conda/R/Julia/LaTeX), Compiled Builds, and Local LLM Hub Caches while preserving .git/, datasets, manuscripts, recipes, and Claude memory/."
+            }
+            Self::ServerBackup => {
+                "Enables Server/Lab Caches, AI Coding Tools, Python & ML Caches, and Scientific Toolchains (Conda/R/Julia/LaTeX) while preserving .git/, user work, and configs."
+            }
+        }
+    }
+
+    pub fn presets(self) -> &'static [IgnorePresetId] {
+        match self {
+            Self::DeveloperWorkstation => &[
+                IgnorePresetId::AiCodingAgents,
+                IgnorePresetId::PythonMlCaches,
+                IgnorePresetId::BuildOutputs,
+                IgnorePresetId::LogsAndTemp,
+            ],
+            Self::ResearchAndMl => &[
+                IgnorePresetId::AiCodingAgents,
+                IgnorePresetId::PythonMlCaches,
+                IgnorePresetId::ScientificAndDataTools,
+                IgnorePresetId::BuildOutputs,
+                IgnorePresetId::LocalLlmModelCaches,
+            ],
+            Self::ServerBackup => &[
+                IgnorePresetId::EnvAndSystemCaches,
+                IgnorePresetId::AiCodingAgents,
+                IgnorePresetId::PythonMlCaches,
+                IgnorePresetId::ScientificAndDataTools,
             ],
         }
     }
@@ -500,8 +787,9 @@ impl IgnoreFilter {
             }
         }
 
-        let skip_detected_python_conda_envs =
-            enabled_set.contains(&IgnorePresetId::EnvAndSystemCaches);
+        let skip_detected_python_conda_envs = enabled_set
+            .contains(&IgnorePresetId::EnvAndSystemCaches)
+            || enabled_set.contains(&IgnorePresetId::ScientificAndDataTools);
 
         Self {
             pattern_rules,
@@ -1282,7 +1570,13 @@ pub fn classify_known_noisy_folder_name(folder_name: &str) -> Option<(&'static s
         ".vs" => Some(("Visual Studio workspace cache", ".vs/")),
         ".git" => Some(("Git repository internals", ".git/")),
         "wandb" => Some(("Weights & Biases run logs", "wandb/")),
+        "mlruns" => Some(("MLflow experiment tracking runs", "mlruns/")),
         "lightning_logs" => Some(("PyTorch Lightning run logs", "lightning_logs/")),
+        "tensorboard_logs" => Some(("TensorBoard event logs", "tensorboard_logs/")),
+        "tb_logs" => Some(("TensorBoard event logs", "tb_logs/")),
+        "ray_results" => Some(("Ray Tune experiment results", "ray_results/")),
+        ".pixi" => Some(("Pixi package environments", ".pixi/")),
+        ".renv" => Some(("R renv package cache", ".renv/")),
         _ => None,
     }
 }
@@ -2062,5 +2356,167 @@ build/
         // Explicit `!negation` overrides marker-based skipping for `CACHEDIR.TAG` too.
         server_filter.add_boxignore_file("", "!font_cache/\n");
         assert!(!server_filter.should_ignore_local_dir_on_disk("font_cache", &cachedir));
+    }
+
+    #[test]
+    fn test_modular_keep_config_profiles_preserve_claude_memory_and_recipes() {
+        // 1. Claude project memory (`projects/*/memory/` and `MEMORY.md`) MUST stay backed up
+        //    even while giant session `.jsonl` transcripts and `<uuid>/` subagent dirs are skipped,
+        //    under `EnvAndSystemCaches`, `AiCodingAgents`, or both combined.
+        for presets in [
+            vec![IgnorePresetId::EnvAndSystemCaches],
+            vec![IgnorePresetId::AiCodingAgents],
+            vec![
+                IgnorePresetId::EnvAndSystemCaches,
+                IgnorePresetId::AiCodingAgents,
+            ],
+        ] {
+            let filter = IgnoreFilter::from_global_and_exclusion_rules(
+                &GlobalIgnoreConfig {
+                    enabled_presets: presets,
+                    custom_rules: Vec::new(),
+                },
+                &[],
+            );
+            // Skipped ephemeral transcripts, session subdirs, and caches:
+            for (path, is_dir) in [
+                (".claude/projects/-home-alice-repo/abc123.jsonl", false),
+                (
+                    "alice/.claude/projects/-home-alice-repo/abc123/tool-results/out.txt",
+                    false,
+                ),
+                (
+                    "alice/.claude/projects/-home-alice-repo/abc123/subagents/run.jsonl",
+                    false,
+                ),
+                ("alice/.claude/state/session.db", false),
+                ("alice/.claude/mcp-needs-auth-cache.json", false),
+                ("alice/.claude/.credentials.json.tmp.1234", false),
+                ("alice/.gemini/cache/tokens.bin", false),
+                ("alice/.gemini/logs/cli.log", false),
+                ("alice/.gemini/antigravity/crashes/dump.dmp", false),
+                ("alice/.gemini/antigravity/log/daemon.log", false),
+                ("alice/.gemini/antigravity/daemon/state.sock", false),
+            ] {
+                assert!(
+                    filter.should_ignore_local(path, is_dir),
+                    "expected `{path}` to be ignored"
+                );
+            }
+            // Preserved configs, skills, and persistent project memory:
+            for (path, is_dir) in [
+                ("alice/.claude/projects", true),
+                ("alice/.claude/projects/-home-alice-repo", true),
+                ("alice/.claude/projects/-home-alice-repo/memory", true),
+                (
+                    "alice/.claude/projects/-home-alice-repo/memory/MEMORY.md",
+                    false,
+                ),
+                (
+                    "alice/.claude/projects/-home-alice-repo/memory/architecture.md",
+                    false,
+                ),
+                ("alice/.claude/projects/-home-alice-repo/MEMORY.md", false),
+                (".claude/projects/-repo/memory/notes.md", false),
+                ("alice/.claude/CLAUDE.md", false),
+                ("alice/.claude/settings.json", false),
+                ("alice/.claude/skills/custom/SKILL.md", false),
+                ("alice/.codex/config.toml", false),
+                ("alice/.gemini/GEMINI.md", false),
+                ("alice/.gemini/config/rules/global.md", false),
+                ("alice/.gemini/antigravity/brain/conv-1/plan.md", false),
+            ] {
+                assert!(
+                    !filter.should_ignore_local(path, is_dir),
+                    "expected `{path}` to be PRESERVED (not ignored)"
+                );
+            }
+        }
+
+        // 2. `ScientificAndDataTools`: skips R/Julia/Pixi/Conda/LaTeX temps, keeps lockfiles,
+        //    recipes, manuscripts, and enables marker-based env/CACHEDIR.TAG detection.
+        let sci = IgnoreFilter::from_global_and_exclusion_rules(
+            &GlobalIgnoreConfig {
+                enabled_presets: vec![IgnorePresetId::ScientificAndDataTools],
+                custom_rules: Vec::new(),
+            },
+            &[],
+        );
+        assert!(sci.skips_detected_python_conda_envs());
+        for (path, is_dir) in [
+            ("proj/.pixi/envs/default/bin/python", false),
+            ("proj/renv/library/R-4.4/dplyr/DESCRIPTION", false),
+            ("alice/.julia/compiled/v1.11/Pkg/a.ji", false),
+            ("alice/.julia/artifacts/abc123/lib.so", false),
+            ("paper/main.aux", false),
+            ("paper/main.fdb_latexmk", false),
+            ("paper/main.synctex.gz", false),
+            ("singularity_tmp/build-123/img", false),
+        ] {
+            assert!(
+                sci.should_ignore_local(path, is_dir),
+                "expected sci skip `{path}`"
+            );
+        }
+        for (path, is_dir) in [
+            ("proj/pixi.toml", false),
+            ("proj/pixi.lock", false),
+            ("proj/renv.lock", false),
+            ("proj/environment.yml", false),
+            ("alice/.julia/environments/v1.11/Project.toml", false),
+            ("alice/.julia/environments/v1.11/Manifest.toml", false),
+            ("paper/main.tex", false),
+            ("paper/refs.bib", false),
+            ("paper/main.pdf", false),
+        ] {
+            assert!(
+                !sci.should_ignore_local(path, is_dir),
+                "expected sci keep `{path}`"
+            );
+        }
+
+        // 3. `LocalLlmModelCaches`: skips official hub caches, NEVER skips project-local weights.
+        let llm = IgnoreFilter::from_global_and_exclusion_rules(
+            &GlobalIgnoreConfig {
+                enabled_presets: vec![IgnorePresetId::LocalLlmModelCaches],
+                custom_rules: Vec::new(),
+            },
+            &[],
+        );
+        assert!(llm.should_ignore_local("alice/.ollama/models/blobs/sha256-abc", false));
+        assert!(llm.should_ignore_local("alice/.cache/huggingface/hub/model.safetensors", false));
+        assert!(llm.should_ignore_local("alice/.cache/torch/hub/checkpoints/resnet.pth", false));
+        assert!(!llm.should_ignore_local("NetworkWeights/my_model_epoch10.pt", false));
+        assert!(!llm.should_ignore_local("project/models/custom_finetune.safetensors", false));
+
+        // 4. `MlExperimentLogs`: opt-in tracker logs only.
+        let ml_logs = IgnoreFilter::from_global_and_exclusion_rules(
+            &GlobalIgnoreConfig {
+                enabled_presets: vec![IgnorePresetId::MlExperimentLogs],
+                custom_rules: Vec::new(),
+            },
+            &[],
+        );
+        assert!(ml_logs.should_ignore_local("exp/wandb/run-123/files/output.log", false));
+        assert!(ml_logs.should_ignore_local("exp/mlruns/0/abc/metrics/loss", false));
+        assert!(ml_logs
+            .should_ignore_local("exp/lightning_logs/version_0/events.out.tfevents.1", false));
+        assert!(!ml_logs.should_ignore_local("exp/results/final_metrics.csv", false));
+
+        // 5. All `IgnoreProfileBundle` bundles parse cleanly and NEVER silently skip `.git/` or `.env`.
+        for &bundle in IgnoreProfileBundle::ALL {
+            assert_eq!(IgnoreProfileBundle::parse(bundle.as_str()), Some(bundle));
+            assert!(!bundle.presets().contains(&IgnorePresetId::GitRepositories));
+            let bf = IgnoreFilter::from_global_and_exclusion_rules(
+                &GlobalIgnoreConfig {
+                    enabled_presets: bundle.presets().to_vec(),
+                    custom_rules: Vec::new(),
+                },
+                &[],
+            );
+            assert!(!bf.should_ignore_local("repo/.git/HEAD", false));
+            assert!(!bf.should_ignore_local("repo/.env", false));
+            assert!(!bf.should_ignore_local("alice/.claude/projects/-repo/memory/MEMORY.md", false));
+        }
     }
 }

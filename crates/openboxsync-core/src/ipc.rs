@@ -19,8 +19,8 @@ pub use crate::db::{
 pub use crate::diagnostics::{DiagnosticBundleOptions, DiagnosticBundleReport};
 use crate::ignore::{
     classify_boxignore_diff, normalize_rel_path, validate_user_ignore_pattern, BoxignoreDiffKind,
-    GlobalIgnoreRule, IgnoreFilter, IgnorePathEvaluation, IgnorePresetId, BOXIGNORE_FILENAME,
-    PROTECTED_BUILTIN_PATTERNS,
+    GlobalIgnoreRule, IgnoreFilter, IgnorePathEvaluation, IgnorePresetId, IgnoreProfileBundle,
+    BOXIGNORE_FILENAME, PROTECTED_BUILTIN_PATTERNS,
 };
 pub use crate::pacing::{
     AdaptivePacingPolicy, BandwidthScheduleRule, PacingConditionAction, ScheduleDays,
@@ -1457,8 +1457,19 @@ pub struct RootIgnoreRulesDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreProfileBundleDto {
+    pub id: IgnoreProfileBundle,
+    pub label: String,
+    pub description: String,
+    pub presets: Vec<IgnorePresetId>,
+    pub all_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IgnoreRulesSnapshotDto {
     pub presets: Vec<IgnorePresetDto>,
+    #[serde(default)]
+    pub profile_bundles: Vec<IgnoreProfileBundleDto>,
     pub global_rules: Vec<GlobalIgnoreRule>,
     pub per_root_rules: Vec<RootIgnoreRulesDto>,
     pub protected_builtin_patterns: Vec<String>,
@@ -1470,6 +1481,9 @@ pub enum IgnoreRuleMutation {
     SetPreset {
         preset: IgnorePresetId,
         enabled: bool,
+    },
+    ApplyProfileBundle {
+        bundle: IgnoreProfileBundle,
     },
     AddGlobalRule {
         pattern: String,
@@ -1572,8 +1586,23 @@ pub fn build_ignore_rules_snapshot(store: &StateStore) -> Result<IgnoreRulesSnap
         });
     }
 
+    let profile_bundles = IgnoreProfileBundle::ALL
+        .iter()
+        .map(|&b| {
+            let bundle_presets = b.presets();
+            IgnoreProfileBundleDto {
+                id: b,
+                label: b.label().to_string(),
+                description: b.description().to_string(),
+                presets: bundle_presets.to_vec(),
+                all_enabled: bundle_presets.iter().all(|p| enabled_set.contains(p)),
+            }
+        })
+        .collect();
+
     Ok(IgnoreRulesSnapshotDto {
         presets,
+        profile_bundles,
         global_rules: global_cfg.custom_rules,
         per_root_rules,
         protected_builtin_patterns: PROTECTED_BUILTIN_PATTERNS
@@ -1786,6 +1815,18 @@ pub fn apply_offline_ignore_mutation(
                 "{} ignore preset '{}'",
                 if enabled { "Enabled" } else { "Disabled" },
                 preset.label()
+            )
+        }
+        IgnoreRuleMutation::ApplyProfileBundle { bundle } => {
+            for &preset in bundle.presets() {
+                store
+                    .set_ignore_preset_enabled(preset, true)
+                    .map_err(|e| e.to_string())?;
+            }
+            format!(
+                "Applied ignore profile bundle '{}' ({} presets)",
+                bundle.label(),
+                bundle.presets().len()
             )
         }
         IgnoreRuleMutation::AddGlobalRule { pattern } => {
@@ -3030,6 +3071,35 @@ mod tests {
         assert_eq!(
             recent[0].local_dir_path.as_deref(),
             Some(sync_dir.join("Sub").to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn test_apply_profile_bundle_offline_and_snapshot_status() {
+        let store = StateStore::open_in_memory().unwrap();
+        let res = apply_offline_ignore_mutation(
+            &store,
+            IgnoreRuleMutation::ApplyProfileBundle {
+                bundle: IgnoreProfileBundle::ResearchAndMl,
+            },
+        )
+        .unwrap();
+        let research = res
+            .snapshot
+            .profile_bundles
+            .iter()
+            .find(|b| b.id == IgnoreProfileBundle::ResearchAndMl)
+            .expect("research bundle present");
+        assert!(research.all_enabled);
+        let git_preset = res
+            .snapshot
+            .presets
+            .iter()
+            .find(|p| p.id == IgnorePresetId::GitRepositories)
+            .expect("git preset present");
+        assert!(
+            !git_preset.enabled,
+            "applying profile bundle must never silently disable .git/ backups"
         );
     }
 }

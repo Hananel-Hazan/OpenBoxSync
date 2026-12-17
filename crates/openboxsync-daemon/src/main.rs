@@ -2,6 +2,7 @@ mod cli_alerts;
 mod cli_headless;
 mod cli_ignore_audit;
 mod cli_ops;
+mod cli_recipe;
 mod cli_report;
 
 use anyhow::{bail, Context, Result};
@@ -12,6 +13,7 @@ use cli_ops::{
     run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
     ConfigCommandArgs, DiagnosticsCommandArgs,
 };
+use cli_recipe::{run_recipe_command, RecipeCommandArgs};
 use cli_report::{run_report_command, ReportCommandArgs};
 use mimalloc::MiMalloc;
 
@@ -36,7 +38,7 @@ use openboxsync_core::badges::{
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use openboxsync_core::db::{StateStore, SyncMode, TransferDirection};
 use openboxsync_core::desktop_args::decode_cli_path_or_file_uri;
-use openboxsync_core::ignore::IgnorePresetId;
+use openboxsync_core::ignore::{IgnorePresetId, IgnoreProfileBundle};
 use openboxsync_core::ipc::{
     apply_offline_ignore_mutation, build_ignore_rules_snapshot, evaluate_ignore_path_test,
     is_socket_alive, is_ui_instance_running, send_ui_activation_signal, AdoptionJobState,
@@ -209,6 +211,8 @@ enum Commands {
     Report(ReportCommandArgs),
     /// Export or validate/import a versioned non-secret settings profile JSON
     Config(ConfigCommandArgs),
+    /// Export tiny plain-text machine reconstruction recipes (Conda, pip, editor extensions, Git remotes, OS packages) with zero secrets
+    Recipe(RecipeCommandArgs),
     /// Export a privacy-scrubbed diagnostic `.zip` bundle for troubleshooting
     Diagnostics(DiagnosticsCommandArgs),
     /// Search and filter sync activity, uploads, downloads, skipped files, and errors (or retry failed items)
@@ -281,8 +285,10 @@ enum IgnoreSubcommand {
     Add(IgnoreAddArgs),
     /// Remove a global or per-folder ignore rule by ID or pattern
     Remove(IgnoreRemoveArgs),
-    /// List or toggle curated ignore preset packs (`python_ml_caches`, `build_outputs`, `ide_metadata`, `logs_and_temp`, `git_repositories`, `env_and_system_caches`)
+    /// List or toggle curated ignore preset packs (`ai_coding_agents`, `scientific_and_data_tools`, `local_llm_model_caches`, `ml_experiment_logs`, `python_ml_caches`, `build_outputs`, `ide_metadata`, `logs_and_temp`, `git_repositories`, `env_and_system_caches`)
     Preset(IgnorePresetArgs),
+    /// List or apply curated multi-preset bundles (`developer`, `research`, `server`) that keep configs and skip reinstallable bloat
+    Profile(IgnoreProfileArgs),
     /// Test whether a sample path is ignored (and optionally preview a draft pattern before saving)
     Test(IgnoreTestArgs),
     /// Audit a sync root or local directory for heavy tiny-file folders, .gitignore overlaps, and cache candidates
@@ -332,7 +338,7 @@ struct IgnoreRemoveArgs {
 
 #[derive(Args, Debug)]
 struct IgnorePresetArgs {
-    /// Preset ID or alias (`python`, `build`, `ide`, `logs`, `git`); omit to list all presets
+    /// Preset ID or alias (`ai`, `science`, `llm`, `ml-logs`, `python`, `build`, `ide`, `logs`, `git`, `server`); omit to list all presets
     preset: Option<String>,
 
     /// Enable the specified preset pack
@@ -342,6 +348,20 @@ struct IgnorePresetArgs {
     /// Disable the specified preset pack
     #[arg(long, conflicts_with = "enable")]
     disable: bool,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct IgnoreProfileArgs {
+    /// Profile bundle name (`developer`, `research`, `server`); omit to list available bundles
+    profile: Option<String>,
+
+    /// Enable all presets in the named profile bundle (additive; never touches `.git/` or custom rules)
+    #[arg(long)]
+    apply: bool,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -1036,6 +1056,9 @@ async fn async_main() -> Result<()> {
         }
         Some(Commands::Config(args)) => {
             Box::pin(run_config_command(&paths, system_mode, args)).await
+        }
+        Some(Commands::Recipe(args)) => {
+            Box::pin(run_recipe_command(&paths, system_mode, args)).await
         }
         Some(Commands::Diagnostics(args)) => {
             Box::pin(run_diagnostics_command(&paths, system_mode, args)).await
@@ -4505,9 +4528,12 @@ async fn run_ignore_command(
             };
 
             let preset = IgnorePresetId::parse(raw_preset).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Unknown ignore preset '{raw_preset}'. Valid presets: python_ml_caches, build_outputs, ide_metadata, logs_and_temp, git_repositories, env_and_system_caches"
-                )
+                let valid = IgnorePresetId::ALL
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                anyhow::anyhow!("Unknown ignore preset '{raw_preset}'. Valid presets: {valid}")
             })?;
             if !p_args.enable && !p_args.disable {
                 bail!(
@@ -4526,6 +4552,94 @@ async fn run_ignore_command(
                 daemon_live,
                 mutation,
                 p_args.json,
+            )
+            .await
+        }
+        IgnoreSubcommand::Profile(prof_args) => {
+            let Some(ref raw_profile) = prof_args.profile else {
+                let snap = if daemon_live {
+                    match IpcClient::send(&sock, &IpcRequest::GetIgnoreRules).await? {
+                        IpcResponse::Ok(IpcPayload::IgnoreRules(s)) => s,
+                        IpcResponse::Error { code, message } => {
+                            bail!("daemon error [{code}]: {message}");
+                        }
+                        other => bail!("unexpected IPC response: {other:?}"),
+                    }
+                } else {
+                    paths.ensure_dirs_for_mode(system_mode)?;
+                    let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+                    build_ignore_rules_snapshot(&store)?
+                };
+                if prof_args.json {
+                    println!("{}", serde_json::to_string_pretty(&snap.profile_bundles)?);
+                } else {
+                    println!("OpenBoxSync Ignore Profile Bundles (Keep Config, Skip Bloat):");
+                    for b in &snap.profile_bundles {
+                        let preset_names: Vec<&str> =
+                            b.presets.iter().map(|p| p.as_str()).collect();
+                        println!(
+                            "  - [{}] {} ({}) — {}",
+                            if b.all_enabled {
+                                "active  "
+                            } else {
+                                "inactive"
+                            },
+                            b.id.as_str(),
+                            b.label,
+                            b.description
+                        );
+                        println!("      Presets: {}", preset_names.join(", "));
+                    }
+                    println!("\nApply a bundle with: openboxsync ignore profile <developer|research|server> --apply");
+                }
+                return Ok(());
+            };
+
+            let bundle = IgnoreProfileBundle::parse(raw_profile).ok_or_else(|| {
+                let valid = IgnoreProfileBundle::ALL
+                    .iter()
+                    .map(|b| b.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                anyhow::anyhow!(
+                    "Unknown ignore profile bundle '{raw_profile}'. Valid profiles: {valid}"
+                )
+            })?;
+            if !prof_args.apply {
+                if prof_args.json {
+                    let preset_names: Vec<&str> =
+                        bundle.presets().iter().map(|p| p.as_str()).collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "profile": bundle.as_str(),
+                            "label": bundle.label(),
+                            "description": bundle.description(),
+                            "presets": preset_names,
+                            "applied": false,
+                        }))?
+                    );
+                } else {
+                    let preset_names: Vec<&str> =
+                        bundle.presets().iter().map(|p| p.as_str()).collect();
+                    println!("Profile '{}' ({}):", bundle.as_str(), bundle.label());
+                    println!("  Description: {}", bundle.description());
+                    println!("  Presets:     {}", preset_names.join(", "));
+                    println!(
+                        "  Apply with:  openboxsync ignore profile {} --apply",
+                        bundle.as_str()
+                    );
+                }
+                return Ok(());
+            }
+            let mutation = IgnoreRuleMutation::ApplyProfileBundle { bundle };
+            run_ignore_mutation(
+                paths,
+                system_mode,
+                &sock,
+                daemon_live,
+                mutation,
+                prof_args.json,
             )
             .await
         }

@@ -5422,6 +5422,18 @@ impl DaemonController {
                             preset.label()
                         )
                     }
+                    IgnoreRuleMutation::ApplyProfileBundle { bundle } => {
+                        for &preset in bundle.presets() {
+                            store
+                                .set_ignore_preset_enabled(preset, true)
+                                .map_err(|e| ("db_error", e.to_string()))?;
+                        }
+                        format!(
+                            "Applied ignore profile bundle '{}' ({} presets)",
+                            bundle.label(),
+                            bundle.presets().len()
+                        )
+                    }
                     IgnoreRuleMutation::AddGlobalRule { pattern } => {
                         let clean = validate_user_ignore_pattern(&pattern)
                             .map_err(|e| ("invalid_pattern", e.to_string()))?;

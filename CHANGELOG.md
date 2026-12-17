@@ -7,6 +7,14 @@
 
 ---
 
+## [0.6.7] — 2026-12-17
+
+### Highlights
+- **Modular "Keep Config, Skip Reinstallable Bloat" Ignore Profiles, 1-Click Bundles & Claude Memory Preservation (`ignore.rs`, `ipc.rs`, `daemon/ipc_handlers.rs`, `main.rs`, `openboxsync-ui/src/views/settings.rs`, `docs/CLI-AND-CONFIG.md`):** Expanded `IgnorePresetId` (`CURRENT_IGNORE_PRESET_GENERATION = "v10"`) with four modular opt-in tool-family profiles — `ai_coding_agents` (Claude Code, OpenAI Codex, Gemini/Antigravity, Aider, VS Code/Cursor/Windsurf caches/transcripts while keeping user configs, skills, agents, hooks, and project memory), `scientific_and_data_tools` (Conda/Mamba/Pixi/uv + marker-based env/`CACHEDIR.TAG` detection, R `renv/library/` + RStudio caches, Julia `compiled/`/`artifacts/`/`packages/`/`logs/`, Singularity/Apptainer temps, and LaTeX build intermediates while keeping lockfiles, recipes, `.tex`, and `.pdf`), `local_llm_model_caches` (Ollama, LM Studio, Hugging Face, PyTorch Hub, Whisper, CLIP, timm, and KaggleHub official caches without touching project-local weights), and `ml_experiment_logs` (opt-in W&B, MLflow, Lightning, TensorBoard, and Ray logs). Fixed Claude Code project memory preservation (`**/.claude/projects/*/memory/` and `MEMORY.md`) across both `env_and_system_caches` and `ai_coding_agents` while still skipping raw `.jsonl` session transcripts and per-session tool-result subdirs. Added 1-click profile bundles (`developer`, `research`, `server`) via `openboxsync ignore profile [BUNDLE] [--apply] [--json]` and **Settings → Ignored Files → Quick Profile Bundles** (never touching `.git/` or `.env`).
+- **Secret-Free Machine Reconstruction Recipe Exporter (`recipe.rs`, `cli_recipe.rs`, `main.rs`, `docs/CLI-AND-CONFIG.md`):** Added `openboxsync recipe export [<OUT_DIR>] [--dry-run] [--scan-git <DIR>...] [--no-git-scan] [--json]` to generate a compact (few-KiB) plain-text bundle (`manifest.json`, tailored `RESTORE.md`, Conda `--from-history` + `--no-builds` exports, `pip`/`uv`/`pipx` lists, R packages, Julia environment TOMLs, Rust/Cargo/npm toolchains, VS Code/Cursor/Windsurf extension lists, Linux/Windows OS package lists, AI coding agent config/memory inventory, and credential-scrubbed Git repository remotes with dirty/unpushed flags) so machines can be rebuilt cleanly after skipping gigabytes of reinstallable binaries. Enforces zero secret copying (never copies `.env`, tokens, or SSH keys; scrubs PATs/passwords from Git remote URLs), sanitized host subprocess environments with bounded timeouts, and automatic refusal to write inside `BackupUploadOnly` roots.
+
+---
+
 ## [0.6.6] — 2026-12-17
 
 ### Highlights

@@ -16,6 +16,7 @@ pub mod pacing;
 pub mod paths;
 pub mod platform;
 pub mod queue;
+pub mod recipe;
 pub mod reconciler;
 pub mod restore;
 pub mod service;

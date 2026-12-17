@@ -104,8 +104,8 @@ Everything detailed lives in `docs/` and the project guides so this page stays r
 | [Building from Source](docs/BUILDING.md) | Build dependencies, tests, Clippy, multi-arch `.AppImage` packaging, workspace layout, and optional live Box sandbox tests |
 | [Architecture](ARCHITECTURE.md) | Process topology, zero-bloat daemon link gate, SQLite anti-bloat design, `/dev/fuse` internals, and safety invariants |
 | [Platform Assumptions Registry](docs/ASSUMPTIONS.md) | Empirical Box API, Linux `/dev/fuse`/desktop, SQLite WAL, and Windows platform assumptions with runtime guards & re-verification cadences |
-| [Release Notes](CHANGELOG.md) | Version-by-version highlights, performance improvements, and upgrade notes (`v0.2.0` → `v0.6.6`) |
-| [Roadmap](ROADMAP.md) | Released milestones (`v0.2.0` → `v0.6.6`) and what's planned next |
+| [Release Notes](CHANGELOG.md) | Version-by-version highlights, performance improvements, and upgrade notes (`v0.2.0` → `v0.6.7`) |
+| [Roadmap](ROADMAP.md) | Released milestones (`v0.2.0` → `v0.6.7`) and what's planned next |
 | [Contributing](CONTRIBUTING.md) & [Security](SECURITY.md) | Development workflow, PR gates, AI-assisted PR policy, and private vulnerability reporting |
 
 ## Suggestions, Contributors & AI-Assisted PRs

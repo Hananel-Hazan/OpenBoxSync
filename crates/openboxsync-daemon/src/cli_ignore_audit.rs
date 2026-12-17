@@ -171,7 +171,10 @@ fn resolve_audit_targets(
     };
     let env_preset_enabled = global_cfg
         .enabled_presets
-        .contains(&IgnorePresetId::EnvAndSystemCaches);
+        .contains(&IgnorePresetId::EnvAndSystemCaches)
+        || global_cfg
+            .enabled_presets
+            .contains(&IgnorePresetId::ScientificAndDataTools);
 
     let make_root_target = |root: &SyncRoot| -> AuditTarget {
         let exclusions = store_opt

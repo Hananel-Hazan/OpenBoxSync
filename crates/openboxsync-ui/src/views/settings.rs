@@ -719,8 +719,37 @@ fn render_ignore_rules_and_advisor_card(
             return;
         };
 
-        // 1. One-Click Preset Packs
-        ui.strong("One-Click Ignore Presets");
+        // 1. One-Click Quick Profile Bundles (Keep Config, Skip Reinstallable Bloat)
+        if !snap.profile_bundles.is_empty() {
+            ui.strong("Quick Profile Bundles (Keep Config, Skip Reinstallable Bloat)");
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                for bundle in &snap.profile_bundles {
+                    let btn_label = if bundle.all_enabled {
+                        format!("{} (Active)", bundle.label)
+                    } else {
+                        bundle.label.clone()
+                    };
+                    if ui
+                        .add_enabled(
+                            daemon_connected && !state.ignore_ui.busy && !bundle.all_enabled,
+                            egui::Button::new(btn_label),
+                        )
+                        .on_hover_text(&bundle.description)
+                        .clicked()
+                    {
+                        state.ignore_ui.busy = true;
+                        bridge.update_ignore_rules(IgnoreRuleMutation::ApplyProfileBundle {
+                            bundle: bundle.id,
+                        });
+                    }
+                }
+            });
+            ui.add_space(density.row_gap());
+        }
+
+        // 2. Individual Ignore Preset Packs
+        ui.strong("Individual Ignore Presets");
         ui.add_space(2.0);
         for preset in &snap.presets {
             let mut enabled = preset.enabled;
