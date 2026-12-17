@@ -3115,16 +3115,18 @@ impl SyncEngine {
                 {
                     let configured_limit = remaining_delete_budget.configured_limit;
                     let cumulative_so_far = remaining_delete_budget.consumed();
-                    let folder_summaries = vec![CircuitBreakerFolderSummary {
-                        folder_path: dir_rel.to_string(),
+                    let slice_summaries = vec![CircuitBreakerFolderSummary {
+                        folder_path: planner::circuit_breaker_folder_group_key_for_dir(dir_rel),
                         file_count,
                         total_bytes,
                     }];
+                    let (merged_bytes, folder_summaries) = remaining_delete_budget
+                        .merge_into_trip_summary(total_bytes, slice_summaries);
                     return Ok(self.record_circuit_breaker(
                         root,
                         cumulative_so_far + file_count,
                         cumulative_so_far,
-                        total_bytes,
+                        merged_bytes,
                         configured_limit,
                         vec![dir_rel.to_string()],
                         folder_summaries,
@@ -3144,7 +3146,19 @@ impl SyncEngine {
                         let _ = self
                             .store
                             .delete_tracked_items_by_prefix(root.id, dir_rel)?;
-                        remaining_delete_budget.record_deleted(file_count);
+                        remaining_delete_budget.record_deleted_folder(
+                            dir_rel,
+                            file_count,
+                            total_bytes,
+                        );
+                        tracing::info!(
+                            root = %root.name,
+                            rel_path = %dir_rel,
+                            box_id = %tracked_folder.box_id,
+                            file_count,
+                            total_bytes,
+                            "moved locally deleted folder to Box Trash"
+                        );
                         let _ = self.store.log_activity(&NewActivityEntry {
                             level: ActivityLevel::Info,
                             category: "delete".to_string(),
@@ -3152,7 +3166,7 @@ impl SyncEngine {
                             box_id: Some(tracked_folder.box_id),
                             rel_path: Some(dir_rel.to_string()),
                             message: format!(
-                                "Moved remotely deleted folder '{dir_rel}' to Box Trash"
+                                "Moved locally deleted folder '{dir_rel}' ({file_count} file(s)) to Box Trash"
                             ),
                             details_json: None,
                         });
@@ -3754,6 +3768,39 @@ impl SyncEngine {
             )
             .await?;
         let scoped_local = scoped_local_opt.unwrap_or_default();
+        let planned_delete_size_map: HashMap<String, u64> =
+            if !remaining_delete_budget.is_unlimited() {
+                if let ReconcileOutcome::Planned { ref actions } = outcome {
+                    let has_file_deletes = actions.iter().any(|a| {
+                        matches!(
+                            a,
+                            SyncAction::DeleteRemote {
+                                item_type: ItemType::File,
+                                ..
+                            }
+                        )
+                    });
+                    if has_file_deletes {
+                        let mut sizes: HashMap<String, u64> = remote_entries
+                            .iter()
+                            .filter(|r| r.item_type == ItemType::File)
+                            .map(|r| (r.rel_path.clone(), r.size))
+                            .collect();
+                        for b in &scoped_baseline {
+                            if b.item_type == ItemType::File {
+                                sizes.insert(b.rel_path.clone(), b.size.max(0) as u64);
+                            }
+                        }
+                        sizes
+                    } else {
+                        HashMap::new()
+                    }
+                } else {
+                    HashMap::new()
+                }
+            } else {
+                HashMap::new()
+            };
         drop(scoped_baseline);
         drop(remote_entries);
 
@@ -3769,14 +3816,16 @@ impl SyncEngine {
             } => {
                 let configured_limit = remaining_delete_budget.configured_limit;
                 let cumulative_so_far = remaining_delete_budget.consumed();
+                let (merged_bytes, merged_summaries) =
+                    remaining_delete_budget.merge_into_trip_summary(total_bytes, folder_summaries);
                 Ok(self.record_circuit_breaker(
                     root,
                     cumulative_so_far + detected_file_deletes,
                     cumulative_so_far,
-                    total_bytes,
+                    merged_bytes,
                     configured_limit,
                     topmost_missing_prefixes,
-                    folder_summaries,
+                    merged_summaries,
                     sample_paths,
                 ))
             }
@@ -3837,18 +3886,26 @@ impl SyncEngine {
                         case_collisions_skipped,
                     });
                 }
-                let planned_remote_file_deletes = filtered_actions
-                    .iter()
-                    .filter(|a| {
-                        matches!(
-                            a,
-                            SyncAction::DeleteRemote {
-                                item_type: ItemType::File,
-                                ..
-                            }
-                        )
-                    })
-                    .count();
+                let planned_deleted_files: Vec<(String, u64)> =
+                    if remaining_delete_budget.is_unlimited() {
+                        Vec::new()
+                    } else {
+                        filtered_actions
+                            .iter()
+                            .filter_map(|a| match a {
+                                SyncAction::DeleteRemote {
+                                    rel_path,
+                                    item_type: ItemType::File,
+                                    ..
+                                } => Some((
+                                    rel_path.clone(),
+                                    planned_delete_size_map.get(rel_path).copied().unwrap_or(0),
+                                )),
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                drop(planned_delete_size_map);
                 trim_allocator_heap();
                 let report = self
                     .execute_plan_with_hooks_scoped_and_heavy_sink(
@@ -3863,7 +3920,7 @@ impl SyncEngine {
                         progress,
                     )
                     .await?;
-                remaining_delete_budget.record_deleted(planned_remote_file_deletes);
+                remaining_delete_budget.record_deleted_files(&planned_deleted_files);
                 trim_allocator_heap();
                 Ok(report)
             }
@@ -3940,5 +3997,77 @@ mod tests {
             saw_shrink,
             "backing queue capacity must shrink as large flat-dir windows finish"
         );
+    }
+
+    #[test]
+    fn test_streaming_delete_budget_merges_prior_and_tripping_folders_with_bounded_cap() {
+        let mut budget = StreamingDeleteBudget::new(80);
+        assert!(!budget.is_unlimited());
+        assert_eq!(budget.consumed(), 0);
+
+        // Slice 1: 40 individual file deletes across two subdirs of `alice/old_build`.
+        let slice1: Vec<(String, u64)> = (0..40)
+            .map(|i| (format!("alice/old_build/sub/f_{i:02}.dat"), 1_000))
+            .collect();
+        budget.record_deleted_files(&slice1);
+        assert_eq!(budget.consumed(), 40);
+        assert_eq!(budget.remaining, 40);
+
+        // Slice 2: whole-folder delete of `bob/.claude/plugins/.trash/run1` (25 files, 25 KiB).
+        budget.record_deleted_folder("bob/.claude/plugins/.trash/run1", 25, 25_000);
+        assert_eq!(budget.consumed(), 65);
+        assert_eq!(budget.remaining, 15);
+
+        // Slice 3 trips with 30 more files in `bob/.claude` (10 KiB) + 5 files in `carol/tmp`.
+        let slice3 = vec![
+            CircuitBreakerFolderSummary {
+                folder_path: "bob/.claude".to_string(),
+                file_count: 30,
+                total_bytes: 10_000,
+            },
+            CircuitBreakerFolderSummary {
+                folder_path: "carol/tmp".to_string(),
+                file_count: 5,
+                total_bytes: 500,
+            },
+        ];
+        let (merged_bytes, merged) = budget.merge_into_trip_summary(10_500, slice3);
+        assert_eq!(merged_bytes, 40_000 + 25_000 + 10_500);
+        assert_eq!(merged.len(), 3);
+        // `bob/.claude` combines prior 25 + tripping 30 = 55 files (ranked #1).
+        assert_eq!(merged[0].folder_path, "bob/.claude");
+        assert_eq!(merged[0].file_count, 55);
+        assert_eq!(merged[0].total_bytes, 35_000);
+        assert_eq!(merged[1].folder_path, "alice/old_build");
+        assert_eq!(merged[1].file_count, 40);
+        assert_eq!(merged[1].total_bytes, 40_000);
+        assert_eq!(merged[2].folder_path, "carol/tmp");
+        assert_eq!(merged[2].file_count, 5);
+
+        // Bounded-memory invariant: > MAX_STREAMING_BUDGET_PRIOR_FOLDERS rolls overflow into
+        // `<other folders>` instead of growing unboundedly.
+        let mut bounded = StreamingDeleteBudget::new(10_000);
+        for i in 0..(MAX_STREAMING_BUDGET_PRIOR_FOLDERS + 20) {
+            bounded.record_deleted_folder(&format!("user_{i:03}/dir"), 1, 10);
+        }
+        let (tot_bytes, summaries) = bounded.merge_into_trip_summary(0, Vec::new());
+        assert_eq!(
+            tot_bytes,
+            (MAX_STREAMING_BUDGET_PRIOR_FOLDERS + 20) as u64 * 10
+        );
+        assert_eq!(
+            summaries[0].folder_path,
+            STREAMING_BUDGET_OTHER_FOLDERS_LABEL
+        );
+        assert_eq!(summaries[0].file_count, 20);
+
+        // Unlimited budget stays unlimited and performs zero prior-folder tracking.
+        let mut unlim = StreamingDeleteBudget::new(usize::MAX);
+        assert!(unlim.is_unlimited());
+        unlim.record_deleted_folder("alice/huge", 50_000, 999_999);
+        assert_eq!(unlim.consumed(), 0);
+        let (u_bytes, u_summaries) = unlim.merge_into_trip_summary(0, Vec::new());
+        assert_eq!(u_bytes, 0);
+        assert!(u_summaries.is_empty());
     }
 }

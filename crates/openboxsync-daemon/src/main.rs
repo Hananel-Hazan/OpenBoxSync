@@ -4033,6 +4033,10 @@ async fn run_circuit_breaker_command(
                 cb.sync_root_id
             );
             println!(
+                "    - Mirror without file limit:   {cmd} roots set-delete-policy {} unlimited",
+                cb.sync_root_id
+            );
+            println!(
                 "    - Archive backup (no deletes): {cmd} roots set-delete-policy {} keep-on-box",
                 cb.sync_root_id
             );

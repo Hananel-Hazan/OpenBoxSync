@@ -688,17 +688,22 @@ where
     ReconcileOutcome::Planned { actions }
 }
 
-pub(super) fn circuit_breaker_folder_group_key(rel_path: &str) -> String {
-    let trimmed = rel_path.trim_matches('/');
-    let Some((parent, _)) = trimmed.rsplit_once('/') else {
-        return "<root>".to_string();
-    };
-    let mut parts = parent.split('/').filter(|s| !s.is_empty());
+pub(super) fn circuit_breaker_folder_group_key_for_dir(dir_rel: &str) -> String {
+    let trimmed = dir_rel.trim_matches('/');
+    let mut parts = trimmed.split('/').filter(|s| !s.is_empty());
     match (parts.next(), parts.next()) {
         (Some(p1), Some(p2)) => format!("{p1}/{p2}"),
         (Some(p1), None) => p1.to_string(),
         _ => "<root>".to_string(),
     }
+}
+
+pub(super) fn circuit_breaker_folder_group_key(rel_path: &str) -> String {
+    let trimmed = rel_path.trim_matches('/');
+    let Some((parent, _)) = trimmed.rsplit_once('/') else {
+        return "<root>".to_string();
+    };
+    circuit_breaker_folder_group_key_for_dir(parent)
 }
 
 #[derive(Debug, Clone)]

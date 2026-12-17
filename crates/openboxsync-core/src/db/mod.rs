@@ -461,6 +461,11 @@ pub enum BackupDeletePolicy {
     /// keep strict protection while huge multi-user drives allow normal cleanups to move cleanly
     /// to Box Trash without false pauses).
     MirrorWithSmartGuard { max_files: usize, max_percent: u8 },
+    /// Mirror all local deletions to Box Trash without pausing on a file-count limit.
+    /// Intended for fast-moving development/lab workstations where large directory cleanups are
+    /// routine. Drive-mount and detached root-marker safety checks remain strictly enforced, and
+    /// removed files still move to Box Trash (never permanently purged).
+    MirrorUnlimited,
 }
 
 impl BackupDeletePolicy {
@@ -497,6 +502,7 @@ impl BackupDeletePolicy {
                 let floor = default_limit.max(1).min(cap);
                 Some(pct_limit.max(floor).min(cap).max(1))
             }
+            Self::MirrorUnlimited => Some(usize::MAX),
         }
     }
 
@@ -509,6 +515,7 @@ impl BackupDeletePolicy {
                 max_files,
                 max_percent,
             } => format!("smart:{}:{}", max_files.max(1), max_percent.clamp(1, 50)),
+            Self::MirrorUnlimited => "unlimited".to_string(),
         }
     }
 
@@ -525,6 +532,7 @@ impl BackupDeletePolicy {
                 max_percent.clamp(1, 50),
                 max_files.max(1)
             ),
+            Self::MirrorUnlimited => "mirror (unlimited)".to_string(),
         }
     }
 
@@ -538,6 +546,10 @@ impl BackupDeletePolicy {
             | "append_only" => Some(Self::KeepOnBox),
             "smart" | "auto" | "mirror_with_smart_guard" | "mirror-with-smart-guard" => {
                 Some(Self::smart_default())
+            }
+            "unlimited" | "no-limit" | "no_limit" | "nolimit" | "mirror-unlimited"
+            | "mirror_unlimited" | "mirror-no-limit" | "mirror_no_limit" => {
+                Some(Self::MirrorUnlimited)
             }
             _ => {
                 if let Some(rest) = norm

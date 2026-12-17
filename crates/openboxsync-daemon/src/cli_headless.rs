@@ -1564,7 +1564,7 @@ pub struct RootsAddArgs {
     #[arg(long, value_enum, default_value_t = RootPriorityCliArg::Normal)]
     pub priority: RootPriorityCliArg,
 
-    /// Optional deletion policy for `backup-upload-only` roots (`mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, or `limit:<N>`)
+    /// Optional deletion policy for `backup-upload-only` roots (`mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, `limit:<N>`, or `unlimited`)
     #[arg(long)]
     pub delete_policy: Option<String>,
 
@@ -1637,10 +1637,10 @@ pub struct RootsSetPriorityArgs {
 
 #[derive(Args, Debug)]
 pub struct RootsSetDeletePolicyArgs {
-    /// Sync root ID (e.g. `1`) or local path
+    /// Sync root ID (e.g. `1`), local path, or `all` (applies to every `backup-upload-only` root)
     pub root: String,
 
-    /// Backup deletion policy: `mirror` (default 50-file guard), `smart` (size-aware: up to 5%, max 2000 files; or `smart:<MAX>:<PCT>%`), `keep-on-box` (append-only archive), or `limit:<N>` (custom delete limit)
+    /// Backup deletion policy: `mirror` (default 50-file guard), `smart` (size-aware: up to 5%, max 2000 files; or `smart:<MAX>:<PCT>%`), `keep-on-box` (append-only archive), `limit:<N>` (custom delete limit), or `unlimited` (mirror all deletes to Box Trash without a file-count limit; mount safety checks stay active)
     pub policy: String,
 
     #[arg(long)]
@@ -1718,7 +1718,7 @@ pub async fn run_roots_command(
                             openboxsync_core::db::BackupDeletePolicy::parse(raw_pol).ok_or_else(
                                 || {
                                     anyhow::anyhow!(
-                                        "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, or `limit:<N>`."
+                                        "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, `limit:<N>`, or `unlimited`."
                                     )
                                 },
                             )?,
@@ -1791,7 +1791,7 @@ pub async fn run_roots_command(
                 let pol = openboxsync_core::db::BackupDeletePolicy::parse(raw_pol).ok_or_else(
                     || {
                         anyhow::anyhow!(
-                            "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, or `limit:<N>`."
+                            "Invalid --delete-policy '{raw_pol}'. Use `mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, `limit:<N>`, or `unlimited`."
                         )
                     },
                 )?;
@@ -2007,14 +2007,121 @@ pub async fn run_roots_command(
             Ok(())
         }
         RootsSubcommand::SetDeletePolicy(dp_args) => {
-            let root = resolve_root_by_id_or_path(paths, system_mode, &dp_args.root)?;
             let policy = openboxsync_core::db::BackupDeletePolicy::parse(&dp_args.policy)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Invalid backup delete policy '{}'. Use `mirror` (default 50-file guard), `smart` (up to 5%, max 2000 files; or `smart:<MAX>:<PCT>%`), `keep-on-box` (append-only archive), or `limit:<N>` (e.g. `limit:500`).",
+                        "Invalid backup delete policy '{}'. Use `mirror` (default 50-file guard), `smart` (up to 5%, max 2000 files; or `smart:<MAX>:<PCT>%`), `keep-on-box` (append-only archive), `limit:<N>` (e.g. `limit:500`), or `unlimited` (no file-count limit; mount safety stays active).",
                         dp_args.policy
                     )
                 })?;
+            if dp_args.root.trim().eq_ignore_ascii_case("all") {
+                if is_socket_alive(&sock).await {
+                    let backup_roots: Vec<RootStatusSummary> =
+                        match IpcClient::send(&sock, &IpcRequest::Status).await? {
+                            IpcResponse::Ok(IpcPayload::Status(st)) => st
+                                .roots
+                                .into_iter()
+                                .filter(|r| r.sync_mode == SyncMode::BackupUploadOnly)
+                                .collect(),
+                            IpcResponse::Error { code, message } => {
+                                bail!("IPC error [{code}]: {message}");
+                            }
+                            other => bail!("unexpected status response: {other:?}"),
+                        };
+                    if backup_roots.is_empty() {
+                        bail!("No `backup-upload-only` roots are configured.");
+                    }
+                    let mut json_rows = Vec::with_capacity(backup_roots.len());
+                    for root in backup_roots {
+                        let resp = IpcClient::send(
+                            &sock,
+                            &IpcRequest::SetBackupDeletePolicy {
+                                root_id: root.id,
+                                policy,
+                            },
+                        )
+                        .await?;
+                        match resp {
+                            IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
+                                if dp_args.json {
+                                    json_rows.push(serde_json::json!({
+                                        "root_id": root.id,
+                                        "name": root.name,
+                                        "delete_policy": policy.as_meta_string(),
+                                        "label": policy.short_label(),
+                                        "message": message,
+                                    }));
+                                } else {
+                                    println!("{message}");
+                                }
+                            }
+                            IpcResponse::Error { code, message } => {
+                                bail!(
+                                    "Failed updating root #{} '{}': [{code}] {message}",
+                                    root.id,
+                                    root.name
+                                );
+                            }
+                            other => bail!("unexpected IPC response: {other:?}"),
+                        }
+                    }
+                    if dp_args.json {
+                        println!("{}", serde_json::to_string_pretty(&json_rows)?);
+                    }
+                    return Ok(());
+                }
+                let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+                let backup_roots: Vec<openboxsync_core::db::SyncRoot> = store
+                    .list_sync_roots()?
+                    .into_iter()
+                    .filter(|r| r.sync_mode == SyncMode::BackupUploadOnly)
+                    .collect();
+                if backup_roots.is_empty() {
+                    bail!("No `backup-upload-only` roots are configured.");
+                }
+                for root in &backup_roots {
+                    store.set_root_backup_delete_policy(root.id, policy)?;
+                }
+                let cleared_by_root: std::collections::HashMap<i64, String> =
+                    openboxsync_core::ipc::clear_stale_circuit_breaker_reports(
+                        &store,
+                        ReconcilePolicy::default().max_local_deletes_per_batch,
+                    )
+                    .into_iter()
+                    .map(|(rep, reason)| (rep.sync_root_id, reason))
+                    .collect();
+                if dp_args.json {
+                    let rows: Vec<_> = backup_roots
+                        .iter()
+                        .map(|root| {
+                            serde_json::json!({
+                                "root_id": root.id,
+                                "name": root.name,
+                                "delete_policy": policy.as_meta_string(),
+                                "label": policy.short_label(),
+                                "cleared_stale_circuit_breaker": cleared_by_root.get(&root.id),
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else {
+                    for root in &backup_roots {
+                        let cleared_note = cleared_by_root
+                            .get(&root.id)
+                            .map(|r| format!(" (cleared outdated safety pause: {r})"))
+                            .unwrap_or_default();
+                        println!(
+                            "Updated backup root #{} '{}' -> delete policy {}{cleared_note}",
+                            root.id,
+                            root.name,
+                            policy.short_label(),
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
+            let root = resolve_root_by_id_or_path(paths, system_mode, &dp_args.root)?;
             if root.sync_mode != SyncMode::BackupUploadOnly {
                 bail!(
                     "Root #{} '{}' is in {} mode; `roots set-delete-policy` applies only to `backup-upload-only` roots.",
@@ -4028,6 +4135,144 @@ mod public_status_label_tests {
         assert_eq!(
             format_public_root_scan_status(&pub_status, &paused_cb),
             "paused (safety guard)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_roots_set_delete_policy_all_and_unlimited_updates_backup_roots_only() {
+        use openboxsync_core::db::{BackupDeletePolicy, NewSyncRoot};
+        use openboxsync_core::ipc::{
+            load_circuit_breaker_reports, save_circuit_breaker_report, CircuitBreakerFolderSummary,
+            CircuitBreakerReport,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        let store = StateStore::open_in_app_paths_for_mode(&paths, false).unwrap();
+
+        let b1 = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-b1".to_string(),
+                name: "home".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("home").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-b1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let b2 = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-b2".to_string(),
+                name: "data0".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("data0").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-b2".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let tw = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-tw".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Box").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-tw".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // Seed an active circuit breaker on `home` (#1).
+        save_circuit_breaker_report(
+            &store,
+            &CircuitBreakerReport {
+                sync_root_id: b1.id,
+                root_name: "home".to_string(),
+                local_root_path: b1.local_path.clone(),
+                detected_file_deletes: 2172,
+                already_deleted_before_trip: 1629,
+                total_bytes: 3_500_000,
+                limit: 2000,
+                tripped_at: "2026-12-17T20:12:10Z".to_string(),
+                topmost_missing_prefixes: vec!["alice/.claude".to_string()],
+                folder_summaries: vec![CircuitBreakerFolderSummary {
+                    folder_path: "alice/.claude".to_string(),
+                    file_count: 2172,
+                    total_bytes: 3_500_000,
+                }],
+                sample_paths: vec!["alice/.claude/plugins/.trash/x".to_string()],
+            },
+        )
+        .unwrap();
+        drop(store);
+
+        // `roots set-delete-policy all unlimited` updates every BackupUploadOnly root, leaves
+        // ActiveTwoWay untouched, and auto-clears the paused circuit breaker!
+        run_roots_command(
+            &paths,
+            false,
+            "https://api.box.com/2.0",
+            "https://upload.box.com/api/2.0",
+            RootsCommandArgs {
+                action: RootsSubcommand::SetDeletePolicy(RootsSetDeletePolicyArgs {
+                    root: "all".to_string(),
+                    policy: "unlimited".to_string(),
+                    json: true,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        let store = StateStore::open_in_app_paths_for_mode(&paths, false).unwrap();
+        assert_eq!(
+            store.get_root_backup_delete_policy(b1.id).unwrap(),
+            BackupDeletePolicy::MirrorUnlimited
+        );
+        assert_eq!(
+            store.get_root_backup_delete_policy(b2.id).unwrap(),
+            BackupDeletePolicy::MirrorUnlimited
+        );
+        assert_eq!(
+            store.get_root_backup_delete_policy(tw.id).unwrap(),
+            BackupDeletePolicy::MirrorWithGuard
+        );
+        assert!(load_circuit_breaker_reports(&store).is_empty());
+        drop(store);
+
+        // Restoring `all smart` flips every backup root back cleanly.
+        run_roots_command(
+            &paths,
+            false,
+            "https://api.box.com/2.0",
+            "https://upload.box.com/api/2.0",
+            RootsCommandArgs {
+                action: RootsSubcommand::SetDeletePolicy(RootsSetDeletePolicyArgs {
+                    root: "all".to_string(),
+                    policy: "smart".to_string(),
+                    json: false,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        let store = StateStore::open_in_app_paths_for_mode(&paths, false).unwrap();
+        assert_eq!(
+            store.get_root_backup_delete_policy(b1.id).unwrap(),
+            BackupDeletePolicy::smart_default()
+        );
+        assert_eq!(
+            store.get_root_backup_delete_policy(b2.id).unwrap(),
+            BackupDeletePolicy::smart_default()
         );
     }
 }

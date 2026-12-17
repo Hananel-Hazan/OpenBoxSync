@@ -398,7 +398,7 @@ sudo systemctl enable --now openboxsync-system.service openboxsync-system-watchd
 
 ### Fast-Root-First Scheduling, Rolling-Window Checkpointing, Scan Priority & Delete Policy
 
-When multiple uncompleted `BackupUploadOnly` or `LowFreqClone` roots are due at once, OpenBoxSync automatically probes each root with a bounded millisecond-scale check (`<= 10,000` entries / `150 ms`) and runs small critical roots (such as `/etc`) first before multi-terabyte drives so system configuration is backed up within minutes. For large `BackupUploadOnly` volumes (on both initial and scheduled scans, including giant folders and flat directories), OpenBoxSync streams folders in rolling `4,096`-item windows with durable per-folder and mid-folder checkpoints in SQLite `meta` so server restarts skip already-completed folders immediately while keeping RAM flat. If one root trips its mass-deletion safety guard, OpenBoxSync pauses **only that root** so healthy sibling backup drives keep syncing normally. You can also set per-root scan priority and per-root local deletion handling (`mirror` default 50-file guard, `smart` size-aware guard up to 5% capped at 2,000 files or `smart:<MAX>:<PCT>%`, `keep-on-box` append-only archive, or `limit:<N>` custom guard):
+When multiple uncompleted `BackupUploadOnly` or `LowFreqClone` roots are due at once, OpenBoxSync automatically probes each root with a bounded millisecond-scale check (`<= 10,000` entries / `150 ms`) and runs small critical roots (such as `/etc`) first before multi-terabyte drives so system configuration is backed up within minutes. For large `BackupUploadOnly` volumes (on both initial and scheduled scans, including giant folders and flat directories), OpenBoxSync streams folders in rolling `4,096`-item windows with durable per-folder and mid-folder checkpoints in SQLite `meta` so server restarts skip already-completed folders immediately while keeping RAM flat. If one root trips its mass-deletion safety guard, OpenBoxSync pauses **only that root** so healthy sibling backup drives keep syncing normally. You can also set per-root scan priority and per-root (or `all`) local deletion handling (`mirror` default 50-file guard, `smart` size-aware guard up to 5% capped at 2,000 files or `smart:<MAX>:<PCT>%`, `keep-on-box` append-only archive, `limit:<N>` custom guard, or `unlimited` to mirror deletes to Box Trash without a file-count limit while keeping mount/root-marker safety checks strictly enforced):
 
 ```bash
 sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-priority 4 high
@@ -407,8 +407,14 @@ sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-priority 3 low
 # Recommended for multi-user /home & large drives: size-aware smart delete guard
 # (mirrors up to 5% of tracked items, capped at 2,000 files per scan; moves deleted files to Box Trash)
 sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-delete-policy 1 smart
+# Apply to every backup root at once (or switch all back later):
+sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-delete-policy all smart
 # Or customize the cap & percentage (e.g. up to 5%, max 5,000 files):
 sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-delete-policy 1 smart:5000:5%
+
+# Development/lab workstations: mirror all deletes to Box Trash without a file-count limit
+# (drive-mount and detached root-marker safety checks still remain strictly enforced)
+sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-delete-policy all unlimited
 
 # Append-only archival backup (never delete backed-up copies on Box when deleted locally)
 sudo -u openboxsync /usr/local/bin/openboxsync --system roots set-delete-policy 1 keep-on-box

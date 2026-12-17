@@ -2396,8 +2396,27 @@ impl SyncEngine {
                     Ok(()) | Err(BoxApiError::NotFound(_)) => {
                         let _ = self.store.deselect_subtree(root.id, &folder_rel)?;
                         let _ = self.store.delete_tracked_item(&folder_box_id)?;
-                        remote_delete_count += descendant_count + 1;
-                        actions_executed += descendant_count + 1;
+                        let item_count = descendant_count + 1;
+                        remote_delete_count += item_count;
+                        actions_executed += item_count;
+                        tracing::info!(
+                            root = %root.name,
+                            rel_path = %folder_rel,
+                            box_id = %folder_box_id,
+                            item_count,
+                            "moved locally deleted folder to Box Trash"
+                        );
+                        let _ = self.store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Info,
+                            category: "delete".to_string(),
+                            sync_root_id: Some(root.id),
+                            box_id: Some(folder_box_id),
+                            rel_path: Some(folder_rel.clone()),
+                            message: format!(
+                                "Moved locally deleted folder '{folder_rel}' ({item_count} items) to Box Trash"
+                            ),
+                            details_json: None,
+                        });
                         recursively_deleted_prefixes.push(folder_rel);
                     }
                     Err(BoxApiError::Forbidden { .. }) => {

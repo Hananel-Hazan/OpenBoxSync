@@ -989,27 +989,36 @@ impl SyncEngine {
     }
 }
 
-/// Captures a scan's initial configured mass-delete limit and tracks remaining budget across
-/// streaming backup windows so `configured_limit` stays invariant even as slices delete items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const MAX_STREAMING_BUDGET_PRIOR_FOLDERS: usize = 256;
+const STREAMING_BUDGET_OTHER_FOLDERS_LABEL: &str = "<other folders>";
+
+/// Captures a scan's initial configured mass-delete limit, tracks remaining budget across
+/// streaming backup windows so `configured_limit` stays invariant as slices delete items, and
+/// retains a bounded per-folder summary of prior-slice deletes so any later circuit-breaker trip
+/// reports every affected folder across the whole scan (not only the final tripping slice).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StreamingDeleteBudget {
     pub configured_limit: usize,
     pub remaining: usize,
+    prior_folders: HashMap<String, (usize, u64)>,
+    prior_deleted_bytes: u64,
 }
 
 impl StreamingDeleteBudget {
-    pub(super) const fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             configured_limit: limit,
             remaining: limit,
+            prior_folders: HashMap::new(),
+            prior_deleted_bytes: 0,
         }
     }
 
-    pub(super) const fn is_unlimited(self) -> bool {
+    pub(super) fn is_unlimited(&self) -> bool {
         self.configured_limit == usize::MAX || self.remaining == usize::MAX
     }
 
-    pub(super) const fn consumed(self) -> usize {
+    pub(super) fn consumed(&self) -> usize {
         if self.is_unlimited() {
             0
         } else {
@@ -1017,10 +1026,86 @@ impl StreamingDeleteBudget {
         }
     }
 
-    pub(super) fn record_deleted(&mut self, deleted_files: usize) {
-        if !self.is_unlimited() {
-            self.remaining = self.remaining.saturating_sub(deleted_files);
+    fn add_prior_folder_stats(&mut self, folder_key: String, files: usize, bytes: u64) {
+        if files == 0 {
+            return;
         }
+        self.prior_deleted_bytes = self.prior_deleted_bytes.saturating_add(bytes);
+        if let Some(entry) = self.prior_folders.get_mut(&folder_key) {
+            entry.0 = entry.0.saturating_add(files);
+            entry.1 = entry.1.saturating_add(bytes);
+        } else if self.prior_folders.len() < MAX_STREAMING_BUDGET_PRIOR_FOLDERS {
+            self.prior_folders.insert(folder_key, (files, bytes));
+        } else {
+            let entry = self
+                .prior_folders
+                .entry(STREAMING_BUDGET_OTHER_FOLDERS_LABEL.to_string())
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(files);
+            entry.1 = entry.1.saturating_add(bytes);
+        }
+    }
+
+    pub(super) fn record_deleted_folder(
+        &mut self,
+        folder_rel: &str,
+        deleted_files: usize,
+        deleted_bytes: u64,
+    ) {
+        if self.is_unlimited() || deleted_files == 0 {
+            return;
+        }
+        self.remaining = self.remaining.saturating_sub(deleted_files);
+        let key = planner::circuit_breaker_folder_group_key_for_dir(folder_rel);
+        self.add_prior_folder_stats(key, deleted_files, deleted_bytes);
+    }
+
+    pub(super) fn record_deleted_files(&mut self, deleted_files: &[(String, u64)]) {
+        if self.is_unlimited() || deleted_files.is_empty() {
+            return;
+        }
+        self.remaining = self.remaining.saturating_sub(deleted_files.len());
+        for (rel_path, bytes) in deleted_files {
+            let key = planner::circuit_breaker_folder_group_key(rel_path);
+            self.add_prior_folder_stats(key, 1, *bytes);
+        }
+    }
+
+    pub(super) fn merge_into_trip_summary(
+        &self,
+        slice_total_bytes: u64,
+        slice_summaries: Vec<CircuitBreakerFolderSummary>,
+    ) -> (u64, Vec<CircuitBreakerFolderSummary>) {
+        if self.prior_folders.is_empty() {
+            return (slice_total_bytes, slice_summaries);
+        }
+        let mut merged: HashMap<String, (usize, u64)> = self.prior_folders.clone();
+        for grp in slice_summaries {
+            let entry = merged.entry(grp.folder_path).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(grp.file_count);
+            entry.1 = entry.1.saturating_add(grp.total_bytes);
+        }
+        let mut summaries: Vec<CircuitBreakerFolderSummary> = merged
+            .into_iter()
+            .map(
+                |(folder_path, (file_count, total_bytes))| CircuitBreakerFolderSummary {
+                    folder_path,
+                    file_count,
+                    total_bytes,
+                },
+            )
+            .collect();
+        summaries.sort_by(|a, b| {
+            b.file_count
+                .cmp(&a.file_count)
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                .then_with(|| a.folder_path.cmp(&b.folder_path))
+        });
+        summaries.truncate(50);
+        (
+            self.prior_deleted_bytes.saturating_add(slice_total_bytes),
+            summaries,
+        )
     }
 }
 

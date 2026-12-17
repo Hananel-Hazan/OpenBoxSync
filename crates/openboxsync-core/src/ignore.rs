@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v10";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v11";
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -325,6 +325,7 @@ impl IgnorePresetId {
                 "**/.config/google-chrome/ShaderCache/",
                 "**/.config/google-chrome/GrShaderCache/",
                 "**/.claude/cache/",
+                "**/.claude/downloads/",
                 "**/.claude/file-history/",
                 "**/.claude/backups/",
                 "**/.claude/debug/",
@@ -342,9 +343,14 @@ impl IgnorePresetId {
                 "**/.claude/tasks/",
                 "**/.claude/state/",
                 "**/.claude/mcp-needs-auth-cache.json",
+                "**/.claude/stats-cache.json",
+                "**/.claude/scheduled_tasks.lock",
+                "**/.claude/.last-cleanup",
+                "**/.claude/.last-update-result.json",
                 "**/.claude/*.tmp.*",
                 "**/.claude/plugins/cache/",
                 "**/.claude/plugins/marketplaces/",
+                "**/.claude/plugins/.trash/",
                 "**/.codex/sessions/",
                 "**/.codex/log/",
                 "**/.codex/tmp/",
@@ -386,6 +392,7 @@ impl IgnorePresetId {
                 "**/.config/Cursor/GPUCache/",
                 "**/.config/Cursor/logs/",
                 "**/.claude/cache/",
+                "**/.claude/downloads/",
                 "**/.claude/file-history/",
                 "**/.claude/backups/",
                 "**/.claude/debug/",
@@ -403,9 +410,14 @@ impl IgnorePresetId {
                 "**/.claude/tasks/",
                 "**/.claude/state/",
                 "**/.claude/mcp-needs-auth-cache.json",
+                "**/.claude/stats-cache.json",
+                "**/.claude/scheduled_tasks.lock",
+                "**/.claude/.last-cleanup",
+                "**/.claude/.last-update-result.json",
                 "**/.claude/*.tmp.*",
                 "**/.claude/plugins/cache/",
                 "**/.claude/plugins/marketplaces/",
+                "**/.claude/plugins/.trash/",
                 "**/.codex/sessions/",
                 "**/.codex/log/",
                 "**/.codex/tmp/",
@@ -2390,8 +2402,19 @@ build/
                     false,
                 ),
                 ("alice/.claude/state/session.db", false),
+                ("alice/.claude/downloads/plugin-archive.tgz", false),
                 ("alice/.claude/mcp-needs-auth-cache.json", false),
+                ("alice/.claude/stats-cache.json", false),
+                ("alice/.claude/scheduled_tasks.lock", false),
+                ("alice/.claude/.last-cleanup", false),
+                ("alice/.claude/.last-update-result.json", false),
                 ("alice/.claude/.credentials.json.tmp.1234", false),
+                ("alice/.claude/plugins/.trash", true),
+                (".claude/plugins/.trash/run-1/plugin.json", false),
+                (
+                    "alice/.claude/plugins/.trash/1796929908642-abc/833bb33c/.claude/skills/audit/SKILL.md",
+                    false,
+                ),
                 ("alice/.gemini/cache/tokens.bin", false),
                 ("alice/.gemini/logs/cli.log", false),
                 ("alice/.gemini/antigravity/crashes/dump.dmp", false),
@@ -2421,6 +2444,8 @@ build/
                 ("alice/.claude/CLAUDE.md", false),
                 ("alice/.claude/settings.json", false),
                 ("alice/.claude/skills/custom/SKILL.md", false),
+                ("alice/.claude/plugins/installed_plugins.json", false),
+                ("alice/.claude/plugins/known_marketplaces.json", false),
                 ("alice/.codex/config.toml", false),
                 ("alice/.gemini/GEMINI.md", false),
                 ("alice/.gemini/config/rules/global.md", false),

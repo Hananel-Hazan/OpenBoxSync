@@ -583,6 +583,15 @@ pub fn evaluate_persisted_circuit_breaker_report(
         let policy = store
             .get_root_backup_delete_policy(root.id)
             .unwrap_or_default();
+        if policy == BackupDeletePolicy::MirrorUnlimited {
+            return CircuitBreakerValidity::Stale {
+                reason: format!(
+                    "Backup folder '{}' is configured to mirror deletes without a file-count limit (unlimited)",
+                    root.name
+                ),
+                report,
+            };
+        }
         let tracked_count = if matches!(policy, BackupDeletePolicy::MirrorWithSmartGuard { .. }) {
             store.count_tracked_items_for_root(root.id).unwrap_or(0) as usize
         } else {

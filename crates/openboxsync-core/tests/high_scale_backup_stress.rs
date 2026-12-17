@@ -3205,3 +3205,216 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn test_streaming_backup_cumulative_folder_summaries_delete_activity_and_unlimited_policy_with_mount_safety(
+) {
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("dev_home");
+    fs::create_dir_all(root_dir.join("user_a/cleanup_dir")).unwrap();
+    fs::create_dir_all(root_dir.join("user_b/work_dir")).unwrap();
+    fs::create_dir_all(root_dir.join("user_c/keep_dir")).unwrap();
+
+    // Seed 30 files in user_a/cleanup_dir, 35 files in user_b/work_dir, and 5 files in user_c/keep_dir.
+    for i in 0..30usize {
+        fs::write(
+            root_dir.join(format!("user_a/cleanup_dir/a_{i:03}.dat")),
+            format!("cleanup-payload-{i:04}"),
+        )
+        .unwrap();
+    }
+    for i in 0..35usize {
+        fs::write(
+            root_dir.join(format!("user_b/work_dir/b_{i:03}.dat")),
+            format!("work-payload-{i:04}"),
+        )
+        .unwrap();
+    }
+    for i in 0..5usize {
+        fs::write(
+            root_dir.join(format!("user_c/keep_dir/c_{i:03}.dat")),
+            format!("keep-payload-{i:04}"),
+        )
+        .unwrap();
+    }
+
+    let store = Arc::new(StateStore::open(&tmp.path().join("cumul.sqlite")).unwrap());
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "DevHome",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(
+        server.uri(),
+        256 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy {
+            max_local_deletes_per_batch: 50,
+            ..Default::default()
+        },
+        50 * 1024 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(10)
+    .with_backup_streaming_window_size(25);
+
+    // 1. Initial upload syncs all 70 files cleanly.
+    let rep1 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep1, SyncRunReport::Completed { uploads: 70, .. }));
+
+    // 2. Delete BOTH `user_a/cleanup_dir` (30 files -> within 50 budget in slice 1!) AND
+    //    `user_b/work_dir` (35 files -> exceeds remaining 20 budget in slice 2 -> trips at 65 > 50!).
+    fs::remove_dir_all(root_dir.join("user_a/cleanup_dir")).unwrap();
+    fs::remove_dir_all(root_dir.join("user_b/work_dir")).unwrap();
+
+    let rep2 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep2,
+            SyncRunReport::CircuitBreakerTripped {
+                detected_file_deletes: 65,
+                limit: 50,
+                ..
+            }
+        ),
+        "expected cumulative breaker trip 65 > 50, got {rep2:?}"
+    );
+
+    // Persisted report MUST include BOTH the tripping folder (`user_b/work_dir`, 35) AND the
+    // earlier slice's already-deleted folder (`user_a/cleanup_dir`, 30)!
+    let cb = openboxsync_core::ipc::load_circuit_breaker_report_for_root(&store, root.id)
+        .expect("circuit breaker report should be persisted");
+    assert_eq!(cb.detected_file_deletes, 65);
+    assert_eq!(cb.already_deleted_before_trip, 30);
+    assert!(
+        cb.folder_summaries
+            .iter()
+            .any(|f| f.folder_path == "user_b/work_dir" && f.file_count == 35),
+        "expected tripping folder user_b/work_dir (35) in {:?}",
+        cb.folder_summaries
+    );
+    assert!(
+        cb.folder_summaries
+            .iter()
+            .any(|f| f.folder_path == "user_a/cleanup_dir" && f.file_count == 30),
+        "expected prior-slice folder user_a/cleanup_dir (30) in {:?}",
+        cb.folder_summaries
+    );
+
+    // Whole-folder recursive Box delete of `user_a/cleanup_dir` MUST also be logged in activity_log.
+    let acts = store.recent_activity(50).unwrap();
+    assert!(
+        acts.iter().any(|a| {
+            a.category == "delete"
+                && a.rel_path.as_deref() == Some("user_a/cleanup_dir")
+                && a.message.contains("Box Trash")
+        }),
+        "expected delete activity entry for user_a/cleanup_dir, got {:?}",
+        acts.iter()
+            .map(|a| (&a.category, &a.rel_path, &a.message))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Switch to `MirrorUnlimited`: persisted breaker immediately evaluates Stale with clean
+    //    wording, and mirroring a >50-file bulk deletion completes without pausing!
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+    match openboxsync_core::ipc::evaluate_persisted_circuit_breaker(&store, 50) {
+        openboxsync_core::ipc::CircuitBreakerValidity::Stale { reason, .. } => {
+            assert!(
+                reason.contains("unlimited") && !reason.contains("18446744073709551615"),
+                "unexpected stale reason: {reason}"
+            );
+        }
+        other => panic!("expected Stale under MirrorUnlimited, got {other:?}"),
+    }
+    openboxsync_core::ipc::clear_circuit_breaker_report_for_root(&store, root.id).unwrap();
+
+    // Create and upload 60 more files in `user_b/ephemeral_dev`, then delete them all (> 50 limit).
+    fs::create_dir_all(root_dir.join("user_b/ephemeral_dev")).unwrap();
+    for i in 0..60usize {
+        fs::write(
+            root_dir.join(format!("user_b/ephemeral_dev/dev_{i:03}.dat")),
+            format!("dev-{i}"),
+        )
+        .unwrap();
+    }
+    let rep3 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(rep3, SyncRunReport::Completed { .. }),
+        "expected Completed under MirrorUnlimited, got {rep3:?}"
+    );
+    assert!(store
+        .list_tracked_items_by_prefix(root.id, "user_b/work_dir")
+        .unwrap()
+        .is_empty());
+
+    fs::remove_dir_all(root_dir.join("user_b/ephemeral_dev")).unwrap();
+    let rep4 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep4,
+            SyncRunReport::Completed {
+                remote_deletes,
+                ..
+            } if remote_deletes >= 1
+        ),
+        "expected MirrorUnlimited to mirror 60-file folder delete without pausing, got {rep4:?}"
+    );
+    assert!(store
+        .list_tracked_items_by_prefix(root.id, "user_b/ephemeral_dev")
+        .unwrap()
+        .is_empty());
+
+    // 4. Safety invariant: even under `MirrorUnlimited`, a missing/unmounted root directory MUST
+    //    still fail closed with `RootSafetyFailed` and issue ZERO Box deletes!
+    let deletes_before_unmount = {
+        let st = state.lock().unwrap();
+        st.deleted_folder_ids.len() + st.deleted_file_ids.len()
+    };
+    fs::remove_dir_all(&root_dir).unwrap();
+    let unmount_res = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await;
+    assert!(
+        matches!(
+            unmount_res,
+            Err(openboxsync_core::reconciler::ReconcileError::RootSafetyFailed { .. })
+        ),
+        "MirrorUnlimited must still fail closed when root directory is unmounted/missing, got {unmount_res:?}"
+    );
+    let deletes_after_unmount = {
+        let st = state.lock().unwrap();
+        st.deleted_folder_ids.len() + st.deleted_file_ids.len()
+    };
+    assert_eq!(deletes_before_unmount, deletes_after_unmount);
+}

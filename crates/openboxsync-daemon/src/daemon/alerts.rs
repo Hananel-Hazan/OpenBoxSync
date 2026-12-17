@@ -826,7 +826,7 @@ fn reconcile_alert_incidents_sync(
                 .is_some_and(|r| r.sync_mode == SyncMode::BackupUploadOnly);
             let backup_hint = if is_backup_root {
                 format!(
-                    " Or adjust this backup root's delete guard with `{admin_cmd} roots set-delete-policy {} smart` (or `limit:<N>` / `keep-on-box`).",
+                    " Or adjust this backup root's delete guard with `{admin_cmd} roots set-delete-policy {} smart` (or `limit:<N>` / `unlimited` / `keep-on-box`).",
                     report.sync_root_id
                 )
             } else {
@@ -1574,6 +1574,18 @@ mod tests {
             evaluate_persisted_circuit_breaker(&store, 50),
             CircuitBreakerValidity::Stale { .. }
         ));
+        store
+            .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorUnlimited)
+            .unwrap();
+        match evaluate_persisted_circuit_breaker(&store, 50) {
+            CircuitBreakerValidity::Stale { reason, .. } => {
+                assert!(
+                    reason.contains("unlimited") && !reason.contains("18446744073709551615"),
+                    "unexpected unlimited stale reason: {reason}"
+                );
+            }
+            other => panic!("expected Stale for MirrorUnlimited, got {other:?}"),
+        }
 
         // 5. `StateStore::shrink_memory` completes cleanly across writer + read WAL pool.
         store.shrink_memory();

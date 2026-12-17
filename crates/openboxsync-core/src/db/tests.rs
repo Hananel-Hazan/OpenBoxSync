@@ -1932,6 +1932,32 @@ fn test_smart_backup_delete_policy_parsing_scaling_and_meta_prefix_queries() {
         BackupDeletePolicy::KeepOnBox.effective_delete_limit(50, 10_000),
         None
     );
+    for raw in [
+        "unlimited",
+        "no-limit",
+        "no_limit",
+        "mirror-unlimited",
+        "mirror_unlimited",
+        "UNLIMITED",
+    ] {
+        assert_eq!(
+            BackupDeletePolicy::parse(raw),
+            Some(BackupDeletePolicy::MirrorUnlimited),
+            "expected `{raw}` to parse as MirrorUnlimited"
+        );
+    }
+    assert_eq!(
+        BackupDeletePolicy::MirrorUnlimited.effective_delete_limit(50, 10_000),
+        Some(usize::MAX)
+    );
+    assert_eq!(
+        BackupDeletePolicy::MirrorUnlimited.as_meta_string(),
+        "unlimited"
+    );
+    assert_eq!(
+        BackupDeletePolicy::MirrorUnlimited.short_label(),
+        "mirror (unlimited)"
+    );
 
     let tmp = TempDir::new().unwrap();
     let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
@@ -1958,6 +1984,25 @@ fn test_smart_backup_delete_policy_parsing_scaling_and_meta_prefix_queries() {
     assert_eq!(
         store.get_root_backup_delete_policy(root.id).unwrap(),
         custom_smart
+    );
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+    assert_eq!(
+        store.get_root_backup_delete_policy(root.id).unwrap(),
+        BackupDeletePolicy::MirrorUnlimited
+    );
+    let snap_paths = AppPaths::from_root(tmp.path().join("state"));
+    let snap = store.export_config_snapshot(&snap_paths).unwrap();
+    assert_eq!(
+        snap.roots[0].backup_delete_policy,
+        BackupDeletePolicy::MirrorUnlimited
+    );
+    let json = serde_json::to_string(&snap).unwrap();
+    let decoded: AppConfigSnapshot = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        decoded.roots[0].backup_delete_policy,
+        BackupDeletePolicy::MirrorUnlimited
     );
 
     store.set_meta("cb_test:1", "one").unwrap();
