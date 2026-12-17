@@ -687,32 +687,77 @@ impl StateStore {
         let initial_due_str =
             format_utc(now + Duration::seconds(update.effective_coalesce_secs() as i64));
 
-        let existing: Option<(String, String, String, String, Option<String>)> = conn
+        struct ExistingAlertIncidentRow {
+            status: String,
+            severity: String,
+            summary: String,
+            details: String,
+            snoozed_until: Option<String>,
+            fingerprint: Option<String>,
+            initial_notified_at: Option<String>,
+            auto_quiet_after_initial: bool,
+        }
+
+        let existing: Option<ExistingAlertIncidentRow> = conn
             .query_row(
-                "SELECT status, severity, summary, details, snoozed_until
+                "SELECT status, severity, summary, details, snoozed_until, fingerprint, initial_notified_at, auto_quiet_after_initial
                  FROM alert_incidents WHERE incident_key = ?1;",
                 params![update.incident_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(ExistingAlertIncidentRow {
+                        status: r.get(0)?,
+                        severity: r.get(1)?,
+                        summary: r.get(2)?,
+                        details: r.get(3)?,
+                        snoozed_until: r.get(4)?,
+                        fingerprint: r.get(5)?,
+                        initial_notified_at: r.get(6)?,
+                        auto_quiet_after_initial: r.get::<_, i64>(7).unwrap_or(0) != 0,
+                    })
+                },
             )
             .optional()?;
 
+        let auto_quiet_int: i64 = if update.auto_quiet_after_initial {
+            1
+        } else {
+            0
+        };
+
         match existing {
-            Some((ref st, ref prev_sev, ref prev_summary, ref prev_details, ref prev_snoozed))
-                if st == "open" =>
-            {
-                let effective_sev = if prev_sev == "critical"
+            Some(ref prev) if prev.status == "open" => {
+                let effective_sev = if prev.severity == "critical"
                     || update.severity == AlertIncidentSeverity::Critical
                 {
                     AlertIncidentSeverity::Critical
                 } else {
                     AlertIncidentSeverity::Warning
                 };
-                // If an admin acknowledged this incident "until changed" and its summary or
-                // details actually changed (e.g. a new rejected file appeared), automatically
-                // lift the acknowledgement and schedule a fresh coalesced notification.
-                let wake_until_changed = prev_snoozed.as_deref()
-                    == Some(crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED)
-                    && (prev_summary != &update.summary || prev_details != &update.details);
+                // Semantic change check for `--until-changed` acknowledgements:
+                // - When both existing and incoming rows carry a canonical semantic `fingerprint`
+                //   (e.g. SHA-256 over sorted rejected paths), compare fingerprints directly so app
+                //   upgrades changing wording/sorting never spuriously re-alert.
+                // - When backfilling a `fingerprint` onto a pre-upgrade `--until-changed` row
+                //   (`prev.fingerprint IS NULL` -> `Some(fp)`), preserve the acknowledgement quietly
+                //   without waking on prose changes.
+                // - Otherwise fall back to comparing `summary` / `details`.
+                let is_until_changed = prev.snoozed_until.as_deref()
+                    == Some(crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED);
+                let semantic_changed =
+                    match (prev.fingerprint.as_deref(), update.fingerprint.as_deref()) {
+                        (Some(old_fp), Some(new_fp)) => old_fp != new_fp,
+                        (None, Some(_)) if is_until_changed => false,
+                        _ => prev.summary != update.summary || prev.details != update.details,
+                    };
+                let wake_until_changed = is_until_changed && semantic_changed;
+                // Only auto-quiet an already-emailed pre-upgrade row (`!prev_auto_quiet` -> `true`)
+                // so a woken-up or manually unacked `auto_quiet_after_initial` incident still
+                // delivers its new email before `mark_alert_incidents_delivered` re-arms quiet mode.
+                let auto_quiet_existing = !wake_until_changed
+                    && !prev.auto_quiet_after_initial
+                    && update.auto_quiet_after_initial
+                    && prev.initial_notified_at.is_some()
+                    && prev.snoozed_until.is_none();
                 if wake_until_changed {
                     conn.execute(
                         "UPDATE alert_incidents
@@ -725,7 +770,9 @@ impl StateStore {
                              last_seen_at = ?7,
                              snoozed_until = NULL,
                              next_notify_at = ?8,
-                             updated_at = ?7
+                             updated_at = ?7,
+                             fingerprint = COALESCE(?9, fingerprint),
+                             auto_quiet_after_initial = ?10
                          WHERE incident_key = ?1;",
                         params![
                             update.incident_key,
@@ -736,6 +783,36 @@ impl StateStore {
                             update.details,
                             now_str,
                             initial_due_str,
+                            update.fingerprint,
+                            auto_quiet_int,
+                        ],
+                    )?;
+                } else if auto_quiet_existing {
+                    conn.execute(
+                        "UPDATE alert_incidents
+                         SET kind = ?2,
+                             severity = ?3,
+                             sync_root_id = ?4,
+                             summary = ?5,
+                             details = ?6,
+                             occurrence_count = occurrence_count + 1,
+                             last_seen_at = ?7,
+                             snoozed_until = ?8,
+                             updated_at = ?7,
+                             fingerprint = COALESCE(?9, fingerprint),
+                             auto_quiet_after_initial = ?10
+                         WHERE incident_key = ?1;",
+                        params![
+                            update.incident_key,
+                            update.kind.as_str(),
+                            effective_sev.as_str(),
+                            update.sync_root_id,
+                            update.summary,
+                            update.details,
+                            now_str,
+                            crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED,
+                            update.fingerprint,
+                            auto_quiet_int,
                         ],
                     )?;
                 } else {
@@ -748,7 +825,9 @@ impl StateStore {
                              details = ?6,
                              occurrence_count = occurrence_count + 1,
                              last_seen_at = ?7,
-                             updated_at = ?7
+                             updated_at = ?7,
+                             fingerprint = COALESCE(?8, fingerprint),
+                             auto_quiet_after_initial = ?9
                          WHERE incident_key = ?1;",
                         params![
                             update.incident_key,
@@ -758,6 +837,8 @@ impl StateStore {
                             update.summary,
                             update.details,
                             now_str,
+                            update.fingerprint,
+                            auto_quiet_int,
                         ],
                     )?;
                 }
@@ -783,7 +864,9 @@ impl StateStore {
                          snoozed_until = NULL,
                          resolved_at = NULL,
                          resolved_notified_at = NULL,
-                         updated_at = ?7
+                         updated_at = ?7,
+                         fingerprint = ?9,
+                         auto_quiet_after_initial = ?10
                      WHERE incident_key = ?1;",
                     params![
                         update.incident_key,
@@ -794,6 +877,8 @@ impl StateStore {
                         update.details,
                         now_str,
                         initial_due_str,
+                        update.fingerprint,
+                        auto_quiet_int,
                     ],
                 )?;
             }
@@ -803,12 +888,14 @@ impl StateStore {
                         incident_key, kind, severity, status, sync_root_id, summary, details,
                         occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
                         last_notified_at, next_notify_at, retry_count, last_delivery_error,
-                        snoozed_until, resolved_at, resolved_notified_at, updated_at
+                        snoozed_until, resolved_at, resolved_notified_at, updated_at,
+                        fingerprint, auto_quiet_after_initial
                      ) VALUES (
                         ?1, ?2, ?3, 'open', ?4, ?5, ?6,
                         1, ?7, ?7, NULL,
                         NULL, ?8, 0, NULL,
-                        NULL, NULL, NULL, ?7
+                        NULL, NULL, NULL, ?7,
+                        ?9, ?10
                      );",
                     params![
                         update.incident_key,
@@ -819,6 +906,8 @@ impl StateStore {
                         update.details,
                         now_str,
                         initial_due_str,
+                        update.fingerprint,
+                        auto_quiet_int,
                     ],
                 )?;
             }
@@ -828,7 +917,8 @@ impl StateStore {
             "SELECT incident_key, kind, severity, status, sync_root_id, summary, details,
                     occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
                     last_notified_at, next_notify_at, retry_count, last_delivery_error,
-                    snoozed_until, resolved_at, resolved_notified_at, updated_at
+                    snoozed_until, resolved_at, resolved_notified_at, updated_at,
+                    fingerprint, auto_quiet_after_initial
              FROM alert_incidents
              WHERE incident_key = ?1;",
             params![update.incident_key],
@@ -921,7 +1011,8 @@ impl StateStore {
             "SELECT incident_key, kind, severity, status, sync_root_id, summary, details,
                     occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
                     last_notified_at, next_notify_at, retry_count, last_delivery_error,
-                    snoozed_until, resolved_at, resolved_notified_at, updated_at
+                    snoozed_until, resolved_at, resolved_notified_at, updated_at,
+                    fingerprint, auto_quiet_after_initial
              FROM alert_incidents
              WHERE status = 'open'
              ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END, first_opened_at ASC;",
@@ -946,7 +1037,8 @@ impl StateStore {
             "SELECT incident_key, kind, severity, status, sync_root_id, summary, details,
                     occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
                     last_notified_at, next_notify_at, retry_count, last_delivery_error,
-                    snoozed_until, resolved_at, resolved_notified_at, updated_at
+                    snoozed_until, resolved_at, resolved_notified_at, updated_at,
+                    fingerprint, auto_quiet_after_initial
              FROM alert_incidents
              WHERE status = 'resolved'
                AND initial_notified_at IS NOT NULL
@@ -987,7 +1079,8 @@ impl StateStore {
             "SELECT incident_key, kind, severity, status, sync_root_id, summary, details,
                     occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
                     last_notified_at, next_notify_at, retry_count, last_delivery_error,
-                    snoozed_until, resolved_at, resolved_notified_at, updated_at
+                    snoozed_until, resolved_at, resolved_notified_at, updated_at,
+                    fingerprint, auto_quiet_after_initial
              FROM alert_incidents
              ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END,
                       CASE severity WHEN 'critical' THEN 0 ELSE 1 END,
@@ -997,7 +1090,8 @@ impl StateStore {
             "SELECT incident_key, kind, severity, status, sync_root_id, summary, details,
                     occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
                     last_notified_at, next_notify_at, retry_count, last_delivery_error,
-                    snoozed_until, resolved_at, resolved_notified_at, updated_at
+                    snoozed_until, resolved_at, resolved_notified_at, updated_at,
+                    fingerprint, auto_quiet_after_initial
              FROM alert_incidents
              WHERE status = 'open'
              ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END,
@@ -1076,7 +1170,8 @@ impl StateStore {
             "SELECT incident_key, kind, severity, status, sync_root_id, summary, details,
                     occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
                     last_notified_at, next_notify_at, retry_count, last_delivery_error,
-                    snoozed_until, resolved_at, resolved_notified_at, updated_at
+                    snoozed_until, resolved_at, resolved_notified_at, updated_at,
+                    fingerprint, auto_quiet_after_initial
              FROM alert_incidents
              WHERE incident_key = ?1;",
             params![incident_key],
@@ -1085,7 +1180,9 @@ impl StateStore {
     }
 
     /// Advances delivery timestamps and schedules the next consolidated reminder ONLY after
-    /// transport delivery succeeds.
+    /// transport delivery succeeds. For static permanent-skip incidents marked
+    /// `auto_quiet_after_initial = 1`, arms `until_changed` suppression automatically after the
+    /// initial email succeeds so unchanged permanent skips do not send daily repeat emails.
     pub fn mark_alert_incidents_delivered(
         &self,
         incident_keys: &[String],
@@ -1105,13 +1202,23 @@ impl StateStore {
                  SET initial_notified_at = COALESCE(initial_notified_at, ?2),
                      last_notified_at = ?2,
                      next_notify_at = ?3,
+                     snoozed_until = CASE
+                         WHEN auto_quiet_after_initial = 1 AND snoozed_until IS NULL
+                         THEN ?4
+                         ELSE snoozed_until
+                     END,
                      retry_count = 0,
                      last_delivery_error = NULL,
                      updated_at = ?2
                  WHERE incident_key = ?1 AND status = 'open';",
             )?;
             for key in incident_keys {
-                stmt.execute(params![key, now_str, next_str])?;
+                stmt.execute(params![
+                    key,
+                    now_str,
+                    next_str,
+                    crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED
+                ])?;
             }
         }
         tx.commit()?;
@@ -1916,6 +2023,8 @@ fn row_to_alert_incident(
             resolved_at: row.get(16)?,
             resolved_notified_at: row.get(17)?,
             updated_at: row.get(18)?,
+            fingerprint: row.get(19)?,
+            auto_quiet_after_initial: row.get::<_, i64>(20).unwrap_or(0) != 0,
         })
     })();
     Ok(parsed)

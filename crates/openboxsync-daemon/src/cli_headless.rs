@@ -49,9 +49,9 @@ use openboxsync_core::service::{
     render_system_backup_service_unit, render_system_watchdog_service_unit,
     render_system_watchdog_timer_unit, render_user_service_unit, render_user_watchdog_service_unit,
     render_user_watchdog_timer_unit, run_alert_hook_command, uninstall_systemd_user_service,
-    HealthCheckVerdict, ServiceStatusDto, SystemBackupPublicStatus, SystemdServiceSpec,
-    DEFAULT_WATCHDOG_INTERVAL_SECS, HEALTH_EXIT_DAEMON_UNREACHABLE, SYSTEM_SERVICE_UNIT_NAME,
-    SYSTEM_WATCHDOG_SERVICE_UNIT_NAME, SYSTEM_WATCHDOG_TIMER_UNIT_NAME,
+    HealthCheckVerdict, ServiceStatusDto, SystemBackupPublicStatus, SystemBackupRootSummary,
+    SystemdServiceSpec, DEFAULT_WATCHDOG_INTERVAL_SECS, HEALTH_EXIT_DAEMON_UNREACHABLE,
+    SYSTEM_SERVICE_UNIT_NAME, SYSTEM_WATCHDOG_SERVICE_UNIT_NAME, SYSTEM_WATCHDOG_TIMER_UNIT_NAME,
 };
 use openboxsync_core::startup::{
     effective_sync_root_path, initialize_sync_root, move_sync_root_local_dir,
@@ -351,7 +351,7 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
     if !pub_status.roots.is_empty() {
         println!("  Backup Roots:");
         for r in &pub_status.roots {
-            let scan_txt = r.last_full_scan_at.as_deref().unwrap_or("in progress");
+            let scan_txt = format_public_root_scan_status(pub_status, r);
             println!(
                 "    - [{}] {} (mode={:?}, tracked={}, last_full_scan={})",
                 if r.enabled { "enabled" } else { "disabled" },
@@ -362,6 +362,35 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
             );
         }
     }
+}
+
+fn format_public_root_scan_status<'a>(
+    pub_status: &'a SystemBackupPublicStatus,
+    root: &'a SystemBackupRootSummary,
+) -> &'a str {
+    if let Some(ts) = root.last_full_scan_at.as_deref() {
+        return ts;
+    }
+    if !root.enabled {
+        return "disabled";
+    }
+    if pub_status.active_root.as_deref() == Some(root.name.as_str()) {
+        return "in progress";
+    }
+    if pub_status
+        .circuit_breaker_paused_roots
+        .iter()
+        .any(|name| name == &root.name)
+    {
+        return "paused (safety guard)";
+    }
+    if root.tracked_items > 0 {
+        return "partial (queued)";
+    }
+    if pub_status.queued_operations_count > 0 || pub_status.active_root.is_some() {
+        return "queued (not started)";
+    }
+    "pending first scan"
 }
 
 const PUBLIC_STATUS_RESTART_RECENT_WINDOW_SECS: i64 = 45;
@@ -3891,4 +3920,114 @@ pub async fn run_restore_command(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod public_status_label_tests {
+    use super::*;
+    use openboxsync_core::ipc::DaemonPhase;
+
+    #[test]
+    fn test_format_public_root_scan_status_distinguishes_active_partial_and_queued_roots() {
+        let completed = SystemBackupRootSummary {
+            name: "etc".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            enabled: true,
+            tracked_items: 2462,
+            last_full_scan_at: Some("2026-12-17T02:31:19Z".to_string()),
+        };
+        let active = SystemBackupRootSummary {
+            name: "data0".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            enabled: true,
+            tracked_items: 269_443,
+            last_full_scan_at: None,
+        };
+        let queued_unstarted = SystemBackupRootSummary {
+            name: "data1".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            enabled: true,
+            tracked_items: 0,
+            last_full_scan_at: None,
+        };
+        let yielded_partial = SystemBackupRootSummary {
+            name: "archive".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            enabled: true,
+            tracked_items: 500,
+            last_full_scan_at: None,
+        };
+        let paused_cb = SystemBackupRootSummary {
+            name: "home".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            enabled: true,
+            tracked_items: 1200,
+            last_full_scan_at: None,
+        };
+        let pub_status = SystemBackupPublicStatus {
+            version: Some("0.6.6".to_string()),
+            pid: 1,
+            uptime_secs: 60,
+            phase: DaemonPhase::Syncing,
+            paused: false,
+            roots: vec![
+                completed.clone(),
+                active.clone(),
+                queued_unstarted.clone(),
+                yielded_partial.clone(),
+                paused_cb.clone(),
+            ],
+            fast_in_flight: 8,
+            heavy_in_flight: 0,
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings_count: 0,
+            active_root: Some("data0".to_string()),
+            active_stage: Some("uploading_files".to_string()),
+            progress_done: Some(10),
+            progress_total: Some(100),
+            active_unit_completed: Some(3),
+            active_unit_total: Some(6),
+            rejected_uploads_by_reason: None,
+            warning_categories: None,
+            open_alert_incidents_by_kind: None,
+            queued_operations_count: 1,
+            api_requests_total: None,
+            api_rate_limited_total: None,
+            api_retries_total: None,
+            upload_bytes_total: None,
+            upload_bytes_per_sec: None,
+            pause_reason: None,
+            alert_email_verified: Some(true),
+            open_alert_incidents: 0,
+            unsnoozed_alert_incidents: Some(0),
+            circuit_breaker_root: Some("home".to_string()),
+            circuit_breaker_deletes: Some(60),
+            circuit_breaker_limit: Some(50),
+            circuit_breaker_paused_roots: vec!["home".to_string()],
+            last_sync_at: None,
+            updated_at: "2026-12-17T17:20:00Z".to_string(),
+        };
+
+        assert_eq!(
+            format_public_root_scan_status(&pub_status, &completed),
+            "2026-12-17T02:31:19Z"
+        );
+        assert_eq!(
+            format_public_root_scan_status(&pub_status, &active),
+            "in progress"
+        );
+        assert_eq!(
+            format_public_root_scan_status(&pub_status, &queued_unstarted),
+            "queued (not started)"
+        );
+        assert_eq!(
+            format_public_root_scan_status(&pub_status, &yielded_partial),
+            "partial (queued)"
+        );
+        assert_eq!(
+            format_public_root_scan_status(&pub_status, &paused_cb),
+            "paused (safety guard)"
+        );
+    }
 }

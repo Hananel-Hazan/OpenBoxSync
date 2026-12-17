@@ -719,6 +719,24 @@ impl OperationCoordinator {
         )
     }
 
+    /// Returns `true` when a `RemoteEventsSync` operation is already active in-memory or queued in
+    /// SQLite, preventing `run_remote_event_loop` from spinning `OPTIONS /2.0/events` long-poll
+    /// handshakes while an existing event drain is still in flight.
+    pub fn is_remote_events_sync_active_or_queued(&self) -> bool {
+        {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                guard.as_ref().and_then(|act| act.payload.as_ref()),
+                Some(DurableOpPayload::RemoteEventsSync)
+            ) {
+                return true;
+            }
+        }
+        self.store
+            .has_pending_operation_with_dedup_key("remote_events")
+            .unwrap_or(false)
+    }
+
     /// Preempts any currently active operation whose priority is strictly worse (`> threshold`)
     /// than `threshold` (e.g., passing `OP_PRIORITY_INTERACTIVE` preempts Priority 2 and 3 work).
     pub fn preempt_if_lower_priority_active(&self, threshold: i32, reason: PreemptReason) -> bool {

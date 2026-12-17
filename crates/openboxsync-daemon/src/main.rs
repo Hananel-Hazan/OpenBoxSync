@@ -1,11 +1,13 @@
 mod cli_alerts;
 mod cli_headless;
+mod cli_ignore_audit;
 mod cli_ops;
 mod cli_report;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cli_alerts::{run_alerts_command, AlertsCommandArgs};
+use cli_ignore_audit::{run_ignore_audit_command, IgnoreAuditArgs};
 use cli_ops::{
     run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
     ConfigCommandArgs, DiagnosticsCommandArgs,
@@ -283,6 +285,8 @@ enum IgnoreSubcommand {
     Preset(IgnorePresetArgs),
     /// Test whether a sample path is ignored (and optionally preview a draft pattern before saving)
     Test(IgnoreTestArgs),
+    /// Audit a sync root or local directory for heavy tiny-file folders, .gitignore overlaps, and cache candidates
+    Audit(IgnoreAuditArgs),
 }
 
 #[derive(Args, Debug)]
@@ -4564,6 +4568,14 @@ async fn run_ignore_command(
                 print_ignore_test_result(&res);
             }
             Ok(())
+        }
+        IgnoreSubcommand::Audit(audit_args) => {
+            let paths_c = paths.clone();
+            tokio::task::spawn_blocking(move || {
+                run_ignore_audit_command(&paths_c, system_mode, audit_args)
+            })
+            .await
+            .context("ignore audit worker panicked")?
         }
     }
 }

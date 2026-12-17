@@ -211,6 +211,9 @@ impl DaemonHandle {
         if let Some(handle) = tray {
             let _ = tokio::time::timeout(DAEMON_SHUTDOWN_TRAY_TIMEOUT, handle.shutdown()).await;
         }
+        self.controller
+            .persist_upload_write_pacing_state(true)
+            .await;
         if let Err(err) = self
             .controller
             .store
@@ -475,6 +478,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             let client = BoxApiClient::new(Arc::clone(provider), api_cfg)?
                 .with_bandwidth_limiter(Arc::clone(&bandwidth_limiter))
                 .with_shutdown_cancel(shutdown_cancel.clone());
+            restore_upload_write_pacing_from_store(&store, &client);
             let hyd = HydrationCacheManager::open(
                 config.paths.clone(),
                 Arc::clone(&store),
@@ -721,6 +725,9 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         pacing_env_override: config.pacing_env_override.clone(),
         pacing_clock_override: config.pacing_clock_override.clone(),
         pacing_poll_interval: config.pacing_poll_interval,
+        last_persisted_upload_floor_ms: AtomicU64::new(0),
+        last_persisted_upload_pacing_epoch: AtomicI64::new(0),
+        consecutive_untouched_remote_event_cycles: AtomicU32::new(0),
     });
 
     let mut tasks = Vec::new();
@@ -1308,6 +1315,7 @@ impl DaemonController {
                 *guard = None;
             }
         }
+        self.persist_upload_write_pacing_state(false).await;
         let Some(hyd) = self.current_hydration().await else {
             return;
         };
@@ -2320,6 +2328,7 @@ impl DaemonController {
             .map_err(|e| ("http_client_error", e.to_string()))?
             .with_bandwidth_limiter(Arc::clone(&self.bandwidth_limiter))
             .with_shutdown_cancel(self.shutdown_cancel.clone());
+        restore_upload_write_pacing_from_store(&self.store, &client);
         let new_hydration = HydrationCacheManager::open(
             self.paths.clone(),
             Arc::clone(&self.store),
@@ -3599,6 +3608,73 @@ pub fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> 
         Err(err) => {
             tracing::warn!(error = %err, "failed to load saved OAuth2 provider config");
             None
+        }
+    }
+}
+
+fn restore_upload_write_pacing_from_store(store: &StateStore, client: &BoxApiClient) {
+    let Ok(Some(raw)) = store.get_meta(UPLOAD_WRITE_PACING_STATE_META_KEY) else {
+        return;
+    };
+    let Ok(snap) = serde_json::from_str::<UploadWritePacingSnapshot>(&raw) else {
+        let _ = store.delete_meta(UPLOAD_WRITE_PACING_STATE_META_KEY);
+        return;
+    };
+    let now_secs = Utc::now().timestamp();
+    if client.restore_upload_write_pacing_snapshot(&snap, now_secs) {
+        tracing::info!(
+            learned_floor_ms = snap.learned_floor_ms,
+            min_interval_ms = snap.min_interval_ms,
+            probe_backoff_mult = snap.probe_backoff_mult,
+            "restored warm-start Box upload pacing state from previous run"
+        );
+    } else {
+        let _ = store.delete_meta(UPLOAD_WRITE_PACING_STATE_META_KEY);
+    }
+}
+
+impl DaemonController {
+    pub(super) async fn persist_upload_write_pacing_state(&self, force: bool) {
+        let now_secs = Utc::now().timestamp();
+        let last_epoch = self
+            .last_persisted_upload_pacing_epoch
+            .load(Ordering::Relaxed);
+        if !force && last_epoch > 0 && now_secs.saturating_sub(last_epoch) < 60 {
+            return;
+        }
+        let client_opt = self.engine.lock().await.as_ref().map(|e| e.client.clone());
+        let Some(client) = client_opt else {
+            return;
+        };
+        let prev_floor = self.last_persisted_upload_floor_ms.load(Ordering::Relaxed);
+        match client.export_upload_write_pacing_snapshot(now_secs) {
+            Some(snap) => {
+                let floor_changed = snap.learned_floor_ms.abs_diff(prev_floor) >= 10;
+                let refresh_due = last_epoch == 0 || now_secs.saturating_sub(last_epoch) >= 600;
+                if force || floor_changed || refresh_due {
+                    if let Ok(json) = serde_json::to_string(&snap) {
+                        if self
+                            .store
+                            .set_meta(UPLOAD_WRITE_PACING_STATE_META_KEY, &json)
+                            .is_ok()
+                        {
+                            self.last_persisted_upload_floor_ms
+                                .store(snap.learned_floor_ms, Ordering::Relaxed);
+                            self.last_persisted_upload_pacing_epoch
+                                .store(now_secs, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            None => {
+                if force || prev_floor > 0 {
+                    let _ = self.store.delete_meta(UPLOAD_WRITE_PACING_STATE_META_KEY);
+                    self.last_persisted_upload_floor_ms
+                        .store(0, Ordering::Relaxed);
+                    self.last_persisted_upload_pacing_epoch
+                        .store(now_secs, Ordering::Relaxed);
+                }
+            }
         }
     }
 }

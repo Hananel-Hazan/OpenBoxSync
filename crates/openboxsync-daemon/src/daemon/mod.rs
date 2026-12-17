@@ -28,14 +28,15 @@ use openboxsync_core::adopt::{
     AdoptionScanOptions, AdoptionScanner, CancelSignal,
 };
 use openboxsync_core::alerts::{
-    build_alert_email_status_dto, build_backup_status_report, configure_alert_email_in_paths,
-    dispatch_due_alert_emails_with_mode, dispatch_due_weekly_report,
-    is_alert_email_verified_in_paths, list_alert_incidents_dto, load_alert_email_config,
-    load_weekly_report_baseline, load_weekly_report_last_sent_at, local_hostname_label,
-    next_weekly_report_at, send_alert_verification_codes_in_paths, send_backup_status_report_now,
-    send_test_alert_email_in_paths, update_weekly_report_schedule_in_paths,
-    verify_alert_email_code_in_paths, AlertEmailTransport, AlertIncidentDto, AlertIncidentKind,
-    AlertIncidentUpdate, WeeklyReportDispatchOutcome, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    build_alert_email_status_dto, build_backup_status_report, compute_alert_fingerprint,
+    configure_alert_email_in_paths, dispatch_due_alert_emails_with_mode,
+    dispatch_due_weekly_report, is_alert_email_verified_in_paths, list_alert_incidents_dto,
+    load_alert_email_config, load_weekly_report_baseline, load_weekly_report_last_sent_at,
+    local_hostname_label, next_weekly_report_at, send_alert_verification_codes_in_paths,
+    send_backup_status_report_now, send_test_alert_email_in_paths,
+    update_weekly_report_schedule_in_paths, verify_alert_email_code_in_paths, AlertEmailTransport,
+    AlertIncidentDto, AlertIncidentKind, AlertIncidentUpdate, WeeklyReportDispatchOutcome,
+    DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
 };
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
@@ -52,8 +53,8 @@ use openboxsync_core::badges::{
     BadgesInstallOptions,
 };
 use openboxsync_core::box_api::{
-    BandwidthLimiter, BoxApiClient, BoxApiConfig, BoxEvent, DEFAULT_BOX_API_BASE_URL,
-    DEFAULT_BOX_UPLOAD_BASE_URL,
+    BandwidthLimiter, BoxApiClient, BoxApiConfig, BoxEvent, UploadWritePacingSnapshot,
+    DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL, UPLOAD_WRITE_PACING_STATE_META_KEY,
 };
 use openboxsync_core::db::{
     format_utc, ActivityLevel, BackupDeletePolicy, DirtyStagingState, ExclusionRule,
@@ -123,7 +124,7 @@ use openboxsync_core::updater::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -440,6 +441,14 @@ pub struct DaemonController {
     pub(super) pacing_env_override: Option<PacingEnvOverride>,
     pub(super) pacing_clock_override: Option<PacingClockOverride>,
     pub(super) pacing_poll_interval: Duration,
+    /// Last persisted Box upload-write learned floor (`ms`) and save epoch so active uploads save
+    /// warm-start pacing periodically without unnecessary SQLite writes while idle.
+    pub(super) last_persisted_upload_floor_ms: AtomicU64,
+    pub(super) last_persisted_upload_pacing_epoch: AtomicI64,
+    /// Consecutive remote Box event cycles where incoming events matched zero local disk roots
+    /// (e.g. sibling backup servers uploading continuously to the same Box account), enabling
+    /// bounded adaptive coalescing on desktop long-poll loops.
+    pub(super) consecutive_untouched_remote_event_cycles: AtomicU32,
 }
 
 pub struct DaemonHandle {

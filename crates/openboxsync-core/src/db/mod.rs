@@ -29,7 +29,8 @@ pub use self::tracked::{
 
 use self::schema::{
     migrate_v1_sync_roots_if_needed, migrate_v2_lean_indexes_if_needed,
-    migrate_v3_rejected_uploads_if_needed, reclaim_space_conn, SCHEMA_SQL,
+    migrate_v3_rejected_uploads_if_needed, migrate_v4_alert_incident_fingerprints_if_needed,
+    reclaim_space_conn, SCHEMA_SQL,
 };
 use crate::ignore::IgnoreFilter;
 use crate::paths::{ensure_dir_0700, AppPaths};
@@ -900,6 +901,7 @@ impl StateStore {
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_v2_lean_indexes_if_needed(&mut conn)?;
         migrate_v3_rejected_uploads_if_needed(&mut conn)?;
+        migrate_v4_alert_incident_fingerprints_if_needed(&mut conn)?;
         conn.execute_batch(
             "INSERT INTO tracked_root_counts (sync_root_id, item_count)
              SELECT s.id, (SELECT COUNT(*) FROM tracked_items t WHERE t.sync_root_id = s.id)
@@ -1950,6 +1952,26 @@ impl StateStore {
                    AND (not_before IS NULL OR not_before <= ?3)
                  LIMIT 1;",
                 params![exclude_op_id, max_priority, now_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Returns `true` if any active or waiting pending operation row currently exists for
+    /// `dedup_key` (with `status IN ('queued', 'preempted', 'running')`).
+    pub fn has_pending_operation_with_dedup_key(&self, dedup_key: &str) -> Result<bool, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(false);
+        }
+        let conn = self.lock_read_conn();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pending_operations
+                 WHERE dedup_key = ?1
+                   AND status IN ('queued', 'preempted', 'running')
+                 LIMIT 1;",
+                params![dedup_key],
                 |r| r.get(0),
             )
             .optional()?;

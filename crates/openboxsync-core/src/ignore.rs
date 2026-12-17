@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v8";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v9";
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -125,7 +125,7 @@ impl IgnorePresetId {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
             }
             Self::EnvAndSystemCaches => {
-                "Skips reinstallable Conda/Mamba/toolchain installs (including uv/pyenv/nvm/sdkman/rustup and user-site Python packages), auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/) and relocated Docker data-roots (engine-id / overlay2+image+containers), ephemeral systemd snap mount units (systemd/system/snap-*.mount), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, sync-client caches (.dropbox.cache/, .dropbox-dist/), remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .yarn/cache/, .bun/install/cache/, go/pkg/mod/, .cargo/registry/, .gradle/caches/, .m2/repository/, .nuget/packages/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/history, user trash, and quota/lost+found entries."
+                "Skips reinstallable Conda/Mamba/toolchain installs (including uv/pyenv/nvm/sdkman/rustup and user-site Python packages), directories carrying standard CACHEDIR.TAG cache markers, auto-detected custom Python/Conda virtual environments (pyvenv.cfg, conda-meta/), standalone pip --target package folders (*.dist-info), relocated Docker/Singularity/Apptainer caches, ephemeral systemd snap mount units (systemd/system/snap-*.mount), user .cache/, GPU/ML caches (.nv/ComputeCache/, .triton/cache/, .cellpose/models/, .nimby/), container stores, sync-client caches (.dropbox.cache/, .dropbox-dist/), remote & desktop IDE extension installs (.vscode-server/, .vscode/extensions/, .cursor/extensions/), package stores (.pnpm-store/, .npm/, .yarn/cache/, .bun/install/cache/, go/pkg/mod/, .cargo/registry/, .gradle/caches/, .m2/repository/, .nuget/packages/), Electron/Chromium/Firefox/Flatpak caches, ephemeral AI-CLI caches/binaries/scratch, user trash, and quota/lost+found entries."
             }
         }
     }
@@ -232,6 +232,7 @@ impl IgnorePresetId {
                 "**/.config/Code/CachedExtensionVSIXs/",
                 "**/.config/Code/CachedProfilesData/",
                 "**/.config/Code/Code Cache/",
+                "**/.config/Code/DawnCache/",
                 "**/.config/Code/GPUCache/",
                 "**/.config/Code/logs/",
                 "**/.config/Cursor/Cache/",
@@ -239,8 +240,14 @@ impl IgnorePresetId {
                 "**/.config/Cursor/CachedExtensionVSIXs/",
                 "**/.config/Cursor/CachedProfilesData/",
                 "**/.config/Cursor/Code Cache/",
+                "**/.config/Cursor/DawnCache/",
                 "**/.config/Cursor/GPUCache/",
                 "**/.config/Cursor/logs/",
+                "**/.config/rstudio/Cache/",
+                "**/.config/rstudio/Code Cache/",
+                "**/.config/rstudio/DawnCache/",
+                "**/.config/rstudio/GPUCache/",
+                "**/.config/rstudio/Crashpad/",
                 "**/.config/cef_user_data/Cache/",
                 "**/.config/cef_user_data/Code Cache/",
                 "**/.config/cef_user_data/GPUCache/",
@@ -281,6 +288,8 @@ impl IgnorePresetId {
                 "**/.codex/tmp/",
                 "**/.codex/shell_snapshots/",
                 "**/.gemini/tmp/",
+                "**/.gemini/bin/",
+                "**/.gemini/antigravity/scratch/",
                 "**/.gemini/antigravity/brain/*/.system_generated/",
             ],
         }
@@ -615,13 +624,13 @@ impl IgnoreFilter {
         if self.is_explicitly_unignored_by_negation(&norm, name, true) {
             return false;
         }
-        is_detected_python_or_conda_env_dir(dir_disk_path)
-            || is_detected_docker_data_root_dir(dir_disk_path)
+        is_detected_env_or_cache_dir(dir_disk_path)
     }
 
     /// Evaluates whether an arbitrary scoped relative path `rel_path` inside `root_dir` should be
     /// skipped, checking both `rel_path` itself and any enclosing custom-named Python/Conda
-    /// virtual-environment ancestor directory on disk when `EnvAndSystemCaches` is enabled.
+    /// virtual-environment, `CACHEDIR.TAG`, or container-cache ancestor directory on disk when
+    /// `EnvAndSystemCaches` is enabled.
     pub fn should_ignore_local_with_disk_root(
         &self,
         root_dir: &Path,
@@ -643,8 +652,7 @@ impl IgnoreFilter {
                 let anc = &norm[..idx];
                 let anc_name = rel_basename(anc);
                 if !self.is_explicitly_unignored_by_negation(anc, anc_name, true)
-                    && (is_detected_python_or_conda_env_dir(&root_dir.join(anc))
-                        || is_detected_docker_data_root_dir(&root_dir.join(anc)))
+                    && is_detected_env_or_cache_dir(&root_dir.join(anc))
                 {
                     return true;
                 }
@@ -653,8 +661,7 @@ impl IgnoreFilter {
         if is_dir {
             let name = rel_basename(&norm);
             if !self.is_explicitly_unignored_by_negation(&norm, name, true)
-                && (is_detected_python_or_conda_env_dir(&root_dir.join(&norm))
-                    || is_detected_docker_data_root_dir(&root_dir.join(&norm)))
+                && is_detected_env_or_cache_dir(&root_dir.join(&norm))
             {
                 return true;
             }
@@ -924,6 +931,134 @@ pub fn is_detected_docker_data_root_dir(dir_disk_path: &Path) -> bool {
         }
     }
     is_regular_dir("overlay2") && is_regular_dir("image") && is_regular_dir("containers")
+}
+
+/// Official 43-byte ASCII header from the Cache Directory Tagging Specification
+/// (<https://bford.info/cachedir/spec.html>) honored by `tar --exclude-caches`, `borg`, `restic`,
+/// `pytest`, `uv`, `fontconfig`, and other standard developer/scientific tools.
+pub const CACHEDIR_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Detects a directory marked as a regenerable cache via a regular non-symlink `CACHEDIR.TAG`
+/// file whose first 43 bytes match the standard Cache Directory Tagging signature.
+pub fn is_detected_cachedir_tag_dir(dir_disk_path: &Path) -> bool {
+    use std::io::Read;
+    let tag_path = crate::platform::to_os_fs_path(&dir_disk_path.join("CACHEDIR.TAG"));
+    let Ok(meta) = fs::symlink_metadata(&tag_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 43 {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(&tag_path) else {
+        return false;
+    };
+    let mut header = [0u8; 43];
+    file.read_exact(&mut header).is_ok() && &header == CACHEDIR_TAG_SIGNATURE
+}
+
+/// Detects a relocated Apptainer / Singularity image cache directory (either the cache root
+/// directly or a wrapper folder containing `cache/{oci-tmp,library,shub,oras,net,blob}`) by
+/// requiring at least one Singularity/OCI-specific subdir (`oci-tmp`/`shub`/`oras`) alongside at
+/// least one other cache subdir so generic project folders never false-positive.
+pub fn is_detected_singularity_cache_dir(dir_disk_path: &Path) -> bool {
+    let has_layout = |base: &Path| {
+        let is_regular_dir = |name: &str| {
+            let p = crate::platform::to_os_fs_path(&base.join(name));
+            fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        };
+        let mut specific = 0usize;
+        for marker in ["oci-tmp", "shub", "oras"] {
+            if is_regular_dir(marker) {
+                specific += 1;
+            }
+        }
+        if specific == 0 {
+            return false;
+        }
+        let mut total = specific;
+        for marker in ["library", "blob", "net"] {
+            if is_regular_dir(marker) {
+                total += 1;
+            }
+        }
+        total >= 2
+    };
+    has_layout(dir_disk_path) || has_layout(&dir_disk_path.join("cache"))
+}
+
+/// Detects a standalone `pip install --target <dir>` / `uv pip install --target <dir>` package
+/// directory (for example `.cluster_pylibs/`) containing `>= 2` installed `*.dist-info` metadata
+/// subdirectories (`METADATA` or `INSTALLER`) while explicitly excluding any source repository or
+/// project root (`.git`, `pyproject.toml`, `setup.py`, `setup.cfg`, `Cargo.toml`).
+pub fn is_detected_pip_target_dir(dir_disk_path: &Path) -> bool {
+    for source_marker in [
+        ".git",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "Cargo.toml",
+    ] {
+        let p = crate::platform::to_os_fs_path(&dir_disk_path.join(source_marker));
+        if fs::symlink_metadata(&p).is_ok() {
+            return false;
+        }
+    }
+    let os_dir = crate::platform::to_os_fs_path(dir_disk_path);
+    let Ok(entries) = fs::read_dir(&os_dir) else {
+        return false;
+    };
+    let mut dist_info_count = 0usize;
+    for entry in entries.take(256).flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".dist-info") {
+            continue;
+        }
+        let entry_path = entry.path();
+        let has_metadata = fs::symlink_metadata(entry_path.join("METADATA"))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            || fs::symlink_metadata(entry_path.join("INSTALLER"))
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+        if has_metadata {
+            dist_info_count += 1;
+            if dist_info_count >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns a short human-readable marker label when `dir_disk_path` is an auto-detected
+/// regenerable environment or cache directory covered by `EnvAndSystemCaches`.
+pub fn detected_env_or_cache_reason(dir_disk_path: &Path) -> Option<&'static str> {
+    if is_detected_cachedir_tag_dir(dir_disk_path) {
+        Some("CACHEDIR.TAG")
+    } else if is_detected_python_or_conda_env_dir(dir_disk_path) {
+        Some("Python/Conda environment")
+    } else if is_detected_docker_data_root_dir(dir_disk_path) {
+        Some("Docker data-root")
+    } else if is_detected_singularity_cache_dir(dir_disk_path) {
+        Some("Singularity/Apptainer cache")
+    } else if is_detected_pip_target_dir(dir_disk_path) {
+        Some("pip --target package directory")
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `dir_disk_path` matches any auto-detected environment or cache marker
+/// honored by `EnvAndSystemCaches`.
+pub fn is_detected_env_or_cache_dir(dir_disk_path: &Path) -> bool {
+    detected_env_or_cache_reason(dir_disk_path).is_some()
 }
 
 /// Validates a user-entered ignore pattern before saving it to SQLite, ensuring valid glob syntax
@@ -1679,7 +1814,16 @@ build/
             ),
             ("alice/.codex/tmp/scratch.txt", false),
             ("alice/.codex/shell_snapshots/snap1.sh", false),
+            ("alice/.config/Code/DawnCache/index", false),
+            ("alice/.config/rstudio/Cache/entry_1", false),
+            ("alice/.config/rstudio/DawnCache/entry_2", false),
+            ("alice/.config/rstudio/GPUCache/index", false),
             ("alice/.gemini/tmp/run.log", false),
+            ("alice/.gemini/bin/agy", false),
+            (
+                "alice/.gemini/antigravity/scratch/teamwork/run1/tmp/out.txt",
+                false,
+            ),
             (
                 "alice/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl",
                 false,
@@ -1701,6 +1845,7 @@ build/
             ("alice/.config/Code/User/settings.json", false),
             ("alice/.config/Code/User/keybindings.json", false),
             ("alice/.config/Cursor/User/settings.json", false),
+            ("alice/.config/rstudio/rstudio-prefs.json", false),
             ("alice/.config/chromium/Default/Bookmarks", false),
             ("alice/.config/google-chrome/Default/Preferences", false),
             ("alice/.claude/CLAUDE.md", false),
@@ -1712,6 +1857,7 @@ build/
             ("alice/.codex/config.toml", false),
             ("alice/.gemini/GEMINI.md", false),
             ("alice/.gemini/antigravity/brain/conv-1/plan.md", false),
+            ("alice/.gemini/antigravity/conversations/abc.db", false),
             ("alice/.local/share/notes/journal.sqlite", false),
             ("alice/.cargo/config.toml", false),
             ("alice/.mozilla/firefox/abcd.default/places.sqlite", false),
@@ -1852,5 +1998,69 @@ build/
             "systemd/system/snap-canonical\\x2dlivepatch-425.mount",
             false,
         ));
+
+        // 6. Standard `CACHEDIR.TAG` marker (Bryan Ford spec), relocated Singularity/Apptainer
+        //    caches, and standalone `pip --target` package directories are auto-detected under
+        //    `EnvAndSystemCaches` with zero false positives on source repos or non-standard tags.
+        let cachedir = root.join("font_cache");
+        fs::create_dir_all(&cachedir).unwrap();
+        fs::write(
+            cachedir.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n# Created by fontconfig\n",
+        )
+        .unwrap();
+        let fake_cachedir = root.join("fake_cache");
+        fs::create_dir_all(&fake_cachedir).unwrap();
+        fs::write(
+            fake_cachedir.join("CACHEDIR.TAG"),
+            "not a valid signature\n",
+        )
+        .unwrap();
+
+        assert!(is_detected_cachedir_tag_dir(&cachedir));
+        assert!(!is_detected_cachedir_tag_dir(&fake_cachedir));
+        assert!(!default_filter.should_ignore_local_dir_on_disk("font_cache", &cachedir));
+        assert!(server_filter.should_ignore_local_dir_on_disk("font_cache", &cachedir));
+        assert!(!server_filter.should_ignore_local_dir_on_disk("fake_cache", &fake_cachedir));
+
+        let sing_cache = root.join("singularity_cache");
+        fs::create_dir_all(sing_cache.join("cache/oci-tmp")).unwrap();
+        fs::create_dir_all(sing_cache.join("cache/library")).unwrap();
+        let sing_defs = root.join("singularity");
+        fs::create_dir_all(&sing_defs).unwrap();
+        fs::write(sing_defs.join("container.def"), "Bootstrap: docker\n").unwrap();
+        assert!(is_detected_singularity_cache_dir(&sing_cache));
+        assert!(!is_detected_singularity_cache_dir(&sing_defs));
+        assert!(server_filter.should_ignore_local_dir_on_disk("singularity_cache", &sing_cache));
+        assert!(!server_filter.should_ignore_local_dir_on_disk("singularity", &sing_defs));
+
+        let pylibs = root.join("proj/.cluster_pylibs");
+        fs::create_dir_all(pylibs.join("pyarrow-24.0.0.dist-info")).unwrap();
+        fs::write(
+            pylibs.join("pyarrow-24.0.0.dist-info/METADATA"),
+            "Name: pyarrow\n",
+        )
+        .unwrap();
+        fs::create_dir_all(pylibs.join("numpy-2.0.0.dist-info")).unwrap();
+        fs::write(
+            pylibs.join("numpy-2.0.0.dist-info/METADATA"),
+            "Name: numpy\n",
+        )
+        .unwrap();
+        let real_py_repo = root.join("my_py_repo");
+        fs::create_dir_all(real_py_repo.join("a-1.0.dist-info")).unwrap();
+        fs::write(real_py_repo.join("a-1.0.dist-info/METADATA"), "Name: a\n").unwrap();
+        fs::create_dir_all(real_py_repo.join("b-1.0.dist-info")).unwrap();
+        fs::write(real_py_repo.join("b-1.0.dist-info/METADATA"), "Name: b\n").unwrap();
+        fs::write(real_py_repo.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
+
+        assert!(is_detected_pip_target_dir(&pylibs));
+        assert!(!is_detected_pip_target_dir(&real_py_repo));
+        assert!(server_filter.should_ignore_local_dir_on_disk("proj/.cluster_pylibs", &pylibs));
+        assert!(!server_filter.should_ignore_local_dir_on_disk("my_py_repo", &real_py_repo));
+
+        // Explicit `!negation` overrides marker-based skipping for `CACHEDIR.TAG` too.
+        server_filter.add_boxignore_file("", "!font_cache/\n");
+        assert!(!server_filter.should_ignore_local_dir_on_disk("font_cache", &cachedir));
     }
 }

@@ -463,11 +463,13 @@ impl DaemonController {
         let store = Arc::clone(&self.store);
         let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Relaxed) / 1000).max(60);
         let active_op_label = self.ops.status_snapshot().0.map(|o| o.label);
+        let system_mode = self.system_mode;
         let changed = tokio::task::spawn_blocking(move || {
             reconcile_backup_sla_overdue_sync(
                 &store,
                 low_freq_secs,
                 active_op_label.as_deref(),
+                system_mode,
                 Utc::now(),
             )
         })
@@ -830,6 +832,10 @@ fn reconcile_alert_incidents_sync(
             } else {
                 String::new()
             };
+            let cb_fp = format!(
+                "cb:root={}:deletes={}:limit={}",
+                report.sync_root_id, report.detected_file_deletes, effective_limit
+            );
             let update = AlertIncidentUpdate::new(
                 cb_key,
                 AlertIncidentKind::CircuitBreakerTripped,
@@ -841,7 +847,8 @@ fn reconcile_alert_incidents_sync(
                 format!(
                     "{sibling_note}{folder_summary_text}Review with `{admin_cmd} circuit-breaker status` and choose approve, restore, or skip.{backup_hint}"
                 ),
-            );
+            )
+            .with_fingerprint(cb_fp);
             if store.upsert_open_alert_incident(&update, now).is_ok() {
                 touched = true;
             }
@@ -895,8 +902,11 @@ fn reconcile_alert_incidents_sync(
             format!(
                 "{pending_conflicts} large file conflict(s) (>= 500 MB) waiting for your choice"
             ),
-            "Run `openboxsync conflicts list` or open Conflicts in the UI to choose Keep Local, Keep Box, or Keep Both.".to_string(),
-        );
+            format!(
+                "Run `{admin_cmd} conflicts list` or open Conflicts in the UI to choose Keep Local, Keep Box, or Keep Both."
+            ),
+        )
+        .with_fingerprint(format!("conflicts:count={pending_conflicts}"));
         if store.upsert_open_alert_incident(&update, now).is_ok() {
             touched = true;
         }
@@ -921,6 +931,16 @@ fn reconcile_alert_incidents_sync(
                         .then_with(|| a.rel_path.cmp(&b.rel_path))
                 });
                 let key = AlertIncidentKind::RejectedUploads.root_key(root.id);
+                let fp_parts: Vec<String> = rejs
+                    .iter()
+                    .map(|r| format!("{}:{}", r.reason.as_str(), r.rel_path))
+                    .collect();
+                let fingerprint = compute_alert_fingerprint(&fp_parts);
+                let all_permanent_skips = rejs.iter().all(|r| {
+                    r.reason.is_permanent_naming_skip()
+                        || (r.reason == openboxsync_core::db::UploadRejectionReason::Forbidden
+                            && r.message.contains("upload security filter"))
+                });
                 let samples: Vec<String> = rejs
                     .iter()
                     .take(5)
@@ -932,7 +952,9 @@ fn reconcile_alert_incidents_sync(
                     Some(root.id),
                     format!("{} file(s) rejected by Box in '{}'", rejs.len(), root.name),
                     format!("Examples: {}", samples.join("; ")),
-                );
+                )
+                .with_fingerprint(fingerprint)
+                .with_auto_quiet_after_initial(all_permanent_skips);
                 if store.upsert_open_alert_incident(&update, now).is_ok() {
                     touched = true;
                 }
@@ -956,6 +978,12 @@ fn reconcile_alert_incidents_sync(
                 .collect();
             if !failed_dirty.is_empty() {
                 let key = AlertIncidentKind::OnlineOnlyDirtyUploadFailed.root_key(root.id);
+                let mut fp_parts: Vec<String> = failed_dirty
+                    .iter()
+                    .map(|d| format!("{}:{}", d.dirty_state.as_str(), d.rel_path))
+                    .collect();
+                fp_parts.sort();
+                let fingerprint = compute_alert_fingerprint(&fp_parts);
                 let samples: Vec<String> = failed_dirty
                     .iter()
                     .take(5)
@@ -980,7 +1008,8 @@ fn reconcile_alert_incidents_sync(
                         "Your local edits are kept safely in staging and will not be evicted until uploaded. Affected: {}",
                         samples.join("; ")
                     ),
-                );
+                )
+                .with_fingerprint(fingerprint);
                 if store.upsert_open_alert_incident(&update, now).is_ok() {
                     touched = true;
                 }
@@ -1007,7 +1036,13 @@ fn reconcile_alert_incidents_sync(
         touched = true;
     }
 
-    if reconcile_backup_sla_overdue_sync(store, low_freq_scan_interval_secs, active_op_label, now) {
+    if reconcile_backup_sla_overdue_sync(
+        store,
+        low_freq_scan_interval_secs,
+        active_op_label,
+        system_mode,
+        now,
+    ) {
         touched = true;
     }
 
@@ -1024,12 +1059,55 @@ fn reconcile_backup_sla_overdue_sync(
     store: &StateStore,
     low_freq_scan_interval_secs: u64,
     active_op_label: Option<&str>,
+    system_mode: bool,
     now: chrono::DateTime<Utc>,
 ) -> bool {
     let mut touched = false;
     let roots = store.list_sync_roots().unwrap_or_default();
     let threshold_secs = low_freq_scan_interval_secs.saturating_mul(2).max(120) as i64;
     let mut active_sla_keys = std::collections::HashSet::new();
+    let admin_cmd = if system_mode {
+        "sudo openboxsync --system"
+    } else {
+        "openboxsync"
+    };
+    let status_cmd = if system_mode {
+        "openboxsync status --system"
+    } else {
+        "openboxsync status"
+    };
+
+    // Precompute which enabled backup/low-freq roots are actively running or advancing a fresh
+    // checkpoint right now so sibling drives waiting cleanly in the single-worker backup queue
+    // behind a multi-day initial upload never trigger false-positive "backup overdue" emails.
+    let mut busy_backup_root_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut ckpt_updated_by_root: std::collections::HashMap<i64, Option<chrono::DateTime<Utc>>> =
+        std::collections::HashMap::new();
+    for root in &roots {
+        if !root.enabled
+            || !matches!(
+                root.sync_mode,
+                SyncMode::BackupUploadOnly | SyncMode::LowFreqClone
+            )
+        {
+            continue;
+        }
+        let ckpt_updated = store
+            .get_meta_updated_at(&openboxsync_core::reconciler::backup_checkpoint_meta_key(
+                root.id,
+            ))
+            .ok()
+            .flatten()
+            .and_then(|s| parse_rfc3339_utc(&s));
+        let actively_running =
+            active_op_label.is_some_and(|lbl| lbl.contains(&format!("'{}'", root.name)));
+        let fresh_checkpoint = ckpt_updated
+            .is_some_and(|ts| now.signed_duration_since(ts).num_seconds() <= threshold_secs);
+        if actively_running || fresh_checkpoint {
+            busy_backup_root_ids.insert(root.id);
+        }
+        ckpt_updated_by_root.insert(root.id, ckpt_updated);
+    }
 
     for root in &roots {
         if !root.enabled
@@ -1040,22 +1118,31 @@ fn reconcile_backup_sla_overdue_sync(
         {
             continue;
         }
+        // Skip roots already paused by a critical mass-deletion circuit breaker (avoid piling a
+        // secondary overdue alert on top of the active safety-pause alert).
+        if load_circuit_breaker_report_for_root(store, root.id).is_some() {
+            continue;
+        }
         // Don't falsely mark a root overdue while it is actively syncing/scanning right now.
         let actively_running =
             active_op_label.is_some_and(|lbl| lbl.contains(&format!("'{}'", root.name)));
         if actively_running {
             continue;
         }
+        // Don't falsely mark a queued sibling root overdue while another enabled backup root on
+        // the same host is actively running or advancing its multi-day checkpoint.
+        let queued_for_scan = store
+            .has_pending_operation_with_dedup_key(&format!("low_freq_scan:root={}", root.id))
+            .unwrap_or(false);
+        let sibling_backup_busy = busy_backup_root_ids.iter().any(|&other| other != root.id);
+        if queued_for_scan && sibling_backup_busy {
+            continue;
+        }
+
         // Treat multi-day initial/resumed backups that are actively advancing their persisted
         // `backup_scan_checkpoint:<root_id>` as healthy progress even while briefly yielded so a
         // sibling root can run its scheduled scan.
-        let ckpt_updated = store
-            .get_meta_updated_at(&openboxsync_core::reconciler::backup_checkpoint_meta_key(
-                root.id,
-            ))
-            .ok()
-            .flatten()
-            .and_then(|s| parse_rfc3339_utc(&s));
+        let ckpt_updated = ckpt_updated_by_root.get(&root.id).copied().flatten();
         let full_scan_at = root
             .last_full_scan_at
             .as_deref()
@@ -1070,17 +1157,24 @@ fn reconcile_backup_sla_overdue_sync(
             let age_secs = now.signed_duration_since(parsed).num_seconds();
             if age_secs > threshold_secs {
                 let key = AlertIncidentKind::BackupSlaOverdue.root_key(root.id);
+                let age_txt = openboxsync_core::alerts::format_duration_brief(age_secs);
+                let progress_phrase = if full_scan_at.is_some() {
+                    format!("last completed {age_txt} ago")
+                } else if ckpt_updated.is_some() {
+                    format!("last checkpoint {age_txt} ago")
+                } else {
+                    format!("never completed yet, added {age_txt} ago")
+                };
                 let update = AlertIncidentUpdate::new(
                     key.clone(),
                     AlertIncidentKind::BackupSlaOverdue,
                     Some(root.id),
                     format!(
-                        "Scheduled backup/scan overdue for '{}' (last completed {} ago; threshold > 2x interval)",
-                        root.name,
-                        openboxsync_core::alerts::format_duration_brief(age_secs)
+                        "Scheduled backup/scan overdue for '{}' ({progress_phrase}; threshold > 2x interval)",
+                        root.name
                     ),
                     format!(
-                        "Configured scan interval is {}. Run `openboxsync status` or `openboxsync scan --root-id {}` to investigate.",
+                        "Configured scan interval is {}. Run `{status_cmd}` or `{admin_cmd} scan --root-id {}` to investigate.",
                         openboxsync_core::alerts::format_duration_brief(low_freq_scan_interval_secs as i64),
                         root.id
                     ),
@@ -1207,7 +1301,13 @@ mod tests {
             .set_meta(&ckpt_key, r#"{"active_unit":"CalciumSignaling"}"#)
             .unwrap();
         let now_plus_10m = Utc::now() + chrono::Duration::minutes(10);
-        reconcile_backup_sla_overdue_sync(&store, 86_400, Some("scan 'data0'"), now_plus_10m);
+        reconcile_backup_sla_overdue_sync(
+            &store,
+            86_400,
+            Some("scan 'data0'"),
+            false,
+            now_plus_10m,
+        );
         assert!(
             store.list_open_alert_incidents().unwrap().is_empty(),
             "fresh checkpoint progress must prevent false BackupSlaOverdue alerts while yielded"
@@ -1215,7 +1315,7 @@ mod tests {
 
         // If the checkpoint stops advancing for > 2x scan interval (> 48h), BackupSlaOverdue fires.
         let three_days_later = Utc::now() + chrono::Duration::days(3);
-        reconcile_backup_sla_overdue_sync(&store, 86_400, None, three_days_later);
+        reconcile_backup_sla_overdue_sync(&store, 86_400, None, false, three_days_later);
         let open_after_stall = store.list_open_alert_incidents().unwrap();
         assert_eq!(open_after_stall.len(), 1);
         assert_eq!(
@@ -1228,6 +1328,7 @@ mod tests {
             &store,
             86_400,
             Some("Scheduled local scan of 'data1'"),
+            false,
             three_days_later,
         );
         assert!(store.list_open_alert_incidents().unwrap().is_empty());
@@ -1476,5 +1577,272 @@ mod tests {
 
         // 5. `StateStore::shrink_memory` completes cleanly across writer + read WAL pool.
         store.shrink_memory();
+    }
+
+    #[test]
+    fn test_queued_sibling_suppresses_false_overdue_alert_and_system_hints_render() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let d0 = tmp.path().join("data0");
+        let d1 = tmp.path().join("data1");
+        std::fs::create_dir_all(&d0).unwrap();
+        std::fs::create_dir_all(&d1).unwrap();
+
+        let r0 = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "100".to_string(),
+                name: "data0".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: d0.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-d0".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let r1 = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "101".to_string(),
+                name: "data1".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: d1.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-d1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // Queue `data1` behind `data0`.
+        store
+            .enqueue_or_coalesce_pending_operation(
+                &openboxsync_core::db::NewPendingOperation {
+                    priority: OP_PRIORITY_HEAVY_BACKGROUND_LOW,
+                    op_kind: "low_freq_scan".to_string(),
+                    dedup_key: format!("low_freq_scan:root={}", r1.id),
+                    sync_root_id: Some(r1.id),
+                    label: "Scheduled local scan of 'data1'".to_string(),
+                    payload_json: "{}".to_string(),
+                },
+                |_, inc| {
+                    (
+                        inc.to_string(),
+                        "Scheduled local scan of 'data1'".to_string(),
+                    )
+                },
+            )
+            .unwrap();
+
+        // 3 days later (> 2x 24h interval): while `data0` is actively syncing, queued `data1`
+        // must NOT trigger a false-positive `BackupSlaOverdue` alert!
+        let three_days_later = Utc::now() + chrono::Duration::days(3);
+        reconcile_backup_sla_overdue_sync(
+            &store,
+            86_400,
+            Some("Scheduled local scan of 'data0'"),
+            true,
+            three_days_later,
+        );
+        assert!(
+            store.list_open_alert_incidents().unwrap().is_empty(),
+            "queued sibling drive behind an actively syncing root must not fire BackupSlaOverdue"
+        );
+        let _ = r0.id;
+
+        // If NO sibling backup is active/fresh (genuine stall), `data1` fires with accurate
+        // "never completed yet" wording and `--system` recovery command hints.
+        reconcile_backup_sla_overdue_sync(&store, 86_400, None, true, three_days_later);
+        let open = store.list_open_alert_incidents().unwrap();
+        assert!(open.iter().any(|i| {
+            i.incident_key == AlertIncidentKind::BackupSlaOverdue.root_key(r1.id)
+                && i.summary.contains("never completed yet")
+                && i.details.contains("openboxsync status --system")
+                && i.details
+                    .contains("sudo openboxsync --system scan --root-id")
+        }));
+    }
+
+    #[test]
+    fn test_alert_fingerprint_survives_wording_upgrades_and_auto_quiets_permanent_skips() {
+        use openboxsync_core::alerts::{
+            compose_alert_email_message_with_mode, AlertEmailConfig, AlertTransportConfig,
+            HttpEmailConfig, HttpEmailProvider,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "200".to_string(),
+                name: "home".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: home_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-home-fp".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // 1. Insert 2 permanent Linux case-collision skips.
+        for path in [
+            "alice/.config/gnome-xdg-terminals.list",
+            "alice/.config/rstudio/dictionaries",
+        ] {
+            store
+                .upsert_rejected_upload(&NewRejectedUpload {
+                    sync_root_id: root.id,
+                    rel_path: path.to_string(),
+                    item_type: ItemType::File,
+                    size: 27,
+                    mtime_ns: 1,
+                    reason: UploadRejectionReason::CaseCollision,
+                    message: "case collision".to_string(),
+                })
+                .unwrap();
+        }
+        let t0 = Utc::now();
+        reconcile_alert_incidents_sync(
+            &store,
+            DaemonPhase::Idle,
+            &AuthHealth::Healthy,
+            &[],
+            None,
+            50,
+            86_400,
+            None,
+            true,
+            t0,
+        );
+        let open = store.list_open_alert_incidents().unwrap();
+        assert_eq!(open.len(), 1);
+        assert!(open[0].auto_quiet_after_initial);
+        assert!(open[0].fingerprint.is_some());
+        assert_eq!(open[0].snoozed_until, None);
+
+        // Verify email formatting alignment (`Details:` not indented with extra spaces) and
+        // permanent-skip footer copy.
+        let cfg = AlertEmailConfig {
+            enabled: true,
+            recipients: vec!["admin@example.com".to_string()],
+            from_address: "alerts@example.com".to_string(),
+            from_name: Some("OpenBoxSync".to_string()),
+            transport: AlertTransportConfig::HttpApi(HttpEmailConfig {
+                provider: HttpEmailProvider::Resend,
+                endpoint_url: Some("https://api.resend.com/emails".to_string()),
+                api_key: Some("re_test".to_string()),
+                auth_header_name: None,
+                auth_header_value: None,
+            }),
+            reminder_interval_secs: 86_400,
+            preferred_digest_hour_local: None,
+            send_resolved_emails: true,
+            weekly_report: openboxsync_core::alerts::WeeklyReportSchedule::default(),
+            verified: true,
+            verified_at: Some(format_utc(t0)),
+            verified_transport_fingerprint: None,
+            recipient_verifications: std::collections::BTreeMap::new(),
+            pending_challenges: std::collections::BTreeMap::new(),
+        };
+        let msg =
+            compose_alert_email_message_with_mode(&cfg, "lab-server", &open, false, None, true, t0);
+        assert!(msg.body_text.contains("\nDetails:     Examples:"));
+        assert!(!msg.body_text.contains("\n   Details:"));
+        assert!(msg
+            .body_text
+            .contains("Permanent naming/security-filter skips will not repeat daily"));
+
+        // 2. Delivering the initial alert automatically arms `until_changed` suppression!
+        let key = open[0].incident_key.clone();
+        let fp = open[0].fingerprint.clone().unwrap();
+        store
+            .mark_alert_incidents_delivered(
+                std::slice::from_ref(&key),
+                t0 + chrono::Duration::hours(24),
+                t0 + chrono::Duration::minutes(2),
+            )
+            .unwrap();
+        let after_send = store.list_open_alert_incidents().unwrap();
+        assert_eq!(
+            after_send[0].snoozed_until.as_deref(),
+            Some(ALERT_SNOOZE_UNTIL_CHANGED),
+            "permanent-skip incident must auto-quiet until changed after initial alert succeeds"
+        );
+
+        // 3. Simulated app upgrade changing prose/wording with the SAME semantic fingerprint
+        //    must NOT wake the quieted incident!
+        let reworded = AlertIncidentUpdate::new(
+            key.clone(),
+            AlertIncidentKind::RejectedUploads,
+            Some(root.id),
+            "2 skipped file(s) on Box in 'home' (new prose)",
+            "Different formatting/order wording",
+        )
+        .with_fingerprint(fp.clone())
+        .with_auto_quiet_after_initial(true);
+        let stayed_quiet = store
+            .upsert_open_alert_incident(&reworded, t0 + chrono::Duration::hours(1))
+            .unwrap();
+        assert_eq!(
+            stayed_quiet.snoozed_until.as_deref(),
+            Some(ALERT_SNOOZE_UNTIL_CHANGED),
+            "same semantic fingerprint must stay quiet across prose/wording upgrades"
+        );
+
+        // 4. Adding a 3rd rejected file changes the semantic fingerprint -> wakes immediately!
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: "alice/Documents/NewCaseClash.txt".to_string(),
+                item_type: ItemType::File,
+                size: 100,
+                mtime_ns: 2,
+                reason: UploadRejectionReason::CaseCollision,
+                message: "case collision".to_string(),
+            })
+            .unwrap();
+        reconcile_alert_incidents_sync(
+            &store,
+            DaemonPhase::Idle,
+            &AuthHealth::Healthy,
+            &[],
+            None,
+            50,
+            86_400,
+            None,
+            true,
+            t0 + chrono::Duration::hours(2),
+        );
+        let woke = store.list_open_alert_incidents().unwrap();
+        assert_eq!(
+            woke[0].snoozed_until, None,
+            "adding a new skipped file must change fingerprint and wake incident immediately"
+        );
+        assert_ne!(woke[0].fingerprint.as_deref(), Some(fp.as_str()));
+
+        // 5. A second reconcile tick during the 120s coalesce window BEFORE the wake-up email is
+        //    delivered must NOT prematurely re-snooze the incident.
+        reconcile_alert_incidents_sync(
+            &store,
+            DaemonPhase::Idle,
+            &AuthHealth::Healthy,
+            &[],
+            None,
+            50,
+            86_400,
+            None,
+            true,
+            t0 + chrono::Duration::hours(2) + chrono::Duration::seconds(30),
+        );
+        let still_unsnoozed = store.list_open_alert_incidents().unwrap();
+        assert_eq!(
+            still_unsnoozed[0].snoozed_until, None,
+            "reconciling again during coalesce window must not swallow the wake-up email"
+        );
     }
 }

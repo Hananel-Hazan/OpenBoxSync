@@ -213,6 +213,16 @@ pub struct AlertIncident {
     pub resolved_at: Option<String>,
     pub resolved_notified_at: Option<String>,
     pub updated_at: String,
+    /// Optional canonical semantic fingerprint (e.g. SHA-256 over sorted rejected paths) so
+    /// `--until-changed` acknowledgements never wake up due to prose or wording changes across
+    /// app upgrades.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    /// When `true` (used for static permanent naming/WAF skips), OpenBoxSync emails once on first
+    /// occurrence and automatically arms `until_changed` suppression afterwards so identical static
+    /// skips do not send daily repeat emails unless the skipped set actually changes.
+    #[serde(default)]
+    pub auto_quiet_after_initial: bool,
 }
 
 /// Sentinel value stored in `alert_incidents.snoozed_until` when an administrator acknowledges
@@ -315,6 +325,29 @@ pub struct AlertIncidentUpdate {
     pub details: String,
     /// Optional coalesce window override (defaults to `kind.coalesce_secs()`).
     pub coalesce_secs_override: Option<u64>,
+    /// Optional canonical semantic fingerprint used by `--until-changed` wake detection.
+    pub fingerprint: Option<String>,
+    /// When `true`, automatically switches to `until_changed` suppression after the initial alert
+    /// email succeeds (preventing daily reminder spam for static permanent naming/WAF skips).
+    pub auto_quiet_after_initial: bool,
+}
+
+/// Computes a deterministic compact hex fingerprint over a canonical sequence of strings (order-
+/// insensitive once sorted by caller) for upgrade-stable `--until-changed` alert comparison.
+pub fn compute_alert_fingerprint(parts: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 impl AlertIncidentUpdate {
@@ -333,7 +366,19 @@ impl AlertIncidentUpdate {
             summary: redact_sensitive_text(&sanitize_single_line(&summary.into(), 320)),
             details: redact_sensitive_text(&crate::truncate_utf8(&details.into(), 2048)),
             coalesce_secs_override: None,
+            fingerprint: None,
+            auto_quiet_after_initial: false,
         }
+    }
+
+    pub fn with_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    pub fn with_auto_quiet_after_initial(mut self, enabled: bool) -> Self {
+        self.auto_quiet_after_initial = enabled;
+        self
     }
 
     pub fn effective_coalesce_secs(&self) -> u64 {
@@ -691,7 +736,7 @@ pub fn compose_alert_email_message_with_mode(
         ));
         if !inc.details.trim().is_empty() {
             body.push_str(&format!(
-                "   Details:     {}\n",
+                "Details:     {}\n",
                 redact_sensitive_text(inc.details.trim())
             ));
         }
@@ -724,6 +769,11 @@ pub fn compose_alert_email_message_with_mode(
     let has_conflicts = incidents
         .iter()
         .any(|i| i.kind == AlertIncidentKind::ConflictPendingUser);
+    let has_rejected = incidents
+        .iter()
+        .any(|i| i.kind == AlertIncidentKind::RejectedUploads);
+    let all_auto_quiet =
+        !incidents.is_empty() && incidents.iter().all(|i| i.auto_quiet_after_initial);
 
     body.push_str("Recommended next steps:\n");
     body.push_str(&format!("- Inspect live sync health:   {status_cmd}\n"));
@@ -748,14 +798,26 @@ pub fn compose_alert_email_message_with_mode(
             "- Review large conflicts:     {admin_cmd} conflicts list\n"
         ));
     }
+    if has_rejected {
+        body.push_str(
+            "- Fix or ignore skipped names: Box treats uppercase/lowercase names as identical and rejects backslashes\n",
+        );
+    }
+    let repeat_note = if all_auto_quiet {
+        "Permanent naming/security-filter skips will not repeat daily; OpenBoxSync will email again only if the skipped file list changes (and summarizes skipped files in your weekly report).".to_string()
+    } else {
+        format!(
+            "OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved.",
+            format_duration_brief(config.reminder_interval_secs as i64)
+        )
+    };
     body.push_str(&format!(
         "- List active alert issues:   {admin_cmd} alerts incidents\n\
          - Snooze a known issue:       {admin_cmd} alerts ack <KEY> --for 7d\n\
          - Quiet until issue changes:  {admin_cmd} alerts ack <KEY> --until-changed\n\n\
-         OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved.\n\n\
+         {repeat_note}\n\n\
          --\n\
          {}\n",
-        format_duration_brief(config.reminder_interval_secs as i64),
         crate::UNOFFICIAL_NOTICE
     ));
 
@@ -1060,6 +1122,8 @@ mod tests {
             resolved_at: None,
             resolved_notified_at: None,
             updated_at: ts,
+            fingerprint: None,
+            auto_quiet_after_initial: false,
         }
     }
 

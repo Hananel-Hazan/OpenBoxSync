@@ -23,6 +23,21 @@ pub struct RemoteEventsCycleOutcome {
     /// `true` when pagination stopped at the per-batch cap and successfully advanced
     /// `event_stream_position`, signalling the caller to schedule another incremental batch.
     pub has_more_pages: bool,
+    /// `true` when at least one event in this batch matched a locally disk-synced root (either
+    /// scoped folder or full-root reconciliation), vs. `false` when all events belonged to
+    /// unselected folders or background sibling-host traffic.
+    pub any_disk_scope_matched: bool,
+}
+
+const LIVE_TRICKLE_TAIL_MAX_ENTRIES: usize = 64;
+const LIVE_TRICKLE_TAIL_BUDGET: Duration = Duration::from_millis(1500);
+
+/// Returns `true` when `/2.0/events?limit=500` has clearly reached the live stream tip: after
+/// spending at least `1.5s` draining pages, a partial page with `<= 64` entries (`< 13%` of
+/// `limit = 500`) represents live trickle traffic (for example, 1..5 sibling servers uploading to
+/// the same Box account) rather than an offline backlog.
+pub(super) fn should_stop_event_pagination_at_live_tip(page_len: usize, elapsed: Duration) -> bool {
+    page_len <= LIVE_TRICKLE_TAIL_MAX_ENTRIES && elapsed >= LIVE_TRICKLE_TAIL_BUDGET
 }
 
 impl SyncEngine {
@@ -90,8 +105,6 @@ impl SyncEngine {
 
         const MAX_EVENT_PAGES: usize = 50;
         const MAX_BATCH_EVENTS: usize = 2_000;
-        const LIVE_TRICKLE_TAIL_MAX_ENTRIES: usize = 5;
-        const LIVE_TRICKLE_TAIL_BUDGET: Duration = Duration::from_millis(1500);
         let fetch_start = std::time::Instant::now();
         let mut cursor = initial_pos.clone();
         let mut all_events: Vec<BoxEvent> = Vec::new();
@@ -110,14 +123,13 @@ impl SyncEngine {
             if !has_entries || unchanged {
                 break;
             }
-            // When another host on the same Box account (e.g. a continuous server backup) is
-            // uploading a few files per second, live pages return 1..5 trickle events per ~165ms
-            // HTTP round-trip. Once we have spent >= 1.5s and the latest page carries only trickle
-            // entries, we have caught up to the live stream tip — stop with `hit_page_cap = false`
-            // so the daemon returns to `Idle` instead of tail-chasing 50 pages forever.
-            if page_len <= LIVE_TRICKLE_TAIL_MAX_ENTRIES
-                && fetch_start.elapsed() >= LIVE_TRICKLE_TAIL_BUDGET
-            {
+            // When sibling hosts on the same Box account (e.g. 2+ continuous server backups) are
+            // uploading several files per second, Box emits ~10..30 trickle events per ~170ms
+            // `limit=500` page. Once we have spent >= 1.5s and the latest page carries `<= 64`
+            // entries (`< 13%` of `limit=500`), we have caught up to the live stream tip — stop
+            // with `hit_page_cap = false` so desktop daemons return to `Idle` instead of
+            // tail-chasing 50 pages forever.
+            if should_stop_event_pagination_at_live_tip(page_len, fetch_start.elapsed()) {
                 break;
             }
             if page_idx + 1 == MAX_EVENT_PAGES || all_events.len() >= MAX_BATCH_EVENTS {
@@ -194,11 +206,13 @@ impl SyncEngine {
                 events: Vec::new(),
                 full_invalidation: true,
                 has_more_pages: false,
+                any_disk_scope_matched: !disk_roots.is_empty(),
             });
         }
 
         let initial_pos = fetched.initial_pos.as_deref().unwrap_or_default();
         let mut reports = Vec::new();
+        let mut any_disk_scope_matched = false;
         if !disk_roots.is_empty() {
             if fetched.hit_page_cap {
                 tracing::info!(
@@ -222,6 +236,7 @@ impl SyncEngine {
                 match scope {
                     RootEventScope::Untouched => {}
                     RootEventScope::FullRoot => {
+                        any_disk_scope_matched = true;
                         tracing::info!(
                             root_id = root.id,
                             root_name = %root.name,
@@ -235,6 +250,7 @@ impl SyncEngine {
                         reports.push((root.id, report));
                     }
                     RootEventScope::Folders(affected_folders) => {
+                        any_disk_scope_matched = true;
                         tracing::info!(
                             root_id = root.id,
                             root_name = %root.name,
@@ -272,6 +288,7 @@ impl SyncEngine {
             events: fetched.events,
             full_invalidation: false,
             has_more_pages: fetched.hit_page_cap && cursor_advanced,
+            any_disk_scope_matched,
         })
     }
 
@@ -1000,4 +1017,37 @@ pub(super) fn is_folder_tree_structural_event(event_type: &str) -> bool {
             | "ITEM_SYNC"
             | "ITEM_UNSYNC"
     )
+}
+
+#[cfg(test)]
+mod event_pagination_tests {
+    use super::*;
+
+    #[test]
+    fn test_live_tip_trickle_stop_handles_multi_server_upload_rates_without_truncating_backlogs() {
+        // Under 1.5s elapsed: never cut off fast multi-page catch-up or local mock sequences.
+        assert!(!should_stop_event_pagination_at_live_tip(
+            16,
+            Duration::from_millis(900)
+        ));
+        // Past 1.5s elapsed: ~16..64 events/page out of limit=500 (2+ backup servers uploading
+        // continuously to the same Box account) stops cleanly at the live tip.
+        assert!(should_stop_event_pagination_at_live_tip(
+            16,
+            Duration::from_millis(1600)
+        ));
+        assert!(should_stop_event_pagination_at_live_tip(
+            64,
+            Duration::from_millis(1600)
+        ));
+        // Full/large backlog pages (> 64 entries out of limit=500) continue draining at full speed.
+        assert!(!should_stop_event_pagination_at_live_tip(
+            200,
+            Duration::from_millis(3000)
+        ));
+        assert!(!should_stop_event_pagination_at_live_tip(
+            500,
+            Duration::from_millis(5000)
+        ));
+    }
 }

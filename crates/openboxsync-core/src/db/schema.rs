@@ -161,6 +161,35 @@ pub(super) fn migrate_v3_rejected_uploads_if_needed(conn: &mut Connection) -> Re
     Ok(())
 }
 
+/// Idempotently adds semantic `fingerprint` and `auto_quiet_after_initial` columns to
+/// `alert_incidents` so `--until-changed` acknowledgements and permanent-skip alerts survive app
+/// upgrades without spuriously re-alerting when human-readable summary/details wording changes.
+pub(super) fn migrate_v4_alert_incident_fingerprints_if_needed(
+    conn: &mut Connection,
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(alert_incidents);")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if cols.is_empty() {
+        return Ok(());
+    }
+    if !cols.iter().any(|c| c == "fingerprint") {
+        conn.execute(
+            "ALTER TABLE alert_incidents ADD COLUMN fingerprint TEXT;",
+            [],
+        )?;
+    }
+    if !cols.iter().any(|c| c == "auto_quiet_after_initial") {
+        conn.execute(
+            "ALTER TABLE alert_incidents ADD COLUMN auto_quiet_after_initial INTEGER NOT NULL DEFAULT 0;",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn migrate_v1_sync_roots_if_needed(conn: &mut Connection) -> Result<(), DbError> {
     let existing_sql: Option<String> = conn
         .query_row(
@@ -492,7 +521,9 @@ CREATE TABLE IF NOT EXISTS alert_incidents (
     snoozed_until        TEXT,
     resolved_at          TEXT,
     resolved_notified_at TEXT,
-    updated_at           TEXT NOT NULL
+    updated_at           TEXT NOT NULL,
+    fingerprint          TEXT,
+    auto_quiet_after_initial INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_alert_incidents_status_next

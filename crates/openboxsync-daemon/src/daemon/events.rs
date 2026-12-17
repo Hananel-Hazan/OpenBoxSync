@@ -35,6 +35,32 @@ impl DaemonController {
                 }
             };
 
+            // Never spin `OPTIONS /2.0/events` + realtime long-poll handshakes while a
+            // `RemoteEventsSync` batch is already active or queued on the coordinator.
+            if self.ops.is_remote_events_sync_active_or_queued() {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                }
+            }
+
+            // When sibling hosts (e.g. headless backup servers) continuously upload to unrelated
+            // folders on the same Box account, coalesce long-poll re-entry up to 15s so idle
+            // desktops do not burn tens of thousands of wasted API requests per hour.
+            let untouched_cycles = self
+                .consecutive_untouched_remote_event_cycles
+                .load(Ordering::Acquire);
+            let coalesce_delay = remote_event_untouched_coalesce_delay(untouched_cycles);
+            if !coalesce_delay.is_zero() {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(coalesce_delay) => {}
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+
             let long_poll_res = tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 res = async {
@@ -130,8 +156,20 @@ impl DaemonController {
             .consume_remote_events_with_fuse_safety(&engine, &enabled, Some(cancel), Some(progress))
             .await
         {
-            Ok((outcome, _healed)) => {
+            Ok((outcome, healed)) => {
                 let has_more_pages = outcome.has_more_pages;
+                if outcome.any_disk_scope_matched || healed > 0 || outcome.full_invalidation {
+                    self.consecutive_untouched_remote_event_cycles
+                        .store(0, Ordering::Release);
+                } else if !outcome.events.is_empty() {
+                    let next = self
+                        .consecutive_untouched_remote_event_cycles
+                        .load(Ordering::Acquire)
+                        .saturating_add(1)
+                        .min(10);
+                    self.consecutive_untouched_remote_event_cycles
+                        .store(next, Ordering::Release);
+                }
                 for (rid, rep) in outcome.reports {
                     self.process_sync_report(rid, rep).await;
                 }
@@ -1075,4 +1113,50 @@ pub(super) fn rel_path_from_box_entry_in_parent(
 /// poll or reconcile remote Box event notifications.
 pub(super) fn root_needs_remote_events(root: &SyncRoot) -> bool {
     root.enabled && root.sync_mode != SyncMode::BackupUploadOnly
+}
+
+/// Adaptive coalescing delay for `run_remote_event_loop` when consecutive Box event batches carry
+/// events that affect zero locally synced disk roots (for example, sibling backup servers uploading
+/// continuously into `Machine Backups` on the same Box account). Keeps normal edits sub-second
+/// (`0..=2` cycles -> `0s`) while capping idle shared-account polling at 1 check per `15s`.
+pub(super) fn remote_event_untouched_coalesce_delay(consecutive_untouched: u32) -> Duration {
+    match consecutive_untouched {
+        0..=2 => Duration::ZERO,
+        3 => Duration::from_secs(3),
+        4 => Duration::from_secs(6),
+        5 => Duration::from_secs(10),
+        _ => Duration::from_secs(15),
+    }
+}
+
+#[cfg(test)]
+mod remote_event_coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn test_untouched_remote_event_coalesce_delay_ramp_and_cap() {
+        assert_eq!(remote_event_untouched_coalesce_delay(0), Duration::ZERO);
+        assert_eq!(remote_event_untouched_coalesce_delay(1), Duration::ZERO);
+        assert_eq!(remote_event_untouched_coalesce_delay(2), Duration::ZERO);
+        assert_eq!(
+            remote_event_untouched_coalesce_delay(3),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            remote_event_untouched_coalesce_delay(4),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            remote_event_untouched_coalesce_delay(5),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            remote_event_untouched_coalesce_delay(6),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            remote_event_untouched_coalesce_delay(99),
+            Duration::from_secs(15)
+        );
+    }
 }
