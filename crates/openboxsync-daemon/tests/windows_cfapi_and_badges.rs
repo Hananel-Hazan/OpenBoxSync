@@ -157,15 +157,18 @@ fn test_windows_explorer_six_item_menu_parity_and_cli_unregister_flag() {
         &real_home,
     );
     assert_eq!(manifest.scopes.len(), 3);
+    assert_eq!(manifest.version, 2);
     for scope in &manifest.scopes {
-        assert_eq!(scope.items.len(), 6);
+        assert_eq!(scope.items.len(), 8);
         let cmds: Vec<&str> = scope.items.iter().map(|i| i.command.as_str()).collect();
-        assert!(cmds[0].contains(" pin --notify -- "));
-        assert!(cmds[1].contains(" unpin --notify -- "));
-        assert!(cmds[2].contains(" unsync --notify -- "));
-        assert!(cmds[3].contains(" --ui --cloud-here -- "));
-        assert!(cmds[4].contains(" refresh --notify -- "));
-        assert!(cmds[5].contains(" --ui --folders -- "));
+        assert!(cmds[0].contains(" share-link --notify -- "));
+        assert!(cmds[1].contains(" open-web --notify -- "));
+        assert!(cmds[2].contains(" pin --notify -- "));
+        assert!(cmds[3].contains(" unpin --notify -- "));
+        assert!(cmds[4].contains(" unsync --notify -- "));
+        assert!(cmds[5].contains(" --ui --cloud-here -- "));
+        assert!(cmds[6].contains(" refresh --notify -- "));
+        assert!(cmds[7].contains(" --ui --folders -- "));
     }
 
     // Exercise the live CLI `--unregister-cloud-roots` flag in an isolated temp home.

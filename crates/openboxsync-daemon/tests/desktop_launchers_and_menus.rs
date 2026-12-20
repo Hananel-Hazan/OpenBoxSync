@@ -309,6 +309,38 @@ async fn test_real_glib_gio_desktop_launchers_thunar_uca_six_item_menu_and_pytho
         .mount(&server)
         .await;
     Mock::given(method("GET"))
+        .and(path("/2.0/files/501"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file",
+            "id": "501",
+            "name": "-hyphen $file 100% #1.txt",
+            "parent": { "id": "0" },
+            "shared_link": {
+                "url": "https://app.box.com/s/test-menu-file-501",
+                "access": "open",
+                "effective_access": "open",
+                "is_password_enabled": false
+            },
+            "permissions": {
+                "can_share": true,
+                "can_set_share_access": true
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "folder",
+            "id": "0",
+            "name": "All Files",
+            "permissions": { "can_share": false },
+            "allowed_shared_link_access_levels": ["open", "company", "collaborators"],
+            "allowed_invitee_roles": ["editor", "viewer"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/2.0/events"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "next_stream_position": "100",
@@ -417,19 +449,25 @@ for act in [a for a in kf_app.get_string("Desktop Entry", "Actions").split(";") 
         rc = subprocess.run(smoke, capture_output=True, text=True)
         assert rc.returncode == 0, f"App action {act} failed ({rc.returncode}): {rc.stderr}"
 
-# Verify all 6 Unified KDE Service Menu items execute cleanly against live daemon / UI smoke-check!
+# Verify all 8 Unified KDE Service Menu items execute cleanly against live daemon / UI smoke-check!
 kf_kde = GLib.KeyFile.new()
 assert kf_kde.load_from_file(kde_menu_p, GLib.KeyFileFlags.NONE)
 kde_actions = [a for a in kf_kde.get_string("Desktop Entry", "Actions").split(";") if a]
-assert len(kde_actions) == 6, f"Expected locked 6-item KDE menu, found {len(kde_actions)}: {kde_actions}"
+assert len(kde_actions) == 8, f"Expected unified 8-item KDE menu, found {len(kde_actions)}: {kde_actions}"
 for act in kde_actions:
     argv = parse_desktop_exec(kde_menu_p, f"Desktop Action {act}")
     run_argv = list(argv)
     if "--ui" in run_argv:
         dd = run_argv.index("--")
         run_argv.insert(dd, "--smoke-check")
+    if "share-link" in run_argv:
+        dd = run_argv.index("--")
+        run_argv.insert(dd, "--no-clipboard")
+    if "open-web" in run_argv:
+        dd = run_argv.index("--")
+        run_argv.insert(dd, "--no-browser")
     if "unsync" in run_argv:
-        # Execute `refresh`, `pin`, `unpin`, `folders`, `cloud-here` first; run `unsync` last below.
+        # Execute `share-link`, `open-web`, `refresh`, `pin`, `unpin`, `folders`, `cloud-here` first; run `unsync` last below.
         continue
     rc = subprocess.run(run_argv, capture_output=True, text=True)
     assert rc.returncode != 2, f"KDE action {act} hit clap parse error (2): {rc.stderr}"
@@ -437,13 +475,21 @@ for act in kde_actions:
         assert rc.returncode == 1 and "Individual files cannot be made Online-Only" in rc.stderr, (
             f"Unexpected unpin result ({rc.returncode}): stdout={rc.stdout} stderr={rc.stderr}"
         )
+    elif "share-link" in run_argv:
+        assert rc.returncode == 0 and "https://app.box.com/s/test-menu-file-501" in rc.stdout, (
+            f"Unexpected share-link result ({rc.returncode}): stdout={rc.stdout} stderr={rc.stderr}"
+        )
+    elif "open-web" in run_argv:
+        assert rc.returncode == 0 and "https://app.box.com/file/501" in rc.stdout, (
+            f"Unexpected open-web result ({rc.returncode}): stdout={rc.stdout} stderr={rc.stderr}"
+        )
     else:
         assert rc.returncode == 0, f"KDE action {act} failed ({rc.returncode}): stdout={rc.stdout} stderr={rc.stderr}"
 
 # Verify Thunar uca.xml actions parse via GLib.shell_parse_argv and preserve `%` escaping
 tree = ET.parse(thunar_p)
 obs_cmds = [el.findtext("command") for el in tree.getroot().findall("action") if "openboxsync" in (el.findtext("unique-id") or "")]
-assert len(obs_cmds) == 6, f"Expected 6 Thunar actions, got {len(obs_cmds)}"
+assert len(obs_cmds) == 8, f"Expected 8 Thunar actions, got {len(obs_cmds)}"
 for cmd in obs_cmds:
     ok, argv = GLib.shell_parse_argv(cmd.replace("%F", '"' + sync_dir.replace('"', '\\"') + '"').replace("%f", '"' + sync_dir.replace('"', '\\"') + '"').replace("%%", "%"))
     assert ok and argv[0] == "/bin/sh", f"Invalid Thunar command {cmd!r}: {argv!r}"
@@ -541,12 +587,31 @@ ext_path, dead_sock, real_home_p, test_file = sys.argv[1:5]
 fake_nautilus = types.ModuleType("gi.repository.Nautilus")
 class _InfoProvider: pass
 class _MenuProvider: pass
+class _Menu:
+    def __init__(self):
+        self.items = []
+    def append_item(self, item):
+        self.items.append(item)
+class _MenuItem:
+    def __init__(self, name="", label="", tip="", icon=""):
+        self.name = name
+        self.label = label
+        self.tip = tip
+        self.icon = icon
+        self.submenu = None
+        self.signals = []
+    def set_submenu(self, sub):
+        self.submenu = sub
+    def connect(self, sig, cb, *args):
+        self.signals.append((sig, cb, args))
 class _OpRes:
     COMPLETE = 0
     IN_PROGRESS = 1
 callbacks_fired = []
 fake_nautilus.InfoProvider = _InfoProvider
 fake_nautilus.MenuProvider = _MenuProvider
+fake_nautilus.Menu = _Menu
+fake_nautilus.MenuItem = _MenuItem
 fake_nautilus.OperationResult = _OpRes
 fake_nautilus.info_provider_update_complete_invoke = lambda *a: callbacks_fired.append(a)
 sys.modules["gi.repository.Nautilus"] = fake_nautilus
@@ -558,12 +623,39 @@ spec.loader.exec_module(mod)
 
 assert hasattr(mod, "OpenBoxSyncExtension"), "OpenBoxSyncExtension class not defined for Nautilus"
 assert hasattr(mod.OpenBoxSyncExtension, "cancel_update"), "Missing cancel_update on OpenBoxSyncExtension"
+ext = mod.OpenBoxSyncExtension()
 if mod._BATCHER is not None:
     fake_handle = object()
     assert not mod._BATCHER.is_cancelled(fake_handle)
-    ext = mod.OpenBoxSyncExtension()
     ext.cancel_update(None, fake_handle)
     assert mod._BATCHER.is_cancelled(fake_handle), "cancel_update must mark handle cancelled"
+
+# Verify Nautilus/Nemo/Caja Python extension exposes Copy Box Link & Open on Box Website in both
+# selection and background menus!
+class _FakeFileInfo:
+    def __init__(self, path):
+        self._path = path
+    def get_uri(self):
+        import urllib.parse
+        return "file://" + urllib.parse.quote(self._path)
+    def is_directory(self):
+        return os.path.isdir(self._path)
+
+sync_parent = os.path.dirname(test_file)
+mod._CACHE.put_many({
+    test_file: {"path": test_file, "status": "synced", "sync_root_id": 1, "sync_mode": "active_two_way", "is_dir": False},
+    sync_parent: {"path": sync_parent, "status": "synced", "sync_root_id": 1, "sync_mode": "active_two_way", "is_dir": True},
+})
+sel_top = ext.get_file_items(None, [_FakeFileInfo(test_file)])
+assert len(sel_top) == 1 and sel_top[0].submenu is not None, f"Expected submenu from get_file_items: {sel_top!r}"
+sel_labels = [it.label for it in sel_top[0].submenu.items]
+assert sel_labels[:2] == ["Copy Box Link", "Open on Box Website"], f"Unexpected top file menu items: {sel_labels!r}"
+assert len(sel_labels) == 8, f"Expected 8 file menu items in Python extension, got {sel_labels!r}"
+
+bg_top = ext.get_background_items(None, _FakeFileInfo(sync_parent))
+assert len(bg_top) == 1 and bg_top[0].submenu is not None, f"Expected submenu from get_background_items: {bg_top!r}"
+bg_labels = [it.label for it in bg_top[0].submenu.items]
+assert bg_labels[:2] == ["Copy Box Link", "Open on Box Website"], f"Unexpected top background menu items: {bg_labels!r}"
 
 # Seed GIO emblems (when GVFS metadata backend is available) and verify user emblems survive offline & clear!
 gfile = Gio.File.new_for_path(test_file)
@@ -674,6 +766,8 @@ int main(int argc, char **argv) {
                 let menu_txt = String::from_utf8_lossy(&kf6_out.stdout);
                 for required_label in [
                     "OpenBoxSync",
+                    "Copy Box Link",
+                    "Open on Box Website",
                     "Keep on This PC (Offline)",
                     "Keep Online-Only (0 B Here)",
                     "Unsync from This PC (Keep on Box)",

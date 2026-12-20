@@ -10,6 +10,10 @@
 
 use crate::auth::{AuthError, AuthProvider};
 use crate::reconciler::CancelSignal;
+use crate::sharing::{
+    BoxItemShareMetadata, BoxShareCapabilities, SharedLinkAccess, BOX_FOLDER_CAPABILITY_FIELDS,
+    BOX_SHARE_ITEM_FIELDS,
+};
 use crate::startup::UploadSessionAborter;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -1487,6 +1491,64 @@ impl BoxApiClient {
         url.query_pairs_mut()
             .append_pair("fields", DEFAULT_FOLDER_ITEM_FIELDS);
         self.request_json(Method::GET, url.as_str(), None, None)
+            .await
+    }
+
+    /// Returns the configured Box REST API base URL (e.g. `https://api.box.com` or GovCloud).
+    pub fn api_base_url(&self) -> &str {
+        &self.config.api_base_url
+    }
+
+    /// Fetches item-level shared-link state, permissions, and allowed access levels/roles
+    /// (`GET /2.0/{files,folders}/{id}?fields=...`).
+    pub async fn get_item_share_metadata(
+        &self,
+        item_id: &str,
+        is_dir: bool,
+    ) -> Result<BoxItemShareMetadata, BoxApiError> {
+        let kind = if is_dir { "folders" } else { "files" };
+        let mut url = Url::parse(&self.api_url(&format!("2.0/{kind}/{item_id}")))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("fields", BOX_SHARE_ITEM_FIELDS);
+        self.request_json(Method::GET, url.as_str(), None, None)
+            .await
+    }
+
+    /// Probes lightweight per-folder sharing permissions and tenant-allowed access levels/roles
+    /// (`GET /2.0/folders/{id}?fields=id,type,name,permissions,allowed_shared_link_access_levels,allowed_invitee_roles`).
+    pub async fn get_folder_share_capabilities(
+        &self,
+        folder_id: &str,
+    ) -> Result<BoxShareCapabilities, BoxApiError> {
+        let mut url = Url::parse(&self.api_url(&format!("2.0/folders/{folder_id}")))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("fields", BOX_FOLDER_CAPABILITY_FIELDS);
+        let meta: BoxItemShareMetadata = self
+            .request_json(Method::GET, url.as_str(), None, None)
+            .await?;
+        Ok(meta.capabilities())
+    }
+
+    /// Creates or updates a Box shared link on a file or folder (`PUT /2.0/{files,folders}/{id}`).
+    pub async fn put_item_shared_link(
+        &self,
+        item_id: &str,
+        is_dir: bool,
+        access: SharedLinkAccess,
+    ) -> Result<BoxItemShareMetadata, BoxApiError> {
+        let kind = if is_dir { "folders" } else { "files" };
+        let mut url = Url::parse(&self.api_url(&format!("2.0/{kind}/{item_id}")))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("fields", BOX_SHARE_ITEM_FIELDS);
+        let payload = serde_json::json!({
+            "shared_link": {
+                "access": access.as_box_api_str()
+            }
+        });
+        self.request_json(Method::PUT, url.as_str(), None, Some(payload))
             .await
     }
 

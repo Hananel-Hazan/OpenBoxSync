@@ -1359,6 +1359,88 @@ impl OpenBoxSyncUiApp {
                         }
                     }
                 }
+                UiEvent::ShareSettingsUpdated(res) => match res {
+                    Ok(dto) => {
+                        if let Some(ref mut st) = self.state.daemon_status {
+                            st.default_shared_link_access = dto.default_shared_link_access;
+                            st.allowed_shared_link_access_levels =
+                                dto.cached_allowed_access_levels.clone();
+                        }
+                        self.state.banner = Some((
+                            false,
+                            format!(
+                                "Default Box link privacy set to {}.",
+                                dto.default_shared_link_access.label()
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        self.state.banner = Some((
+                            true,
+                            friendly_action_error(None, &err, self.state.show_technical()),
+                        ));
+                    }
+                },
+                UiEvent::BoxLinksResolved(res) => match res {
+                    Ok(dto) => {
+                        let joined = dto
+                            .items
+                            .iter()
+                            .map(|i| i.url.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !joined.is_empty() {
+                            ctx.copy_text(joined);
+                        }
+                        let (_title, body) =
+                            openboxsync_core::sharing::format_copied_links_notification(
+                                &dto.items,
+                                true,
+                                dto.truncated_from,
+                            );
+                        self.state.banner = Some((false, body));
+                    }
+                    Err(err) => {
+                        self.state.banner = Some((
+                            true,
+                            friendly_action_error(None, &err, self.state.show_technical()),
+                        ));
+                    }
+                },
+                UiEvent::BoxWebUrlsResolved(res) => match res {
+                    Ok(dto) => {
+                        let mut first_err: Option<String> = None;
+                        for item in &dto.items {
+                            if let Err(err) = openboxsync_core::paths::open_url_on_host(
+                                &item.web_url,
+                                Some(self.state.paths.root()),
+                            ) {
+                                if first_err.is_none() {
+                                    first_err = Some(err.to_string());
+                                }
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            self.state.banner =
+                                Some((true, format!("Could not open browser: {err}")));
+                        } else if let Some(orig) = dto.truncated_from {
+                            self.state.banner = Some((
+                                false,
+                                format!(
+                                    "Opened the first {} of {} selected items on Box Website.",
+                                    dto.items.len(),
+                                    orig
+                                ),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        self.state.banner = Some((
+                            true,
+                            friendly_action_error(None, &err, self.state.show_technical()),
+                        ));
+                    }
+                },
             }
         }
     }

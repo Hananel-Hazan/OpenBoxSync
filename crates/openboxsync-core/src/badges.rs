@@ -290,7 +290,17 @@ pub fn render_kde_service_menu(
          X-KDE-Priority=TopLevel\n\
          X-KDE-Submenu=OpenBoxSync\n\
          Icon={icon_val}\n\
-         Actions=KeepOffline;MakeOnlineOnly;UnsyncFromPc;ShowUnsyncedHere;RefreshFromBox;OpenFoldersUi;\n\
+         Actions=CopyBoxLink;OpenOnBoxWeb;KeepOffline;MakeOnlineOnly;UnsyncFromPc;ShowUnsyncedHere;RefreshFromBox;OpenFoldersUi;\n\
+         \n\
+         [Desktop Action CopyBoxLink]\n\
+         Name=Copy Box Link\n\
+         Icon=link\n\
+         Exec={cli} share-link --notify -- %F\n\
+         \n\
+         [Desktop Action OpenOnBoxWeb]\n\
+         Name=Open on Box Website\n\
+         Icon=internet-web-browser\n\
+         Exec={cli} open-web --notify -- %F\n\
          \n\
          [Desktop Action KeepOffline]\n\
          Name=Keep on This PC (Offline)\n\
@@ -356,6 +366,18 @@ fn render_thunar_action_blocks(
     let helper_q = shell_quote_arg(&shared_helper_py_path(real_home).to_string_lossy());
     let sock_q = shell_quote_arg(&app_paths.socket_path().to_string_lossy());
 
+    let copy_link_cmd = build_thunar_sh_command(
+        &format!(
+            "{cli} share-link --notify -- \"$@\"; rc=$?; python3 {helper_q} --socket {sock_q} --apply-gio-emblems \"$@\" >/dev/null 2>&1 || true; exit $rc"
+        ),
+        "%F",
+    );
+    let open_web_cmd = build_thunar_sh_command(
+        &format!(
+            "{cli} open-web --notify -- \"$@\"; rc=$?; python3 {helper_q} --socket {sock_q} --apply-gio-emblems \"$@\" >/dev/null 2>&1 || true; exit $rc"
+        ),
+        "%F",
+    );
     let keep_cmd = build_thunar_sh_command(
         &format!(
             "{cli} pin --notify -- \"$@\"; rc=$?; python3 {helper_q} --socket {sock_q} --apply-gio-emblems \"$@\" >/dev/null 2>&1 || true; exit $rc"
@@ -394,6 +416,26 @@ fn render_thunar_action_blocks(
 
     format!(
         "<action>\n\
+         \t<icon>link</icon>\n\
+         \t<name>OpenBoxSync: Copy Box Link</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-copy-box-link</unique-id>\n\
+         \t<command>{copy_link_cmd}</command>\n\
+         \t<description>Copy (or create) the Box shared link for the selected item(s), uploading unsynced edits first</description>\n\
+         \t<range>*</range>\n\
+         \t<patterns>*</patterns>\n\
+         {all_types}</action>\n\
+         <action>\n\
+         \t<icon>internet-web-browser</icon>\n\
+         \t<name>OpenBoxSync: Open on Box Website</name>\n\
+         \t<submenu>OpenBoxSync</submenu>\n\
+         \t<unique-id>openboxsync-open-on-box-web</unique-id>\n\
+         \t<command>{open_web_cmd}</command>\n\
+         \t<description>Open the selected synced item(s) directly in your web browser on Box</description>\n\
+         \t<range>*</range>\n\
+         \t<patterns>*</patterns>\n\
+         {all_types}</action>\n\
+         <action>\n\
          \t<icon>emblem-openboxsync-offline</icon>\n\
          \t<name>OpenBoxSync: Keep on This PC (Offline)</name>\n\
          \t<submenu>OpenBoxSync</submenu>\n\
@@ -651,7 +693,7 @@ pub fn query_file_manager_badges_status(
             installed: hkcu_installed || manifest_present,
             paths: hkcu_paths,
             note: Some(
-                "Native CfApi cloud status badges + per-user HKCU 6-item right-click menu"
+                "Native CfApi cloud status badges + per-user HKCU 8-item right-click menu"
                     .to_string(),
             ),
         }]
@@ -791,7 +833,7 @@ pub fn install_file_manager_badges(
         .map(|c| c.badge_epoch.saturating_add(1))
         .unwrap_or(1);
     let runtime_cfg = BadgesRuntimeConfig {
-        version: 3,
+        version: 4,
         app_version: crate::APP_VERSION.to_string(),
         socket_path: app_paths.socket_path().to_string_lossy().into_owned(),
         exec_path: exec_path.to_string_lossy().into_owned(),
@@ -1083,11 +1125,25 @@ pub fn heal_file_manager_badges_with_cache_refresh(
                 icon_path.is_file().then_some(icon_path.as_path()),
             );
             let current_kde = fs::read_to_string(kde_service_menu_path(real_home)).ok();
-            if existing.version >= 3
+            #[cfg(windows)]
+            let windows_manifest_current =
+                fs::read_to_string(windows_explorer_manifest_path(real_home))
+                    .ok()
+                    .and_then(|s| {
+                        serde_json::from_str::<crate::badges_windows::WindowsExplorerMenuManifest>(
+                            &s,
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|m| m.version >= 2 && m.exec_path == exec_path.to_string_lossy());
+            #[cfg(not(windows))]
+            let windows_manifest_current = true;
+            if existing.version >= 4
                 && existing.exec_path == exec_path.to_string_lossy()
                 && existing.socket_path == app_paths.socket_path().to_string_lossy()
                 && existing.app_version == crate::APP_VERSION
                 && current_kde.as_deref() == Some(expected_kde.as_str())
+                && windows_manifest_current
             {
                 return Ok(false);
             }
@@ -1378,6 +1434,8 @@ mod tests {
         );
 
         let merged = upsert_openboxsync_thunar_actions(Some(user_xml), &blocks);
+        assert!(merged.contains("<unique-id>openboxsync-copy-box-link</unique-id>"));
+        assert!(merged.contains("<unique-id>openboxsync-open-on-box-web</unique-id>"));
         assert!(merged.contains("<unique-id>openboxsync-keep-offline</unique-id>"));
         assert!(merged.contains("<unique-id>openboxsync-make-online-only</unique-id>"));
         assert!(merged.contains("<unique-id>openboxsync-unsync-from-pc</unique-id>"));
@@ -1385,6 +1443,8 @@ mod tests {
         assert!(merged.contains("<unique-id>openboxsync-refresh-from-box</unique-id>"));
         assert!(merged.contains("<unique-id>openboxsync-open-folders-ui</unique-id>"));
         assert!(merged.contains("/bin/sh -c "));
+        assert!(merged.contains("share-link --notify -- "));
+        assert!(merged.contains("open-web --notify -- "));
         assert!(merged.contains("pin --notify -- "));
         assert!(merged.contains("unpin --notify -- "));
         assert!(merged.contains("unsync --notify -- "));
@@ -1411,7 +1471,7 @@ mod tests {
         assert!(remerged.contains("/opt/Moved/OpenBoxSync.AppImage"));
 
         let (stripped, count) = strip_openboxsync_thunar_actions(&remerged);
-        assert_eq!(count, 6);
+        assert_eq!(count, 8);
         assert!(!stripped.contains("openboxsync-"));
         assert_eq!(stripped, user_xml);
     }
@@ -1436,8 +1496,12 @@ mod tests {
             rendered.contains("MimeType=application/octet-stream;all/allfiles;inode/directory;\n")
         );
         assert!(rendered.contains(
-            "Actions=KeepOffline;MakeOnlineOnly;UnsyncFromPc;ShowUnsyncedHere;RefreshFromBox;OpenFoldersUi;"
+            "Actions=CopyBoxLink;OpenOnBoxWeb;KeepOffline;MakeOnlineOnly;UnsyncFromPc;ShowUnsyncedHere;RefreshFromBox;OpenFoldersUi;"
         ));
+        assert!(rendered.contains("Name=Copy Box Link\n"));
+        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage share-link --notify -- %F\n"));
+        assert!(rendered.contains("Name=Open on Box Website\n"));
+        assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage open-web --notify -- %F\n"));
         assert!(rendered.contains("Name=Keep on This PC (Offline)\n"));
         assert!(rendered.contains("Exec=/opt/OpenBoxSync.AppImage pin --notify -- %F\n"));
         assert!(rendered.contains("Name=Keep Online-Only (0 B Here)\n"));
@@ -1547,6 +1611,34 @@ mod tests {
             Some(&moved_exec)
         )
         .unwrap());
+
+        // Older `version` (`3` -> `4`, e.g. upgrading from 6-item to 8-item menus with Copy Box
+        // Link + Open on Box Website) also triggers automatic self-heal!
+        let mut stale_ver_cfg: BadgesRuntimeConfig =
+            serde_json::from_str(&fs::read_to_string(&cfg_file).unwrap()).unwrap();
+        stale_ver_cfg.version = 3;
+        fs::write(
+            &cfg_file,
+            serde_json::to_vec_pretty(&stale_ver_cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(heal_file_manager_badges(
+            Some(&store),
+            &app_paths,
+            &real_home,
+            true,
+            Some(&moved_exec)
+        )
+        .unwrap());
+        let healed_cfg: BadgesRuntimeConfig =
+            serde_json::from_str(&fs::read_to_string(&cfg_file).unwrap()).unwrap();
+        assert_eq!(healed_cfg.version, 4);
+        let kde_after = fs::read_to_string(
+            fake_home_dir.join(".local/share/kio/servicemenus/openboxsync.desktop"),
+        )
+        .unwrap();
+        assert!(kde_after.contains("Name=Copy Box Link"));
+        assert!(kde_after.contains("Name=Open on Box Website"));
 
         // 3. Uninstall: 100% of files, pycache, and empty directories in `real_home` are removed!
         let unrep =

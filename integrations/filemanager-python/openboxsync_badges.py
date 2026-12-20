@@ -1007,6 +1007,38 @@ if _GOBJECT is not None and _FM is not None:
             pfx = "" if use_sub else "OpenBoxSync: "
             menu_items: List[object] = []
 
+            item_copy_link = _FM.MenuItem(
+                name="OpenBoxSync::CopyBoxLink",
+                label=f"{pfx}Copy Box Link",
+                tip="Copy (or create) the Box shared link, uploading unsynced edits first",
+                icon="link",
+            )
+            item_copy_link.connect(
+                "activate",
+                self._spawn_cli_action,
+                ["share-link", "--notify"],
+                paths_only,
+                fobjs_only,
+                True,
+            )
+            menu_items.append(item_copy_link)
+
+            item_open_web = _FM.MenuItem(
+                name="OpenBoxSync::OpenOnBoxWeb",
+                label=f"{pfx}Open on Box Website",
+                tip="Open the selected synced item(s) directly in your browser on Box",
+                icon="internet-web-browser",
+            )
+            item_open_web.connect(
+                "activate",
+                self._spawn_cli_action,
+                ["open-web", "--notify"],
+                paths_only,
+                fobjs_only,
+                True,
+            )
+            menu_items.append(item_open_web)
+
             if any_non_backup:
                 item_pin = _FM.MenuItem(
                     name="OpenBoxSync::KeepOffline",
@@ -1134,6 +1166,38 @@ if _GOBJECT is not None and _FM is not None:
             use_sub = hasattr(_FM, "Menu") and hasattr(_FM.MenuItem, "set_submenu")
             pfx = "" if use_sub else "OpenBoxSync: "
             bg_items: List[object] = []
+
+            item_bg_copy_link = _FM.MenuItem(
+                name="OpenBoxSync::BgCopyBoxLink",
+                label=f"{pfx}Copy Box Link",
+                tip="Copy (or create) the Box shared link for this folder",
+                icon="link",
+            )
+            item_bg_copy_link.connect(
+                "activate",
+                self._spawn_cli_action,
+                ["share-link", "--notify"],
+                [norm_dir],
+                [current_folder],
+                True,
+            )
+            bg_items.append(item_bg_copy_link)
+
+            item_bg_open_web = _FM.MenuItem(
+                name="OpenBoxSync::BgOpenOnBoxWeb",
+                label=f"{pfx}Open on Box Website",
+                tip="Open this folder directly in your browser on Box",
+                icon="internet-web-browser",
+            )
+            item_bg_open_web.connect(
+                "activate",
+                self._spawn_cli_action,
+                ["open-web", "--notify"],
+                [norm_dir],
+                [current_folder],
+                True,
+            )
+            bg_items.append(item_bg_open_web)
 
             if info.get("sync_mode") != "backup_upload_only":
                 item_cloud_here = _FM.MenuItem(

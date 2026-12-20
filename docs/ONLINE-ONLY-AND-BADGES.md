@@ -35,7 +35,7 @@ Any selected folder can be set to **`Online-Only (On-Demand)`** using OpenBoxSyn
 Keep specific files or folders available offline, or free local space by switching items to Online-Only:
 
 - **GUI:** Toggle *Keep Offline* / *Make Online-Only* in `openboxsync --ui --folders`.
-- **File Manager:** Right-click *OpenBoxSync → Always Keep Offline* or *Make Online-Only* once opt-in badges are enabled. Both actions work automatically across Online-Only items and regular synced subfolders (and display desktop notifications when completed or blocked).
+- **File Manager:** Right-click *OpenBoxSync* once opt-in badges & menus are enabled to access **Copy Box Link**, **Open on Box Website**, **Keep on This PC (Offline)**, **Keep Online-Only (0 B Here)**, **Unsync from This PC (Keep on Box)**, **Show Unsynced Box Folders Here...**, **Refresh from Box**, and **Open OpenBoxSync Folders & Cache...** across Dolphin, Nautilus, Nemo, Caja, Thunar, and Windows File Explorer. Sharing an `OnlineOnly` file copies or creates its Box link with **0 B** file-content download (automatically uploading any brand-new or edited file first before creating the link, and preserving existing private links without weakening their access level).
 - **CLI:**
   ```bash
   ./OpenBoxSync-x86_64.AppImage pin ~/Box/Archive/important.pdf ~/Box/Archive/Papers
@@ -104,6 +104,6 @@ Badges are always visible inside `openboxsync --ui --folders`. Host file-manager
 | **GNOME Files (`Nautilus`)** *(Community-supported)* | `~/.local/share/nautilus-python/extensions/openboxsync_badges.py` | Install `python3-nautilus` (`nautilus-python`) and restart Nautilus (`nautilus -q`). |
 | **Cinnamon (`Nemo`)** *(Community-supported)* | `~/.local/share/nemo-python/extensions/openboxsync_badges.py` | Install `python3-nemo` (`nemo-python`) and restart Nemo (`nemo -q`). |
 | **MATE (`Caja`)** *(Community-supported)* | `~/.local/share/caja-python/extensions/openboxsync_badges.py` | Install `python3-caja` (`caja-python`) and restart Caja (`caja -q`). |
-| **XFCE (`Thunar`)** *(Community-supported)* | Reversible OpenBoxSync `<action>` entries in `~/.config/Thunar/uca.xml` + GIO `metadata::emblems` helper | Right-click *OpenBoxSync → Always Keep Offline / Make Online-Only / Refresh Status Badges*. Existing custom actions in `uca.xml` are preserved intact on uninstall. |
+| **XFCE (`Thunar`)** *(Community-supported)* | Reversible OpenBoxSync `<action>` entries in `~/.config/Thunar/uca.xml` + GIO `metadata::emblems` helper | Right-click *OpenBoxSync → Copy Box Link / Open on Box Website / Keep on This PC / Keep Online-Only / Unsync / Show Unsynced Box Folders / Refresh from Box / Open Folders & Cache*. Existing custom actions in `uca.xml` are preserved intact on uninstall. |
 
 > **Help test non-KDE file managers:** KDE Plasma 6 Wayland + Dolphin is the primary daily-tested setup. If you use GNOME Files, Nemo, Caja, or Thunar and hit any badge or menu quirks, please open a [Bug Report](https://github.com/Hananel-Hazan/OpenBoxSync/issues/new?template=bug_report.md) with your `openboxsync badges status` output!

@@ -3004,7 +3004,7 @@ impl OnlineOnlyFs {
         }
     }
 
-    async fn flush_and_sync_inode_metadata(&self, rel_path: &str) -> bool {
+    pub(crate) async fn flush_and_sync_inode_metadata(&self, rel_path: &str) -> bool {
         let norm_rel = normalize_rel(rel_path);
         let res = self
             .hydration
@@ -4298,6 +4298,68 @@ impl OnlineOnlyFs {
             cur_ino = next_opt.ok_or(libc::ENOENT)?;
         }
         Ok(cur_ino)
+    }
+
+    /// Resolves a relative path inside this mounted `OnlineOnly` root to its remote Box item ID
+    /// directly from in-memory `MetadataTable` (fetching only directory metadata if uncached,
+    /// downloading **0 B** of file contents).
+    pub(crate) async fn resolve_box_item_for_rel_path(
+        self: &Arc<Self>,
+        rel_path: &str,
+    ) -> Result<openboxsync_core::virtual_fs::ResolvedVirtualBoxItem, i32> {
+        let ino = self.resolve_ino_for_rel_path(rel_path).await?;
+        if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
+            return Err(libc::ENOENT);
+        }
+        let meta = self.meta.lock().await;
+        let rec = meta.get(ino).filter(|r| !r.unlinked).ok_or(libc::ENOENT)?;
+        let parent_box_id_from_parent = if rec.ino == FUSE_ROOT_ID {
+            None
+        } else {
+            meta.get(rec.parent_ino).and_then(|p| match &p.backing {
+                NodeBacking::RemoteFolder { box_id, .. } => Some(box_id.clone()),
+                _ => None,
+            })
+        };
+        let display_name = if rec.name.is_empty() {
+            self.root.name.clone()
+        } else {
+            rec.name.clone()
+        };
+        match &rec.backing {
+            NodeBacking::RemoteFolder { box_id, .. } => {
+                Ok(openboxsync_core::virtual_fs::ResolvedVirtualBoxItem {
+                    box_id: box_id.clone(),
+                    parent_box_id: parent_box_id_from_parent,
+                    name: display_name,
+                    is_dir: true,
+                    is_local_dirty_only: false,
+                })
+            }
+            NodeBacking::RemoteFile {
+                box_id,
+                parent_box_id,
+                ..
+            } => Ok(openboxsync_core::virtual_fs::ResolvedVirtualBoxItem {
+                box_id: box_id.clone(),
+                parent_box_id: Some(parent_box_id.clone()),
+                name: display_name,
+                is_dir: false,
+                is_local_dirty_only: false,
+            }),
+            NodeBacking::LocalDirtyOnlyFile { parent_box_id } => {
+                Ok(openboxsync_core::virtual_fs::ResolvedVirtualBoxItem {
+                    box_id: String::new(),
+                    parent_box_id: Some(parent_box_id.clone()),
+                    name: display_name,
+                    is_dir: false,
+                    is_local_dirty_only: true,
+                })
+            }
+            NodeBacking::LocalScratchFile { .. } | NodeBacking::LocalScratchFolder { .. } => {
+                Err(libc::ENOENT)
+            }
+        }
     }
 
     /// Computes badge status strictly from in-memory `MetadataTable`, `OnlineOverlayIndex`, and

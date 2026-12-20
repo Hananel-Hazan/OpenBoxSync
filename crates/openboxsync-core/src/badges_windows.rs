@@ -84,7 +84,7 @@ fn build_windows_cli_prefix(
     }
 }
 
-/// Builds the unified 6-item `OpenBoxSync` submenu entries for Windows Explorer files/folders
+/// Builds the unified 8-item `OpenBoxSync` submenu entries for Windows Explorer files/folders
 /// (`for_background = false` -> `"%1"`) or empty folder background (`for_background = true` -> `"%V"`).
 pub fn build_windows_explorer_menu_items(
     exec_path: &Path,
@@ -97,37 +97,49 @@ pub fn build_windows_explorer_menu_items(
 
     vec![
         WindowsExplorerMenuItem {
-            key_name: "01_KeepOffline".to_string(),
-            label: "Keep on This PC (Offline)".to_string(),
-            command: format!("{cli} pin --notify -- {target}"),
+            key_name: "01_CopyBoxLink".to_string(),
+            label: "Copy Box Link".to_string(),
+            command: format!("{cli} share-link --notify -- {target}"),
             separator_before: false,
         },
         WindowsExplorerMenuItem {
-            key_name: "02_MakeOnlineOnly".to_string(),
+            key_name: "02_OpenOnBoxWeb".to_string(),
+            label: "Open on Box Website".to_string(),
+            command: format!("{cli} open-web --notify -- {target}"),
+            separator_before: false,
+        },
+        WindowsExplorerMenuItem {
+            key_name: "03_KeepOffline".to_string(),
+            label: "Keep on This PC (Offline)".to_string(),
+            command: format!("{cli} pin --notify -- {target}"),
+            separator_before: true,
+        },
+        WindowsExplorerMenuItem {
+            key_name: "04_MakeOnlineOnly".to_string(),
             label: "Keep Online-Only (0 B Here)".to_string(),
             command: format!("{cli} unpin --notify -- {target}"),
             separator_before: false,
         },
         WindowsExplorerMenuItem {
-            key_name: "03_UnsyncFromPc".to_string(),
+            key_name: "05_UnsyncFromPc".to_string(),
             label: "Unsync from This PC (Keep on Box)".to_string(),
             command: format!("{cli} unsync --notify -- {target}"),
             separator_before: false,
         },
         WindowsExplorerMenuItem {
-            key_name: "04_ShowUnsyncedHere".to_string(),
+            key_name: "06_ShowUnsyncedHere".to_string(),
             label: "Show Unsynced Box Folders Here...".to_string(),
             command: format!("{cli} --ui --cloud-here -- {target}"),
             separator_before: false,
         },
         WindowsExplorerMenuItem {
-            key_name: "05_RefreshFromBox".to_string(),
+            key_name: "07_RefreshFromBox".to_string(),
             label: "Refresh from Box".to_string(),
             command: format!("{cli} refresh --notify -- {target}"),
             separator_before: true,
         },
         WindowsExplorerMenuItem {
-            key_name: "06_OpenFoldersUi".to_string(),
+            key_name: "08_OpenFoldersUi".to_string(),
             label: "Open OpenBoxSync Folders & Cache...".to_string(),
             command: format!("{cli} --ui --folders -- {target}"),
             separator_before: false,
@@ -135,7 +147,7 @@ pub fn build_windows_explorer_menu_items(
     ]
 }
 
-/// Builds the complete manifest describing all 3 HKCU Explorer scopes and 6 unified submenu items.
+/// Builds the complete manifest describing all 3 HKCU Explorer scopes and 8 unified submenu items.
 pub fn build_windows_explorer_menu_manifest(
     classes_root: &str,
     exec_path: &Path,
@@ -153,7 +165,7 @@ pub fn build_windows_explorer_menu_manifest(
         .collect();
 
     WindowsExplorerMenuManifest {
-        version: 1,
+        version: 2,
         app_version: crate::APP_VERSION.to_string(),
         exec_path: exec_path.to_string_lossy().into_owned(),
         state_root: app_paths.root().to_string_lossy().into_owned(),
@@ -435,36 +447,52 @@ mod tests {
         );
 
         let file_items = &manifest.scopes[0].items;
-        assert_eq!(file_items.len(), 6);
-        assert_eq!(file_items[0].label, "Keep on This PC (Offline)");
-        assert!(file_items[0].command.ends_with(r#"pin --notify -- "%1""#));
+        assert_eq!(manifest.version, 2);
+        assert_eq!(file_items.len(), 8);
+        assert_eq!(file_items[0].label, "Copy Box Link");
+        assert!(file_items[0]
+            .command
+            .ends_with(r#"share-link --notify -- "%1""#));
         assert!(
             !file_items[0].command.contains("--home"),
             "portable exe.home should omit redundant --home flag"
         );
-        assert_eq!(file_items[1].label, "Keep Online-Only (0 B Here)");
-        assert!(file_items[1].command.ends_with(r#"unpin --notify -- "%1""#));
-        assert_eq!(file_items[2].label, "Unsync from This PC (Keep on Box)");
-        assert!(file_items[2]
+        assert_eq!(file_items[1].label, "Open on Box Website");
+        assert!(file_items[1]
             .command
-            .ends_with(r#"unsync --notify -- "%1""#));
-        assert_eq!(file_items[3].label, "Show Unsynced Box Folders Here...");
-        assert!(file_items[3]
-            .command
-            .ends_with(r#"--ui --cloud-here -- "%1""#));
-        assert_eq!(file_items[4].label, "Refresh from Box");
-        assert!(file_items[4].separator_before);
+            .ends_with(r#"open-web --notify -- "%1""#));
+        assert_eq!(file_items[2].label, "Keep on This PC (Offline)");
+        assert!(file_items[2].separator_before);
+        assert!(file_items[2].command.ends_with(r#"pin --notify -- "%1""#));
+        assert_eq!(file_items[3].label, "Keep Online-Only (0 B Here)");
+        assert!(file_items[3].command.ends_with(r#"unpin --notify -- "%1""#));
+        assert_eq!(file_items[4].label, "Unsync from This PC (Keep on Box)");
         assert!(file_items[4]
             .command
+            .ends_with(r#"unsync --notify -- "%1""#));
+        assert_eq!(file_items[5].label, "Show Unsynced Box Folders Here...");
+        assert!(file_items[5]
+            .command
+            .ends_with(r#"--ui --cloud-here -- "%1""#));
+        assert_eq!(file_items[6].label, "Refresh from Box");
+        assert!(file_items[6].separator_before);
+        assert!(file_items[6]
+            .command
             .ends_with(r#"refresh --notify -- "%1""#));
-        assert_eq!(file_items[5].label, "Open OpenBoxSync Folders & Cache...");
-        assert!(file_items[5].command.ends_with(r#"--ui --folders -- "%1""#));
+        assert_eq!(file_items[7].label, "Open OpenBoxSync Folders & Cache...");
+        assert!(file_items[7].command.ends_with(r#"--ui --folders -- "%1""#));
 
         // Background scope uses `%V`
         let bg_items = &manifest.scopes[2].items;
-        assert_eq!(bg_items.len(), 6);
-        assert!(bg_items[0].command.ends_with(r#"pin --notify -- "%V""#));
-        assert!(bg_items[3]
+        assert_eq!(bg_items.len(), 8);
+        assert!(bg_items[0]
+            .command
+            .ends_with(r#"share-link --notify -- "%V""#));
+        assert!(bg_items[1]
+            .command
+            .ends_with(r#"open-web --notify -- "%V""#));
+        assert!(bg_items[2].command.ends_with(r#"pin --notify -- "%V""#));
+        assert!(bg_items[5]
             .command
             .ends_with(r#"--ui --cloud-here -- "%V""#));
 

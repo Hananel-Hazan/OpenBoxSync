@@ -1213,7 +1213,7 @@ async fn test_headless_cli_setup_refusal_alerts_flow_watchdog_and_systemd_units(
 
 #[tokio::test]
 async fn test_weekly_backup_report_live_daemon_ipc_schedule_and_cli() {
-    use chrono::{FixedOffset, TimeZone};
+    use chrono::{Datelike, FixedOffset};
     use openboxsync_core::alerts::{
         load_weekly_report_baseline, ReportWeekday, WeeklyReportDispatchOutcome,
         WeeklyReportSchedule,
@@ -1324,12 +1324,13 @@ async fn test_weekly_backup_report_live_daemon_ipc_schedule_and_cli() {
     assert_eq!(rep.rows.len(), 1);
     assert!(rep.rows[0].source_label.contains("data0"));
 
-    // 3. Seed baseline on Wednesday via live controller; no immediate email sent.
+    // 3. Seed baseline at current wall clock so live daemon background ticks never drift into
+    //    a past scheduled slot regardless of the calendar date this test runs on.
     let est = FixedOffset::west_opt(5 * 3600).unwrap();
-    let wed = est.with_ymd_and_hms(2026, 12, 16, 15, 0, 0).unwrap();
-    let tick_wed = handle.controller.run_weekly_report_tick_at(&wed).await;
+    let seed_now = Utc::now().with_timezone(&est);
+    let tick_seed = handle.controller.run_weekly_report_tick_at(&seed_now).await;
     assert!(matches!(
-        tick_wed,
+        tick_seed,
         Some(WeeklyReportDispatchOutcome::BaselineSeeded)
             | Some(WeeklyReportDispatchOutcome::NotDue { .. })
     ));
@@ -1360,9 +1361,19 @@ async fn test_weekly_backup_report_live_daemon_ipc_schedule_and_cli() {
     );
 
     // 5. Updating weekly schedule via IPC keeps recipients verified (no re-verification needed).
+    //    Pick a weekday 3 days ahead of `seed_now` so live background ticks stay NotDue until step 6.
+    let target_weekday = match (seed_now + chrono::Duration::days(3)).weekday() {
+        chrono::Weekday::Mon => ReportWeekday::Monday,
+        chrono::Weekday::Tue => ReportWeekday::Tuesday,
+        chrono::Weekday::Wed => ReportWeekday::Wednesday,
+        chrono::Weekday::Thu => ReportWeekday::Thursday,
+        chrono::Weekday::Fri => ReportWeekday::Friday,
+        chrono::Weekday::Sat => ReportWeekday::Saturday,
+        chrono::Weekday::Sun => ReportWeekday::Sunday,
+    };
     let custom_sched = WeeklyReportSchedule {
         enabled: true,
-        weekday: ReportWeekday::Friday,
+        weekday: target_weekday,
         hour: 8,
         minute: 30,
     };
@@ -1380,24 +1391,26 @@ async fn test_weekly_backup_report_live_daemon_ipc_schedule_and_cli() {
     assert!(st_after.verified);
     assert_eq!(st_after.weekly_report, custom_sched);
 
-    // 6. When Friday 08:30 arrives, scheduled report sends automatically and does not resend.
-    let fri_after = est.with_ymd_and_hms(2026, 12, 25, 8, 35, 0).unwrap();
-    let tick_fri = handle
+    // 6. When the next scheduled slot arrives, report sends automatically and does not resend.
+    let (_, next_slot_utc) =
+        openboxsync_core::alerts::scheduled_slots_around(&seed_now, &custom_sched);
+    let slot_after = (next_slot_utc + chrono::Duration::minutes(5)).with_timezone(&est);
+    let tick_next = handle
         .controller
-        .run_weekly_report_tick_at(&fri_after)
+        .run_weekly_report_tick_at(&slot_after)
         .await;
     assert!(matches!(
-        tick_fri,
+        tick_next,
         Some(WeeklyReportDispatchOutcome::Sent { .. })
     ));
     assert_eq!(mock_transport.messages().len(), 2);
 
-    let tick_fri2 = handle
+    let tick_next2 = handle
         .controller
-        .run_weekly_report_tick_at(&fri_after)
+        .run_weekly_report_tick_at(&slot_after)
         .await;
     assert!(matches!(
-        tick_fri2,
+        tick_next2,
         Some(WeeklyReportDispatchOutcome::NotDue { .. })
     ));
     assert_eq!(mock_transport.messages().len(), 2);

@@ -728,6 +728,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         last_persisted_upload_floor_ms: AtomicU64::new(0),
         last_persisted_upload_pacing_epoch: AtomicI64::new(0),
         consecutive_untouched_remote_event_cycles: AtomicU32::new(0),
+        share_capabilities: Arc::new(StdMutex::new(sharing::ShareCapabilityCache::default())),
     });
 
     let mut tasks = Vec::new();
@@ -784,6 +785,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                 );
             }
         });
+        controller.spawn_background_share_capability_probe();
     } else {
         controller.mount_manager.mark_initial_mounts_ready();
     }
@@ -1894,6 +1896,7 @@ impl DaemonController {
         let current_version = self.current_version.clone();
         let appimage_override = self.appimage_path_override.clone();
         let fallback_notif_mode = self.notifier.mode();
+        let allowed_shared_link_access_levels = self.cached_share_allowed_levels();
         let system_mode = self.system_mode;
         let headless_mode = self.headless_mode;
         let allow_standalone = self.allow_standalone_self_update();
@@ -1939,6 +1942,9 @@ impl DaemonController {
             let notification_mode = store
                 .notification_mode()
                 .unwrap_or(fallback_notif_mode);
+            let default_shared_link_access = store
+                .default_shared_link_access()
+                .unwrap_or_default();
             let pending_conflicts = store
                 .count_tracked_items_by_state(SyncState::ConflictPendingUser)
                 .unwrap_or(0)
@@ -2062,6 +2068,8 @@ impl DaemonController {
                 desktop_shortcut_enabled,
                 badges_enabled,
                 notification_mode,
+                default_shared_link_access,
+                allowed_shared_link_access_levels,
                 auth_configured,
                 auth_health,
                 watched_roots_count: watched_ids.len(),
@@ -2136,6 +2144,8 @@ impl DaemonController {
             desktop_shortcut_enabled: false,
             badges_enabled: false,
             notification_mode: self.notifier.mode(),
+            default_shared_link_access: openboxsync_core::sharing::SharedLinkAccess::default(),
+            allowed_shared_link_access_levels: self.cached_share_allowed_levels(),
             auth_configured: false,
             auth_health: AuthHealth::NotChecked,
             watched_roots_count: 0,

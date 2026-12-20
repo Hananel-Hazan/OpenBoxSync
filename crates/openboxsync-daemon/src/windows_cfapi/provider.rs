@@ -620,6 +620,89 @@ impl CfApiSyncRootProvider {
         cancelled_reg || cancelled_prog
     }
 
+    pub async fn resolve_box_item_for_rel_path(
+        &self,
+        rel_path: &str,
+    ) -> Result<openboxsync_core::virtual_fs::ResolvedVirtualBoxItem, i32> {
+        let norm = normalize_rel(rel_path);
+        if norm.is_empty() {
+            return Ok(openboxsync_core::virtual_fs::ResolvedVirtualBoxItem {
+                box_id: self.root.box_folder_id.clone(),
+                parent_box_id: None,
+                name: self.root.name.clone(),
+                is_dir: true,
+                is_local_dirty_only: false,
+            });
+        }
+        let full = self.local_path_for_rel(&norm);
+        let norm_for_snap = norm.clone();
+        let snap = tokio::task::spawn_blocking(move || {
+            ffi::query_placeholder_snapshot(&full, &norm_for_snap)
+        })
+        .await
+        .map_err(|_| 5i32)?
+        .map_err(|_| 2i32)?;
+
+        let display_name = norm
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.root.name)
+            .to_string();
+
+        if let Some(ident) = snap.identity {
+            return Ok(openboxsync_core::virtual_fs::ResolvedVirtualBoxItem {
+                box_id: ident.box_id,
+                parent_box_id: (!ident.parent_box_id.is_empty()).then_some(ident.parent_box_id),
+                name: display_name,
+                is_dir: snap.is_dir,
+                is_local_dirty_only: false,
+            });
+        }
+
+        // Fallback to in-memory `MetadataTable` if present (0 B hydration).
+        let meta = self.core.meta.lock().await;
+        if let Some(&ino) = meta.by_rel_path.get(&norm) {
+            if let Some(rec) = meta.get(ino).filter(|r| !r.unlinked) {
+                match &rec.backing {
+                    NodeBacking::RemoteFolder { box_id, .. } => {
+                        return Ok(openboxsync_core::virtual_fs::ResolvedVirtualBoxItem {
+                            box_id: box_id.clone(),
+                            parent_box_id: None,
+                            name: display_name,
+                            is_dir: true,
+                            is_local_dirty_only: false,
+                        });
+                    }
+                    NodeBacking::RemoteFile {
+                        box_id,
+                        parent_box_id,
+                        ..
+                    } => {
+                        return Ok(openboxsync_core::virtual_fs::ResolvedVirtualBoxItem {
+                            box_id: box_id.clone(),
+                            parent_box_id: Some(parent_box_id.clone()),
+                            name: display_name,
+                            is_dir: false,
+                            is_local_dirty_only: false,
+                        });
+                    }
+                    NodeBacking::LocalDirtyOnlyFile { parent_box_id } => {
+                        return Ok(openboxsync_core::virtual_fs::ResolvedVirtualBoxItem {
+                            box_id: String::new(),
+                            parent_box_id: Some(parent_box_id.clone()),
+                            name: display_name,
+                            is_dir: false,
+                            is_local_dirty_only: true,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(2i32)
+    }
+
     pub async fn query_rel_path_badge(
         &self,
         rel_path: &str,

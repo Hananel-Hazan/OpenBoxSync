@@ -670,6 +670,26 @@ impl OnlineOnlyMountManager {
         };
         Some(res)
     }
+
+    pub async fn resolve_rel_path_box_item(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+    ) -> Option<Result<openboxsync_core::virtual_fs::ResolvedVirtualBoxItem, i32>> {
+        let fs = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        }?;
+        Some(fs.resolve_box_item_for_rel_path(rel_path).await)
+    }
+
+    pub async fn flush_dirty_rel_path(&self, root_id: i64, rel_path: &str) -> Option<bool> {
+        let fs = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        }?;
+        Some(fs.flush_and_sync_inode_metadata(rel_path).await)
+    }
 }
 
 async fn unmount_handles_parallel_deepest_first(handles: Vec<OnlineOnlyMountHandle>) {

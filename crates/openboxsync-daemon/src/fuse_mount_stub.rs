@@ -120,4 +120,16 @@ impl OnlineOnlyMountManager {
     ) -> Option<Result<(PathBadgeStatus, bool, bool), i32>> {
         None
     }
+
+    pub async fn resolve_rel_path_box_item(
+        &self,
+        _root_id: i64,
+        _rel_path: &str,
+    ) -> Option<Result<openboxsync_core::virtual_fs::ResolvedVirtualBoxItem, i32>> {
+        None
+    }
+
+    pub async fn flush_dirty_rel_path(&self, _root_id: i64, _rel_path: &str) -> Option<bool> {
+        None
+    }
 }

@@ -150,6 +150,11 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage restore-local <ONLINE_ONLY_SUBFOLDER_PATH>
 ./OpenBoxSync-x86_64.AppImage rename-root <ROOT_ID_OR_PATH> <NEW_NAME> [--new-parent <DIR>]
 
+# One-click Box link sharing & opening items on the Box website (0 B download on Online-Only; auto-uploads unsynced edits first)
+./OpenBoxSync-x86_64.AppImage share-link [--access open|company|collaborators] [--no-clipboard] [--notify] [--json] -- <PATH>...
+./OpenBoxSync-x86_64.AppImage open-web [--no-browser] [--notify] [--json] -- <PATH>...
+./OpenBoxSync-x86_64.AppImage share default-access [open|company|collaborators] [--json]
+
 # File & recursive folder badge inspection and opt-in host integration
 ./OpenBoxSync-x86_64.AppImage query-badges <PATH>...  # Alias: path-badges
 ./OpenBoxSync-x86_64.AppImage badges install [--dolphin-plugin-so <PATH>] [--no-refresh-caches]

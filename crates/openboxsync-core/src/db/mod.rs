@@ -1330,6 +1330,21 @@ impl StateStore {
         self.set_meta("notification_mode", mode.as_str())
     }
 
+    pub fn default_shared_link_access(&self) -> Result<crate::sharing::SharedLinkAccess, DbError> {
+        Ok(self
+            .get_meta("default_shared_link_access")?
+            .as_deref()
+            .map(crate::sharing::SharedLinkAccess::parse_lossy)
+            .unwrap_or_default())
+    }
+
+    pub fn set_default_shared_link_access_meta(
+        &self,
+        access: crate::sharing::SharedLinkAccess,
+    ) -> Result<(), DbError> {
+        self.set_meta("default_shared_link_access", access.as_box_api_str())
+    }
+
     pub fn pin_tray_icon(&self) -> Result<bool, DbError> {
         Ok(self.get_meta("pin_tray_icon")?.as_deref() == Some("true"))
     }

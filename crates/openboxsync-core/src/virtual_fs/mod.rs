@@ -46,6 +46,17 @@ use crate::db::StateStore;
 use crate::ignore::IgnoreFilter;
 use tokio::sync::Mutex;
 
+/// Lightweight remote Box item identity resolved from a mounted `OnlineOnly` virtual root
+/// without hydrating any file bytes (`0 B` download).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedVirtualBoxItem {
+    pub box_id: String,
+    pub parent_box_id: Option<String>,
+    pub name: String,
+    pub is_dir: bool,
+    pub is_local_dirty_only: bool,
+}
+
 /// Shared platform-neutral state core for an `OnlineOnly` virtual root.
 pub struct VirtualFsCore {
     pub sync_root_id: i64,

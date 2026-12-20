@@ -5,6 +5,7 @@ use super::{
 use crate::ignore::{validate_user_ignore_pattern, IgnorePresetId};
 use crate::ipc::NotificationMode;
 use crate::paths::AppPaths;
+use crate::sharing::SharedLinkAccess;
 use crate::startup::{
     effective_sync_root_path, is_path_inside, normalize_lexical_path, paths_overlap,
     probe_fuse_available, resolve_existing_prefix, sync_root_paths_conflict,
@@ -67,6 +68,8 @@ pub struct AppConfigSnapshot {
     pub file_manager_badges_enabled: bool,
     pub pin_tray_icon: bool,
     pub notification_mode: NotificationMode,
+    #[serde(default)]
+    pub default_shared_link_access: SharedLinkAccess,
     pub systemd_service_enabled: bool,
     pub auto_update_check_enabled: bool,
     pub skipped_update_version: Option<String>,
@@ -195,6 +198,13 @@ fn diff_runtime_preferences(
             current.notification_mode, incoming.notification_mode
         ));
     }
+    if current.default_shared_link_access != incoming.default_shared_link_access {
+        changes.push(format!(
+            "default_shared_link_access: {} -> {}",
+            current.default_shared_link_access.as_box_api_str(),
+            incoming.default_shared_link_access.as_box_api_str()
+        ));
+    }
     if current.systemd_service_enabled != incoming.systemd_service_enabled {
         changes.push(format!(
             "systemd_service_enabled: {} -> {}",
@@ -292,6 +302,7 @@ impl StateStore {
             file_manager_badges_enabled: self.file_manager_badges_enabled()?,
             pin_tray_icon: self.pin_tray_icon()?,
             notification_mode: self.notification_mode()?,
+            default_shared_link_access: self.default_shared_link_access()?,
             systemd_service_enabled: self.systemd_service_enabled()?,
             auto_update_check_enabled: is_auto_update_check_enabled(self)?,
             skipped_update_version: skipped_update_version(self)?,
@@ -338,6 +349,7 @@ impl StateStore {
         self.set_file_manager_badges_enabled_meta(snapshot.file_manager_badges_enabled)?;
         self.set_pin_tray_icon_meta(snapshot.pin_tray_icon)?;
         self.set_notification_mode_meta(snapshot.notification_mode)?;
+        self.set_default_shared_link_access_meta(snapshot.default_shared_link_access)?;
         self.set_systemd_service_enabled_meta(snapshot.systemd_service_enabled)?;
         set_auto_update_check_enabled(self, snapshot.auto_update_check_enabled)?;
         set_skipped_update_version(self, snapshot.skipped_update_version.as_deref())?;

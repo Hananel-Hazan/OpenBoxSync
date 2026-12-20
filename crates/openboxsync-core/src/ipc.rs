@@ -34,6 +34,9 @@ use crate::queue::QueueMetricsSnapshot;
 use crate::reconciler::{
     clear_backup_scan_checkpoint, ConflictResolutionChoice, DeselectDirtyPolicy, ReconcilePolicy,
 };
+pub use crate::sharing::{
+    BoxShareCapabilities, ResolvedBoxLinkItem, ResolvedBoxWebItem, SharedLinkAccess,
+};
 use crate::startup::{
     effective_sync_root_path, read_root_marker_for_root, AuthHealth, RecoveryIssue,
 };
@@ -1151,6 +1154,10 @@ pub struct DaemonStatus {
     pub badges_enabled: bool,
     #[serde(default)]
     pub notification_mode: NotificationMode,
+    #[serde(default)]
+    pub default_shared_link_access: SharedLinkAccess,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_shared_link_access_levels: Vec<SharedLinkAccess>,
     pub auth_configured: bool,
     pub auth_health: AuthHealth,
     pub watched_roots_count: usize,
@@ -1209,6 +1216,32 @@ pub struct BoxFolderListing {
     pub entries: Vec<BoxFolderItemDto>,
     pub next_marker: Option<String>,
     pub total_count: Option<u64>,
+}
+
+/// Summary of the user's default shared-link access preference and cached Box policy capabilities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareSettingsDto {
+    pub default_shared_link_access: SharedLinkAccess,
+    #[serde(default)]
+    pub cached_allowed_access_levels: Vec<SharedLinkAccess>,
+    #[serde(default)]
+    pub probed_roots: usize,
+}
+
+/// Resolved or created Box shared links returned by `CopyBoxLinks` / `CopyBoxItemLink`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxLinksResultDto {
+    pub items: Vec<ResolvedBoxLinkItem>,
+    #[serde(default)]
+    pub truncated_from: Option<usize>,
+}
+
+/// Resolved Box web application URLs returned by `ResolveBoxWebUrls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxWebUrlsResultDto {
+    pub items: Vec<ResolvedBoxWebItem>,
+    #[serde(default)]
+    pub truncated_from: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2160,6 +2193,28 @@ pub enum IpcRequest {
     RefreshPaths {
         paths: Vec<String>,
     },
+    CopyBoxLinks {
+        paths: Vec<String>,
+        #[serde(default)]
+        access_override: Option<SharedLinkAccess>,
+    },
+    CopyBoxItemLink {
+        box_item_id: String,
+        is_dir: bool,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        parent_box_folder_id: Option<String>,
+        #[serde(default)]
+        access_override: Option<SharedLinkAccess>,
+    },
+    ResolveBoxWebUrls {
+        paths: Vec<String>,
+    },
+    GetShareSettings,
+    SetDefaultSharedLinkAccess {
+        access: SharedLinkAccess,
+    },
     ScanAdoption {
         local_dir: String,
         box_folder_id: String,
@@ -2514,6 +2569,9 @@ pub enum IpcPayload {
         roots_queued: usize,
         message: String,
     },
+    BoxLinksResolved(BoxLinksResultDto),
+    BoxWebUrlsResolved(BoxWebUrlsResultDto),
+    ShareSettings(ShareSettingsDto),
 }
 
 /// Async client talking over `.AppImage.home/run.sock` using newline-delimited JSON.
@@ -2809,6 +2867,8 @@ mod tests {
             desktop_shortcut_enabled: false,
             badges_enabled: false,
             notification_mode: NotificationMode::ImportantOnly,
+            default_shared_link_access: SharedLinkAccess::Open,
+            allowed_shared_link_access_levels: Vec::new(),
             auth_configured: true,
             auth_health: AuthHealth::Healthy,
             watched_roots_count: 1,

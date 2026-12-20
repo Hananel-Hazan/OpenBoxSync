@@ -34,6 +34,12 @@ pub trait Notifier: Send + Sync {
         }));
     }
 
+    /// Async variant of [`notify_spec`] that awaits direct delivery in short-lived CLI `--notify`
+    /// invocations while remaining non-blocking in the long-lived daemon.
+    async fn notify_spec_await(&self, spec: NotificationSpec) {
+        self.notify(&spec.title, &spec.body, spec.urgency).await;
+    }
+
     fn notify_replaceable(
         &self,
         slot_key: &str,
@@ -150,6 +156,16 @@ impl Notifier for DesktopNotifier {
     fn notify_spec(&self, spec: NotificationSpec) {
         if self.policy.should_dispatch(&spec) {
             self.backend.enqueue(spec);
+        }
+    }
+
+    async fn notify_spec_await(&self, spec: NotificationSpec) {
+        if self.direct_cli_mode {
+            if self.policy.should_dispatch(&spec) {
+                self.backend.send_direct(&spec).await;
+            }
+        } else {
+            self.notify_spec(spec);
         }
     }
 

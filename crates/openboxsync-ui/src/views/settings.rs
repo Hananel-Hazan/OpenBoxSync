@@ -10,6 +10,7 @@ use crate::theme::{
 use openboxsync_core::db::SyncMode;
 use openboxsync_core::ipc::{IgnoreRuleMutation, NotificationMode};
 use openboxsync_core::paths::open_url_on_host;
+use openboxsync_core::sharing::{select_effective_link_access, SharedLinkAccess};
 use openboxsync_core::startup::AuthHealth;
 use std::path::PathBuf;
 
@@ -207,6 +208,69 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                     bridge.set_notification_mode(selected_notif_mode);
                 }
                 muted_text(ui, palette, selected_notif_mode.description());
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let current_share_access = state
+                    .daemon_status
+                    .as_ref()
+                    .map(|s| s.default_shared_link_access)
+                    .unwrap_or_default();
+                let allowed_levels = state
+                    .daemon_status
+                    .as_ref()
+                    .map(|s| s.allowed_shared_link_access_levels.clone())
+                    .unwrap_or_default();
+                let mut selected_share_access = current_share_access;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Default Box link privacy:").strong());
+                    ui.add_enabled_ui(state.daemon_status.is_some(), |ui| {
+                        egui::ComboBox::from_id_salt("settings_default_shared_link_access")
+                            .selected_text(selected_share_access.label())
+                            .width(340.0)
+                            .show_ui(ui, |ui| {
+                                for level in SharedLinkAccess::ALL {
+                                    ui.selectable_value(
+                                        &mut selected_share_access,
+                                        level,
+                                        level.label(),
+                                    )
+                                    .on_hover_text(level.description());
+                                }
+                            });
+                    });
+                });
+                if selected_share_access != current_share_access {
+                    if let Some(ref mut st) = state.daemon_status {
+                        st.default_shared_link_access = selected_share_access;
+                    }
+                    bridge.set_default_shared_link_access(selected_share_access);
+                }
+                muted_text(
+                    ui,
+                    palette,
+                    format!(
+                        "{} Existing Box links are always kept as-is without weakening their privacy.",
+                        selected_share_access.description()
+                    ),
+                );
+                if !allowed_levels.is_empty() && !allowed_levels.contains(&selected_share_access) {
+                    if let Some(effective) =
+                        select_effective_link_access(selected_share_access, &allowed_levels)
+                    {
+                        muted_text(
+                            ui,
+                            palette,
+                            format!(
+                                "Note: Your Box account currently restricts '{}' links, so new links will automatically use '{}'.",
+                                selected_share_access.label(),
+                                effective.label()
+                            ),
+                        );
+                    }
+                }
             });
 
             ui.add_space(density.section_gap());

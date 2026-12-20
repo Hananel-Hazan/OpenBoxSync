@@ -6,6 +6,7 @@ pub mod lifecycle;
 pub mod ops_tools;
 pub mod pacing;
 pub mod scheduler;
+pub mod sharing;
 
 pub use self::lifecycle::{resolve_auth_provider, resolve_ui_binary_path, start_daemon};
 
@@ -449,6 +450,9 @@ pub struct DaemonController {
     /// (e.g. sibling backup servers uploading continuously to the same Box account), enabling
     /// bounded adaptive coalescing on desktop long-poll loops.
     pub(super) consecutive_untouched_remote_event_cycles: AtomicU32,
+    /// In-memory per-root & parent-folder Box sharing capability cache probed asynchronously on
+    /// mount/root connect (zero SQLite bloat, zero idle polling).
+    share_capabilities: Arc<StdMutex<sharing::ShareCapabilityCache>>,
 }
 
 pub struct DaemonHandle {

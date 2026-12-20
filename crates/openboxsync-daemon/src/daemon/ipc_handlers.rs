@@ -111,6 +111,11 @@ impl DaemonController {
             }
             IpcRequest::ReloadAuth => match self.reload_auth().await {
                 Ok((user_name, user_login, enterprise, status)) => {
+                    self.share_capabilities
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    self.spawn_background_share_capability_probe();
                     IpcResponse::Ok(IpcPayload::AuthReloaded {
                         user_name,
                         user_login,
@@ -168,7 +173,8 @@ impl DaemonController {
                 local_path,
                 local_override_path,
             } => {
-                self.ops
+                let resp = self
+                    .ops
                     .submit_and_wait(
                         DurableOpPayload::UpsertSyncRoot {
                             box_folder_id,
@@ -179,7 +185,11 @@ impl DaemonController {
                         },
                         None,
                     )
-                    .await
+                    .await;
+                if matches!(resp, IpcResponse::Ok(_)) {
+                    self.spawn_background_share_capability_probe();
+                }
+                resp
             }
             IpcRequest::MoveSyncRoot {
                 root_id,
@@ -479,6 +489,63 @@ impl DaemonController {
                     message,
                 },
             },
+            IpcRequest::CopyBoxLinks {
+                paths,
+                access_override,
+            } => match self.copy_box_links(&paths, access_override).await {
+                Ok(result) => IpcResponse::Ok(IpcPayload::BoxLinksResolved(result)),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::CopyBoxItemLink {
+                box_item_id,
+                is_dir,
+                name,
+                parent_box_folder_id,
+                access_override,
+            } => match self
+                .copy_box_item_link(
+                    &box_item_id,
+                    is_dir,
+                    name.as_deref(),
+                    parent_box_folder_id.as_deref(),
+                    access_override,
+                )
+                .await
+            {
+                Ok(result) => IpcResponse::Ok(IpcPayload::BoxLinksResolved(result)),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::ResolveBoxWebUrls { paths } => {
+                match self.resolve_box_web_urls(&paths).await {
+                    Ok(result) => IpcResponse::Ok(IpcPayload::BoxWebUrlsResolved(result)),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
+            IpcRequest::GetShareSettings => match self.get_share_settings() {
+                Ok(dto) => IpcResponse::Ok(IpcPayload::ShareSettings(dto)),
+                Err((code, message)) => IpcResponse::Error {
+                    code: code.to_string(),
+                    message,
+                },
+            },
+            IpcRequest::SetDefaultSharedLinkAccess { access } => {
+                match self.set_default_shared_link_access(access).await {
+                    Ok(dto) => IpcResponse::Ok(IpcPayload::ShareSettings(dto)),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
             IpcRequest::ScanAdoption {
                 local_dir,
                 box_folder_id,
@@ -3335,7 +3402,7 @@ impl DaemonController {
             if excluded_by_ignore || missing_on_disk {
                 let modified_at = item.effective_modified_at().map(str::to_string);
                 unsynced_folders.push(UnsyncedRemoteFolderEntryDto {
-                    web_url: format!("https://app.box.com/folder/{}", item.id),
+                    web_url: self.box_web_item_url(true, &item.id),
                     box_id: item.id,
                     name: item.name,
                     rel_path_in_root: norm_child_rel,

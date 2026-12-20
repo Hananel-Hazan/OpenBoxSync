@@ -19,13 +19,13 @@ use openboxsync_core::db::{ActivityEntry, StateStore, SyncMode};
 use openboxsync_core::ipc::{
     apply_offline_ignore_mutation, build_ignore_rules_snapshot, evaluate_ignore_path_test,
     ActivityHistoryFilter, ActivityHistorySnapshotDto, AdoptionJobState, AppConfigSnapshot,
-    BadgesStatusDto, BoxFolderListing, ConfigImportDryRunReport, ConflictResolutionDto,
-    ConflictSummary, DaemonStatus, DeselectDirtyPolicyDto, DiagnosticBundleReport,
-    HydrationStatusDto, IgnorePathTestResultDto, IgnoreRuleMutation, IgnoreRulesSnapshotDto,
-    IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
-    NoisyFolderAdvisorDto, NotificationMode, PathBadgeEntry, RecoveryAction, RootStatusSummary,
-    SystemCheckInfo, TransferSettingsDto, UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto,
-    UpdateStatusDto,
+    BadgesStatusDto, BoxFolderListing, BoxLinksResultDto, BoxWebUrlsResultDto,
+    ConfigImportDryRunReport, ConflictResolutionDto, ConflictSummary, DaemonStatus,
+    DeselectDirtyPolicyDto, DiagnosticBundleReport, HydrationStatusDto, IgnorePathTestResultDto,
+    IgnoreRuleMutation, IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient, IpcPayload,
+    IpcRequest, IpcResponse, NoisyFolderAdvisorDto, NotificationMode, PathBadgeEntry,
+    RecoveryAction, RootStatusSummary, ShareSettingsDto, SharedLinkAccess, SystemCheckInfo,
+    TransferSettingsDto, UnsyncedRemoteFolderEntryDto, UnsyncedRemoteFoldersDto, UpdateStatusDto,
 };
 pub use openboxsync_core::ipc::{
     send_ui_activation_signal, UiActivationSignal, UI_ACTIVATE_FILENAME, UI_INSTANCE_LOCK_FILENAME,
@@ -277,6 +277,9 @@ pub enum UiEvent {
     ActivityHistoryLoaded(Result<Box<ActivityHistorySnapshotDto>, String>),
     RetryFailedItemsCompleted(Result<(usize, usize, String), String>),
     TransferSettingsUpdated(Result<Box<TransferSettingsDto>, String>),
+    ShareSettingsUpdated(Result<ShareSettingsDto, String>),
+    BoxLinksResolved(Result<BoxLinksResultDto, String>),
+    BoxWebUrlsResolved(Result<BoxWebUrlsResultDto, String>),
 }
 
 const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1063,6 +1066,69 @@ impl IpcBridge {
 
     pub fn set_notification_mode(&self, mode: NotificationMode) {
         self.spawn_ipc(IpcRequest::SetNotificationMode { mode }, map_ack_feedback);
+    }
+
+    pub fn set_default_shared_link_access(&self, access: SharedLinkAccess) {
+        self.spawn_ipc(IpcRequest::SetDefaultSharedLinkAccess { access }, |res| {
+            UiEvent::ShareSettingsUpdated(res.and_then(|p| match p {
+                IpcPayload::ShareSettings(dto) => Ok(dto),
+                other => Err(format!("unexpected share_settings payload: {other:?}")),
+            }))
+        });
+    }
+
+    pub fn copy_box_links(&self, paths: Vec<String>) {
+        self.spawn_ipc_with_timeout(
+            IpcRequest::CopyBoxLinks {
+                paths,
+                access_override: None,
+            },
+            LONG_IPC_TIMEOUT,
+            |res| {
+                UiEvent::BoxLinksResolved(res.and_then(|p| match p {
+                    IpcPayload::BoxLinksResolved(dto) => Ok(dto),
+                    other => Err(format!("unexpected box_links payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
+    pub fn copy_box_item_link(
+        &self,
+        box_item_id: String,
+        is_dir: bool,
+        name: Option<String>,
+        parent_box_folder_id: Option<String>,
+    ) {
+        self.spawn_ipc_with_timeout(
+            IpcRequest::CopyBoxItemLink {
+                box_item_id,
+                is_dir,
+                name,
+                parent_box_folder_id,
+                access_override: None,
+            },
+            Duration::from_secs(60),
+            |res| {
+                UiEvent::BoxLinksResolved(res.and_then(|p| match p {
+                    IpcPayload::BoxLinksResolved(dto) => Ok(dto),
+                    other => Err(format!("unexpected box_links payload: {other:?}")),
+                }))
+            },
+        );
+    }
+
+    pub fn open_box_web_urls(&self, paths: Vec<String>) {
+        self.spawn_ipc_with_timeout(
+            IpcRequest::ResolveBoxWebUrls { paths },
+            LONG_IPC_TIMEOUT,
+            |res| {
+                UiEvent::BoxWebUrlsResolved(res.and_then(|p| match p {
+                    IpcPayload::BoxWebUrlsResolved(dto) => Ok(dto),
+                    other => Err(format!("unexpected box_web_urls payload: {other:?}")),
+                }))
+            },
+        );
     }
 
     pub fn update_transfer_settings(
@@ -3562,6 +3628,8 @@ sleep 60
                                     desktop_shortcut_enabled: false,
                                     badges_enabled: false,
                                     notification_mode: NotificationMode::default(),
+                                    default_shared_link_access: SharedLinkAccess::default(),
+                                    allowed_shared_link_access_levels: Vec::new(),
                                     auth_configured: true,
                                     auth_health: AuthHealth::Healthy,
                                     watched_roots_count: 1,

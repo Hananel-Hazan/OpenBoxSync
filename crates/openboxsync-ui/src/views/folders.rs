@@ -585,6 +585,16 @@ fn render_mount_point_card(
                             ui.close_menu();
                         }
 
+                        if root.box_folder_id != "0" && ui.button("🔗 Copy Box Link").clicked() {
+                            bridge.copy_box_links(vec![root.effective_path.clone()]);
+                            ui.close_menu();
+                        }
+                        if ui.button("🌐 Open on Box Website").clicked() {
+                            bridge.open_box_web_urls(vec![root.effective_path.clone()]);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+
                         if root.sync_mode != SyncMode::BackupUploadOnly
                             && ui.button("☁ Show Unsynced Box Folders Here...").clicked()
                         {
@@ -1034,6 +1044,16 @@ fn render_mount_online_only_list(
                                         state.banner =
                                             Some((true, format!("Could not open folder: {err}")));
                                     }
+                                    ui.close_menu();
+                                }
+                                if child.box_folder_id != "0"
+                                    && ui.button("🔗 Copy Box Link").clicked()
+                                {
+                                    bridge.copy_box_links(vec![child.effective_path.clone()]);
+                                    ui.close_menu();
+                                }
+                                if ui.button("🌐 Open on Box Website").clicked() {
+                                    bridge.open_box_web_urls(vec![child.effective_path.clone()]);
                                     ui.close_menu();
                                 }
                                 if child.box_folder_id != "0"
@@ -3295,6 +3315,20 @@ fn render_unsynced_here_modal(ctx: &egui::Context, state: &mut UiAppState, bridg
                                                         entry.clone(),
                                                         false,
                                                     ));
+                                                }
+                                                if ui
+                                                    .button("Copy Link")
+                                                    .on_hover_text(
+                                                        "Copy (or create) the Box shared link for this cloud folder.",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    bridge.copy_box_item_link(
+                                                        entry.box_id.clone(),
+                                                        true,
+                                                        Some(entry.name.clone()),
+                                                        Some(dto.box_folder_id.clone()),
+                                                    );
                                                 }
                                                 if ui
                                                     .button("Open on Box Web")

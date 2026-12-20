@@ -4,6 +4,7 @@ mod cli_ignore_audit;
 mod cli_ops;
 mod cli_recipe;
 mod cli_report;
+mod cli_share;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -15,6 +16,10 @@ use cli_ops::{
 };
 use cli_recipe::{run_recipe_command, RecipeCommandArgs};
 use cli_report::{run_report_command, ReportCommandArgs};
+use cli_share::{
+    run_open_web_command, run_share_command, run_share_link_command, OpenWebArgs, ShareCommandArgs,
+    ShareLinkArgs,
+};
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -244,6 +249,12 @@ enum Commands {
     CloudHere(CloudHereArgs),
     /// Refresh specific synced folder(s) or item(s) against Box (or trigger a sync when no paths are given)
     Refresh(RefreshPathsArgs),
+    /// Copy (or create) Box shared link(s) for synced file(s) or folder(s), uploading unsynced local items first
+    ShareLink(ShareLinkArgs),
+    /// Open synced file(s) or folder(s) directly on the Box website (capped at 5 tabs to prevent tab bombs)
+    OpenWeb(OpenWebArgs),
+    /// View or configure Box link-sharing preferences (`default-access`)
+    Share(ShareCommandArgs),
     /// Query status badges (and recursive folder roll-ups) for one or more local paths
     #[command(alias = "path-badges")]
     QueryBadges(QueryBadgesArgs),
@@ -1154,6 +1165,25 @@ async fn async_main() -> Result<()> {
             ))
             .await
         }
+        Some(Commands::ShareLink(args)) => {
+            Box::pin(run_share_link_command(
+                &paths,
+                args,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
+        }
+        Some(Commands::OpenWeb(args)) => {
+            Box::pin(run_open_web_command(
+                &paths,
+                args,
+                cli.no_notifications,
+                headless_mode,
+            ))
+            .await
+        }
+        Some(Commands::Share(args)) => Box::pin(run_share_command(&paths, system_mode, args)).await,
         Some(Commands::QueryBadges(args)) => Box::pin(run_query_badges_command(&paths, args)).await,
         Some(Commands::Badges(args)) => Box::pin(run_badges_command(&paths, args)).await,
         Some(Commands::Adopt(args)) => Box::pin(run_adopt_command(&paths, args)).await,

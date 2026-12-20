@@ -564,6 +564,22 @@ impl OnlineOnlyMountManager {
         }?;
         Some(provider.set_rel_path_pinned(rel_path, pinned).await)
     }
+
+    pub async fn resolve_rel_path_box_item(
+        &self,
+        root_id: i64,
+        rel_path: &str,
+    ) -> Option<Result<openboxsync_core::virtual_fs::ResolvedVirtualBoxItem, i32>> {
+        let provider = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.provider))
+        }?;
+        Some(provider.resolve_box_item_for_rel_path(rel_path).await)
+    }
+
+    pub async fn flush_dirty_rel_path(&self, _root_id: i64, _rel_path: &str) -> Option<bool> {
+        None
+    }
 }
 
 async fn disconnect_handles_deepest_first(
