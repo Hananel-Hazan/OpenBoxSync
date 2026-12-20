@@ -6,7 +6,8 @@ pub mod scanner;
 
 pub use self::backup_chunked::{
     backup_checkpoint_meta_key, clear_backup_scan_checkpoint,
-    invalidate_backup_checkpoint_for_prefixes, read_backup_checkpoint_unit_progress,
+    invalidate_backup_checkpoint_for_prefixes, read_backup_checkpoint_progress,
+    read_backup_checkpoint_unit_progress, BackupCheckpointProgress,
 };
 pub use self::events::{RemoteEventsCycleOutcome, RemoteEventsFetch};
 pub use self::executor::unlink_local_path;
@@ -193,23 +194,57 @@ impl SyncRunTotals {
 
 static EXTRA_ALLOCATOR_TRIM_HOOK: OnceLock<fn(bool)> = OnceLock::new();
 const IDLE_CHUNK_POOL_EVICT_AFTER: Duration = Duration::from_secs(30);
+/// Steady interval (`10` minutes) for forced cross-thread allocator collection (`mi_collect(true)`
+/// across all Tokio worker threads) and SQLite `PRAGMA shrink_memory` during continuous multi-day
+/// backups where transfer pools stay hot and never sit idle for 30s.
+pub const PERIODIC_ACTIVE_HEAP_TRIM_INTERVAL: Duration = Duration::from_secs(10 * 60);
+static HEAP_TRIM_CLOCK_ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+static LAST_FORCED_HEAP_TRIM_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
-/// Registers an optional global-allocator collection hook (such as `mimalloc`'s `mi_collect`) so
-/// daemon heap-trim points return both Rust allocator segments and C SQLite/glibc arenas to the OS.
-pub fn register_allocator_trim_hook(hook: fn(bool)) {
-    let _ = EXTRA_ALLOCATOR_TRIM_HOOK.set(hook);
+#[inline]
+fn monotonic_trim_clock_secs() -> u64 {
+    HEAP_TRIM_CLOCK_ORIGIN
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        .saturating_add(1)
 }
 
-/// Advises the registered Rust global allocator and GNU libc on Linux to return unused free
-/// pages/arenas back to the OS after large tree scans or multi-thousand-item batches, also
-/// evicting any pooled transfer buffers that have sat idle for `>= 30s`.
-#[inline]
-pub(super) fn trim_allocator_heap() {
-    let evicted_idle_pool =
-        crate::transfers::evict_idle_chunk_buffer_pool(IDLE_CHUNK_POOL_EVICT_AFTER);
-    if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
-        hook(evicted_idle_pool);
+/// Atomically claims a periodic forced-trim slot when at least `interval_secs` have elapsed since
+/// `last_forced_secs`. On first observation (`0`), records `now_secs` without firing immediately.
+pub(super) fn claim_periodic_forced_trim_slot(
+    now_secs: u64,
+    interval_secs: u64,
+    last_forced_secs: &std::sync::atomic::AtomicU64,
+) -> bool {
+    let now = now_secs.max(1);
+    let interval = interval_secs.max(1);
+    loop {
+        let prev = last_forced_secs.load(Ordering::Acquire);
+        if prev == 0 {
+            if last_forced_secs
+                .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return false;
+            }
+            continue;
+        }
+        if now.saturating_sub(prev) < interval {
+            return false;
+        }
+        if last_forced_secs
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
     }
+}
+
+#[inline]
+fn invoke_os_malloc_trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {
@@ -221,22 +256,82 @@ pub(super) fn trim_allocator_heap() {
     }
 }
 
+/// Registers an optional global-allocator collection hook (such as `mimalloc`'s `mi_collect`) so
+/// daemon heap-trim points return both Rust allocator segments and C SQLite/glibc arenas to the OS.
+pub fn register_allocator_trim_hook(hook: fn(bool)) {
+    let _ = EXTRA_ALLOCATOR_TRIM_HOOK.set(hook);
+}
+
+/// Advises the registered Rust global allocator and GNU libc on Linux to return unused free
+/// pages/arenas back to the OS after large tree scans or multi-thousand-item batches, also
+/// evicting any pooled transfer buffers that have sat idle for `>= 30s` and triggering a forced
+/// cross-thread `mi_collect(true)` + optional SQLite `PRAGMA shrink_memory` every
+/// [`PERIODIC_ACTIVE_HEAP_TRIM_INTERVAL`] even during continuous multi-day uploads.
+#[inline]
+pub(super) fn trim_allocator_heap_with_store(store: Option<&StateStore>) -> bool {
+    let now_secs = monotonic_trim_clock_secs();
+    let evicted_idle_pool =
+        crate::transfers::evict_idle_chunk_buffer_pool(IDLE_CHUNK_POOL_EVICT_AFTER);
+    let periodic_due = claim_periodic_forced_trim_slot(
+        now_secs,
+        PERIODIC_ACTIVE_HEAP_TRIM_INTERVAL.as_secs(),
+        &LAST_FORCED_HEAP_TRIM_SECS,
+    );
+    let force = evicted_idle_pool || periodic_due;
+    if evicted_idle_pool && !periodic_due {
+        LAST_FORCED_HEAP_TRIM_SECS.store(now_secs, Ordering::Release);
+    }
+    if force {
+        if let Some(s) = store {
+            s.shrink_memory();
+        }
+    }
+    if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
+        hook(force);
+    }
+    invoke_os_malloc_trim();
+    force
+}
+
+/// Advises the registered Rust global allocator and GNU libc on Linux to return unused free
+/// pages/arenas back to the OS after large tree scans or multi-thousand-item batches, also
+/// evicting any pooled transfer buffers that have sat idle for `>= 30s`.
+#[inline]
+pub(super) fn trim_allocator_heap() {
+    let _ = trim_allocator_heap_with_store(None);
+}
+
+/// Performs a steady timed cross-thread allocator (`mi_collect(true)`) and SQLite page-cache
+/// (`PRAGMA shrink_memory`) purge during long-running active backups without evicting hot
+/// in-use transfer buffers. Returns `true` when the periodic interval fired.
+pub fn maybe_periodic_active_memory_trim(store: &StateStore) -> bool {
+    let now_secs = monotonic_trim_clock_secs();
+    if !claim_periodic_forced_trim_slot(
+        now_secs,
+        PERIODIC_ACTIVE_HEAP_TRIM_INTERVAL.as_secs(),
+        &LAST_FORCED_HEAP_TRIM_SECS,
+    ) {
+        return false;
+    }
+    store.shrink_memory();
+    if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
+        hook(true);
+    }
+    invoke_os_malloc_trim();
+    true
+}
+
 /// Clears idle pooled transfer buffers immediately and forces both the Rust global allocator
 /// (across all Tokio worker threads via `mi_collect(true)`) and glibc `malloc_trim(0)` to purge
 /// unused segments/arenas back to the OS.
 #[inline]
 pub fn release_idle_transfer_pools_and_trim_heap() {
+    LAST_FORCED_HEAP_TRIM_SECS.store(monotonic_trim_clock_secs(), Ordering::Release);
     let _ = crate::transfers::clear_chunk_buffer_pool();
     if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
         hook(true);
     }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        extern "C" {
-            fn malloc_trim(pad: usize) -> std::ffi::c_int;
-        }
-        let _ = unsafe { malloc_trim(0) };
-    }
+    invoke_os_malloc_trim();
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1116,6 +1211,43 @@ pub(super) fn detect_hostname() -> String {
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "linux".to_string())
+}
+
+#[cfg(test)]
+mod memory_trim_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn test_claim_periodic_forced_trim_slot_fires_steadily_without_idle_pool() {
+        let last = AtomicU64::new(0);
+        let interval = PERIODIC_ACTIVE_HEAP_TRIM_INTERVAL.as_secs();
+        assert_eq!(interval, 600);
+
+        // First call initializes clock without firing right on startup.
+        assert!(!claim_periodic_forced_trim_slot(10, interval, &last));
+        assert_eq!(last.load(Ordering::Acquire), 10);
+
+        // Within interval: never fires.
+        assert!(!claim_periodic_forced_trim_slot(609, interval, &last));
+        assert_eq!(last.load(Ordering::Acquire), 10);
+
+        // At interval boundary: fires exactly once and advances timestamp.
+        assert!(claim_periodic_forced_trim_slot(610, interval, &last));
+        assert_eq!(last.load(Ordering::Acquire), 610);
+
+        // Immediate repeat at same timestamp: suppressed cleanly (no thundering herd).
+        assert!(!claim_periodic_forced_trim_slot(610, interval, &last));
+        assert!(!claim_periodic_forced_trim_slot(1209, interval, &last));
+
+        // Next 10-minute boundary: fires cleanly again.
+        assert!(claim_periodic_forced_trim_slot(1210, interval, &last));
+        assert_eq!(last.load(Ordering::Acquire), 1210);
+
+        // Smoke-check `maybe_periodic_active_memory_trim` against a live SQLite store.
+        let store = StateStore::open_in_memory().unwrap();
+        let _ = maybe_periodic_active_memory_trim(&store);
+    }
 }
 
 #[cfg(test)]

@@ -3506,6 +3506,9 @@ mod tests {
             watched_by_inotify: true,
             tracked_items: 2_000,
             last_full_scan_at: None,
+            scan_priority: openboxsync_core::db::RootScanPriority::Normal,
+            backup_delete_policy: None,
+            backup_progress: None,
             excluded_rel_paths: vec!["ExcludedFolder".to_string()],
             excluded_box_ids: Vec::new(),
         };

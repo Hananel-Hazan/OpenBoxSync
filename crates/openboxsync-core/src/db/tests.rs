@@ -2023,3 +2023,181 @@ fn test_smart_backup_delete_policy_parsing_scaling_and_meta_prefix_queries() {
         Some("keep")
     );
 }
+
+#[test]
+fn test_sanitize_legacy_html_rejected_uploads_waf_non_retryable_noop_queue_and_noop_incidents() {
+    use crate::alerts::{AlertIncidentKind, AlertIncidentUpdate, ALERT_SNOOZE_UNTIL_CHANGED};
+    use crate::box_api::BOX_EDGE_WAF_BLOCKED_MESSAGE;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "box-1".to_string(),
+            name: "data0".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: tmp.path().join("data0").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-1".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    // 1. Legacy pre-v0.6.3 raw-HTML 403 WAF message vs genuine read-only folder 403.
+    let legacy_waf = store
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "vendor/licenseok/main.go".to_string(),
+            item_type: ItemType::File,
+            size: 1234,
+            mtime_ns: 999,
+            reason: UploadRejectionReason::Forbidden,
+            message: "Box folder is read-only: <!doctype html><html><title>403</title>403 Forbidden</html>".to_string(),
+        })
+        .unwrap();
+    let real_ro = store
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "shared/read_only.txt".to_string(),
+            item_type: ItemType::File,
+            size: 42,
+            mtime_ns: 888,
+            reason: UploadRejectionReason::Forbidden,
+            message: "Box folder is read-only (access_denied_insufficient_permissions)".to_string(),
+        })
+        .unwrap();
+
+    assert_eq!(store.sanitize_legacy_html_rejected_uploads().unwrap(), 1);
+    assert_eq!(store.sanitize_legacy_html_rejected_uploads().unwrap(), 0);
+
+    let sanitized_waf = store
+        .get_rejected_upload(root.id, "vendor/licenseok/main.go")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sanitized_waf.message, BOX_EDGE_WAF_BLOCKED_MESSAGE);
+    assert_eq!(sanitized_waf.signature, legacy_waf.signature);
+    assert!(sanitized_waf.is_box_waf_block());
+    assert!(sanitized_waf.is_non_retryable_permanent_skip());
+    assert_eq!(sanitized_waf.display_short_label(), "403 Security Filter");
+
+    let untouched_ro = store
+        .get_rejected_upload(root.id, "shared/read_only.txt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(untouched_ro.message, real_ro.message);
+    assert!(!untouched_ro.is_box_waf_block());
+    assert!(!untouched_ro.is_non_retryable_permanent_skip());
+    assert_eq!(untouched_ro.display_short_label(), "403 Read-Only");
+
+    // Activity history classifies WAF block as non-retryable Skipped and keeps real 403 retryable.
+    let hist = store
+        .query_activity_history(ActivityHistoryFilter::All, None, 50)
+        .unwrap();
+    let waf_item = hist
+        .items
+        .iter()
+        .find(|i| i.rel_path.as_deref() == Some("vendor/licenseok/main.go"))
+        .unwrap();
+    assert_eq!(waf_item.filter_bucket, ActivityHistoryFilter::Skipped);
+    assert!(!waf_item.retryable);
+    assert!(waf_item.message.starts_with("[403 Security Filter] "));
+    let ro_item = hist
+        .items
+        .iter()
+        .find(|i| i.rel_path.as_deref() == Some("shared/read_only.txt"))
+        .unwrap();
+    assert_eq!(ro_item.filter_bucket, ActivityHistoryFilter::Errors);
+    assert!(ro_item.retryable);
+    assert_eq!(hist.retryable_targets.len(), 1);
+    assert_eq!(hist.retryable_targets[0].rel_path, "shared/read_only.txt");
+
+    // 2. Identical pending operation coalesce skips no-op SQLite UPDATE (preserving `updated_at`).
+    let op_spec = NewPendingOperation {
+        priority: 5,
+        op_kind: "low_freq_scan".to_string(),
+        dedup_key: format!("low_freq_scan:root={}", root.id),
+        sync_root_id: Some(root.id),
+        label: "Scheduled local scan of 'data0'".to_string(),
+        payload_json: format!(r#"{{"type":"LowFreqScan","root_id":{}}}"#, root.id),
+    };
+    let first = store
+        .enqueue_or_coalesce_pending_operation(&op_spec, |_old, new_p| {
+            (new_p.to_string(), op_spec.label.clone())
+        })
+        .unwrap();
+    // Backdate `updated_at` to a sentinel timestamp so any spurious `UPDATE` is immediately caught.
+    {
+        let conn = store.lock_conn();
+        conn.execute(
+            "UPDATE pending_operations SET updated_at = '2026-01-01T00:00:00Z' WHERE id = ?1;",
+            [first.id],
+        )
+        .unwrap();
+    }
+    let second = store
+        .enqueue_or_coalesce_pending_operation(&op_spec, |_old, new_p| {
+            (new_p.to_string(), op_spec.label.clone())
+        })
+        .unwrap();
+    assert_eq!(second.id, first.id);
+    assert_eq!(
+        second.updated_at, "2026-01-01T00:00:00Z",
+        "no-op queue coalesce must not UPDATE pending_operations when row is identical"
+    );
+
+    // 3. No-op `upsert_open_alert_incident` preserves `occurrence_count`, `last_seen_at`, and
+    //    `updated_at` when open/acknowledged incident is unchanged, and still wakes on real change.
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t1 = t0 + chrono::Duration::minutes(15);
+    let t2 = t0 + chrono::Duration::minutes(30);
+    let key = AlertIncidentKind::RejectedUploads.root_key(root.id);
+    let update_same = AlertIncidentUpdate::new(
+        key.clone(),
+        AlertIncidentKind::RejectedUploads,
+        Some(root.id),
+        "1 file(s) rejected by Box in 'data0'",
+        "Examples: [403 Security Filter] vendor/licenseok/main.go",
+    )
+    .with_fingerprint("fp-v1")
+    .with_auto_quiet_after_initial(true);
+
+    let inc0 = store.upsert_open_alert_incident(&update_same, t0).unwrap();
+    assert_eq!(inc0.occurrence_count, 1);
+    store
+        .acknowledge_alert_incident_until_changed(&key, t0)
+        .unwrap();
+
+    let inc1 = store.upsert_open_alert_incident(&update_same, t1).unwrap();
+    assert_eq!(
+        inc1.occurrence_count, 1,
+        "unchanged open/acknowledged incident must not bump occurrence_count"
+    );
+    assert_eq!(
+        inc1.last_seen_at, inc0.last_seen_at,
+        "unchanged open/acknowledged incident must not bump last_seen_at"
+    );
+    assert_eq!(
+        inc1.snoozed_until.as_deref(),
+        Some(ALERT_SNOOZE_UNTIL_CHANGED)
+    );
+
+    let update_changed = AlertIncidentUpdate::new(
+        key.clone(),
+        AlertIncidentKind::RejectedUploads,
+        Some(root.id),
+        "2 file(s) rejected by Box in 'data0'",
+        "Examples: [403 Security Filter] vendor/licenseok/main.go; [Invalid Box Name] bad/name",
+    )
+    .with_fingerprint("fp-v2")
+    .with_auto_quiet_after_initial(true);
+    let inc2 = store
+        .upsert_open_alert_incident(&update_changed, t2)
+        .unwrap();
+    assert_eq!(inc2.occurrence_count, 2);
+    assert_eq!(inc2.last_seen_at, format_utc(t2));
+    assert!(inc2.snoozed_until.is_none());
+}

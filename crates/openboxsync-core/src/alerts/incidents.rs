@@ -753,7 +753,7 @@ pub fn compose_alert_email_message_with_mode(
         "openboxsync"
     };
     let status_cmd = if system_mode {
-        "openboxsync status --system"
+        "openboxsync --system status"
     } else {
         "openboxsync status"
     };

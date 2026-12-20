@@ -656,6 +656,8 @@ pub struct SystemBackupRootSummary {
     pub enabled: bool,
     pub tracked_items: i64,
     pub last_full_scan_at: Option<String>,
+    #[serde(default)]
+    pub scan_priority: crate::db::RootScanPriority,
 }
 
 /// Sanitized `0644` status summary written by `--system` backup daemons so desktop UI sessions
@@ -685,6 +687,10 @@ pub struct SystemBackupPublicStatus {
     pub active_unit_completed: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_unit_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_unit_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_unit_uploads: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected_uploads_by_reason: Option<BTreeMap<String, usize>>,
     #[serde(default)]
@@ -749,6 +755,9 @@ fn classify_sanitized_public_stage(detail: Option<&str>) -> &'static str {
 }
 
 fn is_rejected_upload_warning_line(w: &str) -> bool {
+    if w.starts_with("[403 Security Filter] ") {
+        return true;
+    }
     [
         crate::db::UploadRejectionReason::Forbidden,
         crate::db::UploadRejectionReason::FileSizeLimitExceeded,
@@ -902,6 +911,7 @@ impl SystemBackupPublicStatus {
                     enabled: r.enabled,
                     tracked_items: r.tracked_items,
                     last_full_scan_at: r.last_full_scan_at.clone(),
+                    scan_priority: r.scan_priority,
                 })
                 .collect(),
             fast_in_flight: status.queue.fast_in_flight,
@@ -915,6 +925,8 @@ impl SystemBackupPublicStatus {
             progress_total,
             active_unit_completed: None,
             active_unit_total: None,
+            active_unit_name: None,
+            active_unit_uploads: None,
             rejected_uploads_by_reason: None,
             queued_operations_count: status.queued_operations_total,
             api_requests_total,
@@ -954,6 +966,21 @@ impl SystemBackupPublicStatus {
         }
         if !rejected_by_reason.is_empty() {
             self.rejected_uploads_by_reason = Some(rejected_by_reason);
+        }
+        self
+    }
+
+    /// Enriches the sanitized snapshot with active top-level folder progress (`active_unit_name`
+    /// and cumulative `active_unit_uploads`) so multi-day scans show forward progress clearly.
+    pub fn with_active_unit_progress(
+        mut self,
+        progress: Option<crate::reconciler::BackupCheckpointProgress>,
+    ) -> Self {
+        if let Some(p) = progress {
+            self.active_unit_completed = Some(p.completed_units);
+            self.active_unit_total = p.total_units;
+            self.active_unit_name = p.active_unit;
+            self.active_unit_uploads = (p.active_unit_uploads > 0).then_some(p.active_unit_uploads);
         }
         self
     }
@@ -1253,6 +1280,9 @@ mod tests {
                 watched_by_inotify: false,
                 tracked_items: 25_000,
                 last_full_scan_at: None,
+                scan_priority: crate::db::RootScanPriority::Normal,
+                backup_delete_policy: Some("mirror".to_string()),
+                backup_progress: None,
                 excluded_rel_paths: Vec::new(),
                 excluded_box_ids: Vec::new(),
             }],
@@ -1411,6 +1441,8 @@ mod tests {
             progress_total: Some(100),
             active_unit_completed: Some(1),
             active_unit_total: Some(9),
+            active_unit_name: None,
+            active_unit_uploads: None,
             rejected_uploads_by_reason: None,
             queued_operations_count: 2,
             api_requests_total: Some(500),

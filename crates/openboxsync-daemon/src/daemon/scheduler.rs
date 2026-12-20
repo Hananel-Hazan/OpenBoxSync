@@ -2,6 +2,107 @@ use super::events::root_needs_remote_events;
 use super::ipc_handlers::{DeselectIpcOutcome, SubtreeRootOutcome};
 use super::*;
 
+/// Number of consecutive backup time-slices (`3 × 45m = 2h15m`) a higher-priority backup tier may
+/// run while a strictly lower-priority backup root is queued before granting `1` fairness slice
+/// (`45m`) to the waiting lower-priority tier (`3:1` weighted fairness).
+pub(crate) const BACKUP_FAIR_STREAK_LIMIT_SLICES: u32 = 3;
+
+/// In-memory weighted-fairness state for multi-tier `LowFreqScan` scheduling (`High`/`Normal`/`Low`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct FairBackupSchedulerState {
+    pub(crate) higher_tier_slices_since_lower_turn: u32,
+    pub(crate) pending_lower_tier_min_priority: Option<i32>,
+    pub(crate) active_op_is_fair_turn: bool,
+}
+
+impl FairBackupSchedulerState {
+    /// Returns how many consecutive time-slices the current higher-priority op should run before
+    /// yielding directly to a waiting strictly lower-priority backup root when no equal/higher
+    /// peer is waiting.
+    pub(crate) fn remaining_slices_before_lower_tier_yield(&self) -> u32 {
+        BACKUP_FAIR_STREAK_LIMIT_SLICES
+            .saturating_sub(self.higher_tier_slices_since_lower_turn)
+            .max(1)
+    }
+
+    /// Claims the next runnable pending operation from `store`, honoring a pending one-shot
+    /// lower-priority fairness turn while still letting urgent interactive/watch/event ops
+    /// (`priority < OP_PRIORITY_HEAVY_BACKGROUND`) run immediately.
+    pub(crate) fn claim_next(
+        &mut self,
+        store: &StateStore,
+        max_priority: i32,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Option<PendingOperation>, openboxsync_core::db::DbError> {
+        if max_priority >= OP_PRIORITY_HEAVY_BACKGROUND {
+            if let Some(min_prio) = self.pending_lower_tier_min_priority {
+                // Always prioritize interactive, local-watch, and remote-event ops first without
+                // dropping the pending lower-tier fairness turn.
+                if let Some(urgent) =
+                    store.claim_next_pending_operation(OP_PRIORITY_HEAVY_BACKGROUND - 1, now)?
+                {
+                    self.active_op_is_fair_turn = false;
+                    return Ok(Some(urgent));
+                }
+                self.pending_lower_tier_min_priority = None;
+                if let Some(fair_op) = store.claim_next_pending_operation_in_priority_range(
+                    min_prio,
+                    max_priority,
+                    now,
+                )? {
+                    self.active_op_is_fair_turn = true;
+                    self.higher_tier_slices_since_lower_turn = 0;
+                    return Ok(Some(fair_op));
+                }
+            }
+        }
+        self.active_op_is_fair_turn = false;
+        store.claim_next_pending_operation(max_priority, now)
+    }
+
+    pub(crate) fn on_queue_idle(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn on_op_completed(&mut self) {
+        if self.active_op_is_fair_turn {
+            self.active_op_is_fair_turn = false;
+            self.higher_tier_slices_since_lower_turn = 0;
+        }
+    }
+
+    pub(crate) fn on_yielded_for_lower_tier(&mut self, min_priority: i32) {
+        self.active_op_is_fair_turn = false;
+        self.higher_tier_slices_since_lower_turn = 0;
+        self.pending_lower_tier_min_priority = Some(min_priority);
+    }
+
+    pub(crate) fn on_yielded_at_checkpoint(
+        &mut self,
+        op_kind: &str,
+        op_priority: i32,
+        has_waiting_lower_tier: bool,
+    ) {
+        if self.active_op_is_fair_turn {
+            self.active_op_is_fair_turn = false;
+            self.higher_tier_slices_since_lower_turn = 0;
+            return;
+        }
+        if op_kind == "low_freq_scan" && op_priority < OP_PRIORITY_BACKGROUND_MAX {
+            if has_waiting_lower_tier {
+                self.higher_tier_slices_since_lower_turn =
+                    self.higher_tier_slices_since_lower_turn.saturating_add(1);
+                if self.higher_tier_slices_since_lower_turn >= BACKUP_FAIR_STREAK_LIMIT_SLICES {
+                    self.higher_tier_slices_since_lower_turn = 0;
+                    self.pending_lower_tier_min_priority = Some(op_priority + 1);
+                }
+            } else {
+                self.higher_tier_slices_since_lower_turn = 0;
+            }
+        }
+    }
+}
+
 impl DaemonController {
     pub(super) async fn sync_now(
         &self,
@@ -672,17 +773,55 @@ impl DaemonController {
         let store_for_yield = Arc::clone(&self.store);
         let started = std::time::Instant::now();
         let time_slice = engine.backup_fair_time_slice;
+        let (is_fair_turn, lower_tier_slices_needed) = {
+            let fs = self
+                .fair_backup_scheduler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                fs.active_op_is_fair_turn,
+                fs.remaining_slices_before_lower_tier_yield(),
+            )
+        };
+        let yielded_for_lower_tier = Arc::new(AtomicBool::new(false));
+        let yielded_for_lower_tier_cb = Arc::clone(&yielded_for_lower_tier);
         let yield_probe = openboxsync_core::reconciler::BackupYieldProbe::new(move || {
-            if started.elapsed() < time_slice {
+            let elapsed = started.elapsed();
+            if elapsed < time_slice {
                 return false;
             }
-            // Only yield cooperatively when another runnable operation of equal or higher priority
-            // (`priority <= op_priority`) is waiting. Checking `OP_PRIORITY_BACKGROUND_MAX` caused
-            // higher-priority roots to yield every time-slice for lower-priority roots only to be
-            // immediately re-claimed by `ORDER BY priority ASC`, wasting checkpoint/rescan cycles.
-            store_for_yield
-                .has_other_runnable_pending_operation(op_id, op_priority, Utc::now())
+            let now = Utc::now();
+            // 1. Always yield after 1 time-slice when another equal- or higher-priority runnable
+            //    op (`priority <= op_priority`) is waiting (also cleanly ends a lower-tier fairness
+            //    turn after 1 slice when higher-priority work is waiting).
+            if store_for_yield
+                .has_other_runnable_pending_operation(op_id, op_priority, now)
                 .unwrap_or(false)
+            {
+                return true;
+            }
+            // 2. Weighted cross-tier fairness: when running a higher-priority backup root with no
+            //    equal/higher peer waiting, do NOT self-yield at 1 slice; run uninterrupted until
+            //    the tier's bounded streak (`BACKUP_FAIR_STREAK_LIMIT_SLICES` slices) is reached,
+            //    then yield 1 slice directly to any waiting strictly lower-priority backup root so
+            //    lower-priority drives never starve indefinitely.
+            if !is_fair_turn && op_priority < OP_PRIORITY_BACKGROUND_MAX {
+                let lower_yield_after = time_slice.saturating_mul(lower_tier_slices_needed);
+                if elapsed >= lower_yield_after
+                    && store_for_yield
+                        .has_other_runnable_pending_operation_in_range(
+                            op_id,
+                            op_priority + 1,
+                            OP_PRIORITY_BACKGROUND_MAX,
+                            now,
+                        )
+                        .unwrap_or(false)
+                {
+                    yielded_for_lower_tier_cb.store(true, Ordering::Release);
+                    return true;
+                }
+            }
+            false
         });
 
         match engine
@@ -698,7 +837,20 @@ impl DaemonController {
                 self.process_sync_report(root.id, rep).await;
                 self.finish_sync_cycle().await;
                 if yield_probe.did_yield() {
-                    CoordinatedOutcome::BackgroundYieldedAtCheckpoint
+                    if yielded_for_lower_tier.load(Ordering::Acquire) {
+                        tracing::info!(
+                            root_id = root.id,
+                            name = %root.name,
+                            op_priority,
+                            next_min_priority = op_priority + 1,
+                            "yielding higher-priority backup root after fair slice streak so queued lower-priority root receives a turn"
+                        );
+                        CoordinatedOutcome::BackgroundYieldedForLowerTier {
+                            min_priority: op_priority + 1,
+                        }
+                    } else {
+                        CoordinatedOutcome::BackgroundYieldedAtCheckpoint
+                    }
                 } else {
                     CoordinatedOutcome::BackgroundCompleted
                 }
@@ -790,10 +942,14 @@ impl DaemonController {
                 }
             };
 
-            let claimed = match self
-                .store
-                .claim_next_pending_operation(max_priority, Utc::now())
-            {
+            let claimed = {
+                let mut fs = self
+                    .fair_backup_scheduler
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                fs.claim_next(&self.store, max_priority, Utc::now())
+            };
+            let claimed = match claimed {
                 Ok(opt) => opt,
                 Err(err) => {
                     tracing::error!(error = %err, "failed to claim pending operation from SQLite");
@@ -805,6 +961,13 @@ impl DaemonController {
             };
 
             let Some(op) = claimed else {
+                {
+                    let mut fs = self
+                        .fair_backup_scheduler
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    fs.on_queue_idle();
+                }
                 if ran_operation_since_idle {
                     ran_operation_since_idle = false;
                     self.reclaim_idle_memory().await;
@@ -962,12 +1125,49 @@ impl DaemonController {
                 CoordinatedOutcome::BackgroundCompleted => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    {
+                        let mut fs = self
+                            .fair_backup_scheduler
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        fs.on_op_completed();
+                    }
                     self.clear_persistent_sync_failure(op.sync_root_id).await;
                     self.reconcile_alert_incidents().await;
                 }
                 CoordinatedOutcome::BackgroundYieldedAtCheckpoint => {
                     let _ = self.store.rotate_pending_operation_to_tail(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    let has_waiting_lower = op.op_kind == "low_freq_scan"
+                        && op.priority < OP_PRIORITY_BACKGROUND_MAX
+                        && self
+                            .store
+                            .has_other_runnable_pending_operation_in_range(
+                                op.id,
+                                op.priority + 1,
+                                OP_PRIORITY_BACKGROUND_MAX,
+                                Utc::now(),
+                            )
+                            .unwrap_or(false);
+                    {
+                        let mut fs = self
+                            .fair_backup_scheduler
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        fs.on_yielded_at_checkpoint(&op.op_kind, op.priority, has_waiting_lower);
+                    }
+                    self.reconcile_alert_incidents().await;
+                }
+                CoordinatedOutcome::BackgroundYieldedForLowerTier { min_priority } => {
+                    let _ = self.store.rotate_pending_operation_to_tail(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                    {
+                        let mut fs = self
+                            .fair_backup_scheduler
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        fs.on_yielded_for_lower_tier(min_priority);
+                    }
                     self.reconcile_alert_incidents().await;
                 }
                 CoordinatedOutcome::PreemptedOrCancelled => {
@@ -1775,5 +1975,158 @@ mod fast_root_priority_tests {
             .unwrap()
             .unwrap();
         assert_eq!(next_after_yield.id, op_etc_high.id);
+    }
+
+    #[test]
+    fn test_weighted_fair_backup_scheduler_prevents_low_starvation_and_preserves_urgent_ops() {
+        let tmp = TempDir::new().unwrap();
+        let store_arc = Arc::new(StateStore::open_in_memory().unwrap());
+        let insert_root = |name: &str, box_id: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            store_arc
+                .insert_sync_root(&NewSyncRoot {
+                    box_folder_id: box_id.to_string(),
+                    name: name.to_string(),
+                    sync_mode: SyncMode::BackupUploadOnly,
+                    local_path: dir.to_string_lossy().into_owned(),
+                    local_override_path: None,
+                    root_marker_uuid: format!("u-{name}"),
+                    expected_mount_point: None,
+                    expected_device_id: None,
+                    enabled: true,
+                })
+                .unwrap()
+        };
+        let r_norm_a = insert_root("data0", "b-ex0");
+        let r_norm_b = insert_root("data2", "b-ex2");
+        let r_low = insert_root("data1", "b-ex1");
+
+        let ops = OperationCoordinator::new(Arc::clone(&store_arc));
+        let now = Utc::now();
+
+        let op_norm_a = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_norm_a.id,
+                "data0",
+                OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            )
+            .unwrap();
+        let op_norm_b = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_norm_b.id,
+                "data2",
+                OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            )
+            .unwrap();
+        let op_low = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_low.id,
+                "data1",
+                OP_PRIORITY_HEAVY_BACKGROUND_LOW,
+            )
+            .unwrap();
+
+        let mut fair = FairBackupSchedulerState::default();
+        assert_eq!(
+            fair.remaining_slices_before_lower_tier_yield(),
+            BACKUP_FAIR_STREAK_LIMIT_SLICES
+        );
+
+        // 1. Two Normal roots take 3 alternating slices while Low is waiting:
+        //    Normal-A (slice 1), Normal-B (slice 2), Normal-A (slice 3) -> grants fair turn to Low!
+        let expected_norm_ids = [op_norm_a.id, op_norm_b.id, op_norm_a.id];
+        for (idx, expected_id) in expected_norm_ids.into_iter().enumerate() {
+            let claimed = fair
+                .claim_next(&store_arc, OP_PRIORITY_BACKGROUND_MAX, now)
+                .unwrap()
+                .expect("expected normal op");
+            assert_eq!(
+                claimed.sync_root_id,
+                Some(if expected_id == op_norm_a.id {
+                    r_norm_a.id
+                } else {
+                    r_norm_b.id
+                })
+            );
+            assert!(!fair.active_op_is_fair_turn);
+            assert!(store_arc
+                .rotate_pending_operation_to_tail(claimed.id)
+                .unwrap());
+            let has_lower = store_arc
+                .has_other_runnable_pending_operation_in_range(
+                    claimed.id,
+                    claimed.priority + 1,
+                    OP_PRIORITY_BACKGROUND_MAX,
+                    now,
+                )
+                .unwrap();
+            assert!(has_lower);
+            fair.on_yielded_at_checkpoint(&claimed.op_kind, claimed.priority, has_lower);
+            if idx + 1 < BACKUP_FAIR_STREAK_LIMIT_SLICES as usize {
+                assert!(fair.pending_lower_tier_min_priority.is_none());
+            } else {
+                assert_eq!(
+                    fair.pending_lower_tier_min_priority,
+                    Some(OP_PRIORITY_HEAVY_BACKGROUND_LOW)
+                );
+            }
+        }
+
+        // 2. If an urgent non-heavy op (`RemoteEventsSync`, priority 2) arrives right before the
+        //    fair turn, it runs FIRST without dropping the pending fair turn for `Low`!
+        let urgent = ops.enqueue_remote_events_sync().unwrap();
+        let claimed_urgent = fair
+            .claim_next(&store_arc, OP_PRIORITY_BACKGROUND_MAX, now)
+            .unwrap()
+            .expect("expected urgent remote_events_sync");
+        assert_eq!(claimed_urgent.id, urgent.id);
+        assert!(!fair.active_op_is_fair_turn);
+        assert_eq!(
+            fair.pending_lower_tier_min_priority,
+            Some(OP_PRIORITY_HEAVY_BACKGROUND_LOW)
+        );
+        store_arc
+            .complete_pending_operation(claimed_urgent.id)
+            .unwrap();
+        fair.on_op_completed();
+
+        // 3. Next claim grants the bounded 1-slice fairness turn to `Low` (`data1`)!
+        let claimed_low = fair
+            .claim_next(&store_arc, OP_PRIORITY_BACKGROUND_MAX, now)
+            .unwrap()
+            .expect("expected Low-priority data1 fair turn");
+        assert_eq!(claimed_low.id, op_low.id);
+        assert!(fair.active_op_is_fair_turn);
+        assert!(fair.pending_lower_tier_min_priority.is_none());
+        // After 1 slice, `Low` sees higher-priority `Normal` ops waiting (`priority <= 5`) and
+        // yields back cleanly, resetting the streak so `Normal` resumes for another 3 slices.
+        assert!(store_arc
+            .has_other_runnable_pending_operation(claimed_low.id, claimed_low.priority, now)
+            .unwrap());
+        assert!(store_arc
+            .rotate_pending_operation_to_tail(claimed_low.id)
+            .unwrap());
+        fair.on_yielded_at_checkpoint(&claimed_low.op_kind, claimed_low.priority, false);
+        assert!(!fair.active_op_is_fair_turn);
+        assert_eq!(fair.higher_tier_slices_since_lower_turn, 0);
+
+        let resumed_norm = fair
+            .claim_next(&store_arc, OP_PRIORITY_BACKGROUND_MAX, now)
+            .unwrap()
+            .expect("expected Normal root to resume after Low fair slice");
+        assert_eq!(resumed_norm.priority, OP_PRIORITY_HEAVY_BACKGROUND_NORMAL);
+        store_arc
+            .complete_pending_operation(resumed_norm.id)
+            .unwrap();
+
+        // 4. Direct solo-tier yield (`on_yielded_for_lower_tier`) also hands next claim to `Low`.
+        fair.on_yielded_for_lower_tier(OP_PRIORITY_HEAVY_BACKGROUND_LOW);
+        let direct_low = fair
+            .claim_next(&store_arc, OP_PRIORITY_BACKGROUND_MAX, now)
+            .unwrap()
+            .expect("expected direct lower-tier claim");
+        assert_eq!(direct_low.sync_root_id, Some(r_low.id));
+        assert!(fair.active_op_is_fair_turn);
     }
 }

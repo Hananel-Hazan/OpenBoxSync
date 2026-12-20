@@ -684,7 +684,7 @@ fn reconcile_alert_incidents_sync(
         "openboxsync"
     };
     let status_cmd = if system_mode {
-        "openboxsync status --system"
+        "openboxsync --system status"
     } else {
         "openboxsync status"
     };
@@ -936,15 +936,11 @@ fn reconcile_alert_incidents_sync(
                     .map(|r| format!("{}:{}", r.reason.as_str(), r.rel_path))
                     .collect();
                 let fingerprint = compute_alert_fingerprint(&fp_parts);
-                let all_permanent_skips = rejs.iter().all(|r| {
-                    r.reason.is_permanent_naming_skip()
-                        || (r.reason == openboxsync_core::db::UploadRejectionReason::Forbidden
-                            && r.message.contains("upload security filter"))
-                });
+                let all_permanent_skips = rejs.iter().all(|r| r.is_non_retryable_permanent_skip());
                 let samples: Vec<String> = rejs
                     .iter()
                     .take(5)
-                    .map(|r| format!("[{}] {}", r.reason.short_label(), r.rel_path))
+                    .map(|r| format!("[{}] {}", r.display_short_label(), r.rel_path))
                     .collect();
                 let update = AlertIncidentUpdate::new(
                     key.clone(),
@@ -1072,7 +1068,7 @@ fn reconcile_backup_sla_overdue_sync(
         "openboxsync"
     };
     let status_cmd = if system_mode {
-        "openboxsync status --system"
+        "openboxsync --system status"
     } else {
         "openboxsync status"
     };
@@ -1550,7 +1546,7 @@ mod tests {
         let msg =
             compose_alert_email_message_with_mode(&cfg, "backup-srv-01", &open, false, None, true, now);
         assert!(msg.subject.contains("Mass Deletion Safety Guard Triggered"));
-        assert!(msg.body_text.contains("openboxsync status --system"));
+        assert!(msg.body_text.contains("openboxsync --system status"));
         assert!(msg
             .body_text
             .contains("sudo openboxsync --system circuit-breaker status"));
@@ -1670,7 +1666,7 @@ mod tests {
         assert!(open.iter().any(|i| {
             i.incident_key == AlertIncidentKind::BackupSlaOverdue.root_key(r1.id)
                 && i.summary.contains("never completed yet")
-                && i.details.contains("openboxsync status --system")
+                && i.details.contains("openboxsync --system status")
                 && i.details
                     .contains("sudo openboxsync --system scan --root-id")
         }));

@@ -251,13 +251,7 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
             (Some(d), None) => format!(" ({d} done)"),
             _ => String::new(),
         };
-        let unit_prog = match (
-            pub_status.active_unit_completed,
-            pub_status.active_unit_total,
-        ) {
-            (Some(c), Some(t)) if t > 0 => format!(" [subtrees: {c}/{t}]"),
-            _ => String::new(),
-        };
+        let unit_prog = format_public_active_unit_progress(pub_status);
         println!("  Active Backup:    '{root}' — {stage}{batch_prog}{unit_prog}");
     }
     if pub_status.queued_operations_count > 0 {
@@ -353,14 +347,43 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
         for r in &pub_status.roots {
             let scan_txt = format_public_root_scan_status(pub_status, r);
             println!(
-                "    - [{}] {} (mode={:?}, tracked={}, last_full_scan={})",
+                "    - [{}] {} (mode={:?}, priority={}, tracked={}, last_full_scan={})",
                 if r.enabled { "enabled" } else { "disabled" },
                 r.name,
                 r.sync_mode,
+                r.scan_priority.as_str(),
                 r.tracked_items,
                 scan_txt
             );
         }
+    }
+}
+
+fn format_public_active_unit_progress(pub_status: &SystemBackupPublicStatus) -> String {
+    let unit_detail = match (
+        pub_status.active_unit_name.as_deref(),
+        pub_status.active_unit_uploads.filter(|&u| u > 0),
+    ) {
+        (Some(unit), Some(uploads)) => Some(format!(
+            "{} in {unit}",
+            openboxsync_core::alerts::format_compact_count(uploads as u64)
+        )),
+        (Some(unit), None) => Some(unit.to_string()),
+        (None, Some(uploads)) => Some(format!(
+            "{} uploaded",
+            openboxsync_core::alerts::format_compact_count(uploads as u64)
+        )),
+        (None, None) => None,
+    };
+    match (
+        pub_status.active_unit_completed,
+        pub_status.active_unit_total,
+        unit_detail,
+    ) {
+        (Some(c), Some(t), Some(detail)) if t > 0 => format!(" [{c}/{t} folders · {detail}]"),
+        (Some(c), Some(t), None) if t > 0 => format!(" [{c}/{t} folders]"),
+        (_, _, Some(detail)) => format!(" [{detail}]"),
+        _ => String::new(),
     }
 }
 
@@ -3445,6 +3468,27 @@ fn offline_root_summary(store: &StateStore, r: &SyncRoot) -> RootStatusSummary {
             }
         }
     }
+    let scan_priority = store
+        .get_root_scan_priority(r.id)
+        .unwrap_or(openboxsync_core::db::RootScanPriority::Normal);
+    let backup_delete_policy = if r.sync_mode == SyncMode::BackupUploadOnly {
+        Some(
+            store
+                .get_root_backup_delete_policy(r.id)
+                .unwrap_or(openboxsync_core::db::BackupDeletePolicy::MirrorWithGuard)
+                .as_meta_string(),
+        )
+    } else {
+        None
+    };
+    let backup_progress = if matches!(
+        r.sync_mode,
+        SyncMode::BackupUploadOnly | SyncMode::LowFreqClone
+    ) {
+        openboxsync_core::reconciler::read_backup_checkpoint_progress(store, r.id)
+    } else {
+        None
+    };
     RootStatusSummary {
         id: r.id,
         box_folder_id: r.box_folder_id.clone(),
@@ -3455,6 +3499,9 @@ fn offline_root_summary(store: &StateStore, r: &SyncRoot) -> RootStatusSummary {
         watched_by_inotify: false,
         tracked_items: store.count_tracked_items_for_root(r.id).unwrap_or(0),
         last_full_scan_at: r.last_full_scan_at.clone(),
+        scan_priority,
+        backup_delete_policy,
+        backup_progress,
         excluded_rel_paths,
         excluded_box_ids,
     }
@@ -3627,13 +3674,19 @@ fn print_root_summaries(roots: &[RootStatusSummary]) {
         return;
     }
     for r in roots {
+        let delete_policy_part = r
+            .backup_delete_policy
+            .as_deref()
+            .map(|p| format!(", delete_policy={p}"))
+            .unwrap_or_default();
         println!(
-            "  - #{} [{}] '{}' (box_id={}, mode={}, tracked={}, path={})",
+            "  - #{} [{}] '{}' (box_id={}, mode={}, priority={}{delete_policy_part}, tracked={}, path={})",
             r.id,
             if r.enabled { "enabled" } else { "disabled" },
             r.name,
             r.box_folder_id,
             r.sync_mode.as_str(),
+            r.scan_priority.as_str(),
             r.tracked_items,
             r.effective_path
         );
@@ -4042,6 +4095,7 @@ mod public_status_label_tests {
             enabled: true,
             tracked_items: 2462,
             last_full_scan_at: Some("2026-12-17T02:31:19Z".to_string()),
+            scan_priority: openboxsync_core::db::RootScanPriority::High,
         };
         let active = SystemBackupRootSummary {
             name: "data0".to_string(),
@@ -4049,6 +4103,7 @@ mod public_status_label_tests {
             enabled: true,
             tracked_items: 269_443,
             last_full_scan_at: None,
+            scan_priority: openboxsync_core::db::RootScanPriority::Normal,
         };
         let queued_unstarted = SystemBackupRootSummary {
             name: "data1".to_string(),
@@ -4056,6 +4111,7 @@ mod public_status_label_tests {
             enabled: true,
             tracked_items: 0,
             last_full_scan_at: None,
+            scan_priority: openboxsync_core::db::RootScanPriority::Low,
         };
         let yielded_partial = SystemBackupRootSummary {
             name: "archive".to_string(),
@@ -4063,6 +4119,7 @@ mod public_status_label_tests {
             enabled: true,
             tracked_items: 500,
             last_full_scan_at: None,
+            scan_priority: openboxsync_core::db::RootScanPriority::Normal,
         };
         let paused_cb = SystemBackupRootSummary {
             name: "home".to_string(),
@@ -4070,6 +4127,7 @@ mod public_status_label_tests {
             enabled: true,
             tracked_items: 1200,
             last_full_scan_at: None,
+            scan_priority: openboxsync_core::db::RootScanPriority::High,
         };
         let pub_status = SystemBackupPublicStatus {
             version: Some("0.6.6".to_string()),
@@ -4095,6 +4153,8 @@ mod public_status_label_tests {
             progress_total: Some(100),
             active_unit_completed: Some(3),
             active_unit_total: Some(6),
+            active_unit_name: Some("git_repo".to_string()),
+            active_unit_uploads: Some(720_600),
             rejected_uploads_by_reason: None,
             warning_categories: None,
             open_alert_incidents_by_kind: None,
@@ -4136,6 +4196,54 @@ mod public_status_label_tests {
             format_public_root_scan_status(&pub_status, &paused_cb),
             "paused (safety guard)"
         );
+        assert_eq!(
+            format_public_active_unit_progress(&pub_status),
+            " [3/6 folders · 720.6k in git_repo]"
+        );
+
+        // Verify `offline_root_summary` populates configured scan priority, backup delete policy,
+        // and active large-folder checkpoint progress.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&openboxsync_core::db::NewSyncRoot {
+                box_folder_id: "b-1".to_string(),
+                name: "data1".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("data1").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "u-1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        store
+            .set_root_scan_priority(root.id, openboxsync_core::db::RootScanPriority::Low)
+            .unwrap();
+        store
+            .set_root_backup_delete_policy(
+                root.id,
+                openboxsync_core::db::BackupDeletePolicy::MirrorUnlimited,
+            )
+            .unwrap();
+        store
+            .set_meta(
+                &openboxsync_core::reconciler::backup_checkpoint_meta_key(root.id),
+                r#"{"completed_units":["a"],"started_at":"2026-12-20T00:00:00Z","total_units":9,"active_unit":"CalciumSignaling","active_unit_uploads":1080000}"#,
+            )
+            .unwrap();
+        let summary = offline_root_summary(&store, &root);
+        assert_eq!(
+            summary.scan_priority,
+            openboxsync_core::db::RootScanPriority::Low
+        );
+        assert_eq!(summary.backup_delete_policy.as_deref(), Some("unlimited"));
+        let bp = summary.backup_progress.expect("expected backup_progress");
+        assert_eq!(bp.completed_units, 1);
+        assert_eq!(bp.total_units, Some(9));
+        assert_eq!(bp.active_unit.as_deref(), Some("CalciumSignaling"));
+        assert_eq!(bp.active_unit_uploads, 1_080_000);
     }
 
     #[tokio::test]

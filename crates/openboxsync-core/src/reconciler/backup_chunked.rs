@@ -110,19 +110,58 @@ pub fn invalidate_backup_checkpoint_for_prefixes(
     }
 }
 
+/// Compact progress summary read from a root's persisted incremental backup scan checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BackupCheckpointProgress {
+    pub completed_units: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_units: Option<usize>,
+    /// Currently streaming top-level folder (or `"root files"` for top-level files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_unit: Option<String>,
+    /// Cumulative files uploaded inside `active_unit` so far during this scan pass.
+    #[serde(default)]
+    pub active_unit_uploads: usize,
+}
+
+/// Reads incremental backup scan checkpoint progress (including active large-folder name and
+/// uploaded file count) for `sync_root_id`, if a checkpoint is currently active.
+pub fn read_backup_checkpoint_progress(
+    store: &StateStore,
+    sync_root_id: i64,
+) -> Option<BackupCheckpointProgress> {
+    let raw = store
+        .get_meta(&backup_checkpoint_meta_key(sync_root_id))
+        .ok()??;
+    let ckpt = serde_json::from_str::<BackupScanCheckpoint>(&raw).ok()?;
+    let completed_units = ckpt.completed_units.len();
+    let total_units = ckpt.total_units.map(|t| t.max(completed_units));
+    let active_unit = ckpt.active_unit.and_then(|u| {
+        let trimmed = u.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed == BACKUP_CHECKPOINT_ROOT_FILES_UNIT {
+            Some("root files".to_string())
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+    Some(BackupCheckpointProgress {
+        completed_units,
+        total_units,
+        active_unit,
+        active_unit_uploads: ckpt.active_unit_uploads,
+    })
+}
+
 /// Reads path-free `(completed_units, total_units)` progress from a root's persisted
 /// incremental backup scan checkpoint, if one is currently active.
 pub fn read_backup_checkpoint_unit_progress(
     store: &StateStore,
     sync_root_id: i64,
 ) -> Option<(usize, Option<usize>)> {
-    let raw = store
-        .get_meta(&backup_checkpoint_meta_key(sync_root_id))
-        .ok()??;
-    let ckpt = serde_json::from_str::<BackupScanCheckpoint>(&raw).ok()?;
-    let completed = ckpt.completed_units.len();
-    let total = ckpt.total_units.map(|t| t.max(completed));
-    Some((completed, total))
+    let prog = read_backup_checkpoint_progress(store, sync_root_id)?;
+    Some((prog.completed_units, prog.total_units))
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1158,7 +1197,7 @@ impl SyncEngine {
                 if let Some(breaker) = totals.add_completed(rep) {
                     return Ok(breaker);
                 }
-                trim_allocator_heap();
+                trim_allocator_heap_with_store(Some(&self.store));
                 return Ok(totals.into_report());
             }
             root_pipeline
@@ -1185,7 +1224,7 @@ impl SyncEngine {
                 actions_at_last_unit_sync_refresh = totals.actions_executed;
                 last_unit_sync_refresh = Some(std::time::Instant::now());
             }
-            trim_allocator_heap();
+            trim_allocator_heap_with_store(Some(&self.store));
             if top_dirs.iter().any(|d| !completed_set.contains(d))
                 && yield_probe.is_some_and(BackupYieldProbe::should_yield)
             {
@@ -1331,7 +1370,7 @@ impl SyncEngine {
                 }
 
                 if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
-                    trim_allocator_heap();
+                    trim_allocator_heap_with_store(Some(&self.store));
                     return Ok(totals.into_report());
                 }
 
@@ -1394,7 +1433,7 @@ impl SyncEngine {
                             "checkpointed completed backup subtree"
                         );
                     }
-                    trim_allocator_heap();
+                    trim_allocator_heap_with_store(Some(&self.store));
                 } else {
                     unsaved_unchanged_units += 1;
                     tracing::debug!(
@@ -1456,7 +1495,7 @@ impl SyncEngine {
             total_units = checkpoint.completed_units.len(),
             "completed all backup subtrees and cleared scan checkpoint"
         );
-        trim_allocator_heap();
+        trim_allocator_heap_with_store(Some(&self.store));
 
         Ok(totals.into_report())
     }
@@ -1924,7 +1963,7 @@ impl SyncEngine {
             }
         }
 
-        trim_allocator_heap();
+        trim_allocator_heap_with_store(Some(&self.store));
         Ok(totals.into_report())
     }
 
@@ -2635,7 +2674,7 @@ impl SyncEngine {
 
                 planned_ckpt = post_dir_files_ckpt;
                 planned_ckpt.active_unit_uploads = stream_state.cumulative_unit_uploads();
-                trim_allocator_heap();
+                trim_allocator_heap_with_store(Some(&self.store));
 
                 if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
                     pipeline
@@ -2853,7 +2892,7 @@ impl SyncEngine {
         );
         planned_ckpt.active_unit_uploads = stream_state.cumulative_unit_uploads();
         if batch_actions > 0 && force_save {
-            trim_allocator_heap();
+            trim_allocator_heap_with_store(Some(&self.store));
         }
 
         let unit_uploads_since_hb = stream_state
@@ -3254,7 +3293,7 @@ impl SyncEngine {
         let (mut remaining_files, resumed_skipped) =
             take_remaining_windowed_dir_files(dir_files, prev_name_bound.as_deref());
         if resumed_skipped > 0 {
-            trim_allocator_heap();
+            trim_allocator_heap_with_store(Some(&self.store));
         }
 
         let folder_scope = if dir_rel.is_empty() {
@@ -3397,7 +3436,7 @@ impl SyncEngine {
                 )
                 .await?;
             maybe_shrink_remaining_dir_files(&mut remaining_files);
-            trim_allocator_heap();
+            trim_allocator_heap_with_store(Some(&self.store));
             first_window = false;
 
             let uploads_since_hb = totals.uploads.saturating_sub(flat_uploads_at_hb);
@@ -3906,7 +3945,7 @@ impl SyncEngine {
                             .collect()
                     };
                 drop(planned_delete_size_map);
-                trim_allocator_heap();
+                trim_allocator_heap_with_store(Some(&self.store));
                 let report = self
                     .execute_plan_with_hooks_scoped_and_heavy_sink(
                         root,
@@ -3921,7 +3960,7 @@ impl SyncEngine {
                     )
                     .await?;
                 remaining_delete_budget.record_deleted_files(&planned_deleted_files);
-                trim_allocator_heap();
+                trim_allocator_heap_with_store(Some(&self.store));
                 Ok(report)
             }
         }

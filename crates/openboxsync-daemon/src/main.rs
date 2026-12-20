@@ -9,7 +9,7 @@ mod cli_share;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cli_alerts::{run_alerts_command, AlertsCommandArgs};
-use cli_ignore_audit::{run_ignore_audit_command, IgnoreAuditArgs};
+use cli_ignore_audit::{run_ignore_audit_command_async, IgnoreAuditArgs};
 use cli_ops::{
     run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
     ConfigCommandArgs, DiagnosticsCommandArgs,
@@ -1769,17 +1769,55 @@ fn print_status(status: &DaemonStatus) {
     if !status.roots.is_empty() {
         println!("  Sync Roots:");
         for r in &status.roots {
+            let delete_policy_part = r
+                .backup_delete_policy
+                .as_deref()
+                .map(|p| format!(", delete_policy={p}"))
+                .unwrap_or_default();
+            let progress_part = format_root_backup_progress_tag(r.backup_progress.as_ref());
             println!(
-                "    - [{}] {} (id={}, mode={:?}, inotify={}, tracked={}, path={})",
+                "    - [{}] {} (id={}, mode={:?}, priority={}{delete_policy_part}, inotify={}, tracked={}, path={}){progress_part}",
                 if r.enabled { "enabled" } else { "disabled" },
                 r.name,
                 r.id,
                 r.sync_mode,
+                r.scan_priority.as_str(),
                 r.watched_by_inotify,
                 r.tracked_items,
                 r.effective_path
             );
         }
+    }
+}
+
+fn format_root_backup_progress_tag(
+    progress: Option<&openboxsync_core::reconciler::BackupCheckpointProgress>,
+) -> String {
+    let Some(p) = progress else {
+        return String::new();
+    };
+    let unit_detail = match (
+        p.active_unit.as_deref(),
+        (p.active_unit_uploads > 0).then_some(p.active_unit_uploads),
+    ) {
+        (Some(unit), Some(uploads)) => Some(format!(
+            "{} in {unit}",
+            openboxsync_core::alerts::format_compact_count(uploads as u64)
+        )),
+        (Some(unit), None) => Some(unit.to_string()),
+        (None, Some(uploads)) => Some(format!(
+            "{} uploaded",
+            openboxsync_core::alerts::format_compact_count(uploads as u64)
+        )),
+        (None, None) => None,
+    };
+    match (p.total_units, unit_detail) {
+        (Some(t), Some(detail)) if t > 0 => {
+            format!(" [{}/{t} folders · {detail}]", p.completed_units)
+        }
+        (Some(t), None) if t > 0 => format!(" [{}/{t} folders]", p.completed_units),
+        (_, Some(detail)) => format!(" [{detail}]"),
+        _ => String::new(),
     }
 }
 
@@ -4718,12 +4756,12 @@ async fn run_ignore_command(
             Ok(())
         }
         IgnoreSubcommand::Audit(audit_args) => {
-            let paths_c = paths.clone();
-            tokio::task::spawn_blocking(move || {
-                run_ignore_audit_command(&paths_c, system_mode, audit_args)
-            })
+            Box::pin(run_ignore_audit_command_async(
+                paths,
+                system_mode,
+                audit_args,
+            ))
             .await
-            .context("ignore audit worker panicked")?
         }
     }
 }
@@ -5587,6 +5625,9 @@ mod tests {
                     watched_by_inotify: mode == SyncMode::ActiveTwoWay,
                     tracked_items: 10,
                     last_full_scan_at: None,
+                    scan_priority: openboxsync_core::db::RootScanPriority::Normal,
+                    backup_delete_policy: None,
+                    backup_progress: None,
                     excluded_rel_paths: excluded,
                     excluded_box_ids: Vec::new(),
                 }

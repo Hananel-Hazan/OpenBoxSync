@@ -204,6 +204,16 @@ pub struct RootStatusSummary {
     pub watched_by_inotify: bool,
     pub tracked_items: i64,
     pub last_full_scan_at: Option<String>,
+    /// Configured background scan priority (`high`, `normal`, `low`).
+    #[serde(default)]
+    pub scan_priority: crate::db::RootScanPriority,
+    /// Configured `BackupUploadOnly` deletion guard policy (`mirror`, `smart:2000:5%`,
+    /// `keep-on-box`, `limit:<N>`, `unlimited`), or `None` for non-backup roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_delete_policy: Option<String>,
+    /// Active incremental backup scan checkpoint progress (if a multi-slice scan is in progress).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_progress: Option<crate::reconciler::BackupCheckpointProgress>,
     /// Selective-sync excluded relative paths on this root (excluding active carved-out
     /// `OnlineOnly` child roots so only user/adoption exclusions are shown).
     #[serde(default)]
@@ -2882,6 +2892,9 @@ mod tests {
                 watched_by_inotify: true,
                 tracked_items: 123,
                 last_full_scan_at: None,
+                scan_priority: crate::db::RootScanPriority::Normal,
+                backup_delete_policy: None,
+                backup_progress: None,
                 excluded_rel_paths: vec!["Archive".to_string()],
                 excluded_box_ids: vec!["fld-arch".to_string()],
             }],

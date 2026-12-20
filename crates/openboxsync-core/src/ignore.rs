@@ -12,7 +12,22 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v11";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v12";
+
+/// Built-in secret-file protection patterns automatically applied whenever a sync or backup root
+/// points to Linux `/etc` (overridable via explicit `!negation` rules in global/root rules or
+/// `.boxignore`). Prevents `--system` (`CAP_DAC_READ_SEARCH`) backups from uploading host password
+/// hashes or private TLS/SSH keys by default.
+pub const LINUX_ETC_SECRET_PATTERNS: &[&str] = &[
+    "/shadow",
+    "/shadow-",
+    "/gshadow",
+    "/gshadow-",
+    "/ssh/ssh_host_*_key",
+    "/ssl/private/",
+    "/security/opasswd",
+    "/security/opasswd.old",
+];
 
 /// Human-readable summary of permanently protected built-in safety, lock, and OS clutter patterns.
 pub const PROTECTED_BUILTIN_PATTERNS: &[&str] = &[
@@ -617,6 +632,7 @@ pub struct GlobalIgnoreConfig {
 pub enum IgnoreRuleLayer {
     BuiltinSafety,
     BuiltinEditorOrOs,
+    BuiltinSystemSecret,
     RemoteVirtualItem,
     SelectiveSyncBoxId,
     SelectiveSyncRelPath,
@@ -632,6 +648,9 @@ impl IgnoreRuleLayer {
             Self::BuiltinSafety => "Protected Sync Safety Guard (always active)".to_string(),
             Self::BuiltinEditorOrOs => {
                 "Built-in Editor / OS Temp Filter (always active)".to_string()
+            }
+            Self::BuiltinSystemSecret => {
+                "Built-in Linux /etc Secret Protection (overridable via !negation)".to_string()
             }
             Self::RemoteVirtualItem => "Box Virtual Item Filter (.boxnote / web link)".to_string(),
             Self::SelectiveSyncBoxId => "Skipped Folder / Item (Box ID)".to_string(),
@@ -712,12 +731,16 @@ impl IgnoreFilter {
     }
 
     /// Loads global presets + global custom rules + per-root SQLite `exclusion_rules` + root `.boxignore`.
+    /// When `root_dir` resolves to Linux `/etc`, automatically prepends [`LINUX_ETC_SECRET_PATTERNS`]
+    /// before user/preset rules so host credentials and private keys are excluded by default while
+    /// remaining overridable via explicit `!negation`.
     pub fn load_from_root_with_global(
         root_dir: &Path,
         global: &GlobalIgnoreConfig,
         exclusion_rules: &[ExclusionRule],
     ) -> Self {
-        let mut filter = Self::from_global_and_exclusion_rules(global, exclusion_rules);
+        let mut filter =
+            Self::from_global_and_exclusion_rules_for_root(Some(root_dir), global, exclusion_rules);
         let boxignore_path = root_dir.join(BOXIGNORE_FILENAME);
         if let Ok(content) = fs::read_to_string(&boxignore_path) {
             filter.add_boxignore_file("", &content);
@@ -733,9 +756,53 @@ impl IgnoreFilter {
         global: &GlobalIgnoreConfig,
         exclusion_rules: &[ExclusionRule],
     ) -> Self {
+        Self::from_global_and_exclusion_rules_for_root(None, global, exclusion_rules)
+    }
+
+    /// Builds an [`IgnoreFilter`] with optional root-directory awareness so Linux `/etc` roots
+    /// automatically include [`LINUX_ETC_SECRET_PATTERNS`] ahead of user/preset rules (overridable
+    /// via `!negation`).
+    pub fn from_global_and_exclusion_rules_for_root(
+        root_dir: Option<&Path>,
+        global: &GlobalIgnoreConfig,
+        exclusion_rules: &[ExclusionRule],
+    ) -> Self {
+        Self::build_filter(
+            root_dir.is_some_and(is_linux_system_etc_root),
+            global,
+            exclusion_rules,
+        )
+    }
+
+    /// Builds an [`IgnoreFilter`] with [`LINUX_ETC_SECRET_PATTERNS`] explicitly enabled
+    /// (useful for deterministic cross-platform tests and previews).
+    pub fn from_global_and_exclusion_rules_with_etc_secret_guard(
+        global: &GlobalIgnoreConfig,
+        exclusion_rules: &[ExclusionRule],
+    ) -> Self {
+        Self::build_filter(true, global, exclusion_rules)
+    }
+
+    fn build_filter(
+        enable_linux_etc_secret_guard: bool,
+        global: &GlobalIgnoreConfig,
+        exclusion_rules: &[ExclusionRule],
+    ) -> Self {
         let mut excluded_box_ids = HashSet::new();
         let mut excluded_rel_paths = HashSet::new();
         let mut pattern_rules = Vec::new();
+
+        // 0. Built-in Linux `/etc` secret-file protection (prepended first so explicit user
+        //    `!negation` rules in global rules, per-root rules, or `.boxignore` can override it).
+        if enable_linux_etc_secret_guard {
+            for &pat in LINUX_ETC_SECRET_PATTERNS {
+                if let Some(rule) =
+                    parse_pattern_rule("", pat, IgnoreRuleLayer::BuiltinSystemSecret)
+                {
+                    pattern_rules.push(rule);
+                }
+            }
+        }
 
         // 1. Enabled preset packs (in deterministic canonical preset order).
         let enabled_set: HashSet<IgnorePresetId> = global.enabled_presets.iter().copied().collect();
@@ -1178,6 +1245,23 @@ impl IgnoreFilter {
     ) -> bool {
         let (ignored, winning, _) = self.eval_single_target_detailed(norm_rel, name, is_dir);
         !ignored && winning.is_some_and(|r| r.negated)
+    }
+}
+
+/// Returns `true` when `root_dir` points to the Unix/Linux system `/etc` directory (either
+/// lexically or after resolving symlinks on Unix). Always returns `false` on non-Unix platforms.
+pub fn is_linux_system_etc_root(root_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if crate::startup::normalize_lexical_path(root_dir) == Path::new("/etc") {
+            return true;
+        }
+        fs::canonicalize(root_dir).ok().as_deref() == Some(Path::new("/etc"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root_dir;
+        false
     }
 }
 
@@ -2542,6 +2626,99 @@ build/
             assert!(!bf.should_ignore_local("repo/.git/HEAD", false));
             assert!(!bf.should_ignore_local("repo/.env", false));
             assert!(!bf.should_ignore_local("alice/.claude/projects/-repo/memory/MEMORY.md", false));
+        }
+    }
+
+    #[test]
+    fn test_linux_etc_secret_guard_excludes_secrets_preserves_configs_and_allows_negation() {
+        assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v12");
+
+        let etc_filter = IgnoreFilter::from_global_and_exclusion_rules_with_etc_secret_guard(
+            &GlobalIgnoreConfig::default(),
+            &[],
+        );
+
+        // Secret files and private key directories in `/etc` are excluded automatically even with
+        // zero enabled presets.
+        for secret_file in [
+            "shadow",
+            "shadow-",
+            "gshadow",
+            "gshadow-",
+            "ssh/ssh_host_ed25519_key",
+            "ssh/ssh_host_rsa_key",
+            "ssh/ssh_host_ecdsa_key",
+            "ssl/private/ssl-cert-snakeoil.key",
+            "security/opasswd",
+            "security/opasswd.old",
+        ] {
+            assert!(
+                etc_filter.should_ignore_local(secret_file, false),
+                "expected built-in /etc secret guard to exclude '{secret_file}'"
+            );
+            let eval = etc_filter.evaluate_local_detailed(secret_file, false);
+            assert!(eval.ignored);
+            assert_eq!(
+                eval.matched_layer,
+                Some(IgnoreRuleLayer::BuiltinSystemSecret)
+            );
+        }
+        assert!(etc_filter.should_ignore_local("ssl/private", true));
+
+        // Normal `/etc` config files, public SSH keys, public certs, and nested non-root `shadow`
+        // files must remain synced.
+        for safe_file in [
+            "passwd",
+            "group",
+            "fstab",
+            "hosts",
+            "ssh/sshd_config",
+            "ssh/ssh_host_ed25519_key.pub",
+            "ssl/certs/ca-certificates.crt",
+            "security/limits.conf",
+            "subdir/shadow",
+        ] {
+            assert!(
+                !etc_filter.should_ignore_local(safe_file, false),
+                "expected built-in /etc secret guard to keep '{safe_file}'"
+            );
+        }
+
+        // Explicit `!negation` overrides the built-in `/etc` secret guard and is permitted by
+        // `validate_user_ignore_pattern`.
+        assert!(validate_user_ignore_pattern("!/ssh/ssh_host_ed25519_key").is_ok());
+        let override_rules = vec![ExclusionRule {
+            id: 1,
+            sync_root_id: 1,
+            rule_type: ExclusionRuleType::Glob,
+            pattern: "!/ssh/ssh_host_ed25519_key".to_string(),
+            created_at: String::new(),
+        }];
+        let overridden = IgnoreFilter::from_global_and_exclusion_rules_with_etc_secret_guard(
+            &GlobalIgnoreConfig::default(),
+            &override_rules,
+        );
+        assert!(!overridden.should_ignore_local("ssh/ssh_host_ed25519_key", false));
+        let eval_kept = overridden.evaluate_local_detailed("ssh/ssh_host_ed25519_key", false);
+        assert!(!eval_kept.ignored);
+        assert!(eval_kept.kept_by_negation);
+        assert!(overridden.should_ignore_local("shadow", false));
+
+        #[cfg(unix)]
+        {
+            assert!(is_linux_system_etc_root(Path::new("/etc")));
+            assert!(is_linux_system_etc_root(Path::new("/etc/")));
+            assert!(!is_linux_system_etc_root(Path::new("/home/etc")));
+            let auto_etc = IgnoreFilter::from_global_and_exclusion_rules_for_root(
+                Some(Path::new("/etc")),
+                &GlobalIgnoreConfig::default(),
+                &[],
+            );
+            assert!(auto_etc.should_ignore_local("shadow", false));
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(!is_linux_system_etc_root(Path::new("C:\\etc")));
         }
     }
 }

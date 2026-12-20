@@ -371,6 +371,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             progress_total: None,
             active_unit_completed: None,
             active_unit_total: None,
+            active_unit_name: None,
+            active_unit_uploads: None,
             rejected_uploads_by_reason: prev_pub
                 .as_ref()
                 .and_then(|p| p.rejected_uploads_by_reason.clone()),
@@ -729,6 +731,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         last_persisted_upload_pacing_epoch: AtomicI64::new(0),
         consecutive_untouched_remote_event_cycles: AtomicU32::new(0),
         share_capabilities: Arc::new(StdMutex::new(sharing::ShareCapabilityCache::default())),
+        fair_backup_scheduler: StdMutex::new(scheduler::FairBackupSchedulerState::default()),
     });
 
     let mut tasks = Vec::new();
@@ -1160,6 +1163,14 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                     );
                 }
             }
+            if let Ok(sanitized) = store_boot.sanitize_legacy_html_rejected_uploads() {
+                if sanitized > 0 {
+                    tracing::info!(
+                        sanitized,
+                        "sanitized legacy raw-HTML 403 WAF message(s) in rejected_uploads on startup"
+                    );
+                }
+            }
         })
         .await;
     }
@@ -1200,6 +1211,13 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                             // keep the lightweight SLA check only (`0` extra queries when healthy).
                             if ctrl_for_alerts.ops.status_snapshot().0.is_some() {
                                 ctrl_for_alerts.reconcile_alert_incidents().await;
+                                let store_trim = Arc::clone(&ctrl_for_alerts.store);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    openboxsync_core::reconciler::maybe_periodic_active_memory_trim(
+                                        &store_trim,
+                                    );
+                                })
+                                .await;
                             } else {
                                 ctrl_for_alerts.check_backup_sla_overdue().await;
                             }
@@ -2003,7 +2021,7 @@ impl DaemonController {
             for r in rejected.iter().take(10) {
                 warnings.push(format!(
                     "[{}] {}: {}",
-                    r.reason.short_label(),
+                    r.display_short_label(),
                     r.rel_path,
                     r.message
                 ));
@@ -2096,13 +2114,14 @@ impl DaemonController {
             };
             if system_mode {
                 let mut pub_status = SystemBackupPublicStatus::from_daemon_status(&status);
-                let unit_progress = pub_status.active_root.as_deref().and_then(|active_name| {
-                    roots.iter().find(|r| r.name == active_name).and_then(|r| {
-                        openboxsync_core::reconciler::read_backup_checkpoint_unit_progress(
-                            &store, r.id,
-                        )
-                    })
-                });
+                let active_ckpt_progress =
+                    pub_status.active_root.as_deref().and_then(|active_name| {
+                        roots.iter().find(|r| r.name == active_name).and_then(|r| {
+                            openboxsync_core::reconciler::read_backup_checkpoint_progress(
+                                &store, r.id,
+                            )
+                        })
+                    });
                 let rejected_by_reason = if status.rejected_uploads_count > 0 {
                     store.count_rejected_uploads_by_reason().unwrap_or_default()
                 } else {
@@ -2119,7 +2138,8 @@ impl DaemonController {
                     }
                 }
                 pub_status = pub_status
-                    .with_backup_telemetry(unit_progress, rejected_by_reason)
+                    .with_backup_telemetry(None, rejected_by_reason)
+                    .with_active_unit_progress(active_ckpt_progress)
                     .with_public_observability(upload_bytes_per_sec, open_incidents_by_kind)
                     .with_unsnoozed_alert_incidents(unsnoozed_alert_incidents);
                 let _ = pub_status.write_to_app_paths(&paths);
@@ -3511,6 +3531,28 @@ pub(super) fn build_root_summary_from_store(
     excluded_box_ids.sort();
     excluded_box_ids.dedup();
 
+    let scan_priority = store
+        .get_root_scan_priority(r.id)
+        .unwrap_or(RootScanPriority::Normal);
+    let backup_delete_policy = if r.sync_mode == SyncMode::BackupUploadOnly {
+        Some(
+            store
+                .get_root_backup_delete_policy(r.id)
+                .unwrap_or(openboxsync_core::db::BackupDeletePolicy::MirrorWithGuard)
+                .as_meta_string(),
+        )
+    } else {
+        None
+    };
+    let backup_progress = if matches!(
+        r.sync_mode,
+        SyncMode::BackupUploadOnly | SyncMode::LowFreqClone
+    ) {
+        openboxsync_core::reconciler::read_backup_checkpoint_progress(store, r.id)
+    } else {
+        None
+    };
+
     RootStatusSummary {
         id: r.id,
         box_folder_id: r.box_folder_id.clone(),
@@ -3521,6 +3563,9 @@ pub(super) fn build_root_summary_from_store(
         watched_by_inotify: watched_ids.contains(&r.id),
         tracked_items: store.count_tracked_items_for_root(r.id).unwrap_or(0),
         last_full_scan_at: r.last_full_scan_at.clone(),
+        scan_priority,
+        backup_delete_policy,
+        backup_progress,
         excluded_rel_paths,
         excluded_box_ids,
     }

@@ -9,7 +9,7 @@ use super::{local_hostname_label, sanitize_single_line};
 use crate::db::{format_utc, DbError, RootReportAggregate, StateStore, SyncMode};
 use crate::ipc::load_circuit_breaker_reports;
 use crate::paths::AppPaths;
-use crate::reconciler::{backup_checkpoint_meta_key, read_backup_checkpoint_unit_progress};
+use crate::reconciler::{backup_checkpoint_meta_key, read_backup_checkpoint_progress};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -72,6 +72,12 @@ pub struct RootStatusReportRow {
     pub skipped_count: u64,
     pub pending_conflicts: u64,
     pub paused_by_circuit_breaker: bool,
+    /// Currently streaming top-level folder inside an active checkpointed scan (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_unit_name: Option<String>,
+    /// Cumulative uploads completed inside `active_unit_name` so far during this scan pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_unit_uploads: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,7 +421,15 @@ pub fn build_backup_status_report<Tz: TimeZone>(
         let bytes_count = agg.map_or(0, |a| a.total_bytes);
         let skipped = agg.map_or(0, |a| a.rejected_count);
         let conflicts = agg.map_or(0, |a| a.pending_conflicts);
-        let ckpt_progress = read_backup_checkpoint_unit_progress(store, root.id);
+        let ckpt_full = read_backup_checkpoint_progress(store, root.id);
+        let ckpt_progress = ckpt_full
+            .as_ref()
+            .map(|p| (p.completed_units, p.total_units));
+        let active_unit_name = ckpt_full.as_ref().and_then(|p| p.active_unit.clone());
+        let active_unit_uploads = ckpt_full
+            .as_ref()
+            .filter(|p| p.active_unit_uploads > 0)
+            .map(|p| p.active_unit_uploads as u64);
         let ckpt_updated_at = store
             .get_meta_updated_at(&backup_checkpoint_meta_key(root.id))
             .ok()
@@ -474,9 +488,24 @@ pub fn build_backup_status_report<Tz: TimeZone>(
                 skipped_count: skipped,
                 pending_conflicts: conflicts,
                 paused_by_circuit_breaker: false,
+                active_unit_name: None,
+                active_unit_uploads: None,
             });
             continue;
         }
+
+        let active_unit_suffix = match (active_unit_name.as_deref(), active_unit_uploads) {
+            (Some(unit), Some(uploads)) if uploads > 0 => Some(format!(
+                "{} in {}",
+                format_compact_count(uploads),
+                sanitize_single_line(unit, 32)
+            )),
+            (Some(unit), _) => Some(sanitize_single_line(unit, 32)),
+            (None, Some(uploads)) if uploads > 0 => {
+                Some(format!("{} uploaded", format_compact_count(uploads)))
+            }
+            _ => None,
+        };
 
         let (backed_up_pct, status_label) = if !root.enabled {
             (None, "Disabled".to_string())
@@ -487,12 +516,26 @@ pub fn build_backup_status_report<Tz: TimeZone>(
         } else if let Some((done_units, Some(total_units))) = ckpt_progress {
             if total_units > 0 {
                 let pct = ((done_units as f64 / total_units as f64) * 100.0).clamp(0.0, 99.9);
-                (Some(pct), format!("{pct:.1}% ({done_units}/{total_units})"))
+                let label = match active_unit_suffix {
+                    Some(ref detail) => {
+                        format!("{pct:.1}% ({done_units}/{total_units} · {detail})")
+                    }
+                    None => format!("{pct:.1}% ({done_units}/{total_units})"),
+                };
+                (Some(pct), label)
             } else {
-                (None, "Scanning...".to_string())
+                let label = match active_unit_suffix {
+                    Some(ref detail) => format!("Scanning ({detail})"),
+                    None => "Scanning...".to_string(),
+                };
+                (None, label)
             }
         } else if ckpt_progress.is_some() {
-            (None, "Scanning...".to_string())
+            let label = match active_unit_suffix {
+                Some(ref detail) => format!("Scanning ({detail})"),
+                None => "Scanning...".to_string(),
+            };
+            (None, label)
         } else if last_completed_at.is_some() {
             let denom = files_count.saturating_add(skipped);
             let pct = if denom == 0 {
@@ -554,6 +597,8 @@ pub fn build_backup_status_report<Tz: TimeZone>(
             skipped_count: skipped,
             pending_conflicts: conflicts,
             paused_by_circuit_breaker: paused_cb,
+            active_unit_name,
+            active_unit_uploads,
         });
     }
 
@@ -587,6 +632,8 @@ pub fn build_backup_status_report<Tz: TimeZone>(
             skipped_count: rollup_skipped,
             pending_conflicts: rollup_conflicts,
             paused_by_circuit_breaker: false,
+            active_unit_name: None,
+            active_unit_uploads: None,
         });
     } else {
         rows.extend(online_rows);
@@ -842,6 +889,39 @@ fn format_files_cell(files: u64, delta: Option<i64>, is_online_only: bool) -> St
     }
 }
 
+fn row_last_completed_fallback(row: &RootStatusReportRow) -> &'static str {
+    if row.sync_mode == SyncMode::OnlineOnly || !row.enabled {
+        "-"
+    } else if row.paused_by_circuit_breaker {
+        "Paused"
+    } else if row.status_label == "Pending" {
+        "Queued"
+    } else {
+        "In progress"
+    }
+}
+
+fn totals_last_completed_fallback(report: &BackupStatusReport) -> &'static str {
+    let mut saw_enabled_disk = false;
+    let mut any_active_or_partial = false;
+    for row in &report.rows {
+        if row.sync_mode == SyncMode::OnlineOnly || !row.enabled {
+            continue;
+        }
+        saw_enabled_disk = true;
+        if row.status_label != "Pending" {
+            any_active_or_partial = true;
+        }
+    }
+    if !saw_enabled_disk {
+        "-"
+    } else if any_active_or_partial {
+        "In progress"
+    } else {
+        "Queued"
+    }
+}
+
 /// Renders a clean plain-text table suitable for CLI output (`openboxsync report show`) and the
 /// plain-text MIME part of report emails.
 pub fn render_report_plain_text<Tz: TimeZone>(report: &BackupStatusReport, tz: &Tz) -> String
@@ -886,7 +966,7 @@ where
 
     for row in &report.rows {
         let is_oo = row.sync_mode == SyncMode::OnlineOnly;
-        let completed_fallback = if is_oo { "-" } else { "In progress" };
+        let completed_fallback = row_last_completed_fallback(row);
         table_rows.push([
             format!("{} -> {}", row.source_label, row.target_label),
             format_bytes_cell(row.backed_up_bytes, row.delta_bytes, is_oo),
@@ -915,7 +995,7 @@ where
             format_relative_age(
                 report.totals.last_completed_at.as_deref(),
                 now,
-                if all_oo { "-" } else { "In progress" },
+                totals_last_completed_fallback(report),
             ),
             format_relative_age(report.totals.last_activity_at.as_deref(), now, "-"),
         ]);
@@ -985,7 +1065,7 @@ where
     }
 
     let status_cmd = if report.system_mode {
-        "openboxsync status --system"
+        "openboxsync --system status"
     } else {
         "openboxsync status"
     };
@@ -1087,7 +1167,7 @@ where
         } else {
             "#0f172a"
         };
-        let completed_fallback = if is_oo { "-" } else { "In progress" };
+        let completed_fallback = row_last_completed_fallback(row);
         let last_completed =
             format_relative_age(row.last_completed_at.as_deref(), now, completed_fallback);
         let last_activity = format_relative_age(row.last_activity_at.as_deref(), now, "-");
@@ -1136,7 +1216,7 @@ where
         let tot_completed = format_relative_age(
             report.totals.last_completed_at.as_deref(),
             now,
-            if all_oo { "-" } else { "In progress" },
+            totals_last_completed_fallback(report),
         );
         let tot_activity = format_relative_age(report.totals.last_activity_at.as_deref(), now, "-");
         rows_html.push_str(&format!(
@@ -1876,5 +1956,114 @@ mod tests {
             WeeklyReportDispatchOutcome::NotDue { .. }
         ));
         assert_eq!(transport.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_report_last_completed_pending_disabled_and_active_large_folder_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+
+        let active_root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "301".to_string(),
+                name: "data1".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("data1").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-301".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let _pending_root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "302".to_string(),
+                name: "data2".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("data2").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-302".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let _disabled_root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "303".to_string(),
+                name: "oldArchive".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("oldArchive").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-303".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: false,
+            })
+            .unwrap();
+
+        store
+            .set_meta(
+                &backup_checkpoint_meta_key(active_root.id),
+                r#"{"completed_units":["a"],"started_at":"2026-12-20T00:00:00Z","total_units":9,"active_unit":"CalciumSignaling","active_unit_uploads":1080000}"#,
+            )
+            .unwrap();
+
+        let est = FixedOffset::west_opt(5 * 3600).unwrap();
+        let now_local = est.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let report = build_backup_status_report(
+            &store,
+            "LabServer",
+            &WeeklyReportSchedule::default(),
+            false,
+            true,
+            &now_local,
+        )
+        .unwrap();
+
+        let active_row = report
+            .rows
+            .iter()
+            .find(|r| r.source_label.starts_with("data1"))
+            .unwrap();
+        assert_eq!(
+            active_row.active_unit_name.as_deref(),
+            Some("CalciumSignaling")
+        );
+        assert_eq!(active_row.active_unit_uploads, Some(1_080_000));
+        assert_eq!(
+            active_row.status_label,
+            "11.1% (1/9 · 1.08M in CalciumSignaling)"
+        );
+
+        let plain = render_report_plain_text(&report, &est);
+        let html = render_report_html(&report, &est);
+
+        // Active large-folder progress appears in both plain-text and HTML.
+        assert!(plain.contains("11.1% (1/9 · 1.08M in CalciumSignaling)"));
+        assert!(html.contains("11.1% (1/9 · 1.08M in CalciumSignaling)"));
+        // Standardized `--system status` hint.
+        assert!(plain.contains("Live Status:      openboxsync --system status"));
+        assert!(!plain.contains("openboxsync status --system"));
+
+        // Pending root shows "Queued" (NOT "In progress") in Last Completed; Disabled shows "-".
+        let pending_line = plain
+            .lines()
+            .find(|l| l.contains("data2 (Backup)"))
+            .expect("pending row");
+        assert!(
+            pending_line.contains("Queued") && !pending_line.contains("In progress"),
+            "Pending root must show Queued instead of In progress: {pending_line}"
+        );
+        let disabled_line = plain
+            .lines()
+            .find(|l| l.contains("oldArchive (Backup)"))
+            .expect("disabled row");
+        assert!(
+            disabled_line.contains("Disabled") && !disabled_line.contains("In progress"),
+            "Disabled root must show '-' instead of In progress: {disabled_line}"
+        );
+        assert!(html.contains(">Queued<"));
     }
 }

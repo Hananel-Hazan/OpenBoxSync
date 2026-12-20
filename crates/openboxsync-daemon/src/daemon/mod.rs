@@ -373,6 +373,12 @@ pub(super) enum CoordinatedOutcome {
     /// Cooperative checkpoint yield during a multi-hour `BackupUploadOnly` pass so queued sibling
     /// roots receive fair sync turns without losing any checkpointed progress.
     BackgroundYieldedAtCheckpoint,
+    /// Cooperative weighted-fairness yield after a higher-priority backup tier consumed
+    /// `BACKUP_FAIR_STREAK_LIMIT_SLICES` consecutive slices while a strictly lower-priority backup
+    /// root was waiting, granting the lower tier (`>= min_priority`) one bounded fairness slice.
+    BackgroundYieldedForLowerTier {
+        min_priority: i32,
+    },
     PreemptedOrCancelled,
     BackgroundTransientError(String),
     /// Transient background failure after verified forward progress (e.g. files uploaded or
@@ -453,6 +459,9 @@ pub struct DaemonController {
     /// In-memory per-root & parent-folder Box sharing capability cache probed asynchronously on
     /// mount/root connect (zero SQLite bloat, zero idle polling).
     share_capabilities: Arc<StdMutex<sharing::ShareCapabilityCache>>,
+    /// In-memory weighted fairness state across backup priority tiers (`High`/`Normal`/`Low`) so
+    /// waiting lower-priority backup roots earn periodic time-slices without starving indefinitely.
+    pub(super) fair_backup_scheduler: StdMutex<scheduler::FairBackupSchedulerState>,
 }
 
 pub struct DaemonHandle {

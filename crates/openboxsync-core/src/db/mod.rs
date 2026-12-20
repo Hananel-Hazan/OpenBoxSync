@@ -1681,21 +1681,34 @@ impl StateStore {
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
-        let existing: Option<(i64, i32, String)> = tx
+        let existing: Option<PendingOperation> = tx
             .query_row(
-                "SELECT id, priority, payload_json
+                "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                        status, attempts, not_before, last_error, created_at, updated_at
                  FROM pending_operations
                  WHERE dedup_key = ?1 AND status IN ('queued', 'preempted')
                  ORDER BY id ASC
                  LIMIT 1;",
                 [&op.dedup_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |row| Ok(row_to_pending_operation(row)),
             )
-            .optional()?;
+            .optional()?
+            .transpose()?;
 
-        let target_id = if let Some((existing_id, existing_priority, existing_payload)) = existing {
-            let (merged_payload, merged_label) = merge_payload(&existing_payload, &op.payload_json);
-            let best_priority = existing_priority.min(op.priority);
+        let target_id = if let Some(existing_row) = existing {
+            let (merged_payload, merged_label) =
+                merge_payload(&existing_row.payload_json, &op.payload_json);
+            let best_priority = existing_row.priority.min(op.priority);
+            if best_priority == existing_row.priority
+                && merged_label == existing_row.label
+                && merged_payload == existing_row.payload_json
+                && existing_row.not_before.is_none()
+            {
+                // Identical pending operation is already queued with no backoff to clear:
+                // return immediately without issuing a write `UPDATE` or dirtying a WAL page.
+                tx.commit()?;
+                return Ok(existing_row);
+            }
             tx.execute(
                 "UPDATE pending_operations
                  SET priority = ?1,
@@ -1709,10 +1722,10 @@ impl StateStore {
                     merged_label,
                     merged_payload,
                     now,
-                    existing_id
+                    existing_row.id
                 ],
             )?;
-            existing_id
+            existing_row.id
         } else {
             tx.execute(
                 "INSERT INTO pending_operations
@@ -1968,17 +1981,35 @@ impl StateStore {
         max_priority: i32,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
+        self.has_other_runnable_pending_operation_in_range(
+            exclude_op_id,
+            i32::MIN,
+            max_priority,
+            now,
+        )
+    }
+
+    /// Returns `true` when at least one other runnable (`queued` or `preempted`, `not_before <= now`)
+    /// operation with `min_priority <= priority <= max_priority` is waiting behind `exclude_op_id`.
+    pub fn has_other_runnable_pending_operation_in_range(
+        &self,
+        exclude_op_id: i64,
+        min_priority: i32,
+        max_priority: i32,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
         let conn = self.lock_read_conn();
         let now_str = format_utc(now);
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM pending_operations
                  WHERE id != ?1
-                   AND priority <= ?2
+                   AND priority >= ?2
+                   AND priority <= ?3
                    AND status IN ('queued', 'preempted')
-                   AND (not_before IS NULL OR not_before <= ?3)
+                   AND (not_before IS NULL OR not_before <= ?4)
                  LIMIT 1;",
-                params![exclude_op_id, max_priority, now_str],
+                params![exclude_op_id, min_priority, max_priority, now_str],
                 |r| r.get(0),
             )
             .optional()?;
@@ -2099,6 +2130,19 @@ impl StateStore {
         max_priority: i32,
         now: DateTime<Utc>,
     ) -> Result<Option<PendingOperation>, DbError> {
+        self.claim_next_pending_operation_in_priority_range(i32::MIN, max_priority, now)
+    }
+
+    /// Atomically claims the highest-priority runnable pending operation inside
+    /// `min_priority..=max_priority` (`not_before <= now`), preferring previously preempted work
+    /// within the same priority tier. Used by weighted fair backup scheduling to grant a bounded
+    /// lower-priority time-slice without mutating stored priorities in SQLite.
+    pub fn claim_next_pending_operation_in_priority_range(
+        &self,
+        min_priority: i32,
+        max_priority: i32,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PendingOperation>, DbError> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let now_str = format_utc(now);
@@ -2106,14 +2150,15 @@ impl StateStore {
         let next_id: Option<i64> = tx
             .query_row(
                 "SELECT id FROM pending_operations
-                 WHERE priority <= ?1
+                 WHERE priority >= ?1
+                   AND priority <= ?2
                    AND status IN ('queued', 'preempted')
-                   AND (not_before IS NULL OR not_before <= ?2)
+                   AND (not_before IS NULL OR not_before <= ?3)
                  ORDER BY priority ASC,
                           CASE status WHEN 'preempted' THEN 0 ELSE 1 END ASC,
                           id ASC
                  LIMIT 1;",
-                params![max_priority, now_str],
+                params![min_priority, max_priority, now_str],
                 |r| r.get(0),
             )
             .optional()?;

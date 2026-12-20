@@ -88,10 +88,30 @@ pub struct BoxConflictItem {
 /// allowing callers to distinguish firewall content blocks from Box read-only folder permissions.
 pub const BOX_EDGE_WAF_BLOCKED_CODE: &str = "box_edge_waf_blocked";
 
+/// Canonical sanitized user-facing description for Box edge/WAF HTTP `403` HTML responses.
+pub const BOX_EDGE_WAF_BLOCKED_MESSAGE: &str = "Blocked by Box upload security filter (edge HTTP 403 HTML response; file content or name triggered a firewall rule, not a folder permission error)";
+
 fn looks_like_html_error_body(body: &str) -> bool {
     let trimmed = body.trim_start();
     let prefix = crate::truncate_utf8(trimmed, 64).to_ascii_lowercase();
     prefix.starts_with("<!doctype html") || prefix.starts_with("<html")
+}
+
+/// Returns `true` when a stored error message contains a legacy pre-v0.6.3 raw HTML error page
+/// (such as `<!doctype html>...<title>403</title>403 Forbidden` embedded inside a `rejected_uploads`
+/// message before `sanitize_non_json_error_body` existed).
+pub fn is_legacy_html_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("<!doctype html") || lower.contains("<html")
+}
+
+/// Returns `true` when an error message identifies a Box edge/WAF upload security-filter block
+/// (either already sanitized or legacy raw-HTML `403`).
+pub fn is_waf_upload_rejection_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("upload security filter")
+        || lower.contains(BOX_EDGE_WAF_BLOCKED_CODE)
+        || is_legacy_html_error_message(message)
 }
 
 fn sanitize_non_json_error_body(status: StatusCode, body: &str) -> (Option<String>, String) {
@@ -106,7 +126,7 @@ fn sanitize_non_json_error_body(status: StatusCode, body: &str) -> (Option<Strin
         if status == StatusCode::FORBIDDEN {
             return (
                 Some(BOX_EDGE_WAF_BLOCKED_CODE.to_string()),
-                "Blocked by Box upload security filter (edge HTTP 403 HTML response; file content or name triggered a firewall rule, not a folder permission error)".to_string(),
+                BOX_EDGE_WAF_BLOCKED_MESSAGE.to_string(),
             );
         }
         return (

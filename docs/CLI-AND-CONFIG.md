@@ -231,11 +231,17 @@ OpenBoxSync evaluates ignore rules identically across local disk sync (`ActiveTw
 ./OpenBoxSync-x86_64.AppImage ignore test "logs/app.log" --root-id 1 --pattern "*.log"
 
 # Read-only disk audit: spot tiny-file storms, .gitignore heavy-dir overlaps & unignored caches before syncing
-./OpenBoxSync-x86_64.AppImage ignore audit [<ROOT_ID_OR_PATH>] [--top 15] [--max-entries 2000000] [--depth 4] [--json]
+./OpenBoxSync-x86_64.AppImage ignore audit [<ROOT_ID_OR_PATH>] [--top 15] [--max-entries 2000000] [--depth 4] [--min-files 1000] [--print-rules] [--json]
+
+# Explicit opt-in: apply qualifying heavy `.gitignore`-matched folder rules (`/<folder>/`) to a configured sync root
+# (dry-run by default; never proposes `.env` or secret/credential folders)
+./OpenBoxSync-x86_64.AppImage ignore audit <ROOT_ID_OR_NAME> --min-files 1000 --apply-gitignored
 
 # Scan local SQLite in < 50 ms to spot heavy, high-file-count, or cache/build subfolders
 ./OpenBoxSync-x86_64.AppImage analyze-root [<ROOT_ID_OR_PATH>] [--limit 20] [--json]
 ```
+
+> **Built-in Linux `/etc` secret protection:** Whenever a sync or backup root points to Linux `/etc`, OpenBoxSync automatically excludes `/shadow`, `/shadow-`, `/gshadow`, `/gshadow-`, `/ssh/ssh_host_*_key`, `/ssl/private/`, `/security/opasswd`, and `/security/opasswd.old` while keeping normal config files and `.pub` keys (overridable via explicit `!negation` rules if desired).
 
 ### `.boxignore` File Example
 

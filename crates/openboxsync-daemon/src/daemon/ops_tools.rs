@@ -204,9 +204,9 @@ impl DaemonController {
                         continue;
                     }
                     // Skip deterministic Box naming incompatibilities (`InvalidName` and
-                    // `CaseCollision`) during bulk retry; users can still retry an explicit path
-                    // after renaming or fixing the local collision.
-                    if r.reason.is_permanent_naming_skip() {
+                    // `CaseCollision`) and Box edge WAF security-filter blocks during bulk retry;
+                    // users can still retry an explicit path after renaming or modifying the file.
+                    if r.is_non_retryable_permanent_skip() {
                         continue;
                     }
                     let _ = store

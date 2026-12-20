@@ -84,6 +84,28 @@ impl RejectedUpload {
         let expected = format_rejection_signature(item_type, size, mtime_ns, self.reason);
         self.signature == expected
     }
+
+    /// Returns `true` when this `403 Forbidden` rejection came from Box's edge/WAF upload
+    /// security filter rather than a read-only folder permission error.
+    pub fn is_box_waf_block(&self) -> bool {
+        self.reason == UploadRejectionReason::Forbidden
+            && crate::box_api::is_waf_upload_rejection_message(&self.message)
+    }
+
+    /// Returns `true` when retrying the local item unmodified cannot succeed (deterministic Box
+    /// naming rules or Box edge WAF content/filename blocks).
+    pub fn is_non_retryable_permanent_skip(&self) -> bool {
+        self.reason.is_permanent_naming_skip() || self.is_box_waf_block()
+    }
+
+    /// Human-readable short badge distinguishing Box WAF firewall blocks from read-only folders.
+    pub fn display_short_label(&self) -> &'static str {
+        if self.is_box_waf_block() {
+            "403 Security Filter"
+        } else {
+            self.reason.short_label()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -664,6 +686,46 @@ impl StateStore {
         Ok(changed)
     }
 
+    /// Fast startup sweep that cleans legacy pre-v0.6.3 raw-HTML `403 Forbidden` Box WAF error
+    /// messages stored in `rejected_uploads` into the clean [`crate::box_api::BOX_EDGE_WAF_BLOCKED_MESSAGE`]
+    /// wording without altering `signature`, `size`, `mtime_ns`, or `created_at`.
+    /// `O(1)` no-op when `rejected_uploads` is empty.
+    pub fn sanitize_legacy_html_rejected_uploads(&self) -> Result<usize, DbError> {
+        if self.count_rejected_uploads()? == 0 {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut to_update: Vec<i64> = Vec::new();
+        {
+            let mut stmt =
+                tx.prepare("SELECT id, message FROM rejected_uploads WHERE reason = 'forbidden';")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let message: String = row.get(1)?;
+                if crate::box_api::is_legacy_html_error_message(&message) {
+                    to_update.push(id);
+                }
+            }
+        }
+        if to_update.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        {
+            let mut upd =
+                tx.prepare_cached("UPDATE rejected_uploads SET message = ?1 WHERE id = ?2;")?;
+            for id in to_update {
+                updated +=
+                    upd.execute(params![crate::box_api::BOX_EDGE_WAF_BLOCKED_MESSAGE, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     // --- alert_incidents & alert_delivery_log ---
 
     /// Lock-free O(1) fast-path check returning `false` when zero open alert incidents and zero
@@ -688,8 +750,10 @@ impl StateStore {
             format_utc(now + Duration::seconds(update.effective_coalesce_secs() as i64));
 
         struct ExistingAlertIncidentRow {
+            kind: String,
             status: String,
             severity: String,
+            sync_root_id: Option<i64>,
             summary: String,
             details: String,
             snoozed_until: Option<String>,
@@ -700,19 +764,21 @@ impl StateStore {
 
         let existing: Option<ExistingAlertIncidentRow> = conn
             .query_row(
-                "SELECT status, severity, summary, details, snoozed_until, fingerprint, initial_notified_at, auto_quiet_after_initial
+                "SELECT kind, status, severity, sync_root_id, summary, details, snoozed_until, fingerprint, initial_notified_at, auto_quiet_after_initial
                  FROM alert_incidents WHERE incident_key = ?1;",
                 params![update.incident_key],
                 |r| {
                     Ok(ExistingAlertIncidentRow {
-                        status: r.get(0)?,
-                        severity: r.get(1)?,
-                        summary: r.get(2)?,
-                        details: r.get(3)?,
-                        snoozed_until: r.get(4)?,
-                        fingerprint: r.get(5)?,
-                        initial_notified_at: r.get(6)?,
-                        auto_quiet_after_initial: r.get::<_, i64>(7).unwrap_or(0) != 0,
+                        kind: r.get(0)?,
+                        status: r.get(1)?,
+                        severity: r.get(2)?,
+                        sync_root_id: r.get(3)?,
+                        summary: r.get(4)?,
+                        details: r.get(5)?,
+                        snoozed_until: r.get(6)?,
+                        fingerprint: r.get(7)?,
+                        initial_notified_at: r.get(8)?,
+                        auto_quiet_after_initial: r.get::<_, i64>(9).unwrap_or(0) != 0,
                     })
                 },
             )
@@ -758,6 +824,20 @@ impl StateStore {
                     && update.auto_quiet_after_initial
                     && prev.initial_notified_at.is_some()
                     && prev.snoozed_until.is_none();
+                let fingerprint_unchanged = match (&prev.fingerprint, &update.fingerprint) {
+                    (Some(old_fp), Some(new_fp)) => old_fp == new_fp,
+                    (None, None) | (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                };
+                let completely_unchanged = !wake_until_changed
+                    && !auto_quiet_existing
+                    && prev.kind == update.kind.as_str()
+                    && prev.severity == effective_sev.as_str()
+                    && prev.sync_root_id == update.sync_root_id
+                    && prev.summary == update.summary
+                    && prev.details == update.details
+                    && prev.auto_quiet_after_initial == update.auto_quiet_after_initial
+                    && fingerprint_unchanged;
                 if wake_until_changed {
                     conn.execute(
                         "UPDATE alert_incidents
@@ -815,7 +895,7 @@ impl StateStore {
                             auto_quiet_int,
                         ],
                     )?;
-                } else {
+                } else if !completely_unchanged {
                     conn.execute(
                         "UPDATE alert_incidents
                          SET kind = ?2,
@@ -1623,8 +1703,8 @@ impl StateStore {
         let mut retryable_targets: Vec<RetryableItemTarget> = Vec::new();
 
         for r in &rejected_uploads {
-            let is_naming_skip = r.reason.is_permanent_naming_skip();
-            if !is_naming_skip {
+            let is_permanent_skip = r.is_non_retryable_permanent_skip();
+            if !is_permanent_skip {
                 let key = (r.sync_root_id, r.rel_path.clone());
                 if retry_seen.insert(key) {
                     retryable_targets.push(RetryableItemTarget {
@@ -1637,13 +1717,13 @@ impl StateStore {
                 source: ActivityHistorySource::RejectedUpload,
                 source_id: format!("rejected:{}", r.id),
                 timestamp: r.updated_at.clone(),
-                level: if is_naming_skip {
+                level: if is_permanent_skip {
                     ActivityLevel::Warn
                 } else {
                     ActivityLevel::Error
                 },
                 category: format!("rejected:{}", r.reason.as_str()),
-                filter_bucket: if is_naming_skip {
+                filter_bucket: if is_permanent_skip {
                     ActivityHistoryFilter::Skipped
                 } else {
                     ActivityHistoryFilter::Errors
@@ -1651,8 +1731,8 @@ impl StateStore {
                 sync_root_id: Some(r.sync_root_id),
                 root_name: root_names.get(&r.sync_root_id).cloned(),
                 rel_path: Some(r.rel_path.clone()),
-                message: format!("[{}] {}", r.reason.short_label(), r.message),
-                retryable: !is_naming_skip,
+                message: format!("[{}] {}", r.display_short_label(), r.message),
+                retryable: !is_permanent_skip,
             });
         }
 

@@ -339,7 +339,7 @@ pub async fn run_watchdog_email_check(
         let _ = store.resolve_alert_incident(&unreachable_key, now);
     } else if verdict.exit_code == HEALTH_EXIT_DAEMON_UNREACHABLE {
         let status_cmd = if system_mode {
-            "openboxsync status --system"
+            "openboxsync --system status"
         } else {
             "openboxsync status"
         };

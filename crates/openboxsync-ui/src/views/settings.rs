@@ -1548,10 +1548,35 @@ fn render_system_backup_status_card_if_present(
                 (Some(done), _) if done > 0 => format!(" ({done})"),
                 _ => String::new(),
             };
-            let unit_suffix = match (sys_status.active_unit_completed, sys_status.active_unit_total)
-            {
-                (Some(done), Some(total)) if total > 0 => format!(" • Unit: {done}/{total}"),
-                (Some(done), _) if done > 0 => format!(" • Unit: {done}"),
+            let active_folder_detail = match (
+                sys_status.active_unit_name.as_deref(),
+                sys_status.active_unit_uploads.filter(|&u| u > 0),
+            ) {
+                (Some(unit), Some(uploads)) => Some(format!(
+                    "{} in {unit}",
+                    openboxsync_core::alerts::format_compact_count(uploads as u64)
+                )),
+                (Some(unit), None) => Some(unit.to_string()),
+                (None, Some(uploads)) => Some(format!(
+                    "{} uploaded",
+                    openboxsync_core::alerts::format_compact_count(uploads as u64)
+                )),
+                (None, None) => None,
+            };
+            let unit_suffix = match (
+                sys_status.active_unit_completed,
+                sys_status.active_unit_total,
+                active_folder_detail,
+            ) {
+                (Some(done), Some(total), Some(detail)) if total > 0 => {
+                    format!(" • {done}/{total} folders ({detail})")
+                }
+                (Some(done), Some(total), None) if total > 0 => {
+                    format!(" • {done}/{total} folders")
+                }
+                (Some(done), _, Some(detail)) if done > 0 => format!(" • {done} folders ({detail})"),
+                (Some(done), _, None) if done > 0 => format!(" • Unit: {done}"),
+                (_, _, Some(detail)) => format!(" • {detail}"),
                 _ => String::new(),
             };
             muted_text(
