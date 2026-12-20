@@ -7,6 +7,14 @@
 
 ---
 
+## [0.6.8] — Unreleased
+
+### Highlights
+- **One-Click `Copy Box Link` & `Open on Box Website` Across File Managers, CLI & GUI (`sharing.rs`, `daemon/sharing.rs`, `cli_share.rs`, `badges.rs`, `badges_windows.rs`, `openboxsync_badges.py`, `openboxsync-ui/src/views/{folders,settings}.rs`):** Added one-click **Copy Box Link** and **Open on Box Website** across all six supported file managers (KDE Plasma 6 Dolphin, GNOME Files/Nautilus, Cinnamon Nemo, MATE Caja, XFCE Thunar, and Windows File Explorer — upgrading menus from 6 to 8 items with automatic menu self-heal on launch), inside GUI **My Folders** and **Unsynced Box Folders Here**, and via CLI (`openboxsync share-link`, `openboxsync open-web`, `openboxsync share default-access`).
+- **0 B Online-Only Sharing, Surgical Upload-Before-Share & Generalized Per-User Capability Probing (`box_api.rs`, `daemon/sharing.rs`, `fuse_mount/{ops,manager}.rs`, `windows_cfapi/{provider,mod}.rs`):** Probes enabled Box root sharing policies asynchronously in the background on mount/connect (bounded concurrency, deduplicated by folder ID, in-memory only, zero SQLite bloat) with parent-folder capability fallback for files and 403 step-down safety (`open -> company -> collaborators`) that preserves existing links without ever weakening privacy. Resolves `OnlineOnly` items directly from in-memory metadata with **0 B** file-content download (automatically flushing dirty edits first), auto-uploads brand-new/edited local files and small new folders inline before creating a link (queueing large folder trees in the background while returning the folder link immediately), fast-guards Box root `"0"` ("All Files"), fails fast on ignored or out-of-root paths, generalizes Box web URLs across Standard (`app.box.com`), GovCloud (`app.box-gov.com`), and Custom domains (with `<= 5` tab-bomb protection), persists `default_shared_link_access` in SQLite `meta` + `AppConfigSnapshot`, and copies links via zero-GUI-bloat Linux (`wl-copy`, `qdbus6`/`qdbus`/pure-Rust `zbus` Klipper, `xclip`, `xsel`) and Windows (`OpenClipboard`/`SetClipboardData` + `clip.exe`) clipboard helpers.
+
+---
+
 ## [0.6.7] — 2026-12-17
 
 ### Highlights
