@@ -341,12 +341,98 @@ pub struct UploadOutcome {
     pub source_ino: Option<i64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RangeUploadRequest<'a> {
+    pub sync_root_id: i64,
+    /// Unique session key stored in `transfer_sessions.rel_path` (for resumable chunked parts).
+    pub session_rel_path: &'a str,
+    pub parent_folder_id: &'a str,
+    pub box_file_name: &'a str,
+    pub existing_file_id: Option<&'a str>,
+    pub if_match_etag: Option<&'a str>,
+    pub local_path: &'a Path,
+    pub range_offset: u64,
+    pub range_len: u64,
+    pub expected_source_size: u64,
+    pub expected_source_mtime_ns: Option<i64>,
+    pub expected_source_dev: Option<i64>,
+    pub expected_source_ino: Option<i64>,
+    pub content_modified_at: Option<&'a str>,
+}
+
+pub struct RangeUploadOutcome {
+    pub entry: BoxEntry,
+    pub used_chunked: bool,
+    pub resumed_session: bool,
+    pub total_parts: usize,
+    pub parts_reused: usize,
+    pub parts_uploaded: usize,
+    pub part_sha1_hex: String,
+    pub part_sha256_hex: String,
+    /// Advanced whole-file SHA-256 context when one was supplied and streamed sequentially in
+    /// order; `None` if no context was supplied or if a non-sequential resumed/`/plan` path ran.
+    pub whole_sha256_ctx: Option<RingDigestContext>,
+}
+
+impl std::fmt::Debug for RangeUploadOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RangeUploadOutcome")
+            .field("entry", &self.entry)
+            .field("used_chunked", &self.used_chunked)
+            .field("resumed_session", &self.resumed_session)
+            .field("total_parts", &self.total_parts)
+            .field("parts_reused", &self.parts_reused)
+            .field("parts_uploaded", &self.parts_uploaded)
+            .field("part_sha1_hex", &self.part_sha1_hex)
+            .field("part_sha256_hex", &self.part_sha256_hex)
+            .field("whole_sha256_ctx_present", &self.whole_sha256_ctx.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-struct SourceFileSnapshot {
-    size: u64,
-    mtime_ns: Option<i64>,
-    dev: Option<i64>,
-    ino: Option<i64>,
+struct ChunkedUploadTarget<'a> {
+    sync_root_id: i64,
+    session_rel_path: &'a str,
+    parent_folder_id: &'a str,
+    box_file_name: &'a str,
+    existing_file_id: Option<&'a str>,
+    if_match_etag: Option<&'a str>,
+    local_path: &'a Path,
+    range_offset: u64,
+    range_len: u64,
+    content_modified_at: Option<&'a str>,
+    compute_sha256: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SourceFileSnapshot {
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: Option<i64>,
+    pub(crate) dev: Option<i64>,
+    pub(crate) ino: Option<i64>,
+}
+
+fn verify_source_snapshot_matches(
+    actual: SourceFileSnapshot,
+    expected: SourceFileSnapshot,
+    rel_path: &str,
+    context: &str,
+) -> Result<(), TransferError> {
+    let unchanged = actual.size == expected.size
+        && actual.mtime_ns == expected.mtime_ns
+        && (expected.dev.is_none() || actual.dev == expected.dev)
+        && (expected.ino.is_none() || actual.ino == expected.ino);
+    if !unchanged {
+        return Err(TransferError::LocalFileChangedDuringTransfer {
+            rel_path: rel_path.to_string(),
+            detail: format!(
+                "{context} (before={}B/{:?}, after={}B/{:?})",
+                expected.size, expected.mtime_ns, actual.size, actual.mtime_ns
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Minimum file size (`256 MiB`) above which coarse 25% chunk-progress lines are emitted at `INFO`
@@ -367,6 +453,18 @@ struct StdFileDontNeedGuard(std::fs::File);
 impl Drop for StdFileDontNeedGuard {
     fn drop(&mut self) {
         advise_std_file_dontneed(&self.0, 0, 0);
+    }
+}
+
+struct RangeDontNeedGuard {
+    file: std::fs::File,
+    offset: u64,
+    len: u64,
+}
+
+impl Drop for RangeDontNeedGuard {
+    fn drop(&mut self) {
+        advise_std_file_dontneed(&self.file, self.offset, self.len);
     }
 }
 
@@ -431,7 +529,9 @@ fn advise_tokio_file_dontneed(file: &tokio::fs::File, offset: u64, len: u64) {
 /// Opens a regular local file synchronously without following symlinks (`O_NOFOLLOW` on Unix),
 /// verifies the opened descriptor refers to a regular file, and captures its `SourceFileSnapshot`
 /// in one `fstat` call.
-fn open_regular_std_file_nofollow(path: &Path) -> io::Result<(std::fs::File, SourceFileSnapshot)> {
+pub(crate) fn open_regular_std_file_nofollow(
+    path: &Path,
+) -> io::Result<(std::fs::File, SourceFileSnapshot)> {
     let lmeta = fs::symlink_metadata(path)?;
     if !lmeta.file_type().is_file() {
         return Err(io::Error::new(
@@ -584,7 +684,7 @@ async fn snapshot_open_file(file: &tokio::fs::File, path: &Path) -> io::Result<S
     })
 }
 
-async fn check_local_path_unchanged_before_commit(
+pub(crate) async fn check_local_path_unchanged_before_commit(
     local_os_path: &Path,
     rel_path: &str,
     expected: SourceFileSnapshot,
@@ -732,7 +832,7 @@ impl FastSha512 {
     }
 }
 
-fn check_std_file_unchanged(
+pub(crate) fn check_std_file_unchanged(
     file: &std::fs::File,
     rel_path: &str,
     expected: SourceFileSnapshot,
@@ -750,6 +850,40 @@ fn check_std_file_unchanged(
         });
     }
     Ok(())
+}
+
+/// Computes whole-file SHA-256 (`lowercase hex`) and byte length using bounded streaming reads,
+/// `O_NOFOLLOW`, `to_os_fs_path`, and `POSIX_FADV_SEQUENTIAL | POSIX_FADV_DONTNEED` off the Tokio
+/// async runtime thread pool.
+pub async fn compute_file_sha256_streaming(
+    path: &Path,
+    buffer_bytes: usize,
+) -> Result<(String, u64), TransferError> {
+    let os_path = to_os_fs_path(path);
+    let buf_len = buffer_bytes.max(4096);
+    tokio::task::spawn_blocking(move || {
+        let (file, _) = open_regular_std_file_nofollow(&os_path)?;
+        let mut guard = StdFileDontNeedGuard(file);
+        let std_file = &mut guard.0;
+        advise_std_file_sequential(std_file);
+        let mut buf = vec![0u8; buf_len];
+        let mut hasher = RingDigestContext::new(&ring_digest::SHA256);
+        let mut total = 0u64;
+        loop {
+            let n = std_file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            advise_std_file_dontneed(std_file, total, n as u64);
+            total = total.saturating_add(n as u64);
+        }
+        drop(guard);
+        let digest = hasher.finish();
+        Ok((hex::encode(digest.as_ref()), total))
+    })
+    .await
+    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))?
 }
 
 /// Computes whole-file SHA-1 (`hex`, `base64`) and size using bounded streaming reads.
@@ -798,25 +932,33 @@ async fn hash_file_parts_streaming_with_options(
 ) -> Result<FileHashManifest, TransferError> {
     let mut file = tokio::fs::File::open(path).await?;
     let snap = snapshot_open_file(&file, path).await?;
-    hash_open_file_parts_streaming_with_options(
+    let (manifest, _) = hash_open_file_parts_streaming_with_options(
         &mut file,
         &path.to_string_lossy(),
         snap,
+        0,
+        snap.size,
         part_size,
         buf_size,
         compute_sha512,
+        false,
     )
-    .await
+    .await?;
+    Ok(manifest)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn hash_open_file_parts_streaming_with_options(
     file: &mut tokio::fs::File,
     rel_path: &str,
     expected: SourceFileSnapshot,
+    range_offset: u64,
+    range_len: u64,
     part_size: u64,
     buf_size: usize,
     compute_sha512: bool,
-) -> Result<FileHashManifest, TransferError> {
+    compute_sha256: bool,
+) -> Result<(FileHashManifest, Option<String>), TransferError> {
     if part_size == 0 {
         return Err(TransferError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -824,14 +966,16 @@ async fn hash_open_file_parts_streaming_with_options(
         )));
     }
 
-    file.seek(SeekFrom::Start(0)).await?;
+    let is_full_file = range_offset == 0 && range_len == expected.size;
+    file.seek(SeekFrom::Start(range_offset)).await?;
     check_open_file_unchanged(file, rel_path, expected).await?;
     advise_tokio_file_sequential(file);
-    let total_size = expected.size;
+    let total_size = range_len;
     let chunk_buf_len = buf_size.max(4096);
     let mut buf = vec![0u8; chunk_buf_len];
 
     let mut file_sha1 = FastSha1::new();
+    let mut range_sha256 = compute_sha256.then(|| RingDigestContext::new(&ring_digest::SHA256));
     let mut parts = Vec::new();
     let mut offset = 0u64;
 
@@ -846,18 +990,26 @@ async fn hash_open_file_parts_streaming_with_options(
             let n = match file.read(&mut buf[..to_read]).await {
                 Ok(n) => n,
                 Err(err) => {
-                    advise_tokio_file_dontneed(file, 0, 0);
+                    advise_tokio_file_dontneed(
+                        file,
+                        if is_full_file { 0 } else { range_offset },
+                        if is_full_file { 0 } else { range_len },
+                    );
                     return Err(TransferError::Io(err));
                 }
             };
             if n == 0 {
-                advise_tokio_file_dontneed(file, 0, 0);
+                advise_tokio_file_dontneed(
+                    file,
+                    if is_full_file { 0 } else { range_offset },
+                    if is_full_file { 0 } else { range_len },
+                );
                 return Err(TransferError::LocalFileChangedDuringTransfer {
                     rel_path: rel_path.to_string(),
                     detail: format!(
                         "file truncated while hashing at offset {} (expected {} bytes)",
-                        offset + (this_part_len - remaining),
-                        total_size
+                        range_offset + offset + (this_part_len - remaining),
+                        expected.size
                     ),
                 });
             }
@@ -866,9 +1018,12 @@ async fn hash_open_file_parts_streaming_with_options(
             if let Some(ref mut sha512) = part_sha512 {
                 sha512.update(&buf[..n]);
             }
+            if let Some(ref mut sha256) = range_sha256 {
+                sha256.update(&buf[..n]);
+            }
             remaining -= n as u64;
         }
-        advise_tokio_file_dontneed(file, offset, this_part_len);
+        advise_tokio_file_dontneed(file, range_offset + offset, this_part_len);
 
         let p_sha1 = part_sha1.finalize();
         let sha512_hex = part_sha512
@@ -885,17 +1040,25 @@ async fn hash_open_file_parts_streaming_with_options(
     }
 
     // Drop any trailing unaligned or kernel-readahead pages before returning.
-    advise_tokio_file_dontneed(file, 0, 0);
+    advise_tokio_file_dontneed(
+        file,
+        if is_full_file { 0 } else { range_offset },
+        if is_full_file { 0 } else { range_len },
+    );
     check_open_file_unchanged(file, rel_path, expected).await?;
 
     let f_sha1 = file_sha1.finalize();
-    Ok(FileHashManifest {
-        total_size,
-        part_size,
-        file_sha1_base64: BASE64.encode(f_sha1.as_ref()),
-        file_sha1_hex: hex::encode(f_sha1.as_ref()),
-        parts,
-    })
+    let sha256_hex = range_sha256.map(|h| hex::encode(h.finish().as_ref()));
+    Ok((
+        FileHashManifest {
+            total_size,
+            part_size,
+            file_sha1_base64: BASE64.encode(f_sha1.as_ref()),
+            file_sha1_hex: hex::encode(f_sha1.as_ref()),
+            parts,
+        },
+        sha256_hex,
+    ))
 }
 
 /// Uploads a local file using direct upload (`< threshold`) or chunked `/plan` delta upload (`>= threshold`).
@@ -1028,18 +1191,335 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
         }
     };
 
-    upload_file_chunked_delta(
+    let target = ChunkedUploadTarget {
+        sync_root_id: req.sync_root_id,
+        session_rel_path: req.rel_path,
+        parent_folder_id: req.parent_folder_id,
+        box_file_name: file_name,
+        existing_file_id: req.existing_file_id,
+        if_match_etag: req.if_match_etag,
+        local_path: req.local_path,
+        range_offset: 0,
+        range_len: pre_snap.size,
+        content_modified_at: req.content_modified_at,
+        compute_sha256: false,
+    };
+    let chunked = upload_target_chunked_delta(
+        client, store, store_arc, &target, file, pre_snap, config, None, None,
+    )
+    .await?;
+
+    let activity = NewActivityEntry {
+        level: ActivityLevel::Info,
+        category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
+        sync_root_id: Some(req.sync_root_id),
+        box_id: Some(chunked.entry.id.clone()),
+        rel_path: Some(req.rel_path.to_string()),
+        message: format!(
+            "Uploaded '{}' ({})",
+            req.rel_path,
+            format_human_bytes(pre_snap.size)
+        ),
+        details_json: Some(
+            serde_json::json!({
+                "size": pre_snap.size,
+                "chunked": true,
+                "version_update": req.existing_file_id.is_some()
+            })
+            .to_string(),
+        ),
+    };
+    if log_activity_inline {
+        let _ = store.log_activity(&activity);
+    }
+    Ok((
+        UploadOutcome {
+            entry: chunked.entry,
+            used_chunked: true,
+            resumed_session: chunked.resumed_session,
+            total_parts: chunked.total_parts,
+            parts_reused: chunked.parts_reused,
+            parts_uploaded: chunked.parts_uploaded,
+            file_sha1_hex: chunked.range_sha1_hex,
+            source_size: pre_snap.size,
+            source_mtime_ns: pre_snap.mtime_ns,
+            source_dev: pre_snap.dev,
+            source_ino: pre_snap.ino,
+        },
+        activity,
+    ))
+}
+
+/// Streams strictly `[req.range_offset .. req.range_offset + req.range_len]` directly from an
+/// open `O_NOFOLLOW` local file descriptor (`0 B` temporary disk files) into Box using either
+/// single-shot multipart upload (`< chunked_threshold_bytes`) or a resumable Box Upload Session
+/// (`>= chunked_threshold_bytes`).
+///
+/// Computes both SHA-1 and SHA-256 of the uploaded byte range inline in the same single disk pass,
+/// continuously verifies `req`'s source snapshot against mid-transfer mutations, and optionally
+/// threads a running `whole_sha256_ctx` across sequential ranges so uninterrupted multi-part
+/// backups hash the whole file in `1.0x` read I/O.
+pub async fn upload_file_range_smart(
+    client: &BoxApiClient,
+    store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
+    req: &RangeUploadRequest<'_>,
+    config: &TransferConfig,
+    whole_sha256_ctx: Option<RingDigestContext>,
+) -> Result<RangeUploadOutcome, TransferError> {
+    let (outcome, _) = upload_file_range_smart_with_hashers(
         client,
         store,
         store_arc,
         req,
-        file_name,
-        file,
+        config,
+        whole_sha256_ctx,
+        None,
+    )
+    .await?;
+    Ok(outcome)
+}
+
+pub(crate) async fn upload_file_range_smart_with_hashers(
+    client: &BoxApiClient,
+    store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
+    req: &RangeUploadRequest<'_>,
+    config: &TransferConfig,
+    whole_sha256_ctx: Option<RingDigestContext>,
+    whole_sha1_ctx: Option<RingDigestContext>,
+) -> Result<(RangeUploadOutcome, Option<RingDigestContext>), TransferError> {
+    if req.range_len == 0 {
+        return Err(TransferError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "range_len must be > 0",
+        )));
+    }
+    let Some(range_end) = req.range_offset.checked_add(req.range_len) else {
+        return Err(TransferError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "byte range overflow",
+        )));
+    };
+    if range_end > req.expected_source_size {
+        return Err(TransferError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "byte range {}..{} exceeds source file size {}",
+                req.range_offset, range_end, req.expected_source_size
+            ),
+        )));
+    }
+
+    // Fast-fail strictly against `range_len` (NOT full source file size!) so oversized split
+    // sources are never falsely rejected while parts exceeding the known account cap still fail
+    // fast without burning API calls.
+    if let Some(limit) = client.cached_max_upload_size_bytes().filter(|&l| l > 0) {
+        if req.range_len > limit {
+            return Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
+                status: 413,
+                code: Some("file_size_limit_exceeded".to_string()),
+                message: format!(
+                    "Split part size ({}) exceeds Box account single-file upload limit ({})",
+                    format_human_bytes(req.range_len),
+                    format_human_bytes(limit)
+                ),
+                request_id: None,
+            }));
+        }
+    }
+
+    let pre_snap = SourceFileSnapshot {
+        size: req.expected_source_size,
+        mtime_ns: req.expected_source_mtime_ns,
+        dev: req.expected_source_dev,
+        ino: req.expected_source_ino,
+    };
+    let local_os_path = to_os_fs_path(req.local_path);
+    let session_rel_owned = req.session_rel_path.to_string();
+    let range_offset = req.range_offset;
+    let range_len = req.range_len;
+
+    if range_len < config.chunked_threshold_bytes {
+        let len_usize = usize::try_from(range_len).map_err(|_| {
+            TransferError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "single-shot range exceeds addressable memory",
+            ))
+        })?;
+        let (bytes, part_sha1_hex, part_sha256_hex, next_w256, next_w1) =
+            tokio::task::spawn_blocking(move || -> Result<_, TransferError> {
+                let (file, opened_snap) = open_regular_std_file_nofollow(&local_os_path)?;
+                verify_source_snapshot_matches(
+                    opened_snap,
+                    pre_snap,
+                    &session_rel_owned,
+                    "source file changed before range read",
+                )?;
+                let mut guard = RangeDontNeedGuard {
+                    file,
+                    offset: range_offset,
+                    len: range_len,
+                };
+                let std_file = &mut guard.file;
+                if range_len >= 256 * 1024 {
+                    advise_std_file_sequential(std_file);
+                }
+                std_file.seek(SeekFrom::Start(range_offset))?;
+                let mut raw = if len_usize >= MIN_POOLED_CHUNK_BUFFER_BYTES {
+                    take_chunk_buffer_from_pool(len_usize)
+                } else {
+                    vec![0u8; len_usize]
+                };
+                let mut filled = 0usize;
+                while filled < raw.len() {
+                    match std_file.read(&mut raw[filled..])? {
+                        0 => {
+                            return Err(TransferError::LocalFileChangedDuringTransfer {
+                                rel_path: session_rel_owned,
+                                detail: format!(
+                                    "file truncated while reading range at offset {} (expected {} bytes)",
+                                    range_offset + filled as u64,
+                                    pre_snap.size
+                                ),
+                            });
+                        }
+                        n => filled += n,
+                    }
+                }
+                check_std_file_unchanged(std_file, &session_rel_owned, pre_snap)?;
+                drop(guard);
+
+                let part_sha1_hex = hex::encode(FastSha1::digest(&raw).as_ref());
+                let part_sha256_hex =
+                    hex::encode(ring_digest::digest(&ring_digest::SHA256, &raw).as_ref());
+                let mut w256 = whole_sha256_ctx;
+                if let Some(ref mut ctx) = w256 {
+                    ctx.update(&raw);
+                }
+                let mut w1 = whole_sha1_ctx;
+                if let Some(ref mut ctx) = w1 {
+                    ctx.update(&raw);
+                }
+                Ok((Bytes::from(raw), part_sha1_hex, part_sha256_hex, w256, w1))
+            })
+            .await
+            .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+
+        let recycle_handle = (bytes.len() >= MIN_POOLED_CHUNK_BUFFER_BYTES).then(|| bytes.clone());
+        let upload_res = match req.existing_file_id {
+            Some(file_id) => {
+                client
+                    .upload_file_version(
+                        file_id,
+                        req.box_file_name,
+                        bytes,
+                        req.if_match_etag,
+                        req.content_modified_at,
+                    )
+                    .await
+            }
+            None => {
+                client
+                    .upload_new_file(
+                        req.parent_folder_id,
+                        req.box_file_name,
+                        bytes,
+                        req.content_modified_at,
+                    )
+                    .await
+            }
+        };
+        if let Some(handle) = recycle_handle {
+            recycle_chunk_bytes_to_pool(handle);
+        }
+        let entry = upload_res?;
+        return Ok((
+            RangeUploadOutcome {
+                entry,
+                used_chunked: false,
+                resumed_session: false,
+                total_parts: 1,
+                parts_reused: 0,
+                parts_uploaded: 1,
+                part_sha1_hex,
+                part_sha256_hex,
+                whole_sha256_ctx: next_w256,
+            },
+            next_w1,
+        ));
+    }
+
+    let std_file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, TransferError> {
+        let (file, opened_snap) = open_regular_std_file_nofollow(&local_os_path)?;
+        verify_source_snapshot_matches(
+            opened_snap,
+            pre_snap,
+            &session_rel_owned,
+            "source file changed before chunked range upload",
+        )?;
+        Ok(file)
+    })
+    .await
+    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+
+    let target = ChunkedUploadTarget {
+        sync_root_id: req.sync_root_id,
+        session_rel_path: req.session_rel_path,
+        parent_folder_id: req.parent_folder_id,
+        box_file_name: req.box_file_name,
+        existing_file_id: req.existing_file_id,
+        if_match_etag: req.if_match_etag,
+        local_path: req.local_path,
+        range_offset,
+        range_len,
+        content_modified_at: req.content_modified_at,
+        compute_sha256: true,
+    };
+    let chunked = upload_target_chunked_delta(
+        client,
+        store,
+        store_arc,
+        &target,
+        tokio::fs::File::from_std(std_file),
         pre_snap,
         config,
-        log_activity_inline,
+        whole_sha256_ctx,
+        whole_sha1_ctx,
     )
-    .await
+    .await?;
+
+    let part_sha256_hex = chunked.range_sha256_hex.ok_or_else(|| {
+        TransferError::Io(io::Error::other(
+            "chunked range upload completed without producing part SHA-256",
+        ))
+    })?;
+    Ok((
+        RangeUploadOutcome {
+            entry: chunked.entry,
+            used_chunked: true,
+            resumed_session: chunked.resumed_session,
+            total_parts: chunked.total_parts,
+            parts_reused: chunked.parts_reused,
+            parts_uploaded: chunked.parts_uploaded,
+            part_sha1_hex: chunked.range_sha1_hex,
+            part_sha256_hex,
+            whole_sha256_ctx: chunked.whole_sha256_ctx,
+        },
+        chunked.whole_sha1_ctx,
+    ))
+}
+
+struct ChunkedDeltaResult {
+    entry: BoxEntry,
+    resumed_session: bool,
+    total_parts: usize,
+    parts_reused: usize,
+    parts_uploaded: usize,
+    range_sha1_hex: String,
+    range_sha256_hex: Option<String>,
+    whole_sha256_ctx: Option<RingDigestContext>,
+    whole_sha1_ctx: Option<RingDigestContext>,
 }
 
 async fn delete_transfer_session_maybe_async(
@@ -1064,7 +1544,7 @@ async fn delete_transfer_session_maybe_async(
 async fn persist_upload_session_maybe_async(
     store: &StateStore,
     store_arc: Option<&Arc<StateStore>>,
-    req: &UploadRequest<'_>,
+    target: &ChunkedUploadTarget<'_>,
     session_id: &str,
     total_size: u64,
     part_size: u64,
@@ -1074,7 +1554,7 @@ async fn persist_upload_session_maybe_async(
     now: DateTime<Utc>,
 ) -> Result<(), TransferError> {
     let row = build_transfer_session_row(
-        req, session_id, total_size, part_size, endpoints, part_map, expires_at, now,
+        target, session_id, total_size, part_size, endpoints, part_map, expires_at, now,
     )?;
     if let Some(arc) = store_arc {
         let st = Arc::clone(arc);
@@ -1101,41 +1581,38 @@ async fn abort_and_cleanup_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upload_file_chunked_delta(
+async fn upload_target_chunked_delta(
     client: &BoxApiClient,
     store: &StateStore,
     store_arc: Option<&Arc<StateStore>>,
-    req: &UploadRequest<'_>,
-    file_name: &str,
+    target: &ChunkedUploadTarget<'_>,
     file: tokio::fs::File,
     pre_snap: SourceFileSnapshot,
     config: &TransferConfig,
-    log_activity_inline: bool,
-) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
-    let total_size = pre_snap.size;
+    initial_whole_sha256_ctx: Option<RingDigestContext>,
+    initial_whole_sha1_ctx: Option<RingDigestContext>,
+) -> Result<ChunkedDeltaResult, TransferError> {
+    let total_size = target.range_len;
+    let is_full_file = target.range_offset == 0 && target.range_len == pre_snap.size;
     let mut initial_file_opt = Some(file);
 
     for fresh_attempt in 0..=MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT {
         let mut file = match initial_file_opt.take() {
             Some(f) => f,
             None => {
-                let reopen_path = to_os_fs_path(req.local_path);
-                let rel_owned = req.rel_path.to_string();
+                let reopen_path = to_os_fs_path(target.local_path);
+                let rel_owned = target.session_rel_path.to_string();
                 let (std_file, reopened_snap) = tokio::task::spawn_blocking(move || {
                     open_regular_std_file_nofollow(&reopen_path)
                 })
                 .await
                 .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
-                let unchanged = reopened_snap.size == pre_snap.size
-                    && reopened_snap.mtime_ns == pre_snap.mtime_ns
-                    && (pre_snap.dev.is_none() || reopened_snap.dev == pre_snap.dev)
-                    && (pre_snap.ino.is_none() || reopened_snap.ino == pre_snap.ino);
-                if !unchanged {
-                    return Err(TransferError::LocalFileChangedDuringTransfer {
-                        rel_path: rel_owned,
-                        detail: "local file changed before fresh upload session retry".to_string(),
-                    });
-                }
+                verify_source_snapshot_matches(
+                    reopened_snap,
+                    pre_snap,
+                    &rel_owned,
+                    "local file changed before fresh upload session retry",
+                )?;
                 tokio::fs::File::from_std(std_file)
             }
         };
@@ -1143,8 +1620,7 @@ async fn upload_file_chunked_delta(
         let now = Utc::now();
         let session_started = tokio::time::Instant::now();
         let (session_id, part_size, endpoints, expires_at, mut resumed_parts, resumed_session) =
-            resolve_or_create_upload_session(client, store, req, file_name, total_size, now)
-                .await?;
+            resolve_or_create_upload_session(client, store, target, total_size, now).await?;
         let mut persisted_in_db = resumed_session;
 
         let effective_concurrency =
@@ -1152,7 +1628,7 @@ async fn upload_file_chunked_delta(
         // Box returns `session_endpoints.plan` even on brand-new file upload sessions where no
         // prior Box file version exists to delta-reuse. Restrict `/plan` strictly to existing-file
         // version updates so brand-new large files always stream in a single sequential pass.
-        let plan_url = if config.enable_delta_plan && req.existing_file_id.is_some() {
+        let plan_url = if config.enable_delta_plan && target.existing_file_id.is_some() {
             endpoints.plan.clone().or_else(|| {
                 Some(format!(
                     "{}/api/2.0/files/upload_sessions/{session_id}/plan",
@@ -1167,17 +1643,20 @@ async fn upload_file_chunked_delta(
         let mut parts_reused = 0usize;
         let mut parts_uploaded: usize;
         let manifest: FileHashManifest;
+        let range_sha256_hex: Option<String>;
+        let advanced_whole_sha256: Option<RingDigestContext>;
+        let advanced_whole_sha1: Option<RingDigestContext>;
         let total_parts: usize;
 
         if plan_url.is_none() && resumed_parts.is_empty() && total_size > 0 && part_size > 0 {
-            // Single-pass streaming upload for brand-new large files: reads each chunk sequentially
-            // once from the already-opened FD, updates whole-file SHA-1 incrementally without unused
-            // SHA-512, verifies the source file did not mutate in-place between chunks, and starts
-            // uploading part 0 immediately with bounded in-flight memory (<= 32 MiB).
+            // Single-pass streaming upload for brand-new large files / split parts: reads each
+            // chunk sequentially once from the already-opened FD, updates whole-range SHA-1 (and
+            // optional SHA-256 / running whole-file SHA-256) incrementally, verifies the source
+            // file did not mutate in-place between chunks, and starts uploading part 0 immediately.
             total_parts = total_size.div_ceil(part_size) as usize;
             parts_uploaded = total_parts;
             tracing::info!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 session_id = %session_id,
                 total_size,
                 part_size,
@@ -1189,11 +1668,15 @@ async fn upload_file_chunked_delta(
                 single_pass = true,
                 "starting chunked Box upload session"
             );
+            // Clone running whole-file contexts per fresh-session attempt so a retry never
+            // double-feeds bytes into the caller's hasher.
+            let attempt_w256 = initial_whole_sha256_ctx.clone();
+            let attempt_w1 = initial_whole_sha1_ctx.clone();
             match upload_parts_single_pass_streaming(
                 client,
                 store,
                 store_arc,
-                req,
+                target,
                 file,
                 pre_snap,
                 &session_id,
@@ -1205,16 +1688,21 @@ async fn upload_file_chunked_delta(
                 session_started,
                 &mut persisted_in_db,
                 &mut part_map,
+                attempt_w256,
+                attempt_w1,
             )
             .await?
             {
-                SinglePassLoopOutcome::Completed(m) => {
-                    manifest = m;
+                SinglePassLoopOutcome::Completed(completed) => {
+                    manifest = completed.manifest;
+                    range_sha256_hex = completed.range_sha256_hex;
+                    advanced_whole_sha256 = completed.whole_sha256_ctx;
+                    advanced_whole_sha1 = completed.whole_sha1_ctx;
                 }
                 SinglePassLoopOutcome::NeedsFreshSession(conflict_err) => {
                     if fresh_attempt < MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT {
                         tracing::warn!(
-                            rel_path = req.rel_path,
+                            rel_path = target.session_rel_path,
                             session_id = %session_id,
                             fresh_attempt = fresh_attempt + 1,
                             max_fresh_retries = MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT,
@@ -1227,17 +1715,20 @@ async fn upload_file_chunked_delta(
                 }
             }
         } else {
-            manifest = match hash_open_file_parts_streaming_with_options(
+            let (m, s256) = match hash_open_file_parts_streaming_with_options(
                 &mut file,
-                req.rel_path,
+                target.session_rel_path,
                 pre_snap,
+                target.range_offset,
+                total_size,
                 part_size,
                 config.hash_buffer_bytes,
                 plan_url.is_some(),
+                target.compute_sha256,
             )
             .await
             {
-                Ok(m) => m,
+                Ok(pair) => pair,
                 Err(err) if err.is_skippable_local_source_error() => {
                     abort_and_cleanup_session(
                         client,
@@ -1252,6 +1743,12 @@ async fn upload_file_chunked_delta(
                 }
                 Err(err) => return Err(err),
             };
+            manifest = m;
+            range_sha256_hex = s256;
+            // Non-sequential `/plan` or resumed path: return `None` so caller knows to hash whole
+            // file if needed.
+            advanced_whole_sha256 = None;
+            advanced_whole_sha1 = None;
             #[cfg(not(target_os = "linux"))]
             drop(file);
             total_parts = manifest.parts.len();
@@ -1311,7 +1808,7 @@ async fn upload_file_chunked_delta(
             // byte budget so large 32/64 MiB parts finish and checkpoint cleanly without uplink starvation.
             parts_uploaded = misses_to_upload.len();
             tracing::info!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 session_id = %session_id,
                 total_size,
                 part_size,
@@ -1329,7 +1826,7 @@ async fn upload_file_chunked_delta(
                     client,
                     store,
                     store_arc,
-                    req,
+                    target,
                     pre_snap,
                     &session_id,
                     total_size,
@@ -1348,9 +1845,13 @@ async fn upload_file_chunked_delta(
                 #[cfg(target_os = "linux")]
                 {
                     // All concurrent part readers have finished; evict any kernel readahead or
-                    // previously locked pages across the full inode so multi-part uploads leave 0 B
-                    // pinned in `inactive_file`.
-                    advise_tokio_file_dontneed(&file, 0, 0);
+                    // previously locked pages across the read range so multi-part uploads leave
+                    // 0 B pinned in `inactive_file`.
+                    advise_tokio_file_dontneed(
+                        &file,
+                        if is_full_file { 0 } else { target.range_offset },
+                        if is_full_file { 0 } else { total_size },
+                    );
                     drop(file);
                 }
                 match res? {
@@ -1358,7 +1859,7 @@ async fn upload_file_chunked_delta(
                     MissingPartsLoopOutcome::NeedsFreshSession(conflict_err) => {
                         if fresh_attempt < MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT {
                             tracing::warn!(
-                                rel_path = req.rel_path,
+                                rel_path = target.session_rel_path,
                                 session_id = %session_id,
                                 fresh_attempt = fresh_attempt + 1,
                                 max_fresh_retries = MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT,
@@ -1373,7 +1874,11 @@ async fn upload_file_chunked_delta(
             } else {
                 #[cfg(target_os = "linux")]
                 {
-                    advise_tokio_file_dontneed(&file, 0, 0);
+                    advise_tokio_file_dontneed(
+                        &file,
+                        if is_full_file { 0 } else { target.range_offset },
+                        if is_full_file { 0 } else { total_size },
+                    );
                     drop(file);
                 }
             }
@@ -1383,10 +1888,14 @@ async fn upload_file_chunked_delta(
         // pre-commit check against the local path so mutations or truncations occurring while the
         // final part HTTP PUTs were in flight abort the session instead of committing stale bytes.
         let ordered_parts: Vec<UploadedPart> = part_map.values().cloned().collect();
-        validate_part_coverage(req.rel_path, total_size, &ordered_parts)?;
-        let local_os_path = to_os_fs_path(req.local_path);
-        if let Err(err) =
-            check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await
+        validate_part_coverage(target.session_rel_path, total_size, &ordered_parts)?;
+        let local_os_path = to_os_fs_path(target.local_path);
+        if let Err(err) = check_local_path_unchanged_before_commit(
+            &local_os_path,
+            target.session_rel_path,
+            pre_snap,
+        )
+        .await
         {
             if err.is_skippable_local_source_error() {
                 abort_and_cleanup_session(
@@ -1407,8 +1916,8 @@ async fn upload_file_chunked_delta(
                 &endpoints.commit,
                 &ordered_parts,
                 &manifest.file_sha1_base64,
-                req.if_match_etag,
-                req.content_modified_at,
+                target.if_match_etag,
+                target.content_modified_at,
             )
             .await
         {
@@ -1421,8 +1930,7 @@ async fn upload_file_chunked_delta(
             {
                 if let Some(reconciled) = reconcile_committed_session_entry(
                     client,
-                    req,
-                    file_name,
+                    target,
                     total_size,
                     &manifest.file_sha1_hex,
                 )
@@ -1445,7 +1953,7 @@ async fn upload_file_chunked_delta(
                         let _ = persist_upload_session_maybe_async(
                             store,
                             store_arc,
-                            req,
+                            target,
                             &session_id,
                             total_size,
                             part_size,
@@ -1474,8 +1982,7 @@ async fn upload_file_chunked_delta(
             Err(BoxApiError::NotFound(msg)) => {
                 if let Some(reconciled) = reconcile_committed_session_entry(
                     client,
-                    req,
-                    file_name,
+                    target,
                     total_size,
                     &manifest.file_sha1_hex,
                 )
@@ -1505,8 +2012,7 @@ async fn upload_file_chunked_delta(
             {
                 if let Some(reconciled) = reconcile_committed_session_entry(
                     client,
-                    req,
-                    file_name,
+                    target,
                     total_size,
                     &manifest.file_sha1_hex,
                 )
@@ -1518,7 +2024,7 @@ async fn upload_file_chunked_delta(
                         let _ = persist_upload_session_maybe_async(
                             store,
                             store_arc,
-                            req,
+                            target,
                             &session_id,
                             total_size,
                             part_size,
@@ -1535,7 +2041,7 @@ async fn upload_file_chunked_delta(
             Err(api_err) if is_commit_parts_mismatch_error(&api_err) => {
                 let list_url = effective_list_parts_url(client, &endpoints, &session_id);
                 tracing::warn!(
-                    rel_path = req.rel_path,
+                    rel_path = target.session_rel_path,
                     session_id = %session_id,
                     error = %api_err,
                     "Box rejected upload commit due to mismatched part IDs; refreshing authoritative server parts list and retrying commit"
@@ -1557,7 +2063,7 @@ async fn upload_file_chunked_delta(
                             let _ = persist_upload_session_maybe_async(
                                 store,
                                 store_arc,
-                                req,
+                                target,
                                 &session_id,
                                 total_size,
                                 part_size,
@@ -1585,7 +2091,7 @@ async fn upload_file_chunked_delta(
                 persist_upload_session_maybe_async(
                     store,
                     store_arc,
-                    req,
+                    target,
                     &session_id,
                     total_size,
                     part_size,
@@ -1609,7 +2115,7 @@ async fn upload_file_chunked_delta(
                         client,
                         store,
                         store_arc,
-                        req,
+                        target,
                         pre_snap,
                         &session_id,
                         total_size,
@@ -1630,7 +2136,7 @@ async fn upload_file_chunked_delta(
                         MissingPartsLoopOutcome::NeedsFreshSession(conflict_err) => {
                             if fresh_attempt < MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT {
                                 tracing::warn!(
-                                    rel_path = req.rel_path,
+                                    rel_path = target.session_rel_path,
                                     session_id = %session_id,
                                     fresh_attempt = fresh_attempt + 1,
                                     error = %conflict_err,
@@ -1644,15 +2150,15 @@ async fn upload_file_chunked_delta(
                 }
 
                 let refreshed_ordered: Vec<UploadedPart> = part_map.values().cloned().collect();
-                validate_part_coverage(req.rel_path, total_size, &refreshed_ordered)?;
+                validate_part_coverage(target.session_rel_path, total_size, &refreshed_ordered)?;
 
                 match client
                     .commit_upload_session(
                         &endpoints.commit,
                         &refreshed_ordered,
                         &manifest.file_sha1_base64,
-                        req.if_match_etag,
-                        req.content_modified_at,
+                        target.if_match_etag,
+                        target.content_modified_at,
                     )
                     .await
                 {
@@ -1665,8 +2171,7 @@ async fn upload_file_chunked_delta(
                     {
                         if let Some(reconciled) = reconcile_committed_session_entry(
                             client,
-                            req,
-                            file_name,
+                            target,
                             total_size,
                             &manifest.file_sha1_hex,
                         )
@@ -1689,7 +2194,7 @@ async fn upload_file_chunked_delta(
                                 let _ = persist_upload_session_maybe_async(
                                     store,
                                     store_arc,
-                                    req,
+                                    target,
                                     &session_id,
                                     total_size,
                                     part_size,
@@ -1718,8 +2223,7 @@ async fn upload_file_chunked_delta(
                     Err(BoxApiError::NotFound(msg)) => {
                         if let Some(reconciled) = reconcile_committed_session_entry(
                             client,
-                            req,
-                            file_name,
+                            target,
                             total_size,
                             &manifest.file_sha1_hex,
                         )
@@ -1742,7 +2246,7 @@ async fn upload_file_chunked_delta(
                             let _ = persist_upload_session_maybe_async(
                                 store,
                                 store_arc,
-                                req,
+                                target,
                                 &session_id,
                                 total_size,
                                 part_size,
@@ -1762,7 +2266,7 @@ async fn upload_file_chunked_delta(
                     let _ = persist_upload_session_maybe_async(
                         store,
                         store_arc,
-                        req,
+                        target,
                         &session_id,
                         total_size,
                         part_size,
@@ -1778,31 +2282,8 @@ async fn upload_file_chunked_delta(
         };
 
         delete_transfer_session_maybe_async(store, store_arc, &session_id, persisted_in_db).await;
-        let activity = NewActivityEntry {
-            level: ActivityLevel::Info,
-            category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
-            sync_root_id: Some(req.sync_root_id),
-            box_id: Some(entry.id.clone()),
-            rel_path: Some(req.rel_path.to_string()),
-            message: format!(
-                "Uploaded '{}' ({})",
-                req.rel_path,
-                format_human_bytes(total_size)
-            ),
-            details_json: Some(
-                serde_json::json!({
-                    "size": total_size,
-                    "chunked": true,
-                    "version_update": req.existing_file_id.is_some()
-                })
-                .to_string(),
-            ),
-        };
-        if log_activity_inline {
-            let _ = store.log_activity(&activity);
-        }
         tracing::info!(
-            rel_path = req.rel_path,
+            rel_path = target.session_rel_path,
             box_id = %entry.id,
             total_size,
             total_parts,
@@ -1811,22 +2292,17 @@ async fn upload_file_chunked_delta(
             "completed chunked Box upload"
         );
 
-        return Ok((
-            UploadOutcome {
-                entry,
-                used_chunked: true,
-                resumed_session,
-                total_parts,
-                parts_reused,
-                parts_uploaded,
-                file_sha1_hex: manifest.file_sha1_hex,
-                source_size: pre_snap.size,
-                source_mtime_ns: pre_snap.mtime_ns,
-                source_dev: pre_snap.dev,
-                source_ino: pre_snap.ino,
-            },
-            activity,
-        ));
+        return Ok(ChunkedDeltaResult {
+            entry,
+            resumed_session,
+            total_parts,
+            parts_reused,
+            parts_uploaded,
+            range_sha1_hex: manifest.file_sha1_hex,
+            range_sha256_hex,
+            whole_sha256_ctx: advanced_whole_sha256,
+            whole_sha1_ctx: advanced_whole_sha1,
+        });
     }
 
     unreachable!("chunked upload fresh-session loop always returns")
@@ -1834,12 +2310,11 @@ async fn upload_file_chunked_delta(
 
 async fn reconcile_committed_session_entry(
     client: &BoxApiClient,
-    req: &UploadRequest<'_>,
-    file_name: &str,
+    target: &ChunkedUploadTarget<'_>,
     expected_size: u64,
     expected_sha1_hex: &str,
 ) -> Option<BoxEntry> {
-    if let Some(existing_id) = req.existing_file_id {
+    if let Some(existing_id) = target.existing_file_id {
         if let Ok(entry) = client.get_file_info(existing_id).await {
             if entry.size == Some(expected_size)
                 && entry
@@ -1848,24 +2323,24 @@ async fn reconcile_committed_session_entry(
                     .is_some_and(|s| s.eq_ignore_ascii_case(expected_sha1_hex))
             {
                 tracing::info!(
-                    rel_path = req.rel_path,
+                    rel_path = target.session_rel_path,
                     box_id = %entry.id,
                     "reconciled version upload session already committed on Box"
                 );
                 return Some(entry);
             }
         }
-    } else if let Ok(items) = client.list_all_folder_items(req.parent_folder_id).await {
+    } else if let Ok(items) = client.list_all_folder_items(target.parent_folder_id).await {
         if let Some(found) = items.into_iter().find(|e| {
             e.item_type == "file"
-                && e.name == file_name
+                && e.name == target.box_file_name
                 && e.size == Some(expected_size)
                 && e.sha1
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case(expected_sha1_hex))
         }) {
             tracing::info!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 box_id = %found.id,
                 "reconciled new chunked upload session already committed on Box"
             );
@@ -1905,8 +2380,15 @@ enum PartConflictRecoveryOutcome {
     NeedsFreshSession(BoxApiError),
 }
 
+struct SinglePassCompleted {
+    manifest: FileHashManifest,
+    range_sha256_hex: Option<String>,
+    whole_sha256_ctx: Option<RingDigestContext>,
+    whole_sha1_ctx: Option<RingDigestContext>,
+}
+
 enum SinglePassLoopOutcome {
-    Completed(FileHashManifest),
+    Completed(Box<SinglePassCompleted>),
     NeedsFreshSession(BoxApiError),
 }
 
@@ -1953,7 +2435,7 @@ fn effective_list_parts_url(
 #[allow(clippy::too_many_arguments)]
 async fn recover_upload_part_conflict(
     client: &BoxApiClient,
-    req: &UploadRequest<'_>,
+    target: &ChunkedUploadTarget<'_>,
     pre_snap: SourceFileSnapshot,
     session_id: &str,
     total_size: u64,
@@ -1964,9 +2446,10 @@ async fn recover_upload_part_conflict(
     expected_parts: &[PartHash],
     part_map: &mut BTreeMap<u64, UploadedPart>,
 ) -> Result<PartConflictRecoveryOutcome, TransferError> {
-    let local_os_path = to_os_fs_path(req.local_path);
+    let local_os_path = to_os_fs_path(target.local_path);
     // 1. Verify local source file did not mutate before attempting any recovery.
-    check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await?;
+    check_local_path_unchanged_before_commit(&local_os_path, target.session_rel_path, pre_snap)
+        .await?;
 
     // Fast path: an earlier `list_parts` recovery in this session already adopted this offset.
     if let Some(existing) = part_map.get(&conflict_meta.offset) {
@@ -1983,7 +2466,7 @@ async fn recover_upload_part_conflict(
     let recovery_attempt = *part_conflict_recoveries;
 
     tracing::warn!(
-        rel_path = req.rel_path,
+        rel_path = target.session_rel_path,
         session_id,
         offset = conflict_meta.offset,
         part_len = conflict_meta.size,
@@ -1999,7 +2482,7 @@ async fn recover_upload_part_conflict(
         Ok(parts) => parts,
         Err(BoxApiError::NotFound(_)) => {
             tracing::warn!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 session_id,
                 "upload session expired or invalidated (404) while recovering from part HTTP 409"
             );
@@ -2020,7 +2503,7 @@ async fn recover_upload_part_conflict(
     if let Some(adopted) = part_map.get(&conflict_meta.offset) {
         if uploaded_part_matches_expected(adopted, conflict_meta.size, &conflict_meta.sha1_hex) {
             tracing::info!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 session_id,
                 offset = conflict_meta.offset,
                 part_id = %adopted.part_id,
@@ -2032,43 +2515,41 @@ async fn recover_upload_part_conflict(
     }
 
     // 4. Conflicting offset is not stored on Box: brief bounded backoff, re-check local file,
-    //    re-read strictly `[offset..offset+len]` (zero extra peak RAM), and retry PUT once.
+    //    re-read strictly `[range_offset + offset .. range_offset + offset + len]` (zero extra
+    //    peak RAM), and retry PUT once.
     let backoff = Duration::from_millis(250u64.saturating_mul(u64::from(recovery_attempt)));
     tokio::time::sleep(backoff).await;
-    check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await?;
+    check_local_path_unchanged_before_commit(&local_os_path, target.session_rel_path, pre_snap)
+        .await?;
 
     let mem_sem = global_chunk_upload_mem_semaphore();
     let _maybe_mem_permit = mem_sem
         .try_acquire_many_owned(chunk_memory_permits_for_bytes(conflict_meta.size))
         .ok();
-    let chunk = match read_file_range(
-        &local_os_path,
-        conflict_meta.offset,
-        conflict_meta.size as usize,
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
-            return Err(TransferError::LocalFileChangedDuringTransfer {
-                rel_path: req.rel_path.to_string(),
-                detail: format!(
+    let disk_offset = target.range_offset + conflict_meta.offset;
+    let chunk =
+        match read_file_range(&local_os_path, disk_offset, conflict_meta.size as usize).await {
+            Ok(c) => c,
+            Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(TransferError::LocalFileChangedDuringTransfer {
+                    rel_path: target.session_rel_path.to_string(),
+                    detail: format!(
                     "file truncated while re-reading part at offset {} ({} bytes) after HTTP 409",
-                    conflict_meta.offset, conflict_meta.size
+                    disk_offset, conflict_meta.size
                 ),
-            });
-        }
-        Err(io_err) => return Err(TransferError::Io(io_err)),
-    };
+                });
+            }
+            Err(io_err) => return Err(TransferError::Io(io_err)),
+        };
 
     let actual_b64 = BASE64.encode(FastSha1::digest(&chunk).as_ref());
     if actual_b64 != conflict_meta.sha1_base64 {
         recycle_chunk_bytes_to_pool(chunk);
         return Err(TransferError::LocalFileChangedDuringTransfer {
-            rel_path: req.rel_path.to_string(),
+            rel_path: target.session_rel_path.to_string(),
             detail: format!(
                 "part bytes at offset {} changed while recovering from HTTP 409",
-                conflict_meta.offset
+                disk_offset
             ),
         });
     }
@@ -2088,7 +2569,7 @@ async fn recover_upload_part_conflict(
     match retry_res {
         Ok(uploaded) => {
             tracing::info!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 session_id,
                 offset = conflict_meta.offset,
                 part_id = %uploaded.part_id,
@@ -2102,7 +2583,7 @@ async fn recover_upload_part_conflict(
             request_id,
         }) => {
             tracing::warn!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 session_id,
                 offset = conflict_meta.offset,
                 "single-part retry after HTTP 409 conflicted again; requesting fresh upload session"
@@ -2122,16 +2603,21 @@ async fn recover_upload_part_conflict(
     }
 }
 
+struct FinishedStreamHashes {
+    file_sha1_base64: String,
+    file_sha1_hex: String,
+    range_sha256_hex: Option<String>,
+    whole_sha256_ctx: Option<RingDigestContext>,
+    whole_sha1_ctx: Option<RingDigestContext>,
+}
+
 enum StreamChunkMsg {
     Chunk {
         part: PartHash,
         bytes: Bytes,
         mem_permit: OwnedSemaphorePermit,
     },
-    Finished {
-        file_sha1_base64: String,
-        file_sha1_hex: String,
-    },
+    Finished(Box<FinishedStreamHashes>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2139,7 +2625,7 @@ async fn upload_parts_single_pass_streaming(
     client: &BoxApiClient,
     store: &StateStore,
     store_arc: Option<&Arc<StateStore>>,
-    req: &UploadRequest<'_>,
+    target: &ChunkedUploadTarget<'_>,
     file: tokio::fs::File,
     pre_snap: SourceFileSnapshot,
     session_id: &str,
@@ -2151,23 +2637,32 @@ async fn upload_parts_single_pass_streaming(
     session_started: tokio::time::Instant,
     persisted_in_db: &mut bool,
     part_map: &mut BTreeMap<u64, UploadedPart>,
+    mut whole_sha256_ctx: Option<RingDigestContext>,
+    mut whole_sha1_ctx: Option<RingDigestContext>,
 ) -> Result<SinglePassLoopOutcome, TransferError> {
-    let total_size = pre_snap.size;
+    let range_offset = target.range_offset;
+    let total_size = target.range_len;
+    let compute_sha256 = target.compute_sha256;
+    let is_full_file = range_offset == 0 && total_size == pre_snap.size;
     let std_file = file.into_std().await;
-    let rel_path_owned = req.rel_path.to_string();
+    let rel_path_owned = target.session_rel_path.to_string();
     let lookahead_slots = effective_single_pass_lookahead(part_size);
     let mem_sem = global_chunk_upload_mem_semaphore();
     let rt_handle = tokio::runtime::Handle::current();
 
     // Bounded lookahead channel (2 slots for <= 8 MiB parts, 1 slot for >= 16 MiB parts) paired
-    // with the process-wide chunk RAM semaphore overlaps sequential disk read + hardware SHA-1
-    // hashing with concurrent HTTPS uploads while bounding total daemon chunk RAM strictly.
+    // with the process-wide chunk RAM semaphore overlaps sequential disk read + hardware hashing
+    // with concurrent HTTPS uploads while bounding total daemon chunk RAM strictly.
     let (chunk_tx, mut chunk_rx) =
         tokio::sync::mpsc::channel::<Result<StreamChunkMsg, TransferError>>(lookahead_slots);
     let producer = tokio::task::spawn_blocking(move || {
-        let mut std_file_guard = StdFileDontNeedGuard(std_file);
-        let std_file = &mut std_file_guard.0;
-        if let Err(err) = std_file.seek(SeekFrom::Start(0)) {
+        let mut std_file_guard = RangeDontNeedGuard {
+            file: std_file,
+            offset: if is_full_file { 0 } else { range_offset },
+            len: if is_full_file { 0 } else { total_size },
+        };
+        let std_file = &mut std_file_guard.file;
+        if let Err(err) = std_file.seek(SeekFrom::Start(range_offset)) {
             let _ = chunk_tx.blocking_send(Err(TransferError::Io(err)));
             return;
         }
@@ -2178,6 +2673,7 @@ async fn upload_parts_single_pass_streaming(
         advise_std_file_sequential(std_file);
 
         let mut file_sha1 = FastSha1::new();
+        let mut range_sha256 = compute_sha256.then(|| RingDigestContext::new(&ring_digest::SHA256));
         let mut offset = 0u64;
         while offset < total_size {
             let this_part_len = (total_size - offset).min(part_size);
@@ -2201,8 +2697,8 @@ async fn upload_parts_single_pass_streaming(
                                 rel_path: rel_path_owned,
                                 detail: format!(
                                     "file truncated while streaming at offset {} (expected {} bytes)",
-                                    offset + filled as u64,
-                                    total_size
+                                    range_offset + offset + filled as u64,
+                                    pre_snap.size
                                 ),
                             },
                         ));
@@ -2219,9 +2715,18 @@ async fn upload_parts_single_pass_streaming(
                 let _ = chunk_tx.blocking_send(Err(err));
                 return;
             }
-            advise_std_file_dontneed(std_file, offset, this_part_len);
+            advise_std_file_dontneed(std_file, range_offset + offset, this_part_len);
 
             file_sha1.update(&buf);
+            if let Some(ref mut s256) = range_sha256 {
+                s256.update(&buf);
+            }
+            if let Some(ref mut w256) = whole_sha256_ctx {
+                w256.update(&buf);
+            }
+            if let Some(ref mut w1) = whole_sha1_ctx {
+                w1.update(&buf);
+            }
             let p_sha1 = FastSha1::digest(&buf);
             let part = PartHash {
                 offset,
@@ -2243,10 +2748,16 @@ async fn upload_parts_single_pass_streaming(
             offset += this_part_len;
         }
         let f_sha1 = file_sha1.finalize();
-        let _ = chunk_tx.blocking_send(Ok(StreamChunkMsg::Finished {
-            file_sha1_base64: BASE64.encode(f_sha1.as_ref()),
-            file_sha1_hex: hex::encode(f_sha1.as_ref()),
-        }));
+        let range_sha256_hex = range_sha256.map(|h| hex::encode(h.finish().as_ref()));
+        let _ = chunk_tx.blocking_send(Ok(StreamChunkMsg::Finished(Box::new(
+            FinishedStreamHashes {
+                file_sha1_base64: BASE64.encode(f_sha1.as_ref()),
+                file_sha1_hex: hex::encode(f_sha1.as_ref()),
+                range_sha256_hex,
+                whole_sha256_ctx,
+                whole_sha1_ctx,
+            },
+        ))));
     });
 
     let mut parts = Vec::with_capacity(total_parts);
@@ -2259,7 +2770,7 @@ async fn upload_parts_single_pass_streaming(
     let mut parts_since_persist = 0usize;
     let mut part_conflict_recoveries = 0u32;
     let mut producer_done = false;
-    let mut final_file_sha1: Option<(String, String)> = None;
+    let mut finished_hashes: Option<Box<FinishedStreamHashes>> = None;
 
     while !producer_done || !in_flight.is_empty() {
         // Drive any already-queued HTTP PUT concurrently with receiving the next chunk so
@@ -2315,11 +2826,8 @@ async fn upload_parts_single_pass_streaming(
                         (part_meta, res)
                     });
                 }
-                Some(Ok(StreamChunkMsg::Finished {
-                    file_sha1_base64,
-                    file_sha1_hex,
-                })) => {
-                    final_file_sha1 = Some((file_sha1_base64, file_sha1_hex));
+                Some(Ok(StreamChunkMsg::Finished(hashes))) => {
+                    finished_hashes = Some(hashes);
                     producer_done = true;
                 }
                 Some(Err(err)) => {
@@ -2341,7 +2849,7 @@ async fn upload_parts_single_pass_streaming(
                         && persist_upload_session_maybe_async(
                             store,
                             store_arc,
-                            req,
+                            target,
                             session_id,
                             total_size,
                             part_size,
@@ -2369,7 +2877,7 @@ async fn upload_parts_single_pass_streaming(
                     let prev_part_map_len = part_map.len();
                     let recovery_res = Box::pin(recover_upload_part_conflict(
                         client,
-                        req,
+                        target,
                         pre_snap,
                         session_id,
                         total_size,
@@ -2460,7 +2968,7 @@ async fn upload_parts_single_pass_streaming(
                         && persist_upload_session_maybe_async(
                             store,
                             store_arc,
-                            req,
+                            target,
                             session_id,
                             total_size,
                             part_size,
@@ -2489,7 +2997,7 @@ async fn upload_parts_single_pass_streaming(
                 persist_upload_session_maybe_async(
                     store,
                     store_arc,
-                    req,
+                    target,
                     session_id,
                     total_size,
                     part_size,
@@ -2508,7 +3016,7 @@ async fn upload_parts_single_pass_streaming(
                     || uploaded_so_far.is_multiple_of(info_log_every))
             {
                 tracing::info!(
-                    rel_path = req.rel_path,
+                    rel_path = target.session_rel_path,
                     session_id,
                     parts_completed = part_map.len(),
                     total_parts,
@@ -2517,7 +3025,7 @@ async fn upload_parts_single_pass_streaming(
                 );
             } else {
                 tracing::debug!(
-                    rel_path = req.rel_path,
+                    rel_path = target.session_rel_path,
                     session_id,
                     parts_completed = part_map.len(),
                     total_parts,
@@ -2530,18 +3038,25 @@ async fn upload_parts_single_pass_streaming(
 
     drop(chunk_rx);
     let _ = producer.await;
-    let (file_sha1_base64, file_sha1_hex) = final_file_sha1.ok_or_else(|| {
+    let hashes = finished_hashes.ok_or_else(|| {
         TransferError::Io(io::Error::other(
             "chunked upload reader exited before producing whole-file SHA-1",
         ))
     })?;
-    Ok(SinglePassLoopOutcome::Completed(FileHashManifest {
-        total_size,
-        part_size,
-        file_sha1_base64,
-        file_sha1_hex,
-        parts,
-    }))
+    Ok(SinglePassLoopOutcome::Completed(Box::new(
+        SinglePassCompleted {
+            manifest: FileHashManifest {
+                total_size,
+                part_size,
+                file_sha1_base64: hashes.file_sha1_base64,
+                file_sha1_hex: hashes.file_sha1_hex,
+                parts,
+            },
+            range_sha256_hex: hashes.range_sha256_hex,
+            whole_sha256_ctx: hashes.whole_sha256_ctx,
+            whole_sha1_ctx: hashes.whole_sha1_ctx,
+        },
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2549,7 +3064,7 @@ async fn upload_missing_parts_chunked(
     client: &BoxApiClient,
     store: &StateStore,
     store_arc: Option<&Arc<StateStore>>,
-    req: &UploadRequest<'_>,
+    target: &ChunkedUploadTarget<'_>,
     pre_snap: SourceFileSnapshot,
     session_id: &str,
     total_size: u64,
@@ -2573,8 +3088,9 @@ async fn upload_missing_parts_chunked(
         let permit_sem = Arc::clone(&sem);
         let mem_permit_sem = Arc::clone(&mem_sem);
         let upload_url = endpoints.upload_part.clone();
-        let local_path = to_os_fs_path(req.local_path);
-        let rel_path_owned = req.rel_path.to_string();
+        let local_path = to_os_fs_path(target.local_path);
+        let rel_path_owned = target.session_rel_path.to_string();
+        let disk_offset = target.range_offset + part.offset;
 
         futs.push(async move {
             let part_meta = InFlightPartMeta {
@@ -2593,14 +3109,14 @@ async fn upload_missing_parts_chunked(
                     .await
                     .map_err(|_| TransferError::Io(io::Error::other("memory semaphore closed")))?;
                 let chunk =
-                    match read_file_range(&local_path, part.offset, part.size as usize).await {
+                    match read_file_range(&local_path, disk_offset, part.size as usize).await {
                         Ok(c) => c,
                         Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
                             return Err(TransferError::LocalFileChangedDuringTransfer {
                                 rel_path: rel_path_owned,
                                 detail: format!(
                                     "file truncated before reading part at offset {} ({} bytes)",
-                                    part.offset, part.size
+                                    disk_offset, part.size
                                 ),
                             });
                         }
@@ -2615,7 +3131,7 @@ async fn upload_missing_parts_chunked(
                         rel_path: rel_path_owned,
                         detail: format!(
                             "part bytes at offset {} changed between hashing and upload",
-                            part.offset
+                            disk_offset
                         ),
                     });
                 }
@@ -2651,7 +3167,7 @@ async fn upload_missing_parts_chunked(
                 let prev_part_map_len = part_map.len();
                 let recovery_res = Box::pin(recover_upload_part_conflict(
                     client,
-                    req,
+                    target,
                     pre_snap,
                     session_id,
                     total_size,
@@ -2729,7 +3245,7 @@ async fn upload_missing_parts_chunked(
                     && persist_upload_session_maybe_async(
                         store,
                         store_arc,
-                        req,
+                        target,
                         session_id,
                         total_size,
                         part_size,
@@ -2758,7 +3274,7 @@ async fn upload_missing_parts_chunked(
             persist_upload_session_maybe_async(
                 store,
                 store_arc,
-                req,
+                target,
                 session_id,
                 total_size,
                 part_size,
@@ -2777,7 +3293,7 @@ async fn upload_missing_parts_chunked(
                 || uploaded_so_far.is_multiple_of(info_log_every))
         {
             tracing::info!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 session_id,
                 parts_completed = part_map.len(),
                 total_parts,
@@ -2786,7 +3302,7 @@ async fn upload_missing_parts_chunked(
             );
         } else {
             tracing::debug!(
-                rel_path = req.rel_path,
+                rel_path = target.session_rel_path,
                 session_id,
                 parts_completed = part_map.len(),
                 total_parts,
@@ -2801,8 +3317,7 @@ async fn upload_missing_parts_chunked(
 async fn resolve_or_create_upload_session(
     client: &BoxApiClient,
     store: &StateStore,
-    req: &UploadRequest<'_>,
-    file_name: &str,
+    target: &ChunkedUploadTarget<'_>,
     total_size: u64,
     now: DateTime<Utc>,
 ) -> Result<
@@ -2817,14 +3332,14 @@ async fn resolve_or_create_upload_session(
     TransferError,
 > {
     if let Some(existing) = store.find_active_transfer_session(
-        req.sync_root_id,
-        req.rel_path,
+        target.sync_root_id,
+        target.session_rel_path,
         TransferDirection::Upload,
         now,
     )? {
         let same_target = existing.total_size == total_size as i64
-            && existing.box_item_id.as_deref() == req.existing_file_id
-            && existing.etag.as_deref() == req.if_match_etag
+            && existing.box_item_id.as_deref() == target.existing_file_id
+            && existing.etag.as_deref() == target.if_match_etag
             && existing.part_size > 0;
 
         if same_target {
@@ -2848,7 +3363,7 @@ async fn resolve_or_create_upload_session(
                     }
                     Err(BoxApiError::NotFound(_)) => {
                         tracing::info!(
-                            rel_path = req.rel_path,
+                            rel_path = target.session_rel_path,
                             session_id = %existing.session_id,
                             "persisted Box upload session no longer exists on server (404); recreating"
                         );
@@ -2857,7 +3372,7 @@ async fn resolve_or_create_upload_session(
                     }
                     Err(err) => {
                         tracing::warn!(
-                            rel_path = req.rel_path,
+                            rel_path = target.session_rel_path,
                             session_id = %existing.session_id,
                             error = %err,
                             "failed to query server-side uploaded parts; resuming from local SQLite checkpoint"
@@ -2884,15 +3399,15 @@ async fn resolve_or_create_upload_session(
         }
     }
 
-    let session: UploadSession = match req.existing_file_id {
+    let session: UploadSession = match target.existing_file_id {
         Some(file_id) => {
             client
-                .create_file_version_upload_session(file_id, Some(file_name), total_size)
+                .create_file_version_upload_session(file_id, Some(target.box_file_name), total_size)
                 .await?
         }
         None => {
             client
-                .create_upload_session(req.parent_folder_id, file_name, total_size)
+                .create_upload_session(target.parent_folder_id, target.box_file_name, total_size)
                 .await?
         }
     };
@@ -2909,7 +3424,7 @@ async fn resolve_or_create_upload_session(
 
 #[allow(clippy::too_many_arguments)]
 fn build_transfer_session_row(
-    req: &UploadRequest<'_>,
+    target: &ChunkedUploadTarget<'_>,
     session_id: &str,
     total_size: u64,
     part_size: u64,
@@ -2927,15 +3442,15 @@ fn build_transfer_session_row(
     let now_str = format_utc(now);
     Ok(TransferSession {
         session_id: session_id.to_string(),
-        sync_root_id: req.sync_root_id,
-        box_item_id: req.existing_file_id.map(str::to_string),
-        rel_path: req.rel_path.to_string(),
+        sync_root_id: target.sync_root_id,
+        box_item_id: target.existing_file_id.map(str::to_string),
+        rel_path: target.session_rel_path.to_string(),
         direction: TransferDirection::Upload,
         local_temp_path: None,
         total_size: total_size as i64,
         part_size: part_size as i64,
         completed_parts_json: json,
-        etag: req.if_match_etag.map(str::to_string),
+        etag: target.if_match_etag.map(str::to_string),
         expires_at: expires_at.to_string(),
         created_at: now_str.clone(),
         updated_at: now_str,
@@ -4373,5 +4888,346 @@ mod tests {
             );
             assert_eq!(sess_creates.load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn test_upload_file_range_smart_small_chunked_409_mutation_and_sha256_streaming() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+        let sync_dir = tmp.path().join("Box");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let root = crate::startup::initialize_sync_root(
+            &store,
+            &crate::startup::MountTable::from_mount_points(["/"]),
+            "0",
+            "Box",
+            crate::db::SyncMode::BackupUploadOnly,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+
+        // 5 KiB file split into two ranges:
+        //   Range 0: [0..2048)       -> small single-shot upload (threshold 2500)
+        //   Range 1: [2048..5120)    -> chunked 3-part upload (part_size = 1024)
+        let payload: Vec<u8> = (0..5120usize).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        let file_path = sync_dir.join("giant.bin");
+        fs::write(&file_path, &payload).unwrap();
+
+        let expected_whole_sha256 =
+            hex::encode(ring_digest::digest(&ring_digest::SHA256, &payload).as_ref());
+        let (streamed_sha256, streamed_len) = compute_file_sha256_streaming(&file_path, 4096)
+            .await
+            .unwrap();
+        assert_eq!(streamed_len, payload.len() as u64);
+        assert_eq!(streamed_sha256, expected_whole_sha256);
+
+        #[cfg(unix)]
+        {
+            let sym = sync_dir.join("giant_link.bin");
+            std::os::unix::fs::symlink(&file_path, &sym).unwrap();
+            assert!(compute_file_sha256_streaming(&sym, 4096).await.is_err());
+        }
+
+        let (_, snap) = open_regular_std_file_nofollow(&to_os_fs_path(&file_path)).unwrap();
+        let r0 = &payload[0..2048];
+        let r1 = &payload[2048..5120];
+        let r0_sha1 = hex::encode(FastSha1::digest(r0).as_ref());
+        let r0_sha256 = hex::encode(ring_digest::digest(&ring_digest::SHA256, r0).as_ref());
+        let r1_sha1 = hex::encode(FastSha1::digest(r1).as_ref());
+        let r1_sha256 = hex::encode(ring_digest::digest(&ring_digest::SHA256, r1).as_ref());
+        let r1_c0_sha1 = hex::encode(FastSha1::digest(&r1[0..1024]).as_ref());
+        let r1_c1_sha1 = hex::encode(FastSha1::digest(&r1[1024..2048]).as_ref());
+        let r1_c2_sha1 = hex::encode(FastSha1::digest(&r1[2048..3072]).as_ref());
+
+        let server = wiremock::MockServer::start().await;
+        let uri = server.uri();
+
+        // Range 0 small upload mock.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/2.0/files/content"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "entries": [{
+                        "id": "part-file-1",
+                        "type": "file",
+                        "name": "part_0001.bin",
+                        "size": r0.len(),
+                        "sha1": r0_sha1,
+                        "etag": "e1"
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Range 1 chunked upload with mid-upload 409 on chunk 1 (disk offset 2048+1024=3072,
+        // Box Content-Range 1024-2047/3072) recovered via single-chunk re-read from disk_offset!
+        let sess_url = format!("{uri}/api/2.0/files/upload_sessions/s-range-1");
+        let c1_hits = Arc::new(AtomicUsize::new(0));
+        let c1_hits_c = Arc::clone(&c1_hits);
+        let r1_c1_expected = r1[1024..2048].to_vec();
+        let r1_c1_sha1_c = r1_c1_sha1.clone();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/2.0/files/upload_sessions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": "s-range-1",
+                    "part_size": 1024,
+                    "total_parts": 3,
+                    "session_expires_at": "2099-01-01T00:00:00Z",
+                    "session_endpoints": {
+                        "upload_part": sess_url,
+                        "commit": format!("{sess_url}/commit"),
+                        "abort": sess_url,
+                        "list_parts": format!("{sess_url}/parts"),
+                    }
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/api/2.0/files/upload_sessions/s-range-1",
+            ))
+            .and(wiremock::matchers::header(
+                "content-range",
+                "bytes 0-1023/3072",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "part": { "part_id": "R1C0", "offset": 0, "size": 1024, "sha1": r1_c0_sha1 }
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/api/2.0/files/upload_sessions/s-range-1",
+            ))
+            .and(wiremock::matchers::header(
+                "content-range",
+                "bytes 1024-2047/3072",
+            ))
+            .respond_with(move |req: &wiremock::Request| {
+                // Verify re-read chunk matches disk offset `range_offset + 1024` byte-for-byte!
+                assert_eq!(req.body.as_slice(), r1_c1_expected.as_slice());
+                if c1_hits_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    wiremock::ResponseTemplate::new(409).set_body_string("")
+                } else {
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "part": { "part_id": "R1C1", "offset": 1024, "size": 1024, "sha1": r1_c1_sha1_c }
+                    }))
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/api/2.0/files/upload_sessions/s-range-1/parts",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "entries": [
+                        { "part_id": "R1C0", "offset": 0, "size": 1024, "sha1": r1_c0_sha1 }
+                    ],
+                    "offset": 0,
+                    "total_count": 1
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path(
+                "/api/2.0/files/upload_sessions/s-range-1",
+            ))
+            .and(wiremock::matchers::header(
+                "content-range",
+                "bytes 2048-3071/3072",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "part": { "part_id": "R1C2", "offset": 2048, "size": 1024, "sha1": r1_c2_sha1 }
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/api/2.0/files/upload_sessions/s-range-1/commit",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "entries": [{
+                        "id": "part-file-2",
+                        "type": "file",
+                        "name": "part_0002.bin",
+                        "size": r1.len(),
+                        "sha1": r1_sha1,
+                        "etag": "e2"
+                    }]
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticTransferAuth),
+            crate::box_api::BoxApiConfig {
+                api_base_url: uri.clone(),
+                upload_base_url: uri,
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(1),
+                request_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        // Set cached account cap to 4096 bytes (< 5120 full source file, >= 3072 range_len) to
+        // verify range upload checks `range_len` rather than full file size.
+        client.set_cached_max_upload_size_bytes(Some(4096));
+
+        let cfg = TransferConfig {
+            chunked_threshold_bytes: 2500,
+            part_upload_concurrency: 1,
+            enable_delta_plan: false,
+            ..TransferConfig::default()
+        };
+
+        let ctx0 = RingDigestContext::new(&ring_digest::SHA256);
+        let out0 = upload_file_range_smart(
+            &client,
+            store.as_ref(),
+            Some(&store),
+            &RangeUploadRequest {
+                sync_root_id: root.id,
+                session_rel_path: "giant.bin#split:part_0001.bin",
+                parent_folder_id: "split-dir",
+                box_file_name: "part_0001.bin",
+                existing_file_id: None,
+                if_match_etag: None,
+                local_path: &file_path,
+                range_offset: 0,
+                range_len: 2048,
+                expected_source_size: snap.size,
+                expected_source_mtime_ns: snap.mtime_ns,
+                expected_source_dev: snap.dev,
+                expected_source_ino: snap.ino,
+                content_modified_at: None,
+            },
+            &cfg,
+            Some(ctx0),
+        )
+        .await
+        .unwrap();
+        assert!(!out0.used_chunked);
+        assert_eq!(out0.part_sha1_hex, r0_sha1);
+        assert_eq!(out0.part_sha256_hex, r0_sha256);
+        assert!(out0.whole_sha256_ctx.is_some());
+
+        let out1 = upload_file_range_smart(
+            &client,
+            store.as_ref(),
+            Some(&store),
+            &RangeUploadRequest {
+                sync_root_id: root.id,
+                session_rel_path: "giant.bin#split:part_0002.bin",
+                parent_folder_id: "split-dir",
+                box_file_name: "part_0002.bin",
+                existing_file_id: None,
+                if_match_etag: None,
+                local_path: &file_path,
+                range_offset: 2048,
+                range_len: 3072,
+                expected_source_size: snap.size,
+                expected_source_mtime_ns: snap.mtime_ns,
+                expected_source_dev: snap.dev,
+                expected_source_ino: snap.ino,
+                content_modified_at: None,
+            },
+            &cfg,
+            out0.whole_sha256_ctx,
+        )
+        .await
+        .unwrap();
+        assert!(out1.used_chunked);
+        assert_eq!(out1.part_sha1_hex, r1_sha1);
+        assert_eq!(out1.part_sha256_hex, r1_sha256);
+        assert_eq!(c1_hits.load(Ordering::SeqCst), 2);
+        let final_whole_sha256 = hex::encode(out1.whole_sha256_ctx.unwrap().finish().as_ref());
+        assert_eq!(final_whole_sha256, expected_whole_sha256);
+
+        // Fast-reject if `range_len` itself exceeds cached account cap (0 API calls).
+        client.set_cached_max_upload_size_bytes(Some(1024));
+        let cap_err = upload_file_range_smart(
+            &client,
+            store.as_ref(),
+            Some(&store),
+            &RangeUploadRequest {
+                sync_root_id: root.id,
+                session_rel_path: "giant.bin#split:too_big",
+                parent_folder_id: "split-dir",
+                box_file_name: "part_0001.bin",
+                existing_file_id: None,
+                if_match_etag: None,
+                local_path: &file_path,
+                range_offset: 0,
+                range_len: 2048,
+                expected_source_size: snap.size,
+                expected_source_mtime_ns: snap.mtime_ns,
+                expected_source_dev: snap.dev,
+                expected_source_ino: snap.ino,
+                content_modified_at: None,
+            },
+            &cfg,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            cap_err,
+            TransferError::Api(BoxApiError::FileSizeLimitExceeded { .. })
+        ));
+
+        // Mutation detection: altering the source file causes `LocalFileChangedDuringTransfer`.
+        client.set_cached_max_upload_size_bytes(Some(10_000));
+        fs::write(&file_path, vec![0xFFu8; payload.len() + 17]).unwrap();
+        let mut_err = upload_file_range_smart(
+            &client,
+            store.as_ref(),
+            Some(&store),
+            &RangeUploadRequest {
+                sync_root_id: root.id,
+                session_rel_path: "giant.bin#split:mutated",
+                parent_folder_id: "split-dir",
+                box_file_name: "part_0001.bin",
+                existing_file_id: None,
+                if_match_etag: None,
+                local_path: &file_path,
+                range_offset: 0,
+                range_len: 1024,
+                expected_source_size: snap.size,
+                expected_source_mtime_ns: snap.mtime_ns,
+                expected_source_dev: snap.dev,
+                expected_source_ino: snap.ino,
+                content_modified_at: None,
+            },
+            &cfg,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            mut_err,
+            TransferError::LocalFileChangedDuringTransfer { .. }
+        ));
     }
 }

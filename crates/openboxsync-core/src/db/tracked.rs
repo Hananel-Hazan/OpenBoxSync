@@ -1051,6 +1051,15 @@ impl StateStore {
     pub fn delete_tracked_item(&self, box_id: &str) -> Result<bool, DbError> {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM tracked_items WHERE box_id = ?1;", [box_id])?;
+        if self.may_have_split_backups.may_have() {
+            let split_removed = conn.execute(
+                "DELETE FROM split_backups WHERE split_folder_box_id = ?1;",
+                [box_id],
+            )?;
+            if split_removed > 0 {
+                self.refresh_split_backups_hint_under_writer_lock(&conn);
+            }
+        }
         Ok(changed > 0)
     }
 
@@ -1059,18 +1068,33 @@ impl StateStore {
         if box_ids.is_empty() {
             return Ok(0);
         }
+        let check_splits = self.may_have_split_backups.may_have();
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let mut removed = 0usize;
+        let mut split_removed = 0usize;
         {
             let mut stmt = tx.prepare_cached("DELETE FROM tracked_items WHERE box_id = ?1;")?;
+            let mut split_stmt = if check_splits {
+                Some(
+                    tx.prepare_cached("DELETE FROM split_backups WHERE split_folder_box_id = ?1;")?,
+                )
+            } else {
+                None
+            };
             for box_id in box_ids {
                 if stmt.execute([box_id])? > 0 {
                     removed += 1;
                 }
+                if let Some(ref mut ss) = split_stmt {
+                    split_removed += ss.execute([box_id])?;
+                }
             }
         }
         tx.commit()?;
+        if split_removed > 0 {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
         Ok(removed)
     }
 
@@ -1113,9 +1137,31 @@ impl StateStore {
                 "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
                 params![sync_root_id, lower, upper],
             )?;
+            let mut split_removed = 0usize;
+            if self.may_have_split_backups.may_have() {
+                let split_sess_lo = format!("{trimmed}#split:");
+                let split_sess_hi = format!("{trimmed}#split;");
+                let _ = tx.execute(
+                    "DELETE FROM transfer_sessions
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, split_sess_lo, split_sess_hi],
+                )?;
+                split_removed += tx.execute(
+                    "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![sync_root_id, trimmed],
+                )?;
+                split_removed += tx.execute(
+                    "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, lower, upper],
+                )?;
+            }
             tx.commit()?;
-            exact + desc
+            (exact + desc, split_removed)
         };
+        let (removed, split_removed) = removed;
+        if split_removed > 0 {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
         if removed >= 1_000 {
             let mut stmt = conn.prepare("PRAGMA incremental_vacuum;")?;
             let mut rows = stmt.query([])?;
@@ -1407,6 +1453,30 @@ impl StateStore {
                 {
                     let mut stmt = tx.prepare_cached(
                         "UPDATE OR REPLACE rejected_uploads
+                         SET rel_path = CASE
+                             WHEN rel_path = ?1 THEN ?2
+                             ELSE ?3 || substr(rel_path, ?4)
+                         END,
+                             updated_at = ?5
+                         WHERE sync_root_id = ?6
+                           AND (rel_path = ?1 OR (rel_path >= ?7 AND rel_path < ?8));",
+                    )?;
+                    stmt.execute(params![
+                        from_trimmed,
+                        to_trimmed,
+                        to_slash,
+                        cut_char_idx,
+                        now,
+                        reloc.sync_root_id,
+                        from_lower,
+                        from_upper,
+                    ])?;
+                }
+
+                // Keep any `split_backups` rows under the moved folder aligned with the new prefix.
+                if self.may_have_split_backups.may_have() {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE OR REPLACE split_backups
                          SET rel_path = CASE
                              WHEN rel_path = ?1 THEN ?2
                              ELSE ?3 || substr(rel_path, ?4)
@@ -1858,11 +1928,12 @@ impl StateStore {
                 return Err(DbError::NotFound(format!("sync_root {sync_root_id}")));
             }
             tx.execute(
-                "DELETE FROM meta WHERE key IN (?1, ?2, ?3);",
+                "DELETE FROM meta WHERE key IN (?1, ?2, ?3, ?4);",
                 params![
                     format!("root_scan_priority:{sync_root_id}"),
                     format!("backup_scan_checkpoint:{sync_root_id}"),
                     format!("backup_delete_policy:{sync_root_id}"),
+                    format!("oversized_file_policy:{sync_root_id}"),
                 ],
             )?;
             let cb_belongs_to_root = tx
@@ -1884,6 +1955,9 @@ impl StateStore {
             tx.commit()?;
             (items, sessions)
         };
+        if self.may_have_split_backups.may_have() {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
@@ -1958,6 +2032,24 @@ impl StateStore {
                      WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
                     params![sync_root_id, lower, upper],
                 )?;
+                if self.may_have_split_backups.may_have() {
+                    let split_sess_lo = format!("{trimmed}#split:");
+                    let split_sess_hi = format!("{trimmed}#split;");
+                    del_sessions += tx.execute(
+                        "DELETE FROM transfer_sessions
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                        params![sync_root_id, split_sess_lo, split_sess_hi],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                        params![sync_root_id, trimmed],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM split_backups
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                        params![sync_root_id, lower, upper],
+                    )?;
+                }
 
                 tx.commit()?;
                 (del_items, del_sessions)
@@ -1982,10 +2074,19 @@ impl StateStore {
                     "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1;",
                     [sync_root_id],
                 )?;
+                if self.may_have_split_backups.may_have() {
+                    tx.execute(
+                        "DELETE FROM split_backups WHERE sync_root_id = ?1;",
+                        [sync_root_id],
+                    )?;
+                }
                 tx.commit()?;
                 (del_items, del_sessions)
             }
         };
+        if self.may_have_split_backups.may_have() {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
@@ -2026,9 +2127,18 @@ impl StateStore {
                 "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
                 [sync_root_id],
             )?;
+            if self.may_have_split_backups.may_have() {
+                tx.execute(
+                    "DELETE FROM split_backups WHERE sync_root_id = ?1;",
+                    [sync_root_id],
+                )?;
+            }
             tx.commit()?;
             (deleted_items, deleted_sessions)
         };
+        if self.may_have_split_backups.may_have() {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;

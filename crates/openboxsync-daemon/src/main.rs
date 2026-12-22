@@ -5,6 +5,7 @@ mod cli_ops;
 mod cli_recipe;
 mod cli_report;
 mod cli_share;
+mod cli_split;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -20,6 +21,7 @@ use cli_share::{
     run_open_web_command, run_share_command, run_share_link_command, OpenWebArgs, ShareCommandArgs,
     ShareLinkArgs,
 };
+use cli_split::{run_restore_split, RestoreSplitArgs};
 use mimalloc::MiMalloc;
 
 #[global_allocator]
@@ -202,6 +204,8 @@ enum Commands {
     Roots(RootsCommandArgs),
     /// Perform a one-way, SHA-1-verified, resumable restore from a Box folder into a local directory
     Restore(RestoreCommandArgs),
+    /// Rejoin or verify a split oversized backup file from a local `.openboxsync-split/` directory or `box:<FOLDER_ID>`
+    RestoreSplit(RestoreSplitArgs),
     /// Skip/deselect a specific subfolder or file locally while keeping it safe on Box
     DeselectSubtree(DeselectSubtreeArgs),
     /// List or resolve pending large (`>= 500 MB`) file conflicts
@@ -1021,6 +1025,16 @@ async fn async_main() -> Result<()> {
             ))
             .await
         }
+        Some(Commands::RestoreSplit(args)) => {
+            Box::pin(run_restore_split(
+                &paths,
+                system_mode,
+                &cli.api_base_url,
+                &cli.upload_base_url,
+                args,
+            ))
+            .await
+        }
         Some(Commands::DeselectSubtree(args)) => {
             Box::pin(run_deselect_subtree_command(
                 &paths,
@@ -1785,9 +1799,15 @@ fn print_status(status: &DaemonStatus) {
                 .as_deref()
                 .map(|p| format!(", delete_policy={p}"))
                 .unwrap_or_default();
+            let oversized_policy_part = r
+                .oversized_file_policy
+                .as_deref()
+                .filter(|p| p.starts_with("split"))
+                .map(|p| format!(", oversized={p}"))
+                .unwrap_or_default();
             let progress_part = format_root_backup_progress_tag(r.backup_progress.as_ref());
             println!(
-                "    - [{}] {} (id={}, mode={:?}, priority={}{delete_policy_part}, inotify={}, tracked={}, path={}){progress_part}",
+                "    - [{}] {} (id={}, mode={:?}, priority={}{delete_policy_part}{oversized_policy_part}, inotify={}, tracked={}, path={}){progress_part}",
                 if r.enabled { "enabled" } else { "disabled" },
                 r.name,
                 r.id,
@@ -5455,6 +5475,81 @@ mod tests {
             RootsSubcommand::SetDeletePolicy(_)
         ));
 
+        let p_ov = Cli::try_parse_from([
+            "openboxsync",
+            "--system",
+            "roots",
+            "set-oversized-policy",
+            "1",
+            "split",
+            "--part-size",
+            "2GiB",
+        ])
+        .unwrap();
+        let Some(Commands::Roots(ov_args)) = p_ov.command else {
+            panic!("expected Roots set-oversized-policy");
+        };
+        let RootsSubcommand::SetOversizedPolicy(ov_inner) = ov_args.action else {
+            panic!("expected SetOversizedPolicy");
+        };
+        assert_eq!(ov_inner.root, "1");
+        assert_eq!(ov_inner.policy, "split");
+        assert_eq!(ov_inner.part_size.as_deref(), Some("2GiB"));
+
+        let p_ov_all = Cli::try_parse_from([
+            "openboxsync",
+            "roots",
+            "oversized-policy",
+            "all",
+            "skip",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::Roots(ov_all_args)) = p_ov_all.command else {
+            panic!("expected Roots oversized-policy all");
+        };
+        let RootsSubcommand::SetOversizedPolicy(ov_all_inner) = ov_all_args.action else {
+            panic!("expected SetOversizedPolicy all");
+        };
+        assert_eq!(ov_all_inner.root, "all");
+        assert_eq!(ov_all_inner.policy, "skip");
+        assert!(ov_all_inner.json);
+
+        let p_rsplit_local = Cli::try_parse_from([
+            "openboxsync",
+            "restore-split",
+            "/tmp/archive.zip.openboxsync-split",
+            "-o",
+            "/tmp/archive.zip",
+            "--overwrite",
+        ])
+        .unwrap();
+        let Some(Commands::RestoreSplit(rs_local)) = p_rsplit_local.command else {
+            panic!("expected RestoreSplit local");
+        };
+        assert_eq!(rs_local.source, "/tmp/archive.zip.openboxsync-split");
+        assert_eq!(
+            rs_local.output.as_deref(),
+            Some(Path::new("/tmp/archive.zip"))
+        );
+        assert!(rs_local.overwrite);
+        assert!(!rs_local.verify_only);
+
+        let p_rsplit_box = Cli::try_parse_from([
+            "openboxsync",
+            "restore-split",
+            "box:987654321",
+            "--verify-only",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::RestoreSplit(rs_box)) = p_rsplit_box.command else {
+            panic!("expected RestoreSplit box");
+        };
+        assert_eq!(rs_box.source, "box:987654321");
+        assert!(rs_box.verify_only);
+        assert!(rs_box.json);
+
         let p_desel = Cli::try_parse_from([
             "openboxsync",
             "deselect-subtree",
@@ -5638,6 +5733,7 @@ mod tests {
                     last_full_scan_at: None,
                     scan_priority: openboxsync_core::db::RootScanPriority::Normal,
                     backup_delete_policy: None,
+                    oversized_file_policy: None,
                     backup_progress: None,
                     excluded_rel_paths: excluded,
                     excluded_box_ids: Vec::new(),

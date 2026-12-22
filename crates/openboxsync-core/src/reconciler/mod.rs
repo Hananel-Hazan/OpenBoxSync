@@ -90,9 +90,18 @@ pub(super) const FOLDER_CREATE_DB_BATCH_SIZE: usize = 64;
 
 /// Cooperative checkpoint-boundary yield signal allowing multi-day `BackupUploadOnly` passes to
 /// rotate fairly across queued sibling roots without interrupting in-flight HTTP chunk uploads.
+#[derive(Clone)]
 pub struct BackupYieldProbe {
     check: Arc<dyn Fn() -> bool + Send + Sync>,
-    yielded: AtomicBool,
+    yielded: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for BackupYieldProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupYieldProbe")
+            .field("yielded", &self.yielded.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl BackupYieldProbe {
@@ -102,7 +111,7 @@ impl BackupYieldProbe {
     {
         Self {
             check: Arc::new(f),
-            yielded: AtomicBool::new(false),
+            yielded: Arc::new(AtomicBool::new(false)),
         }
     }
 

@@ -3,6 +3,7 @@ pub mod config_snapshot;
 pub mod hydration;
 pub mod ignore;
 pub mod schema;
+pub mod split_backups;
 pub mod tracked;
 
 pub use self::alerts::{
@@ -22,6 +23,9 @@ pub use self::hydration::{
 pub use self::ignore::{
     ExclusionRule, NoisyFolderCandidate, NoisyFolderKind, NoisyFolderThresholds,
     TrackedIgnorePreview, UntrackIgnoredReport,
+};
+pub use self::split_backups::{
+    SplitBackupPartRecord, SplitBackupRecord, SplitBackupState, UpsertSplitBackup,
 };
 pub use self::tracked::{
     DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TransferSession,
@@ -821,6 +825,7 @@ pub struct StateStore {
     pub(super) may_have_pending_operations: AtomicTableNonEmptyHint,
     pub(super) may_have_transfer_sessions: AtomicTableNonEmptyHint,
     pub(super) may_have_open_alert_incidents: AtomicTableNonEmptyHint,
+    pub(super) may_have_split_backups: AtomicTableNonEmptyHint,
 }
 
 impl StateStore {
@@ -861,6 +866,7 @@ impl StateStore {
             may_have_pending_operations: AtomicTableNonEmptyHint::new(false),
             may_have_transfer_sessions: AtomicTableNonEmptyHint::new(false),
             may_have_open_alert_incidents: AtomicTableNonEmptyHint::new(false),
+            may_have_split_backups: AtomicTableNonEmptyHint::new(false),
         };
         store.set_meta("schema_version", "3")?;
         Ok(store)
@@ -943,6 +949,14 @@ impl StateStore {
             )
             .unwrap_or(true);
 
+        let has_split_backups: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM split_backups LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+
         let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut read_conns = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
         for _ in 0..SQLITE_READ_POOL_SIZE {
@@ -966,6 +980,7 @@ impl StateStore {
             may_have_pending_operations: AtomicTableNonEmptyHint::new(true),
             may_have_transfer_sessions: AtomicTableNonEmptyHint::new(has_transfer_sessions),
             may_have_open_alert_incidents: AtomicTableNonEmptyHint::new(has_pending_alerts),
+            may_have_split_backups: AtomicTableNonEmptyHint::new(has_split_backups),
         };
         if store.get_meta("schema_version")?.as_deref() != Some("3") {
             store.set_meta("schema_version", "3")?;
@@ -1482,14 +1497,65 @@ impl StateStore {
     }
 
     pub fn update_sync_root_mode(&self, id: i64, sync_mode: SyncMode) -> Result<SyncRoot, DbError> {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
         let now = format_utc(Utc::now());
-        let changed = conn.execute(
-            "UPDATE sync_roots SET sync_mode = ?1, updated_at = ?2 WHERE id = ?3;",
-            params![sync_mode.as_str(), now, id],
-        )?;
-        if changed == 0 {
-            return Err(DbError::NotFound(format!("sync_root {id}")));
+        let prev_mode = get_sync_root_conn(&conn, id)?
+            .ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))?
+            .sync_mode;
+        let check_splits = prev_mode == SyncMode::BackupUploadOnly
+            && sync_mode != SyncMode::BackupUploadOnly
+            && self.may_have_split_backups.may_have();
+
+        let split_removed = {
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE sync_roots SET sync_mode = ?1, updated_at = ?2 WHERE id = ?3;",
+                params![sync_mode.as_str(), now, id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("sync_root {id}")));
+            }
+            let mut removed_splits = 0usize;
+            if prev_mode == SyncMode::BackupUploadOnly && sync_mode != SyncMode::BackupUploadOnly {
+                let _ = tx.execute(
+                    "DELETE FROM meta WHERE key = ?1;",
+                    [format!("oversized_file_policy:{id}")],
+                )?;
+                if check_splits {
+                    let split_folder_ids: Vec<String> = {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT split_folder_box_id FROM split_backups WHERE sync_root_id = ?1;",
+                        )?;
+                        let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
+                    if !split_folder_ids.is_empty() {
+                        let mut del_tracked = tx.prepare_cached(
+                            "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                        )?;
+                        let mut ins_excl = tx.prepare_cached(
+                            "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
+                             VALUES (?1, 'box_item_id', ?2, ?3);",
+                        )?;
+                        for folder_id in &split_folder_ids {
+                            let _ = del_tracked.execute(params![folder_id, id])?;
+                            let _ = ins_excl.execute(params![id, folder_id, now])?;
+                        }
+                        removed_splits =
+                            tx.execute("DELETE FROM split_backups WHERE sync_root_id = ?1;", [id])?;
+                        let _ = tx.execute(
+                            "DELETE FROM transfer_sessions
+                             WHERE sync_root_id = ?1 AND instr(rel_path, '#split:') > 0;",
+                            [id],
+                        )?;
+                    }
+                }
+            }
+            tx.commit()?;
+            removed_splits
+        };
+        if split_removed > 0 {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
         }
         get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
     }
@@ -1803,6 +1869,34 @@ impl StateStore {
         let key = format!("backup_delete_policy:{root_id}");
         match policy {
             BackupDeletePolicy::MirrorWithGuard => self.delete_meta(&key).map(|_| ()),
+            other => self.set_meta(&key, &other.as_meta_string()),
+        }
+    }
+
+    /// Reads the configured [`crate::split_backup::OversizedFilePolicy`] for `root_id` from `meta`
+    /// (defaults to `OversizedFilePolicy::Skip`).
+    pub fn get_root_oversized_file_policy(
+        &self,
+        root_id: i64,
+    ) -> Result<crate::split_backup::OversizedFilePolicy, DbError> {
+        let key = format!("oversized_file_policy:{root_id}");
+        let raw = self.get_meta(&key)?;
+        Ok(raw
+            .as_deref()
+            .and_then(crate::split_backup::OversizedFilePolicy::parse)
+            .unwrap_or(crate::split_backup::OversizedFilePolicy::Skip))
+    }
+
+    /// Persists the configured [`crate::split_backup::OversizedFilePolicy`] for `root_id` in `meta`
+    /// (deleting the key when reset to `Skip` so `meta` stays compact).
+    pub fn set_root_oversized_file_policy(
+        &self,
+        root_id: i64,
+        policy: crate::split_backup::OversizedFilePolicy,
+    ) -> Result<(), DbError> {
+        let key = format!("oversized_file_policy:{root_id}");
+        match policy {
+            crate::split_backup::OversizedFilePolicy::Skip => self.delete_meta(&key).map(|_| ()),
             other => self.set_meta(&key, &other.as_meta_string()),
         }
     }

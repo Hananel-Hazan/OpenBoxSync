@@ -14,6 +14,7 @@ use super::scanner::{
     SubtreeProbeResult,
 };
 use super::*;
+use crate::split_backup::OversizedFilePolicy;
 use std::collections::VecDeque;
 use tokio::task::JoinSet;
 
@@ -345,6 +346,8 @@ pub(super) struct BackupHeavyTransferPipeline {
     root_id: i64,
     root_name: String,
     root_sync_mode: SyncMode,
+    oversized_policy: OversizedFilePolicy,
+    yield_probe: Option<BackupYieldProbe>,
     root_box_folder_id: Arc<str>,
     root_dir: Arc<Path>,
     trust_inodes: bool,
@@ -383,8 +386,17 @@ impl BackupHeavyTransferPipeline {
         root_dir: &Path,
         trust_inodes: bool,
         initial_ckpt: BackupScanCheckpoint,
+        yield_probe: Option<&BackupYieldProbe>,
         ext_cancel: Option<&CancelSignal>,
     ) -> Self {
+        let oversized_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+            engine
+                .store
+                .get_root_oversized_file_policy(root.id)
+                .unwrap_or_default()
+        } else {
+            OversizedFilePolicy::Skip
+        };
         let pipeline_cancel = CancelSignal::new();
         let cancel_forwarder = ext_cancel.map(|ext| {
             if ext.is_cancelled() {
@@ -410,6 +422,8 @@ impl BackupHeavyTransferPipeline {
             root_id: root.id,
             root_name: root.name.clone(),
             root_sync_mode: root.sync_mode,
+            oversized_policy,
+            yield_probe: yield_probe.cloned(),
             root_box_folder_id: Arc::from(root.box_folder_id.as_str()),
             root_dir: Arc::from(root_dir),
             trust_inodes,
@@ -478,10 +492,17 @@ impl BackupHeavyTransferPipeline {
         }
     }
 
+    fn did_yield(&self) -> bool {
+        self.yield_probe
+            .as_ref()
+            .is_some_and(BackupYieldProbe::did_yield)
+    }
+
     fn pump_spawns(&mut self, engine: &SyncEngine, progress: Option<&SyncProgressCallback>) {
         if self.pipeline_cancel.is_cancelled()
             || self.first_fatal_err.is_some()
             || self.saw_external_cancel
+            || self.did_yield()
         {
             return;
         }
@@ -504,6 +525,8 @@ impl BackupHeavyTransferPipeline {
             let policy = engine.policy.clone();
             let root_id = self.root_id;
             let root_sync_mode = self.root_sync_mode;
+            let oversized_policy = self.oversized_policy;
+            let yield_probe_c = self.yield_probe.clone();
             let root_box_folder_id = Arc::clone(&self.root_box_folder_id);
             let root_dir = Arc::clone(&self.root_dir);
             let trust_inodes = self.trust_inodes;
@@ -523,6 +546,12 @@ impl BackupHeavyTransferPipeline {
                         async move {
                             if cancel_c.is_cancelled() {
                                 return Err(ReconcileError::Cancelled);
+                            }
+                            if yield_probe_c
+                                .as_ref()
+                                .is_some_and(BackupYieldProbe::did_yield)
+                            {
+                                return Ok(TransferOutcomeKind::YieldedSplitBackup);
                             }
                             let done_start = heavy_done_c.load(Ordering::Relaxed);
                             let tot_start = heavy_enq_c.load(Ordering::Relaxed).max(done_start + 1);
@@ -545,6 +574,9 @@ impl BackupHeavyTransferPipeline {
                                 &task.rejected_file_rels,
                                 trust_inodes,
                                 local_write_hook.as_ref(),
+                                oversized_policy,
+                                Some(&cancel_c),
+                                yield_probe_c.as_ref(),
                                 task.action,
                             )
                             .await;
@@ -652,12 +684,14 @@ impl BackupHeavyTransferPipeline {
             }
             Ok(kind) => {
                 self.consecutive_outage_errors = 0;
-                if let Ok(idx) = self
-                    .pending_slices
-                    .binary_search_by_key(&slice_id, |s| s.slice_id)
-                {
-                    self.pending_slices[idx].remaining_heavy =
-                        self.pending_slices[idx].remaining_heavy.saturating_sub(1);
+                if !matches!(kind, TransferOutcomeKind::YieldedSplitBackup) {
+                    if let Ok(idx) = self
+                        .pending_slices
+                        .binary_search_by_key(&slice_id, |s| s.slice_id)
+                    {
+                        self.pending_slices[idx].remaining_heavy =
+                            self.pending_slices[idx].remaining_heavy.saturating_sub(1);
+                    }
                 }
                 match kind {
                     TransferOutcomeKind::Uploaded => {
@@ -696,6 +730,12 @@ impl BackupHeavyTransferPipeline {
                         self.total_actions_observed += 1;
                     }
                     TransferOutcomeKind::SkippedTransientLocal => {}
+                    TransferOutcomeKind::YieldedSplitBackup => {
+                        self.clear_unstarted_queued_heavy();
+                        if let Some(ref p) = self.yield_probe {
+                            p.mark_yielded();
+                        }
+                    }
                     TransferOutcomeKind::Downloaded
                     | TransferOutcomeKind::SmallConflictResolved { .. }
                     | TransferOutcomeKind::LargeConflictFlagged
@@ -849,6 +889,7 @@ impl BackupHeavyTransferPipeline {
             && self.first_fatal_err.is_none()
             && !self.saw_external_cancel
             && !ext_cancel.is_some_and(CancelSignal::is_cancelled)
+            && !self.did_yield()
         {
             let Some(joined) = self.in_flight.join_next().await else {
                 break;
@@ -879,6 +920,7 @@ impl BackupHeavyTransferPipeline {
             if !self.pipeline_cancel.is_cancelled()
                 && self.first_fatal_err.is_none()
                 && !self.saw_external_cancel
+                && !self.did_yield()
             {
                 self.pump_spawns(engine, progress);
             } else {
@@ -1158,6 +1200,7 @@ impl SyncEngine {
                 root_dir,
                 trust_inodes,
                 checkpoint.clone(),
+                yield_probe,
                 cancel,
             );
             let rep_res = self
@@ -1208,6 +1251,10 @@ impl SyncEngine {
             checkpoint = root_pipeline.durable_ckpt().clone();
             if let Some(breaker) = totals.add_completed(rep) {
                 return Ok(breaker);
+            }
+            if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                trim_allocator_heap_with_store(Some(&self.store));
+                return Ok(totals.into_report());
             }
             completed_set.insert(BACKUP_CHECKPOINT_ROOT_FILES_UNIT.to_string());
             checkpoint
@@ -1363,6 +1410,7 @@ impl SyncEngine {
                             trust_inodes,
                             base_ignore,
                             &mut remaining_delete_budget,
+                            yield_probe,
                             cancel,
                             progress,
                         )
@@ -1528,6 +1576,7 @@ impl SyncEngine {
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
         remaining_delete_budget: &mut StreamingDeleteBudget,
+        yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -1610,7 +1659,7 @@ impl SyncEngine {
             ..Default::default()
         };
         let rep = self
-            .reconcile_backup_unit_slice_with_scope(
+            .reconcile_backup_unit_slice_with_scope_inner(
                 root,
                 root_dir,
                 trust_inodes,
@@ -1623,6 +1672,8 @@ impl SyncEngine {
                 RejectedScope::Prefix(dir_rel),
                 unit_case_collisions,
                 remaining_delete_budget,
+                None,
+                yield_probe,
                 cancel,
                 progress,
             )
@@ -1924,6 +1975,7 @@ impl SyncEngine {
                             trust_inodes,
                             &base_ignore,
                             &mut remaining_delete_budget,
+                            None,
                             cancel,
                             progress,
                         )
@@ -2067,6 +2119,7 @@ impl SyncEngine {
             root_dir,
             trust_inodes,
             checkpoint.clone(),
+            yield_probe,
             cancel,
         );
         let mut stream_state = StreamingUnitProgressState {
@@ -2128,6 +2181,10 @@ impl SyncEngine {
                     &mut stream_state.totals,
                     &mut stream_state.root_may_have_rejected,
                 );
+                if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                    *checkpoint = pipeline.durable_ckpt().clone();
+                    return Ok(stream_state.totals.into_report());
+                }
                 // Directory vanished concurrently (or was removed between crash and resume).
                 if resume_action == BackupResumeDirAction::ProcessNormally {
                     let rep = self
@@ -2286,7 +2343,7 @@ impl SyncEngine {
                             *checkpoint = pipeline.durable_ckpt().clone();
                             return Ok(breaker);
                         }
-                        if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+                        if yield_probe.is_some_and(|p| p.did_yield() || p.should_yield()) {
                             pipeline
                                 .yield_and_drain_in_flight(self, ckpt_key, cancel)
                                 .await?;
@@ -2389,7 +2446,7 @@ impl SyncEngine {
                 *checkpoint = pipeline.durable_ckpt().clone();
                 return Ok(breaker);
             }
-            if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+            if yield_probe.is_some_and(|p| p.did_yield() || p.should_yield()) {
                 pipeline
                     .yield_and_drain_in_flight(self, ckpt_key, cancel)
                     .await?;
@@ -2526,6 +2583,14 @@ impl SyncEngine {
                             *checkpoint = pipeline.durable_ckpt().clone();
                             return Err(err);
                         }
+                        if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                            pipeline.take_totals_into(
+                                &mut stream_state.totals,
+                                &mut stream_state.root_may_have_rejected,
+                            );
+                            *checkpoint = pipeline.durable_ckpt().clone();
+                            return Ok(stream_state.totals.into_report());
+                        }
                     }
                 }
                 // 1. Ensure `dir_rel` itself exists on Box & in SQLite before uploading children.
@@ -2650,6 +2715,14 @@ impl SyncEngine {
                             *checkpoint = pipeline.durable_ckpt().clone();
                             return Err(err);
                         }
+                        if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                            pipeline.take_totals_into(
+                                &mut stream_state.totals,
+                                &mut stream_state.root_may_have_rejected,
+                            );
+                            *checkpoint = pipeline.durable_ckpt().clone();
+                            return Ok(stream_state.totals.into_report());
+                        }
                         let rep = match self
                             .reconcile_missing_backup_folder(
                                 root,
@@ -2753,7 +2826,7 @@ impl SyncEngine {
                 planned_ckpt.active_unit_uploads = stream_state.cumulative_unit_uploads();
                 trim_allocator_heap_with_store(Some(&self.store));
 
-                if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+                if yield_probe.is_some_and(|p| p.did_yield() || p.should_yield()) {
                     pipeline
                         .yield_and_drain_in_flight(self, ckpt_key, cancel)
                         .await?;
@@ -2887,6 +2960,7 @@ impl SyncEngine {
             0
         };
 
+        let flush_yield_probe = pipeline.yield_probe.clone();
         let mut heavy_sink = DeferredHeavySliceSink::default();
         let rep = match self
             .reconcile_backup_unit_slice_with_scope_inner(
@@ -2903,6 +2977,7 @@ impl SyncEngine {
                 batch_case_collisions,
                 remaining_delete_budget,
                 Some(&mut heavy_sink),
+                flush_yield_probe.as_ref(),
                 cancel,
                 progress,
             )
@@ -2937,6 +3012,20 @@ impl SyncEngine {
                 .abort_and_flush_best_effort(self, ckpt_key, cancel)
                 .await;
             return Ok(Some(breaker));
+        }
+
+        if flush_yield_probe
+            .as_ref()
+            .is_some_and(BackupYieldProbe::did_yield)
+        {
+            pipeline
+                .yield_and_drain_in_flight(self, ckpt_key, cancel)
+                .await?;
+            pipeline.take_totals_into(
+                &mut stream_state.totals,
+                &mut stream_state.root_may_have_rejected,
+            );
+            return Ok(None);
         }
 
         planned_ckpt.active_unit_dir_cursor = batch.last_dir_rel;
@@ -3453,6 +3542,7 @@ impl SyncEngine {
                         window_case_collisions,
                         remaining_delete_budget,
                         Some(&mut heavy_sink),
+                        yield_probe,
                         cancel,
                         progress,
                     )
@@ -3469,6 +3559,12 @@ impl SyncEngine {
                 }
                 if let Some(breaker) = totals.add_completed(rep) {
                     return Ok(breaker);
+                }
+                if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                    pipeline
+                        .yield_and_drain_in_flight(self, ckpt_key, cancel)
+                        .await?;
+                    return Ok(totals.into_report());
                 }
             }
 
@@ -3494,6 +3590,12 @@ impl SyncEngine {
                         progress,
                     )
                     .await?;
+                if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                    pipeline
+                        .yield_and_drain_in_flight(self, ckpt_key, cancel)
+                        .await?;
+                    return Ok(totals.into_report());
+                }
                 break;
             }
 
@@ -3534,7 +3636,7 @@ impl SyncEngine {
                 flat_uploads_at_hb = totals.uploads;
             }
 
-            if yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+            if yield_probe.is_some_and(|p| p.did_yield() || p.should_yield()) {
                 pipeline
                     .yield_and_drain_in_flight(self, ckpt_key, cancel)
                     .await?;
@@ -3589,6 +3691,7 @@ impl SyncEngine {
             case_collisions_skipped,
             remaining_delete_budget,
             None,
+            None,
             cancel,
             progress,
         )
@@ -3611,6 +3714,7 @@ impl SyncEngine {
         case_collisions_skipped: usize,
         remaining_delete_budget: &mut StreamingDeleteBudget,
         deferred_heavy_sink: Option<&mut DeferredHeavySliceSink>,
+        yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -4032,11 +4136,14 @@ impl SyncEngine {
                         filtered_actions,
                         folder_scope,
                         deferred_heavy_sink,
+                        yield_probe,
                         cancel,
                         progress,
                     )
                     .await?;
-                remaining_delete_budget.record_deleted_files(&planned_deleted_files);
+                if !yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                    remaining_delete_budget.record_deleted_files(&planned_deleted_files);
+                }
                 trim_allocator_heap_with_store(Some(&self.store));
                 Ok(report)
             }

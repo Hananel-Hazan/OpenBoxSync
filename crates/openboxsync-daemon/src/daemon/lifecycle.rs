@@ -3666,6 +3666,16 @@ pub(super) fn build_root_summary_from_store(
     } else {
         None
     };
+    let oversized_file_policy = if r.sync_mode == SyncMode::BackupUploadOnly {
+        Some(
+            store
+                .get_root_oversized_file_policy(r.id)
+                .unwrap_or_default()
+                .as_meta_string(),
+        )
+    } else {
+        None
+    };
     let backup_progress = if matches!(
         r.sync_mode,
         SyncMode::BackupUploadOnly | SyncMode::LowFreqClone
@@ -3687,6 +3697,7 @@ pub(super) fn build_root_summary_from_store(
         last_full_scan_at: r.last_full_scan_at.clone(),
         scan_priority,
         backup_delete_policy,
+        oversized_file_policy,
         backup_progress,
         excluded_rel_paths,
         excluded_box_ids,

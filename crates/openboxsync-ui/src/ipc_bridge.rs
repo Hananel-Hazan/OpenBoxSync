@@ -1068,6 +1068,17 @@ impl IpcBridge {
         self.spawn_ipc(IpcRequest::SetNotificationMode { mode }, map_ack_feedback);
     }
 
+    pub fn set_oversized_file_policy(
+        &self,
+        root_id: i64,
+        policy: openboxsync_core::split_backup::OversizedFilePolicy,
+    ) {
+        self.spawn_ipc(
+            IpcRequest::SetOversizedFilePolicy { root_id, policy },
+            map_ack_feedback,
+        );
+    }
+
     pub fn set_default_shared_link_access(&self, access: SharedLinkAccess) {
         self.spawn_ipc(IpcRequest::SetDefaultSharedLinkAccess { access }, |res| {
             UiEvent::ShareSettingsUpdated(res.and_then(|p| match p {

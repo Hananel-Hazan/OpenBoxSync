@@ -21,6 +21,7 @@ pub mod reconciler;
 pub mod restore;
 pub mod service;
 pub mod sharing;
+pub mod split_backup;
 pub mod startup;
 pub mod transfers;
 pub mod updater;

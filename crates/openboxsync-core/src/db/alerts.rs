@@ -686,6 +686,34 @@ impl StateStore {
         Ok(changed)
     }
 
+    /// Deletes all `rejected_uploads` rows for `sync_root_id` matching `reason`, returning the
+    /// cleared `rel_path` list (for selective backup-checkpoint invalidation).
+    pub fn delete_rejected_uploads_by_reason(
+        &self,
+        sync_root_id: i64,
+        reason: UploadRejectionReason,
+    ) -> Result<Vec<String>, DbError> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let rel_paths: Vec<String> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT rel_path FROM rejected_uploads WHERE sync_root_id = ?1 AND reason = ?2;",
+            )?;
+            let rows = stmt.query_map(params![sync_root_id, reason.as_str()], |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if !rel_paths.is_empty() {
+            tx.execute(
+                "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND reason = ?2;",
+                params![sync_root_id, reason.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(rel_paths)
+    }
+
     /// Fast startup sweep that cleans legacy pre-v0.6.3 raw-HTML `403 Forbidden` Box WAF error
     /// messages stored in `rejected_uploads` into the clean [`crate::box_api::BOX_EDGE_WAF_BLOCKED_MESSAGE`]
     /// wording without altering `signature`, `size`, `mtime_ns`, or `created_at`.

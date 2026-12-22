@@ -1,6 +1,10 @@
 use super::planner::{is_equal_or_under_any_prefix, is_strict_descendant_of, parent_rel_of};
 use super::scanner::{check_windows_incompatible_remote_path, ignore_for_rel_prefix};
 use super::*;
+use crate::split_backup::{
+    split_folder_name_for, update_split_backup_manifest_after_rename, upload_split_backup,
+    OversizedFilePolicy, SplitBackupError, SplitBackupUploadOutcome, SplitBackupUploadRequest,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum FolderMapScope<'a> {
@@ -380,7 +384,38 @@ async fn resolve_or_heal_parent_box_id(
         )
         .await
         {
-            Ok(entry) => entry,
+            Ok(entry) => {
+                if store.has_split_backups_for_root(root_id).unwrap_or(false) {
+                    if let Some(split_rec) = store.get_split_backup_by_folder_id(&entry.id)? {
+                        let warn_msg = format!(
+                            "Cannot create folder '{accum}': name collides with OpenBoxSync split backup folder for '{}'. Rename or move the local folder to sync.",
+                            split_rec.rel_path
+                        );
+                        record_upload_rejection(
+                            store,
+                            root_id,
+                            &accum,
+                            ItemType::Folder,
+                            0,
+                            anc_mtime_ns,
+                            UploadRejectionReason::NameConflict,
+                            "name_conflict",
+                            &warn_msg,
+                        )?;
+                        rejected_folder_prefixes.push((
+                            accum.clone(),
+                            UploadRejectionReason::NameConflict,
+                            warn_msg,
+                        ));
+                        *uploads_rejected += 1;
+                        return Ok(ParentBoxResolution::RejectedParent {
+                            ancestor_prefix: accum,
+                            reason: UploadRejectionReason::NameConflict,
+                        });
+                    }
+                }
+                entry
+            }
             Err(ReconcileError::Api(BoxApiError::Forbidden { message, .. })) => {
                 let warn_msg = format!(
                     "Cannot create folder '{accum}': Box parent folder is read-only (HTTP 403: {message}). Local folder kept untouched."
@@ -829,6 +864,7 @@ impl SyncEngine {
             actions,
             folder_map_scope,
             None,
+            None,
             cancel,
             progress,
         )
@@ -845,6 +881,7 @@ impl SyncEngine {
         actions: Vec<SyncAction>,
         folder_map_scope: FolderMapScope<'_>,
         deferred_heavy_sink: Option<&mut DeferredHeavySliceSink>,
+        yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
@@ -858,10 +895,39 @@ impl SyncEngine {
             actions,
             folder_map_scope,
             deferred_heavy_sink,
+            yield_probe,
             cancel,
             progress,
         ))
         .await
+    }
+
+    async fn delete_remote_item_or_split_backup(
+        &self,
+        root: &SyncRoot,
+        box_id: &str,
+        item_type: ItemType,
+        etag: Option<&str>,
+    ) -> Result<Result<(), BoxApiError>, ReconcileError> {
+        match item_type {
+            ItemType::File => {
+                if root.sync_mode == SyncMode::BackupUploadOnly
+                    && self
+                        .store
+                        .has_split_backups_for_root(root.id)
+                        .unwrap_or(false)
+                {
+                    if let Some(split_rec) = self.store.get_split_backup_by_folder_id(box_id)? {
+                        return Ok(self
+                            .client
+                            .delete_folder(&split_rec.split_folder_box_id, true, None)
+                            .await);
+                    }
+                }
+                Ok(self.client.delete_file(box_id, etag).await)
+            }
+            ItemType::Folder => Ok(self.client.delete_folder(box_id, true, etag).await),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -874,10 +940,18 @@ impl SyncEngine {
         actions: Vec<SyncAction>,
         folder_map_scope: FolderMapScope<'_>,
         deferred_heavy_sink: Option<&mut DeferredHeavySliceSink>,
+        yield_probe: Option<&BackupYieldProbe>,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
         check_cancelled(cancel)?;
+        let oversized_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+            self.store
+                .get_root_oversized_file_policy(root.id)
+                .unwrap_or_default()
+        } else {
+            OversizedFilePolicy::Skip
+        };
         let actions = if root.sync_mode == SyncMode::BackupUploadOnly {
             transform_actions_for_backup_upload_only(root_dir, trust_inodes, actions)
         } else {
@@ -1238,14 +1312,14 @@ impl SyncEngine {
                     etag,
                 } = action
                 {
-                    let res = match item_type {
-                        ItemType::File => self.client.delete_file(&box_id, etag.as_deref()).await,
-                        ItemType::Folder => {
-                            self.client
-                                .delete_folder(&box_id, true, etag.as_deref())
-                                .await
-                        }
-                    };
+                    let res = self
+                        .delete_remote_item_or_split_backup(
+                            root,
+                            &box_id,
+                            item_type,
+                            etag.as_deref(),
+                        )
+                        .await?;
                     match res {
                         Ok(()) | Err(BoxApiError::NotFound(_)) => {
                             if item_type == ItemType::Folder {
@@ -1907,6 +1981,20 @@ impl SyncEngine {
                 HashSet::new()
             });
 
+        let cached_max_upload_size =
+            if root_sync_mode == SyncMode::BackupUploadOnly && oversized_policy.is_split() {
+                self.client.cached_max_upload_size_bytes()
+            } else {
+                None
+            };
+        let upload_lane_for_size = |size: u64| -> TransferLane {
+            if oversized_policy.is_split() && cached_max_upload_size.is_some_and(|c| size > c) {
+                TransferLane::Heavy
+            } else {
+                self.executor.lane_for_size(size)
+            }
+        };
+
         let can_defer_heavy = delete_locals.is_empty() && delete_remotes.is_empty();
         let mut lane_items: Vec<(TransferLane, SyncAction)> =
             Vec::with_capacity(runnable_transfers.len());
@@ -1916,7 +2004,7 @@ impl SyncEngine {
                     let lane = match &action {
                         SyncAction::UploadNewFile { local, .. }
                         | SyncAction::UploadFileVersion { local, .. } => {
-                            self.executor.lane_for_size(local.size)
+                            upload_lane_for_size(local.size)
                         }
                         SyncAction::DownloadFile { remote } => {
                             self.executor.lane_for_size(remote.size)
@@ -1947,7 +2035,7 @@ impl SyncEngine {
                     let lane = match &action {
                         SyncAction::UploadNewFile { local, .. }
                         | SyncAction::UploadFileVersion { local, .. } => {
-                            self.executor.lane_for_size(local.size)
+                            upload_lane_for_size(local.size)
                         }
                         SyncAction::DownloadFile { remote } => {
                             self.executor.lane_for_size(remote.size)
@@ -1966,21 +2054,26 @@ impl SyncEngine {
         let completed_transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let batch_cancel = CancelSignal::new();
+        let schedule_cancel = CancelSignal::new();
         let _cancel_forwarder = cancel.map(|ext| {
             if ext.is_cancelled() {
                 batch_cancel.cancel();
+                schedule_cancel.cancel();
                 AbortHandleOnDrop(None)
             } else {
                 let ext_c = ext.clone();
                 let bc_c = batch_cancel.clone();
+                let sc_c = schedule_cancel.clone();
                 AbortHandleOnDrop(Some(tokio::spawn(async move {
                     ext_c.cancelled().await;
                     bc_c.cancel();
+                    sc_c.cancel();
                 })))
             }
         });
 
         let mut saw_external_cancel = false;
+        let mut saw_split_yield = false;
         let mut first_fatal_err: Option<ReconcileError> = None;
         let mut consecutive_outage_errors = 0usize;
         let mut streamed_results = 0usize;
@@ -2003,6 +2096,7 @@ impl SyncEngine {
         let db_writer_store = Arc::clone(&self.store);
         let db_writer_root_id = root.id;
         let db_writer_cancel = batch_cancel.clone();
+        let db_writer_schedule_cancel = schedule_cancel.clone();
         let db_writer = tokio::spawn(async move {
             let mut first_db_err: Option<DbError> = None;
             while let Some(batch) = db_flush_rx.recv().await {
@@ -2028,10 +2122,12 @@ impl SyncEngine {
                     Ok(Err(db_err)) => {
                         first_db_err = Some(db_err);
                         db_writer_cancel.cancel();
+                        db_writer_schedule_cancel.cancel();
                     }
                     Err(join_err) => {
                         first_db_err = Some(DbError::Io(io::Error::other(join_err.to_string())));
                         db_writer_cancel.cancel();
+                        db_writer_schedule_cancel.cancel();
                     }
                 }
             }
@@ -2065,6 +2161,7 @@ impl SyncEngine {
                     let folder_map_snapshot = Arc::clone(&shared_folder_map);
                     let rejected_file_rels = Arc::clone(&existing_rejected_file_rels);
                     let cancel_c = batch_cancel.clone();
+                    let yield_probe_c = yield_probe.cloned();
                     let progress_c = progress.cloned();
                     let done_ctr = Arc::clone(&completed_transfers);
                     let local_write_hook = self.local_write_hook.clone();
@@ -2072,6 +2169,9 @@ impl SyncEngine {
                     async move {
                         if cancel_c.is_cancelled() {
                             return Err(ReconcileError::Cancelled);
+                        }
+                        if yield_probe_c.as_ref().is_some_and(BackupYieldProbe::did_yield) {
+                            return Ok(TransferOutcomeKind::YieldedSplitBackup);
                         }
                         let out = execute_single_transfer_action(
                             &client,
@@ -2086,6 +2186,9 @@ impl SyncEngine {
                             &rejected_file_rels,
                             trust_inodes,
                             local_write_hook.as_ref(),
+                            oversized_policy,
+                            Some(&cancel_c),
+                            yield_probe_c.as_ref(),
                             action,
                         )
                         .await;
@@ -2099,7 +2202,7 @@ impl SyncEngine {
                         out
                     }
                 },
-                Some(&batch_cancel),
+                Some(&schedule_cancel),
                 || ReconcileError::Cancelled,
                 |res| {
                     streamed_results += 1;
@@ -2113,6 +2216,7 @@ impl SyncEngine {
                             {
                                 saw_external_cancel = true;
                                 batch_cancel.cancel();
+                                schedule_cancel.cancel();
                             }
                         }
                         Err(err) => {
@@ -2123,6 +2227,7 @@ impl SyncEngine {
                                     "aborting remaining transfer batch early after non-recoverable auth/database/safety error"
                                 );
                                 batch_cancel.cancel();
+                                schedule_cancel.cancel();
                             } else if is_outage_streak_error(&err) {
                                 consecutive_outage_errors += 1;
                                 if consecutive_outage_errors
@@ -2135,6 +2240,7 @@ impl SyncEngine {
                                         "aborting remaining transfer batch early after consecutive network/server failures"
                                     );
                                     batch_cancel.cancel();
+                                    schedule_cancel.cancel();
                                 }
                             }
                             if first_fatal_err.is_none() {
@@ -2208,6 +2314,7 @@ impl SyncEngine {
                                                 pending_upload_activities = returned.activities;
                                                 pending_clear_rejected = returned.clear_rejected;
                                                 batch_cancel.cancel();
+                                                schedule_cancel.cancel();
                                             }
                                         }
                                     }
@@ -2262,6 +2369,13 @@ impl SyncEngine {
                                     actions_executed += 1;
                                 }
                                 TransferOutcomeKind::SkippedTransientLocal => {}
+                                TransferOutcomeKind::YieldedSplitBackup => {
+                                    saw_split_yield = true;
+                                    if let Some(p) = yield_probe {
+                                        p.mark_yielded();
+                                    }
+                                    schedule_cancel.cancel();
+                                }
                             }
                         }
                     }
@@ -2306,6 +2420,23 @@ impl SyncEngine {
         }
         if let Some(err) = first_fatal_err {
             return Err(err);
+        }
+        if saw_split_yield {
+            return Ok(SyncRunReport::Completed {
+                actions_executed,
+                uploads,
+                downloads,
+                remote_moves: remote_move_count,
+                local_moves: local_move_count,
+                remote_deletes: remote_delete_count,
+                local_deletes: local_delete_count,
+                small_conflicts_resolved,
+                large_conflicts_flagged,
+                read_only_preserved,
+                read_only_restored,
+                uploads_rejected,
+                case_collisions_skipped,
+            });
         }
 
         // Deletions: deepest paths first so child deletions precede parent folder deletions.
@@ -2520,14 +2651,14 @@ impl SyncEngine {
                         Some(idx + 1),
                         Some(total_remote_deletes),
                     );
-                    let res = match item_type {
-                        ItemType::File => self.client.delete_file(&box_id, etag.as_deref()).await,
-                        ItemType::Folder => {
-                            self.client
-                                .delete_folder(&box_id, true, etag.as_deref())
-                                .await
-                        }
-                    };
+                    let res = self
+                        .delete_remote_item_or_split_backup(
+                            root,
+                            &box_id,
+                            item_type,
+                            etag.as_deref(),
+                        )
+                        .await?;
                     match res {
                         Ok(()) | Err(BoxApiError::NotFound(_)) => {
                             self.store.delete_tracked_item(&box_id)?;
@@ -2944,6 +3075,39 @@ impl SyncEngine {
 
             match res {
                 Ok(entry) => {
+                    if root.sync_mode == SyncMode::BackupUploadOnly
+                        && self
+                            .store
+                            .has_split_backups_for_root(root.id)
+                            .unwrap_or(false)
+                    {
+                        if let Some(split_rec) =
+                            self.store.get_split_backup_by_folder_id(&entry.id)?
+                        {
+                            let warn_msg = format!(
+                                "Cannot create folder '{rel_path}': name collides with OpenBoxSync split backup folder for '{}'. Rename or move the local folder to sync.",
+                                split_rec.rel_path
+                            );
+                            record_upload_rejection(
+                                &self.store,
+                                root.id,
+                                &rel_path,
+                                ItemType::Folder,
+                                0,
+                                local.mtime_ns,
+                                UploadRejectionReason::NameConflict,
+                                "name_conflict",
+                                &warn_msg,
+                            )?;
+                            state.rejected_folder_prefixes.push((
+                                rel_path,
+                                UploadRejectionReason::NameConflict,
+                                warn_msg,
+                            ));
+                            state.uploads_rejected += 1;
+                            continue;
+                        }
+                    }
                     if state.existing_rejected_folder_rels.remove(&rel_path) {
                         let _ = self.store.delete_rejected_upload(root.id, &rel_path);
                     }
@@ -3264,6 +3428,232 @@ impl SyncEngine {
         }
 
         let local_snap = snapshot_single_local_with_inodes(&dst, &to_rel_path, trust_inodes).ok();
+
+        let split_rec_opt = if item_type == ItemType::File
+            && root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_split_backups_for_root(root.id)
+                .unwrap_or(false)
+        {
+            self.store.get_split_backup_by_folder_id(&box_id)?
+        } else {
+            None
+        };
+
+        if let Some(split_rec) = split_rec_opt {
+            let new_split_folder_name = split_folder_name_for(&new_name);
+            let dst_parent_dir = dst.parent().unwrap_or(root_dir);
+            if has_local_sibling_ci_async(dst_parent_dir, &new_split_folder_name).await {
+                let (sz, mt) = local_snap
+                    .as_ref()
+                    .map(|s| (s.size, s.mtime_ns))
+                    .unwrap_or((split_rec.total_size, 0));
+                let warn_msg = format!(
+                    "Cannot move/rename split backup '{from_rel_path}' -> '{to_rel_path}': local sibling '{new_split_folder_name}' collides with split folder name. Rename or move the colliding local item to sync."
+                );
+                record_upload_rejection(
+                    &self.store,
+                    root.id,
+                    &to_rel_path,
+                    ItemType::File,
+                    sz,
+                    mt,
+                    UploadRejectionReason::NameConflict,
+                    "name_conflict",
+                    &warn_msg,
+                )?;
+                state.recovered_403_box_ids.insert(box_id);
+                state.uploads_rejected += 1;
+                return Ok(());
+            }
+
+            let new_parent_opt: Option<String> = match resolve_or_heal_parent_box_id(
+                &self.client,
+                &self.store,
+                root.id,
+                &root.box_folder_id,
+                root_dir,
+                &to_rel_path,
+                trust_inodes,
+                &mut state.folder_id_map,
+                &mut state.skipped_vanished_folder_prefixes,
+                &mut state.rejected_folder_prefixes,
+                &state.blocked_replacement_paths_lower,
+                &mut state.uploads_rejected,
+                cancel,
+            )
+            .await?
+            {
+                ParentBoxResolution::Found(pid) => Some(pid),
+                ParentBoxResolution::VanishedLocal => return Ok(()),
+                ParentBoxResolution::RejectedParent { .. } => None,
+            };
+
+            let move_res = match new_parent_opt.as_deref() {
+                Some(target_parent_id) => {
+                    self.client
+                        .move_or_rename_folder(
+                            &split_rec.split_folder_box_id,
+                            Some(target_parent_id),
+                            Some(&new_split_folder_name),
+                            None,
+                        )
+                        .await
+                }
+                None => Err(BoxApiError::Forbidden {
+                    code: Some("parent_folder_rejected".to_string()),
+                    message: "destination parent folder is read-only or rejected on Box"
+                        .to_string(),
+                    request_id: None,
+                }),
+            };
+
+            match move_res {
+                Ok(entry) => {
+                    let target_parent_id =
+                        new_parent_opt.unwrap_or_else(|| root.box_folder_id.clone());
+                    Box::pin(update_split_backup_manifest_after_rename(
+                        &self.client,
+                        &self.store,
+                        &split_rec.split_folder_box_id,
+                        &to_rel_path,
+                        &target_parent_id,
+                        &new_split_folder_name,
+                        &new_name,
+                    ))
+                    .await
+                    .map_err(split_backup_error_to_reconcile_error)?;
+
+                    let now = format_utc(Utc::now());
+                    let existing_tracked = self.store.get_tracked_item_by_box_id(&box_id)?;
+                    let updated_tracked = TrackedItem {
+                        box_id: split_rec.split_folder_box_id.clone(),
+                        sync_root_id: root.id,
+                        parent_box_id: Some(target_parent_id),
+                        item_type: ItemType::File,
+                        rel_path: to_rel_path.clone(),
+                        name: new_name.clone(),
+                        size: existing_tracked
+                            .as_ref()
+                            .map(|t| t.size)
+                            .unwrap_or(split_rec.total_size as i64),
+                        sha1: existing_tracked
+                            .as_ref()
+                            .and_then(|t| t.sha1.clone())
+                            .or_else(|| split_rec.whole_file_sha1.clone()),
+                        etag: entry
+                            .etag
+                            .clone()
+                            .or_else(|| existing_tracked.as_ref().and_then(|t| t.etag.clone())),
+                        remote_modified_at: entry
+                            .effective_modified_at()
+                            .map(str::to_string)
+                            .or_else(|| {
+                                existing_tracked
+                                    .as_ref()
+                                    .and_then(|t| t.remote_modified_at.clone())
+                            }),
+                        local_mtime_ns: existing_tracked
+                            .as_ref()
+                            .and_then(|t| t.local_mtime_ns)
+                            .or_else(|| local_snap.as_ref().map(|s| s.mtime_ns)),
+                        local_dev: local_snap
+                            .as_ref()
+                            .and_then(|s| s.dev)
+                            .or_else(|| existing_tracked.as_ref().and_then(|t| t.local_dev)),
+                        local_ino: local_snap
+                            .as_ref()
+                            .and_then(|s| s.ino)
+                            .or_else(|| existing_tracked.as_ref().and_then(|t| t.local_ino)),
+                        sync_state: SyncState::Synced,
+                        last_synced_at: Some(now.clone()),
+                        updated_at: now,
+                    };
+                    self.store.upsert_tracked_item(&updated_tracked)?;
+                    state.remote_move_count += 1;
+                    state.actions_executed += 1;
+                }
+                Err(BoxApiError::Conflict { message, .. }) => {
+                    let (sz, mt) = local_snap
+                        .as_ref()
+                        .map(|s| (s.size, s.mtime_ns))
+                        .unwrap_or((split_rec.total_size, 0));
+                    let warn_msg = format!(
+                        "Cannot move/rename split backup '{from_rel_path}' -> '{to_rel_path}': Box folder '{new_split_folder_name}' already exists (HTTP 409: {message})."
+                    );
+                    record_upload_rejection(
+                        &self.store,
+                        root.id,
+                        &to_rel_path,
+                        ItemType::File,
+                        sz,
+                        mt,
+                        UploadRejectionReason::NameConflict,
+                        "name_conflict",
+                        &warn_msg,
+                    )?;
+                    state.recovered_403_box_ids.insert(box_id);
+                    state.uploads_rejected += 1;
+                }
+                Err(BoxApiError::Api {
+                    status: 400,
+                    code: Some(ref code),
+                    ref message,
+                    ..
+                }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+                    let (sz, mt) = local_snap
+                        .as_ref()
+                        .map(|s| (s.size, s.mtime_ns))
+                        .unwrap_or((split_rec.total_size, 0));
+                    let warn_msg = format!(
+                        "Cannot move/rename split backup '{from_rel_path}' -> '{to_rel_path}': Box rejected folder name '{new_split_folder_name}' (HTTP 400 {code}: {message})."
+                    );
+                    record_upload_rejection(
+                        &self.store,
+                        root.id,
+                        &to_rel_path,
+                        ItemType::File,
+                        sz,
+                        mt,
+                        UploadRejectionReason::NameConflict,
+                        "name_conflict",
+                        &warn_msg,
+                    )?;
+                    state.recovered_403_box_ids.insert(box_id);
+                    state.uploads_rejected += 1;
+                }
+                Err(BoxApiError::Forbidden { message, .. }) => {
+                    let (sz, mt) = local_snap
+                        .as_ref()
+                        .map(|s| (s.size, s.mtime_ns))
+                        .unwrap_or((split_rec.total_size, 0));
+                    let warn_msg = format!(
+                        "Cannot move/rename split backup '{from_rel_path}' -> '{to_rel_path}' inside read-only Box folder (HTTP 403: {message}). Local backup directory kept untouched."
+                    );
+                    record_upload_rejection(
+                        &self.store,
+                        root.id,
+                        &to_rel_path,
+                        ItemType::File,
+                        sz,
+                        mt,
+                        UploadRejectionReason::Forbidden,
+                        "upload_rejected",
+                        &warn_msg,
+                    )?;
+                    state.recovered_403_box_ids.insert(box_id);
+                    state.uploads_rejected += 1;
+                }
+                Err(BoxApiError::NotFound(_)) => {
+                    // Split folder vanished on Box before local rename: untrack cleanly so the
+                    // local file re-uploads on the next pass instead of aborting the backup.
+                    let _ = self.store.delete_tracked_item(&box_id)?;
+                }
+                Err(err) => return Err(ReconcileError::Api(err)),
+            }
+            return Ok(());
+        }
 
         let new_parent_opt: Option<String> = match resolve_or_heal_parent_box_id(
             &self.client,
@@ -4886,6 +5276,7 @@ pub(super) enum TransferOutcomeKind {
     UploadRejected,
     AdoptedExisting,
     SkippedTransientLocal,
+    YieldedSplitBackup,
 }
 
 pub(super) fn snapshot_from_upload_outcome(
@@ -5054,6 +5445,325 @@ fn format_forbidden_upload_reason(
     }
 }
 
+async fn has_local_sibling_ci_async(parent_dir: &Path, target_name: &str) -> bool {
+    let dir_os = to_os_fs_path(parent_dir);
+    let target_owned = target_name.to_string();
+    tokio::task::spawn_blocking(move || {
+        let Ok(entries) = fs::read_dir(&dir_os) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&target_owned))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn split_backup_error_to_reconcile_error(err: SplitBackupError) -> ReconcileError {
+    match err {
+        SplitBackupError::Cancelled
+        | SplitBackupError::Api(BoxApiError::Cancelled)
+        | SplitBackupError::Transfer(TransferError::Api(BoxApiError::Cancelled)) => {
+            ReconcileError::Cancelled
+        }
+        SplitBackupError::Api(e) => ReconcileError::Api(e),
+        SplitBackupError::Transfer(e) => ReconcileError::Transfer(e),
+        SplitBackupError::Db(e) => ReconcileError::Db(e),
+        SplitBackupError::Io(e) => ReconcileError::Io(e),
+        SplitBackupError::InvalidManifest(msg)
+        | SplitBackupError::ChecksumMismatch(msg)
+        | SplitBackupError::InvalidPartSize(msg) => ReconcileError::Io(io::Error::other(msg)),
+    }
+}
+
+enum SplitReplaceTarget<'a> {
+    None,
+    ExistingSplitFolder {
+        old_box_id: &'a str,
+    },
+    OldNormalFile {
+        old_box_id: &'a str,
+        old_etag: Option<&'a str>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_split_backup_upload_action(
+    client: &BoxApiClient,
+    store: &Arc<StateStore>,
+    transfer_cfg: &TransferConfig,
+    root_id: i64,
+    parent_id: &str,
+    local: &LocalSnapshotEntry,
+    local_path: &Path,
+    mtime_rfc: Option<&str>,
+    existing_rejected_file_rels: &HashSet<String>,
+    trust_inodes: bool,
+    oversized_policy: OversizedFilePolicy,
+    effective_max_upload_size: Option<u64>,
+    cancel: Option<&CancelSignal>,
+    yield_probe: Option<&BackupYieldProbe>,
+    replace_target: SplitReplaceTarget<'_>,
+) -> Result<TransferOutcomeKind, ReconcileError> {
+    let rel_path = local.rel_path.as_str();
+    let req = SplitBackupUploadRequest {
+        sync_root_id: root_id,
+        rel_path,
+        parent_folder_id: parent_id,
+        effective_box_name: &local.name,
+        original_name: &local.name,
+        local_path,
+        trust_inodes,
+        policy: oversized_policy,
+        effective_max_upload_size,
+        content_modified_at: mtime_rfc,
+        cancel,
+        yield_probe,
+    };
+
+    match Box::pin(upload_split_backup(client, store, &req, transfer_cfg)).await {
+        Ok(SplitBackupUploadOutcome::Committed {
+            tracked,
+            activity,
+            split_folder_box_id,
+            ..
+        }) => {
+            match replace_target {
+                SplitReplaceTarget::None => {}
+                SplitReplaceTarget::ExistingSplitFolder { old_box_id } => {
+                    if split_folder_box_id != old_box_id {
+                        let _ = store.delete_tracked_item(old_box_id)?;
+                    }
+                }
+                SplitReplaceTarget::OldNormalFile {
+                    old_box_id,
+                    old_etag,
+                } => {
+                    let del_res = match client.delete_file(old_box_id, old_etag).await {
+                        Err(BoxApiError::PreconditionFailed { .. }) => {
+                            client.delete_file(old_box_id, None).await
+                        }
+                        other => other,
+                    };
+                    match del_res {
+                        Ok(()) | Err(BoxApiError::NotFound(_)) => {}
+                        Err(BoxApiError::Forbidden { message, .. }) => {
+                            tracing::warn!(
+                                root_id,
+                                rel_path,
+                                old_box_id,
+                                message = %message,
+                                "committed split backup replacement, but Box refused to trash previous normal file (HTTP 403)"
+                            );
+                        }
+                        Err(err) => return Err(ReconcileError::Api(err)),
+                    }
+                    let _ = store.delete_tracked_item(old_box_id)?;
+                }
+            }
+            let clear_rejected_rel = existing_rejected_file_rels
+                .contains(rel_path)
+                .then(|| rel_path.to_string());
+            Ok(TransferOutcomeKind::UploadedBatched {
+                tracked,
+                activity,
+                clear_rejected_rel,
+            })
+        }
+        Ok(SplitBackupUploadOutcome::YieldedBetweenParts { .. }) => {
+            Ok(TransferOutcomeKind::YieldedSplitBackup)
+        }
+        Ok(SplitBackupUploadOutcome::NameConflict { message }) => {
+            let snap = snapshot_single_local_with_inodes(local_path, rel_path, trust_inodes)
+                .unwrap_or_else(|_| local.clone());
+            record_upload_rejection(
+                store,
+                root_id,
+                rel_path,
+                ItemType::File,
+                snap.size,
+                snap.mtime_ns,
+                UploadRejectionReason::NameConflict,
+                "name_conflict",
+                &message,
+            )?;
+            Ok(TransferOutcomeKind::UploadRejected)
+        }
+        Err(
+            SplitBackupError::Api(BoxApiError::FileSizeLimitExceeded {
+                status, message, ..
+            })
+            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
+                status,
+                message,
+                ..
+            })),
+        ) => {
+            let snap = snapshot_single_local_with_inodes(local_path, rel_path, trust_inodes)
+                .unwrap_or_else(|_| local.clone());
+            let warn_msg = format!(
+                "Cannot split-upload '{rel_path}' ({} bytes): exceeds Box single-file upload limit even after splitting (HTTP {status}: {message}). Local file kept untouched.",
+                snap.size
+            );
+            record_upload_rejection(
+                store,
+                root_id,
+                rel_path,
+                ItemType::File,
+                snap.size,
+                snap.mtime_ns,
+                UploadRejectionReason::FileSizeLimitExceeded,
+                "upload_rejected",
+                &warn_msg,
+            )?;
+            Ok(TransferOutcomeKind::UploadRejected)
+        }
+        Err(SplitBackupError::InvalidPartSize(message)) => {
+            let snap = snapshot_single_local_with_inodes(local_path, rel_path, trust_inodes)
+                .unwrap_or_else(|_| local.clone());
+            let warn_msg = format!(
+                "Cannot split-upload '{rel_path}' ({} bytes): {message}. Local file kept untouched.",
+                snap.size
+            );
+            record_upload_rejection(
+                store,
+                root_id,
+                rel_path,
+                ItemType::File,
+                snap.size,
+                snap.mtime_ns,
+                UploadRejectionReason::FileSizeLimitExceeded,
+                "upload_rejected",
+                &warn_msg,
+            )?;
+            Ok(TransferOutcomeKind::UploadRejected)
+        }
+        Err(
+            SplitBackupError::Api(BoxApiError::StorageQuotaExceeded {
+                status, message, ..
+            })
+            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::StorageQuotaExceeded {
+                status,
+                message,
+                ..
+            })),
+        ) => {
+            let snap = snapshot_single_local_with_inodes(local_path, rel_path, trust_inodes)
+                .unwrap_or_else(|_| local.clone());
+            let warn_msg = format!(
+                "Cannot split-upload '{rel_path}': Box account storage quota is full (HTTP {status}: {message}). Local file kept untouched."
+            );
+            record_upload_rejection(
+                store,
+                root_id,
+                rel_path,
+                ItemType::File,
+                snap.size,
+                snap.mtime_ns,
+                UploadRejectionReason::StorageQuotaExceeded,
+                "upload_rejected",
+                &warn_msg,
+            )?;
+            Ok(TransferOutcomeKind::UploadRejected)
+        }
+        Err(
+            SplitBackupError::Api(BoxApiError::Forbidden { code, message, .. })
+            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::Forbidden {
+                code,
+                message,
+                ..
+            })),
+        ) => {
+            let snap = snapshot_single_local_with_inodes(local_path, rel_path, trust_inodes)
+                .unwrap_or_else(|_| local.clone());
+            let detail = format_forbidden_upload_reason(
+                code.as_deref(),
+                &message,
+                "Box folder is read-only",
+            );
+            let warn_msg =
+                format!("Cannot split-upload '{rel_path}': {detail}. Local file kept untouched.");
+            record_upload_rejection(
+                store,
+                root_id,
+                rel_path,
+                ItemType::File,
+                snap.size,
+                snap.mtime_ns,
+                UploadRejectionReason::Forbidden,
+                "upload_rejected",
+                &warn_msg,
+            )?;
+            Ok(TransferOutcomeKind::UploadRejected)
+        }
+        Err(
+            SplitBackupError::Api(BoxApiError::Api {
+                status: 400,
+                code: Some(ref code),
+                ref message,
+                ..
+            })
+            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::Api {
+                status: 400,
+                code: Some(ref code),
+                ref message,
+                ..
+            })),
+        ) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+            let snap = snapshot_single_local_with_inodes(local_path, rel_path, trust_inodes)
+                .unwrap_or_else(|_| local.clone());
+            let warn_msg = format!(
+                "Cannot split-upload '{rel_path}': Box rejected the folder or file name (HTTP 400 {code}: {message}). Rename the local file to sync."
+            );
+            record_upload_rejection(
+                store,
+                root_id,
+                rel_path,
+                ItemType::File,
+                snap.size,
+                snap.mtime_ns,
+                UploadRejectionReason::NameConflict,
+                "name_conflict",
+                &warn_msg,
+            )?;
+            Ok(TransferOutcomeKind::UploadRejected)
+        }
+        Err(
+            SplitBackupError::Cancelled
+            | SplitBackupError::Api(BoxApiError::Cancelled)
+            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::Cancelled)),
+        ) => Err(ReconcileError::Cancelled),
+        Err(SplitBackupError::Transfer(ref t)) if t.is_skippable_local_source_error() => {
+            log_skipped_transient_upload_error(store, root_id, rel_path, t);
+            Ok(TransferOutcomeKind::SkippedTransientLocal)
+        }
+        Err(ref err) if err.is_skippable_local_source_error() => {
+            let msg =
+                format!("Skipped split-uploading '{rel_path}': transient local file error ({err})");
+            tracing::warn!(root_id, rel_path, error = %err, "{msg}");
+            let _ = store.log_activity(&NewActivityEntry {
+                level: ActivityLevel::Warn,
+                category: "upload_skipped_local".to_string(),
+                sync_root_id: Some(root_id),
+                box_id: None,
+                rel_path: Some(rel_path.to_string()),
+                message: msg,
+                details_json: None,
+            });
+            Ok(TransferOutcomeKind::SkippedTransientLocal)
+        }
+        Err(err) => Err(split_backup_error_to_reconcile_error(err)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_single_transfer_action(
     client: &BoxApiClient,
@@ -5068,6 +5778,9 @@ pub(super) async fn execute_single_transfer_action(
     existing_rejected_file_rels: &HashSet<String>,
     trust_inodes: bool,
     local_write_hook: Option<&LocalWriteHook>,
+    oversized_policy: OversizedFilePolicy,
+    cancel: Option<&CancelSignal>,
+    yield_probe: Option<&BackupYieldProbe>,
     action: SyncAction,
 ) -> Result<TransferOutcomeKind, ReconcileError> {
     match action {
@@ -5087,6 +5800,31 @@ pub(super) async fn execute_single_transfer_action(
             };
             let local_path = rel_path_to_local_path(root_dir, &rel_path);
             let mtime_rfc = format_mtime_ns_rfc3339(local.mtime_ns);
+            if sync_mode == SyncMode::BackupUploadOnly
+                && oversized_policy.is_split()
+                && client
+                    .cached_max_upload_size_bytes()
+                    .is_some_and(|cap| local.size > cap)
+            {
+                return Box::pin(run_split_backup_upload_action(
+                    client,
+                    store,
+                    transfer_cfg,
+                    root_id,
+                    &parent_id,
+                    &local,
+                    &local_path,
+                    mtime_rfc.as_deref(),
+                    existing_rejected_file_rels,
+                    trust_inodes,
+                    oversized_policy,
+                    client.cached_max_upload_size_bytes(),
+                    cancel,
+                    yield_probe,
+                    SplitReplaceTarget::None,
+                ))
+                .await;
+            }
             let res = upload_file_smart_with_activity_mode(
                 client,
                 store,
@@ -5107,6 +5845,20 @@ pub(super) async fn execute_single_transfer_action(
 
             match res {
                 Ok((up, activity)) => {
+                    if sync_mode == SyncMode::BackupUploadOnly
+                        && store.has_split_backups_for_root(root_id).unwrap_or(false)
+                    {
+                        if let Ok(Some(stale_split)) =
+                            store.get_split_backup_by_rel_path(root_id, &rel_path)
+                        {
+                            if stale_split.split_folder_box_id != up.entry.id {
+                                let _ = client
+                                    .delete_folder(&stale_split.split_folder_box_id, true, None)
+                                    .await;
+                                let _ = store.delete_split_backup_by_rel_path(root_id, &rel_path);
+                            }
+                        }
+                    }
                     let uploaded_snap = snapshot_from_upload_outcome(&up, &local, trust_inodes);
                     let tracked = tracked_from_box_entry(
                         root_id,
@@ -5154,6 +5906,30 @@ pub(super) async fn execute_single_transfer_action(
                     message,
                     ..
                 })) => {
+                    if sync_mode == SyncMode::BackupUploadOnly && oversized_policy.is_split() {
+                        let reactive_cap = client
+                            .cached_max_upload_size_bytes()
+                            .unwrap_or(local.size)
+                            .min(local.size.saturating_sub(1).max(1));
+                        return Box::pin(run_split_backup_upload_action(
+                            client,
+                            store,
+                            transfer_cfg,
+                            root_id,
+                            &parent_id,
+                            &local,
+                            &local_path,
+                            mtime_rfc.as_deref(),
+                            existing_rejected_file_rels,
+                            trust_inodes,
+                            oversized_policy,
+                            Some(reactive_cap),
+                            cancel,
+                            yield_probe,
+                            SplitReplaceTarget::None,
+                        ))
+                        .await;
+                    }
                     let snap =
                         snapshot_single_local_with_inodes(&local_path, &rel_path, trust_inodes)
                             .unwrap_or(local);
@@ -5332,6 +6108,35 @@ pub(super) async fn execute_single_transfer_action(
                                         )?;
                                         Ok(TransferOutcomeKind::UploadRejected)
                                     }
+                                    Err(TransferError::Api(
+                                        BoxApiError::FileSizeLimitExceeded { .. },
+                                    )) if oversized_policy.is_split() => {
+                                        let reactive_cap = client
+                                            .cached_max_upload_size_bytes()
+                                            .unwrap_or(local.size)
+                                            .min(local.size.saturating_sub(1).max(1));
+                                        Box::pin(run_split_backup_upload_action(
+                                            client,
+                                            store,
+                                            transfer_cfg,
+                                            root_id,
+                                            &parent_id,
+                                            &local,
+                                            &local_path,
+                                            mtime_rfc.as_deref(),
+                                            existing_rejected_file_rels,
+                                            trust_inodes,
+                                            oversized_policy,
+                                            Some(reactive_cap),
+                                            cancel,
+                                            yield_probe,
+                                            SplitReplaceTarget::OldNormalFile {
+                                                old_box_id: &remote_entry.id,
+                                                old_etag: remote_entry.etag.as_deref(),
+                                            },
+                                        ))
+                                        .await
+                                    }
                                     Err(ref err) if err.is_skippable_local_source_error() => {
                                         log_skipped_transient_upload_error(
                                             store, root_id, &rel_path, err,
@@ -5500,6 +6305,474 @@ pub(super) async fn execute_single_transfer_action(
             };
             let local_path = rel_path_to_local_path(root_dir, &rel_path);
             let mtime_rfc = format_mtime_ns_rfc3339(local.mtime_ns);
+            let existing_split = if sync_mode == SyncMode::BackupUploadOnly
+                && store.has_split_backups_for_root(root_id).unwrap_or(false)
+            {
+                store.get_split_backup_by_folder_id(&box_id)?
+            } else {
+                None
+            };
+
+            // Subcase A: editing a previously split-backed-up file.
+            if existing_split.is_some() {
+                if client
+                    .cached_max_upload_size_bytes()
+                    .is_none_or(|cap| local.size <= cap)
+                {
+                    let normal_res = upload_file_smart_with_activity_mode(
+                        client,
+                        store,
+                        Some(store),
+                        &UploadRequest {
+                            sync_root_id: root_id,
+                            rel_path: &rel_path,
+                            parent_folder_id: &parent_id,
+                            existing_file_id: None,
+                            if_match_etag: None,
+                            local_path: &local_path,
+                            content_modified_at: mtime_rfc.as_deref(),
+                        },
+                        transfer_cfg,
+                        false,
+                    )
+                    .await;
+                    return match normal_res {
+                        Ok((up, activity)) => {
+                            match client.delete_folder(&box_id, true, None).await {
+                                Ok(()) | Err(BoxApiError::NotFound(_)) => {}
+                                Err(BoxApiError::Forbidden { message, .. }) => {
+                                    tracing::warn!(
+                                        root_id,
+                                        rel_path = %rel_path,
+                                        split_folder_box_id = %box_id,
+                                        message = %message,
+                                        "uploaded shrunk normal replacement file, but Box refused to trash previous split backup folder (HTTP 403)"
+                                    );
+                                }
+                                Err(err) => return Err(ReconcileError::Api(err)),
+                            }
+                            let _ = store.delete_tracked_item(&box_id)?;
+                            let uploaded_snap =
+                                snapshot_from_upload_outcome(&up, &local, trust_inodes);
+                            let tracked = tracked_from_box_entry(
+                                root_id,
+                                &up.entry,
+                                &rel_path,
+                                Some(&uploaded_snap),
+                                Some(up.file_sha1_hex),
+                                Some(&parent_id),
+                            );
+                            let clear_rejected_rel = existing_rejected_file_rels
+                                .contains(&rel_path)
+                                .then_some(rel_path);
+                            Ok(TransferOutcomeKind::UploadedBatched {
+                                tracked: Box::new(tracked),
+                                activity: Box::new(activity),
+                                clear_rejected_rel,
+                            })
+                        }
+                        Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
+                            status,
+                            message,
+                            ..
+                        })) => {
+                            if oversized_policy.is_split() {
+                                let reactive_cap = client
+                                    .cached_max_upload_size_bytes()
+                                    .unwrap_or(local.size)
+                                    .min(local.size.saturating_sub(1).max(1));
+                                return Box::pin(run_split_backup_upload_action(
+                                    client,
+                                    store,
+                                    transfer_cfg,
+                                    root_id,
+                                    &parent_id,
+                                    &local,
+                                    &local_path,
+                                    mtime_rfc.as_deref(),
+                                    existing_rejected_file_rels,
+                                    trust_inodes,
+                                    oversized_policy,
+                                    Some(reactive_cap),
+                                    cancel,
+                                    yield_probe,
+                                    SplitReplaceTarget::ExistingSplitFolder {
+                                        old_box_id: &box_id,
+                                    },
+                                ))
+                                .await;
+                            }
+                            let snap = snapshot_single_local_with_inodes(
+                                &local_path,
+                                &rel_path,
+                                trust_inodes,
+                            )
+                            .unwrap_or(local);
+                            let warn_msg = format!(
+                                "Cannot upload new version of '{rel_path}' ({} bytes): exceeds Box single-file limit (HTTP {status}: {message}) and oversized-file splitting is disabled. Previous split backup and local file kept untouched.",
+                                snap.size
+                            );
+                            record_upload_rejection(
+                                store,
+                                root_id,
+                                &rel_path,
+                                ItemType::File,
+                                snap.size,
+                                snap.mtime_ns,
+                                UploadRejectionReason::FileSizeLimitExceeded,
+                                "upload_rejected",
+                                &warn_msg,
+                            )?;
+                            Ok(TransferOutcomeKind::UploadRejected)
+                        }
+                        Err(TransferError::Api(BoxApiError::Forbidden {
+                            code, message, ..
+                        })) => {
+                            let snap = snapshot_single_local_with_inodes(
+                                &local_path,
+                                &rel_path,
+                                trust_inodes,
+                            )
+                            .unwrap_or(local);
+                            let detail = format_forbidden_upload_reason(
+                                code.as_deref(),
+                                &message,
+                                "Box folder is read-only",
+                            );
+                            let warn_msg = format!(
+                                "Cannot upload shrunk replacement for '{rel_path}': {detail}. Previous split backup and local file kept untouched."
+                            );
+                            record_upload_rejection(
+                                store,
+                                root_id,
+                                &rel_path,
+                                ItemType::File,
+                                snap.size,
+                                snap.mtime_ns,
+                                UploadRejectionReason::Forbidden,
+                                "upload_rejected",
+                                &warn_msg,
+                            )?;
+                            Ok(TransferOutcomeKind::UploadRejected)
+                        }
+                        Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
+                            status,
+                            message,
+                            ..
+                        })) => {
+                            let snap = snapshot_single_local_with_inodes(
+                                &local_path,
+                                &rel_path,
+                                trust_inodes,
+                            )
+                            .unwrap_or(local);
+                            let warn_msg = format!(
+                                "Cannot upload shrunk replacement for '{rel_path}': Box account storage quota is full (HTTP {status}: {message}). Previous split backup and local file kept untouched."
+                            );
+                            record_upload_rejection(
+                                store,
+                                root_id,
+                                &rel_path,
+                                ItemType::File,
+                                snap.size,
+                                snap.mtime_ns,
+                                UploadRejectionReason::StorageQuotaExceeded,
+                                "upload_rejected",
+                                &warn_msg,
+                            )?;
+                            Ok(TransferOutcomeKind::UploadRejected)
+                        }
+                        Err(TransferError::Api(BoxApiError::Conflict {
+                            conflicts,
+                            message,
+                            ..
+                        })) => {
+                            // Recover cleanly if a prior shrunk replacement already landed on Box
+                            // before the old split folder was trashed (e.g., crash or transient
+                            // delete_folder failure).
+                            let resolved_remote_file = if let Some(conflict_file) = conflicts
+                                .iter()
+                                .find(|c| c.item_type == "file" && !c.id.is_empty())
+                            {
+                                client.get_file_info(&conflict_file.id).await.ok()
+                            } else if let Ok(items) = client.list_all_folder_items(&parent_id).await
+                            {
+                                items.into_iter().find(|e| {
+                                    e.item_status.as_deref().is_none_or(|s| s == "active")
+                                        && e.item_type == "file"
+                                        && e.name == local.name
+                                })
+                            } else {
+                                None
+                            };
+
+                            if let Some(remote_entry) = resolved_remote_file {
+                                if remote_entry.name == local.name {
+                                    let remote_size = remote_entry.size.unwrap_or(0);
+                                    let same_content = remote_size == local.size
+                                        && match remote_entry.sha1.as_deref() {
+                                            Some(r_sha) => {
+                                                compute_sha1_hex_sync(&local_path).ok().is_some_and(
+                                                    |l_sha| l_sha.eq_ignore_ascii_case(r_sha),
+                                                )
+                                            }
+                                            None => false,
+                                        };
+                                    if same_content {
+                                        match client.delete_folder(&box_id, true, None).await {
+                                            Ok(()) | Err(BoxApiError::NotFound(_)) => {}
+                                            Err(BoxApiError::Forbidden { message, .. }) => {
+                                                tracing::warn!(
+                                                    root_id,
+                                                    rel_path = %rel_path,
+                                                    split_folder_box_id = %box_id,
+                                                    message = %message,
+                                                    "adopted shrunk replacement file, but Box refused to trash previous split backup folder (HTTP 403)"
+                                                );
+                                            }
+                                            Err(err) => return Err(ReconcileError::Api(err)),
+                                        }
+                                        let _ = store.delete_tracked_item(&box_id)?;
+                                        let _ = store.delete_rejected_upload(root_id, &rel_path);
+                                        let fresh_local = snapshot_single_local_with_inodes(
+                                            &local_path,
+                                            &rel_path,
+                                            trust_inodes,
+                                        )
+                                        .unwrap_or(local);
+                                        store.upsert_tracked_item(&tracked_from_box_entry(
+                                            root_id,
+                                            &remote_entry,
+                                            &rel_path,
+                                            Some(&fresh_local),
+                                            remote_entry.sha1.clone(),
+                                            Some(&parent_id),
+                                        ))?;
+                                        return Ok(TransferOutcomeKind::AdoptedExisting);
+                                    }
+
+                                    let overwrite_res = upload_file_smart(
+                                        client,
+                                        store,
+                                        &UploadRequest {
+                                            sync_root_id: root_id,
+                                            rel_path: &rel_path,
+                                            parent_folder_id: &parent_id,
+                                            existing_file_id: Some(&remote_entry.id),
+                                            if_match_etag: remote_entry.etag.as_deref(),
+                                            local_path: &local_path,
+                                            content_modified_at: mtime_rfc.as_deref(),
+                                        },
+                                        transfer_cfg,
+                                    )
+                                    .await;
+                                    return match overwrite_res {
+                                        Ok(up) => {
+                                            match client.delete_folder(&box_id, true, None).await {
+                                                Ok(()) | Err(BoxApiError::NotFound(_)) => {}
+                                                Err(BoxApiError::Forbidden { message, .. }) => {
+                                                    tracing::warn!(
+                                                        root_id,
+                                                        rel_path = %rel_path,
+                                                        split_folder_box_id = %box_id,
+                                                        message = %message,
+                                                        "overwrote shrunk replacement file, but Box refused to trash previous split backup folder (HTTP 403)"
+                                                    );
+                                                }
+                                                Err(err) => return Err(ReconcileError::Api(err)),
+                                            }
+                                            let _ = store.delete_tracked_item(&box_id)?;
+                                            let _ =
+                                                store.delete_rejected_upload(root_id, &rel_path);
+                                            let uploaded_snap = snapshot_from_upload_outcome(
+                                                &up,
+                                                &local,
+                                                trust_inodes,
+                                            );
+                                            store.upsert_tracked_item(&tracked_from_box_entry(
+                                                root_id,
+                                                &up.entry,
+                                                &rel_path,
+                                                Some(&uploaded_snap),
+                                                Some(up.file_sha1_hex),
+                                                Some(&parent_id),
+                                            ))?;
+                                            Ok(TransferOutcomeKind::Uploaded)
+                                        }
+                                        Err(TransferError::Api(
+                                            BoxApiError::FileSizeLimitExceeded { .. },
+                                        )) if oversized_policy.is_split() => {
+                                            let reactive_cap = client
+                                                .cached_max_upload_size_bytes()
+                                                .unwrap_or(local.size)
+                                                .min(local.size.saturating_sub(1).max(1));
+                                            Box::pin(run_split_backup_upload_action(
+                                                client,
+                                                store,
+                                                transfer_cfg,
+                                                root_id,
+                                                &parent_id,
+                                                &local,
+                                                &local_path,
+                                                mtime_rfc.as_deref(),
+                                                existing_rejected_file_rels,
+                                                trust_inodes,
+                                                oversized_policy,
+                                                Some(reactive_cap),
+                                                cancel,
+                                                yield_probe,
+                                                SplitReplaceTarget::ExistingSplitFolder {
+                                                    old_box_id: &box_id,
+                                                },
+                                            ))
+                                            .await
+                                        }
+                                        Err(ref err) if err.is_skippable_local_source_error() => {
+                                            log_skipped_transient_upload_error(
+                                                store, root_id, &rel_path, err,
+                                            );
+                                            Ok(TransferOutcomeKind::SkippedTransientLocal)
+                                        }
+                                        Err(err) => Err(ReconcileError::Transfer(err)),
+                                    };
+                                }
+                            }
+
+                            let snap = snapshot_single_local_with_inodes(
+                                &local_path,
+                                &rel_path,
+                                trust_inodes,
+                            )
+                            .unwrap_or(local);
+                            let warn_msg = format!(
+                                "Cannot upload shrunk replacement for '{rel_path}': name conflicts with an existing Box item (HTTP 409: {message}). Previous split backup and local file kept untouched."
+                            );
+                            record_upload_rejection(
+                                store,
+                                root_id,
+                                &rel_path,
+                                ItemType::File,
+                                snap.size,
+                                snap.mtime_ns,
+                                UploadRejectionReason::NameConflict,
+                                "name_conflict",
+                                &warn_msg,
+                            )?;
+                            Ok(TransferOutcomeKind::UploadRejected)
+                        }
+                        Err(TransferError::Api(BoxApiError::Api {
+                            status: 400,
+                            code: Some(ref code),
+                            ref message,
+                            ..
+                        })) if matches!(
+                            code.as_str(),
+                            "item_name_too_long" | "item_name_invalid"
+                        ) =>
+                        {
+                            let snap = snapshot_single_local_with_inodes(
+                                &local_path,
+                                &rel_path,
+                                trust_inodes,
+                            )
+                            .unwrap_or(local);
+                            let warn_msg = format!(
+                                "Cannot upload shrunk replacement for '{rel_path}': Box rejected the file name (HTTP 400 {code}: {message})."
+                            );
+                            record_upload_rejection(
+                                store,
+                                root_id,
+                                &rel_path,
+                                ItemType::File,
+                                snap.size,
+                                snap.mtime_ns,
+                                UploadRejectionReason::NameConflict,
+                                "name_conflict",
+                                &warn_msg,
+                            )?;
+                            Ok(TransferOutcomeKind::UploadRejected)
+                        }
+                        Err(ref err) if err.is_skippable_local_source_error() => {
+                            log_skipped_transient_upload_error(store, root_id, &rel_path, err);
+                            Ok(TransferOutcomeKind::SkippedTransientLocal)
+                        }
+                        Err(err) => Err(ReconcileError::Transfer(err)),
+                    };
+                }
+
+                if oversized_policy.is_split() {
+                    return Box::pin(run_split_backup_upload_action(
+                        client,
+                        store,
+                        transfer_cfg,
+                        root_id,
+                        &parent_id,
+                        &local,
+                        &local_path,
+                        mtime_rfc.as_deref(),
+                        existing_rejected_file_rels,
+                        trust_inodes,
+                        oversized_policy,
+                        client.cached_max_upload_size_bytes(),
+                        cancel,
+                        yield_probe,
+                        SplitReplaceTarget::ExistingSplitFolder {
+                            old_box_id: &box_id,
+                        },
+                    ))
+                    .await;
+                }
+
+                let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, trust_inodes)
+                    .unwrap_or(local);
+                let warn_msg = format!(
+                    "Cannot update previously split-backed-up file '{rel_path}' ({} bytes) while oversized-file splitting is disabled; previous split backup on Box and local file kept untouched.",
+                    snap.size
+                );
+                record_upload_rejection(
+                    store,
+                    root_id,
+                    &rel_path,
+                    ItemType::File,
+                    snap.size,
+                    snap.mtime_ns,
+                    UploadRejectionReason::FileSizeLimitExceeded,
+                    "upload_rejected",
+                    &warn_msg,
+                )?;
+                return Ok(TransferOutcomeKind::UploadRejected);
+            }
+
+            // Subcase B (proactive): previously normal file grew past Box's cached single-file limit.
+            if sync_mode == SyncMode::BackupUploadOnly
+                && oversized_policy.is_split()
+                && client
+                    .cached_max_upload_size_bytes()
+                    .is_some_and(|cap| local.size > cap)
+            {
+                return Box::pin(run_split_backup_upload_action(
+                    client,
+                    store,
+                    transfer_cfg,
+                    root_id,
+                    &parent_id,
+                    &local,
+                    &local_path,
+                    mtime_rfc.as_deref(),
+                    existing_rejected_file_rels,
+                    trust_inodes,
+                    oversized_policy,
+                    client.cached_max_upload_size_bytes(),
+                    cancel,
+                    yield_probe,
+                    SplitReplaceTarget::OldNormalFile {
+                        old_box_id: &box_id,
+                        old_etag: etag.as_deref(),
+                    },
+                ))
+                .await;
+            }
+
             let res = upload_file_smart_with_activity_mode(
                 client,
                 store,
@@ -5520,6 +6793,20 @@ pub(super) async fn execute_single_transfer_action(
 
             match res {
                 Ok((up, activity)) => {
+                    if sync_mode == SyncMode::BackupUploadOnly
+                        && store.has_split_backups_for_root(root_id).unwrap_or(false)
+                    {
+                        if let Ok(Some(stale_split)) =
+                            store.get_split_backup_by_rel_path(root_id, &rel_path)
+                        {
+                            if stale_split.split_folder_box_id != up.entry.id {
+                                let _ = client
+                                    .delete_folder(&stale_split.split_folder_box_id, true, None)
+                                    .await;
+                                let _ = store.delete_split_backup_by_rel_path(root_id, &rel_path);
+                            }
+                        }
+                    }
                     let uploaded_snap = snapshot_from_upload_outcome(&up, &local, trust_inodes);
                     let tracked = tracked_from_box_entry(
                         root_id,
@@ -5607,6 +6894,32 @@ pub(super) async fn execute_single_transfer_action(
                             message,
                             ..
                         })) => {
+                            if sync_mode == SyncMode::BackupUploadOnly
+                                && oversized_policy.is_split()
+                            {
+                                let reactive_cap = client
+                                    .cached_max_upload_size_bytes()
+                                    .unwrap_or(local.size)
+                                    .min(local.size.saturating_sub(1).max(1));
+                                return Box::pin(run_split_backup_upload_action(
+                                    client,
+                                    store,
+                                    transfer_cfg,
+                                    root_id,
+                                    &parent_id,
+                                    &local,
+                                    &local_path,
+                                    mtime_rfc.as_deref(),
+                                    existing_rejected_file_rels,
+                                    trust_inodes,
+                                    oversized_policy,
+                                    Some(reactive_cap),
+                                    cancel,
+                                    yield_probe,
+                                    SplitReplaceTarget::None,
+                                ))
+                                .await;
+                            }
                             let snap = snapshot_single_local_with_inodes(
                                 &local_path,
                                 &rel_path,
@@ -5793,6 +7106,33 @@ pub(super) async fn execute_single_transfer_action(
                     message,
                     ..
                 })) => {
+                    if sync_mode == SyncMode::BackupUploadOnly && oversized_policy.is_split() {
+                        let reactive_cap = client
+                            .cached_max_upload_size_bytes()
+                            .unwrap_or(local.size)
+                            .min(local.size.saturating_sub(1).max(1));
+                        return Box::pin(run_split_backup_upload_action(
+                            client,
+                            store,
+                            transfer_cfg,
+                            root_id,
+                            &parent_id,
+                            &local,
+                            &local_path,
+                            mtime_rfc.as_deref(),
+                            existing_rejected_file_rels,
+                            trust_inodes,
+                            oversized_policy,
+                            Some(reactive_cap),
+                            cancel,
+                            yield_probe,
+                            SplitReplaceTarget::OldNormalFile {
+                                old_box_id: &box_id,
+                                old_etag: etag.as_deref(),
+                            },
+                        ))
+                        .await;
+                    }
                     let snap =
                         snapshot_single_local_with_inodes(&local_path, &rel_path, trust_inodes)
                             .unwrap_or(local);
@@ -5928,6 +7268,35 @@ pub(super) async fn execute_single_transfer_action(
                                     &warn_msg,
                                 )?;
                                 Ok(TransferOutcomeKind::UploadRejected)
+                            }
+                            Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
+                                ..
+                            })) if oversized_policy.is_split() => {
+                                let reactive_cap = client
+                                    .cached_max_upload_size_bytes()
+                                    .unwrap_or(local.size)
+                                    .min(local.size.saturating_sub(1).max(1));
+                                Box::pin(run_split_backup_upload_action(
+                                    client,
+                                    store,
+                                    transfer_cfg,
+                                    root_id,
+                                    &parent_id,
+                                    &local,
+                                    &local_path,
+                                    mtime_rfc.as_deref(),
+                                    existing_rejected_file_rels,
+                                    trust_inodes,
+                                    oversized_policy,
+                                    Some(reactive_cap),
+                                    cancel,
+                                    yield_probe,
+                                    SplitReplaceTarget::OldNormalFile {
+                                        old_box_id: &box_id,
+                                        old_etag: remote_entry.etag.as_deref(),
+                                    },
+                                ))
+                                .await
                             }
                             Err(ref err) if err.is_skippable_local_source_error() => {
                                 log_skipped_transient_upload_error(store, root_id, &rel_path, err);
@@ -6332,6 +7701,19 @@ pub(crate) async fn ensure_remote_parents_exist(
         let created = create_or_adopt_remote_folder(client, &current_parent, segment)
             .await
             .map_err(ReconcileError::Api)?;
+        if store.has_split_backups_for_root(root_id).unwrap_or(false) {
+            if let Some(split_rec) = store.get_split_backup_by_folder_id(&created.id)? {
+                return Err(ReconcileError::Api(BoxApiError::Conflict {
+                    code: Some("item_name_in_use".to_string()),
+                    message: format!(
+                        "folder '{accum}' collides with OpenBoxSync split backup folder for '{}'",
+                        split_rec.rel_path
+                    ),
+                    conflicts: Vec::new(),
+                    request_id: None,
+                }));
+            }
+        }
         let local_snap =
             snapshot_single_local_with_inodes(&root_dir.join(&accum), &accum, trust_inodes).ok();
         store.upsert_tracked_item(&tracked_from_box_entry(

@@ -1286,6 +1286,7 @@ mod tests {
                 last_full_scan_at: None,
                 scan_priority: crate::db::RootScanPriority::Normal,
                 backup_delete_policy: Some("mirror".to_string()),
+                oversized_file_policy: Some("skip".to_string()),
                 backup_progress: None,
                 excluded_rel_paths: Vec::new(),
                 excluded_box_ids: Vec::new(),

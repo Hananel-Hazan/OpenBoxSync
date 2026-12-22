@@ -75,6 +75,7 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage roots set-mode <ID_OR_PATH> <MODE>
 ./OpenBoxSync-x86_64.AppImage roots set-priority <ID_OR_PATH> <high|normal|low>
 ./OpenBoxSync-x86_64.AppImage roots set-delete-policy <ID_OR_PATH|all> <mirror|smart|smart:MAX:PCT%|limit:N|unlimited|keep-on-box>
+./OpenBoxSync-x86_64.AppImage roots set-oversized-policy <ID_OR_PATH_OR_NAME|all> <skip|split|split:SIZE> [--part-size <SIZE>] [--json]
 ./OpenBoxSync-x86_64.AppImage roots move <ID_OR_PATH> <NEW_DIR> [--as-override] [--no-move-files]
 ./OpenBoxSync-x86_64.AppImage roots remove <ID_OR_PATH> [--dirty-policy abort|upload|discard]
 ./OpenBoxSync-x86_64.AppImage deselect-subtree <PATH> [--root-id <ID>] [--dirty-policy abort|upload|discard]
@@ -99,6 +100,10 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage service status [--json]
 ./OpenBoxSync-x86_64.AppImage service uninstall [--no-systemctl]
 
+# One-way verified disaster-recovery restore & opt-in split backup reassembly
+./OpenBoxSync-x86_64.AppImage restore --box-folder-id <ID> --to <DIR> [--prefix <SUBPATH>] [--dry-run | --verify-only] [--overwrite] [--json]
+./OpenBoxSync-x86_64.AppImage restore-split <LOCAL_SPLIT_DIR | box:FOLDER_ID> [-o <FILE_OR_DIR>] [--verify-only] [--overwrite] [--json]
+
 # Conflicts, safety recovery & mass-delete circuit breaker
 ./OpenBoxSync-x86_64.AppImage conflicts list [--json]
 ./OpenBoxSync-x86_64.AppImage conflicts resolve <BOX_FILE_ID_OR_PATH> --choice <keep-local|keep-box|keep-both>
@@ -119,6 +124,14 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage update [--skip-version <VER> | --clear-skip-version]
 ./OpenBoxSync-x86_64.AppImage quit
 ```
+
+### Opt-In Oversized-File Splitting (`BackupUploadOnly` Roots)
+
+By default (`skip`), files larger than your Box account's single-file upload limit (`max_upload_size`) are skipped and logged. On read-only `BackupUploadOnly` roots only, you can opt into streaming split backups via `roots set-oversized-policy` (or the inline toggle inside **My Folders**):
+
+- **Adaptive sizing & `0 B` temp disk usage:** Streams directly from the source file into `<name>.openboxsync-split/` on Box (`part_0001.bin`…, plain-text `RESTORE.txt`, and atomic last-uploaded `MANIFEST.json`). Part size adapts automatically to `<= 50%` of your Box account's live `max_upload_size` bounded to `[64 MiB, 25 GiB]` (optional `--part-size <SIZE>` override `>= 1 MiB`, auto-clamped to `<= 80%`), and steps down dynamically if a shared-folder owner enforces a tighter cap.
+- **Automatic & standalone recovery:** `openboxsync restore` automatically detects and streams committed `.openboxsync-split/` folders back into their original files with SHA-256 verification. Standalone `openboxsync restore-split` rejoins or `--verify-only` checks either a downloaded local `.openboxsync-split/` directory (no Box login or SQLite database needed) or a remote `box:<FOLDER_ID>`.
+- **Automatic retry on opt-in:** Switching a backup root from `skip` to `split` automatically clears prior `file_size_limit_exceeded` skips and invalidates affected backup checkpoints so oversized files are uploaded on the next scan.
 
 ---
 

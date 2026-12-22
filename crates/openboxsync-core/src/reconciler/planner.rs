@@ -1,4 +1,5 @@
 use super::backup_chunked::BackupScanCheckpoint;
+use super::executor::FolderMapScope;
 use super::scanner::{
     ignore_for_rel_prefix, probe_backup_top_level_units, scan_local_direct_children_checked,
     should_fallback_for_scoped_deletes,
@@ -1287,6 +1288,12 @@ impl SyncEngine {
             return Ok(false);
         }
 
+        let root_has_splits = root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_split_backups_for_root(root.id)
+                .unwrap_or(false);
+
         let present_local_file_rels: HashSet<&str> = if root.sync_mode == SyncMode::BackupUploadOnly
         {
             scoped_local
@@ -1298,6 +1305,7 @@ impl SyncEngine {
             HashSet::new()
         };
 
+        let mut split_files_to_probe: Vec<(&TrackedItem, String)> = Vec::new();
         let mut parent_counts: HashMap<String, usize> = HashMap::new();
         let mut resolved_parents: Vec<(&TrackedItem, Option<String>)> =
             Vec::with_capacity(remaining_files.len());
@@ -1312,6 +1320,14 @@ impl SyncEngine {
                     remote_snapshot_from_tracked(tracked),
                 );
                 continue;
+            }
+            if root_has_splits {
+                if let Some(split_rec) =
+                    self.store.get_split_backup_by_folder_id(&tracked.box_id)?
+                {
+                    split_files_to_probe.push((tracked, split_rec.split_folder_box_id));
+                    continue;
+                }
             }
             let parent_box_id = tracked.parent_box_id.clone().or_else(|| {
                 let p_rel = parent_rel_of(&tracked.rel_path);
@@ -1328,6 +1344,73 @@ impl SyncEngine {
                 *parent_counts.entry(pid.clone()).or_insert(0) += 1;
             }
             resolved_parents.push((tracked, parent_box_id));
+        }
+
+        if !split_files_to_probe.is_empty() {
+            let mut iter = split_files_to_probe.into_iter();
+            let mut in_flight = FuturesUnordered::new();
+
+            loop {
+                let target_conc = self
+                    .client
+                    .effective_crawl_concurrency(DEFAULT_REMOTE_CRAWL_CONCURRENCY);
+                while in_flight.len() < target_conc {
+                    if cancel.is_some_and(CancelSignal::is_cancelled) {
+                        break;
+                    }
+                    let Some((tracked, split_folder_box_id)) = iter.next() else {
+                        break;
+                    };
+                    let client = self.client.clone();
+                    in_flight.push(async move {
+                        let res = client.get_folder_info(&split_folder_box_id).await;
+                        (tracked, res)
+                    });
+                }
+                if in_flight.is_empty() {
+                    break;
+                }
+                let next_split = if let Some(sig) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => return Err(ReconcileError::Cancelled),
+                        item = in_flight.next() => item,
+                    }
+                } else {
+                    in_flight.next().await
+                };
+                let Some((tracked, res)) = next_split else {
+                    break;
+                };
+                match res {
+                    Ok(entry) => {
+                        let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                        if is_active {
+                            remote_by_id.insert(
+                                tracked.box_id.clone(),
+                                RemoteSnapshotEntry {
+                                    box_id: tracked.box_id.clone(),
+                                    parent_box_id: tracked.parent_box_id.clone(),
+                                    rel_path: tracked.rel_path.clone(),
+                                    name: tracked.name.clone(),
+                                    item_type: ItemType::File,
+                                    size: tracked.size.max(0) as u64,
+                                    sha1: tracked.sha1.clone(),
+                                    etag: tracked.etag.clone(),
+                                    modified_at: entry
+                                        .modified_at
+                                        .or_else(|| tracked.remote_modified_at.clone()),
+                                    content_modified_at: entry
+                                        .content_modified_at
+                                        .or_else(|| tracked.remote_modified_at.clone()),
+                                },
+                            );
+                        }
+                    }
+                    Err(BoxApiError::NotFound(_)) => {}
+                    Err(err) => return Err(ReconcileError::Api(err)),
+                }
+            }
         }
 
         if resolved_parents.is_empty() {
@@ -2522,20 +2605,25 @@ impl SyncEngine {
                 drop(rejected);
                 trim_allocator_heap();
                 let report = self
-                    .execute_plan_with_hooks(
+                    .execute_plan_with_hooks_scoped_and_heavy_sink(
                         root,
                         &root_dir,
                         trust_inodes,
                         case_collisions_skipped,
                         filtered_actions,
+                        FolderMapScope::AllForRoot,
+                        None,
+                        yield_probe,
                         cancel,
                         progress,
                     )
                     .await?;
                 trim_allocator_heap();
-                let _ = self.store.delete_meta(&backup_checkpoint_meta_key(root.id));
-                self.store
-                    .update_sync_root_last_full_scan(root.id, Utc::now())?;
+                if !yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                    let _ = self.store.delete_meta(&backup_checkpoint_meta_key(root.id));
+                    self.store
+                        .update_sync_root_last_full_scan(root.id, Utc::now())?;
+                }
                 Ok(report)
             }
         }

@@ -551,4 +551,31 @@ BEGIN
         LIMIT -1 OFFSET 100
     );
 END;
+
+CREATE TABLE IF NOT EXISTS split_backups (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    sync_root_id        INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path            TEXT NOT NULL,
+    parent_box_id       TEXT NOT NULL,
+    split_folder_box_id TEXT NOT NULL,
+    split_folder_name   TEXT NOT NULL,
+    manifest_box_id     TEXT,
+    readme_box_id       TEXT,
+    total_size          INTEGER NOT NULL DEFAULT 0,
+    part_size           INTEGER NOT NULL DEFAULT 0,
+    whole_file_sha256   TEXT,
+    whole_file_sha1     TEXT,
+    local_mtime_ns      INTEGER,
+    local_dev           INTEGER,
+    local_ino           INTEGER,
+    state               TEXT NOT NULL DEFAULT 'uploading'
+                        CHECK (state IN ('uploading', 'committed')),
+    parts_json          TEXT NOT NULL DEFAULT '[]',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    UNIQUE(sync_root_id, rel_path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_split_backups_root ON split_backups(sync_root_id);
+CREATE INDEX IF NOT EXISTS idx_split_backups_folder_id ON split_backups(split_folder_box_id);
 ";

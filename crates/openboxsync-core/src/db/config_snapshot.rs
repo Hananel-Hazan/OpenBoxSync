@@ -6,6 +6,7 @@ use crate::ignore::{validate_user_ignore_pattern, IgnorePresetId};
 use crate::ipc::NotificationMode;
 use crate::paths::AppPaths;
 use crate::sharing::SharedLinkAccess;
+use crate::split_backup::{OversizedFilePolicy, MIN_USER_SPLIT_PART_SIZE_BYTES};
 use crate::startup::{
     effective_sync_root_path, is_path_inside, normalize_lexical_path, paths_overlap,
     probe_fuse_available, resolve_existing_prefix, sync_root_paths_conflict,
@@ -49,6 +50,8 @@ pub struct RootConfigSnapshot {
     pub enabled: bool,
     pub scan_priority: RootScanPriority,
     pub backup_delete_policy: BackupDeletePolicy,
+    #[serde(default)]
+    pub oversized_file_policy: OversizedFilePolicy,
     pub exclusion_rules: Vec<RootExclusionRuleSnapshot>,
 }
 
@@ -272,6 +275,11 @@ impl StateStore {
         for root in sync_roots {
             let scan_priority = self.get_root_scan_priority(root.id)?;
             let backup_delete_policy = self.get_root_backup_delete_policy(root.id)?;
+            let oversized_file_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+                self.get_root_oversized_file_policy(root.id)?
+            } else {
+                OversizedFilePolicy::Skip
+            };
             let exclusion_rules = self
                 .list_exclusion_rules(root.id)?
                 .into_iter()
@@ -289,6 +297,7 @@ impl StateStore {
                 enabled: root.enabled,
                 scan_priority,
                 backup_delete_policy,
+                oversized_file_policy,
                 exclusion_rules,
             });
         }
@@ -579,6 +588,35 @@ impl StateStore {
                     }
                 }
 
+                if root.oversized_file_policy.is_split()
+                    && root.sync_mode != SyncMode::BackupUploadOnly
+                {
+                    root_has_error = true;
+                    issues.push(ConfigImportValidationIssue {
+                        severity: ConfigImportIssueSeverity::Error,
+                        code: "unsupported_oversized_file_policy".to_string(),
+                        field: format!("{field_prefix}.oversized_file_policy"),
+                        message: format!(
+                            "Folder `{name}` configures oversized-file splitting, which applies strictly to `backup-upload-only` roots (mode is `{}`).",
+                            root.sync_mode.as_str()
+                        ),
+                    });
+                }
+
+                if let Some(bytes) = root.oversized_file_policy.override_part_size_bytes() {
+                    if bytes < MIN_USER_SPLIT_PART_SIZE_BYTES {
+                        root_has_error = true;
+                        issues.push(ConfigImportValidationIssue {
+                            severity: ConfigImportIssueSeverity::Error,
+                            code: "invalid_split_part_size".to_string(),
+                            field: format!("{field_prefix}.oversized_file_policy"),
+                            message: format!(
+                                "Custom split part size ({bytes} bytes) for folder `{name}` must be at least {MIN_USER_SPLIT_PART_SIZE_BYTES} bytes (1 MiB)."
+                            ),
+                        });
+                    }
+                }
+
                 if root.sync_mode == SyncMode::OnlineOnly && !fuse_ok {
                     issues.push(ConfigImportValidationIssue {
                         severity: ConfigImportIssueSeverity::Warning,
@@ -783,6 +821,12 @@ impl StateStore {
 
                 self.set_root_scan_priority(target_root_id, root.scan_priority)?;
                 self.set_root_backup_delete_policy(target_root_id, root.backup_delete_policy)?;
+                let effective_oversized = if root.sync_mode == SyncMode::BackupUploadOnly {
+                    root.oversized_file_policy
+                } else {
+                    OversizedFilePolicy::Skip
+                };
+                self.set_root_oversized_file_policy(target_root_id, effective_oversized)?;
 
                 // Synchronize exclusion rules cleanly for this root.
                 let desired_rules: Vec<(ExclusionRuleType, String)> = root
@@ -826,5 +870,153 @@ impl StateStore {
             details_json: None,
         });
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_config_snapshot_oversized_file_policy_roundtrip_and_validation() {
+        let tmp = TempDir::new().unwrap();
+        let src_paths = AppPaths::from_root(tmp.path().join("src_state"));
+        src_paths.ensure_dirs().unwrap();
+        let src_store = StateStore::open_in_app_paths(&src_paths).unwrap();
+
+        let backup_dir = tmp.path().join("backup_data");
+        let two_way_dir = tmp.path().join("two_way_data");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::create_dir_all(&two_way_dir).unwrap();
+
+        let backup_root = src_store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-b1".to_string(),
+                name: "ServerBackup".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: backup_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-b1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let two_way_root = src_store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-tw1".to_string(),
+                name: "Projects".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: two_way_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-tw1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let custom_policy = OversizedFilePolicy::Split {
+            part_size_bytes: Some(2 * 1024 * 1024 * 1024),
+        };
+        src_store
+            .set_root_oversized_file_policy(backup_root.id, custom_policy)
+            .unwrap();
+        // Even if a stale key existed on a non-backup root, export normalizes it to Skip.
+        src_store
+            .set_root_oversized_file_policy(
+                two_way_root.id,
+                OversizedFilePolicy::Split {
+                    part_size_bytes: None,
+                },
+            )
+            .unwrap();
+
+        let snap = src_store.export_config_snapshot(&src_paths).unwrap();
+        let snap_backup = snap
+            .roots
+            .iter()
+            .find(|r| r.box_folder_id == "box-b1")
+            .unwrap();
+        assert_eq!(snap_backup.oversized_file_policy, custom_policy);
+        let snap_tw = snap
+            .roots
+            .iter()
+            .find(|r| r.box_folder_id == "box-tw1")
+            .unwrap();
+        assert_eq!(snap_tw.oversized_file_policy, OversizedFilePolicy::Skip);
+
+        // Import cleanly into a fresh destination store.
+        let dst_paths = AppPaths::from_root(tmp.path().join("dst_state"));
+        dst_paths.ensure_dirs().unwrap();
+        let dst_store = StateStore::open_in_app_paths(&dst_paths).unwrap();
+        let rep = dst_store
+            .validate_and_import_config_snapshot(&dst_paths, &snap, false, true)
+            .unwrap();
+        assert!(rep.valid, "issues: {:?}", rep.issues);
+        assert!(rep.applied);
+        let imported_b = dst_store
+            .get_sync_root_by_box_folder_id("box-b1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dst_store
+                .get_root_oversized_file_policy(imported_b.id)
+                .unwrap(),
+            custom_policy
+        );
+
+        // Reject split policy on non-backup root AND part_size < 1 MiB with zero DB mutations.
+        let mut bad_snap = snap.clone();
+        bad_snap
+            .roots
+            .iter_mut()
+            .find(|r| r.box_folder_id == "box-tw1")
+            .unwrap()
+            .oversized_file_policy = OversizedFilePolicy::Split {
+            part_size_bytes: None,
+        };
+        bad_snap
+            .roots
+            .iter_mut()
+            .find(|r| r.box_folder_id == "box-b1")
+            .unwrap()
+            .oversized_file_policy = OversizedFilePolicy::Split {
+            part_size_bytes: Some(512 * 1024),
+        };
+        let bad_rep = dst_store
+            .validate_and_import_config_snapshot(&dst_paths, &bad_snap, false, true)
+            .unwrap();
+        assert!(!bad_rep.valid);
+        assert!(!bad_rep.applied);
+        assert!(bad_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "unsupported_oversized_file_policy"
+                && i.severity == ConfigImportIssueSeverity::Error));
+        assert!(bad_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "invalid_split_part_size"
+                && i.severity == ConfigImportIssueSeverity::Error));
+        // Original valid policy remains intact after rejected import.
+        assert_eq!(
+            dst_store
+                .get_root_oversized_file_policy(imported_b.id)
+                .unwrap(),
+            custom_policy
+        );
+
+        // Legacy snapshot JSON without `oversized_file_policy` deserializes cleanly as `Skip`.
+        let mut val = serde_json::to_value(&snap).unwrap();
+        for r in val["roots"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("oversized_file_policy");
+        }
+        let legacy: AppConfigSnapshot = serde_json::from_value(val).unwrap();
+        assert!(legacy
+            .roots
+            .iter()
+            .all(|r| r.oversized_file_policy == OversizedFilePolicy::Skip));
     }
 }

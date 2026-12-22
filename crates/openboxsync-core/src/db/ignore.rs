@@ -611,7 +611,33 @@ impl StateStore {
             &sub_ignores_by_dir,
         )?;
 
-        if to_untrack.is_empty() && stale_rejected_rels.is_empty() {
+        let mut stale_split_rels: Vec<String> = Vec::new();
+        if self.may_have_split_backups.may_have() {
+            let pfx_trimmed = rel_path_prefix
+                .map(|p| p.trim_matches('/'))
+                .filter(|p| !p.is_empty());
+            for split_rec in self.list_split_backups_for_root(sync_root_id)? {
+                if let Some(pfx) = pfx_trimmed {
+                    let under = split_rec.rel_path == pfx
+                        || split_rec
+                            .rel_path
+                            .strip_prefix(pfx)
+                            .is_some_and(|rest| rest.starts_with('/'));
+                    if !under {
+                        continue;
+                    }
+                }
+                let active_filter = lookup_active_filter(&split_rec.rel_path);
+                if active_filter.is_box_id_excluded(&split_rec.split_folder_box_id)
+                    || active_filter.should_ignore_local(&split_rec.rel_path, false)
+                    || has_detected_env_ancestor(&split_rec.rel_path, &detected_env_dirs)
+                {
+                    stale_split_rels.push(split_rec.rel_path);
+                }
+            }
+        }
+
+        if to_untrack.is_empty() && stale_rejected_rels.is_empty() && stale_split_rels.is_empty() {
             return Ok(UntrackIgnoredReport {
                 sync_root_id,
                 ..Default::default()
@@ -622,8 +648,10 @@ impl StateStore {
         let mut untracked_folders = 0usize;
         let mut untracked_bytes = 0u64;
         let mut sample_paths = Vec::with_capacity(to_untrack.len().min(15));
+        let check_splits = self.may_have_split_backups.may_have();
 
         let mut conn = self.lock_conn();
+        let mut split_removed = 0usize;
         {
             let tx = conn.transaction()?;
             {
@@ -636,11 +664,38 @@ impl StateStore {
                 let mut del_sess_stmt = tx.prepare_cached(
                     "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
                 )?;
+                let mut del_split_sess_stmt = tx.prepare_cached(
+                    "DELETE FROM transfer_sessions
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                )?;
+                let mut del_split_by_folder_stmt = if check_splits {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM split_backups WHERE split_folder_box_id = ?1;",
+                    )?)
+                } else {
+                    None
+                };
+                let mut del_split_by_rel_stmt = if check_splits {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    )?)
+                } else {
+                    None
+                };
 
                 for (box_id, rel_path, item_type, bytes) in &to_untrack {
                     let removed = del_item_stmt.execute(params![box_id, sync_root_id])?;
                     let _ = del_rej_stmt.execute(params![sync_root_id, rel_path]);
                     let _ = del_sess_stmt.execute(params![sync_root_id, rel_path]);
+                    if check_splits {
+                        let split_lo = format!("{rel_path}#split:");
+                        let split_hi = format!("{rel_path}#split;");
+                        let _ =
+                            del_split_sess_stmt.execute(params![sync_root_id, split_lo, split_hi]);
+                        if let Some(ref mut ss) = del_split_by_folder_stmt {
+                            split_removed += ss.execute([box_id])?;
+                        }
+                    }
                     if removed > 0 {
                         match item_type {
                             ItemType::File => {
@@ -659,8 +714,19 @@ impl StateStore {
                 for rej_rel in &stale_rejected_rels {
                     let _ = del_rej_stmt.execute(params![sync_root_id, rej_rel]);
                 }
+                for split_rel in &stale_split_rels {
+                    let split_lo = format!("{split_rel}#split:");
+                    let split_hi = format!("{split_rel}#split;");
+                    let _ = del_split_sess_stmt.execute(params![sync_root_id, split_lo, split_hi]);
+                    if let Some(ref mut ss) = del_split_by_rel_stmt {
+                        split_removed += ss.execute(params![sync_root_id, split_rel])?;
+                    }
+                }
             }
             tx.commit()?;
+        }
+        if split_removed > 0 {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
         }
 
         let reclaimed_pages = if untracked_files + untracked_folders > 0 {

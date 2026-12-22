@@ -1559,6 +1559,9 @@ pub enum RootsSubcommand {
     /// Set local deletion policy for a `backup-upload-only` root (`mirror`, `smart`, `smart:<MAX>:<PCT>%`, `keep-on-box`, or `limit:<N>`)
     #[command(visible_alias = "delete-policy")]
     SetDeletePolicy(RootsSetDeletePolicyArgs),
+    /// Set oversized-file handling policy for a `backup-upload-only` root (`skip` default, `split` adaptive, or `split:<SIZE>` / `--part-size <SIZE>`)
+    #[command(visible_alias = "oversized-policy")]
+    SetOversizedPolicy(crate::cli_split::SetOversizedPolicyArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1962,6 +1965,12 @@ pub async fn run_roots_command(
             }
             let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
             let updated = store.update_sync_root_mode(root.id, mode)?;
+            if root.sync_mode == SyncMode::BackupUploadOnly && mode != SyncMode::BackupUploadOnly {
+                let _ = store.set_root_oversized_file_policy(
+                    updated.id,
+                    openboxsync_core::split_backup::OversizedFilePolicy::Skip,
+                );
+            }
             if root.sync_mode != mode {
                 clear_backup_scan_checkpoint(&store, updated.id);
             }
@@ -2200,6 +2209,14 @@ pub async fn run_roots_command(
                 );
             }
             Ok(())
+        }
+        RootsSubcommand::SetOversizedPolicy(op_args) => {
+            Box::pin(crate::cli_split::run_set_oversized_policy(
+                paths,
+                system_mode,
+                op_args,
+            ))
+            .await
         }
     }
 }
@@ -3487,6 +3504,16 @@ fn offline_root_summary(store: &StateStore, r: &SyncRoot) -> RootStatusSummary {
     } else {
         None
     };
+    let oversized_file_policy = if r.sync_mode == SyncMode::BackupUploadOnly {
+        Some(
+            store
+                .get_root_oversized_file_policy(r.id)
+                .unwrap_or_default()
+                .as_meta_string(),
+        )
+    } else {
+        None
+    };
     let backup_progress = if matches!(
         r.sync_mode,
         SyncMode::BackupUploadOnly | SyncMode::LowFreqClone
@@ -3507,6 +3534,7 @@ fn offline_root_summary(store: &StateStore, r: &SyncRoot) -> RootStatusSummary {
         last_full_scan_at: r.last_full_scan_at.clone(),
         scan_priority,
         backup_delete_policy,
+        oversized_file_policy,
         backup_progress,
         excluded_rel_paths,
         excluded_box_ids,
@@ -3685,8 +3713,13 @@ fn print_root_summaries(roots: &[RootStatusSummary]) {
             .as_deref()
             .map(|p| format!(", delete_policy={p}"))
             .unwrap_or_default();
+        let oversized_policy_part = r
+            .oversized_file_policy
+            .as_deref()
+            .map(|p| format!(", oversized_policy={p}"))
+            .unwrap_or_default();
         println!(
-            "  - #{} [{}] '{}' (box_id={}, mode={}, priority={}{delete_policy_part}, tracked={}, path={})",
+            "  - #{} [{}] '{}' (box_id={}, mode={}, priority={}{delete_policy_part}{oversized_policy_part}, tracked={}, path={})",
             r.id,
             if r.enabled { "enabled" } else { "disabled" },
             r.name,
@@ -4063,6 +4096,24 @@ pub async fn run_restore_command(
                 report.files_skipped_unsafe_path
             );
         }
+        if report.split_backups_restored > 0 {
+            println!(
+                "  Split Backups Restored: {}",
+                report.split_backups_restored
+            );
+        }
+        if report.split_backups_skipped_incomplete > 0 {
+            println!(
+                "  Incomplete Splits Skip: {}",
+                report.split_backups_skipped_incomplete
+            );
+        }
+        if !report.warnings.is_empty() {
+            println!("  Warnings ({}):", report.warnings.len());
+            for warn in report.warnings.iter().take(10) {
+                println!("    - {warn}");
+            }
+        }
         println!("  Failed Files:           {}", report.files_failed);
         for fail in report.failures.iter().take(10) {
             println!(
@@ -4246,6 +4297,7 @@ mod public_status_label_tests {
             openboxsync_core::db::RootScanPriority::Low
         );
         assert_eq!(summary.backup_delete_policy.as_deref(), Some("unlimited"));
+        assert_eq!(summary.oversized_file_policy.as_deref(), Some("skip"));
         let bp = summary.backup_progress.expect("expected backup_progress");
         assert_eq!(bp.completed_units, 1);
         assert_eq!(bp.total_units, Some(9));

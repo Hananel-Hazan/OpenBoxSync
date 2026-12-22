@@ -17,6 +17,8 @@ use openboxsync_core::ipc::{
     RootStatusSummary,
 };
 use openboxsync_core::paths::open_url_on_host;
+use openboxsync_core::split_backup::OversizedFilePolicy;
+use openboxsync_core::transfers::format_human_bytes;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -795,6 +797,55 @@ fn render_mount_point_card(
                 }
             }
         });
+
+        if root.sync_mode == SyncMode::BackupUploadOnly {
+            let current_policy = root
+                .oversized_file_policy
+                .as_deref()
+                .and_then(OversizedFilePolicy::parse)
+                .unwrap_or(OversizedFilePolicy::Skip);
+            let is_split = current_policy.is_split();
+            let split_btn_label = match current_policy.override_part_size_bytes() {
+                Some(bytes) => format!("Split ({} parts)", format_human_bytes(bytes)),
+                None => "Split into parts".to_string(),
+            };
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(24.0);
+                muted_text(ui, palette, "Oversized files (> Box limit):");
+                if ui
+                    .add_enabled(
+                        !root_busy,
+                        egui::SelectableLabel::new(!is_split, "Skip (default)"),
+                    )
+                    .on_hover_text(
+                        "Skip files larger than your Box account's single-file upload limit and report them in Activity & Errors.",
+                    )
+                    .clicked()
+                    && is_split
+                {
+                    bridge.set_oversized_file_policy(root.id, OversizedFilePolicy::Skip);
+                }
+                if ui
+                    .add_enabled(
+                        !root_busy,
+                        egui::SelectableLabel::new(is_split, split_btn_label),
+                    )
+                    .on_hover_text(
+                        "Stream-split oversized backup files into sequential parts sized automatically from your Box account's upload limit (0 B temp disk usage). Reconstructed automatically by `openboxsync restore` or `openboxsync restore-split`.",
+                    )
+                    .clicked()
+                    && !is_split
+                {
+                    bridge.set_oversized_file_policy(
+                        root.id,
+                        OversizedFilePolicy::Split {
+                            part_size_bytes: None,
+                        },
+                    );
+                }
+            });
+        }
 
         // Inline interactive mount-point tree
         if is_mount_expanded {
@@ -3508,6 +3559,7 @@ mod tests {
             last_full_scan_at: None,
             scan_priority: openboxsync_core::db::RootScanPriority::Normal,
             backup_delete_policy: None,
+            oversized_file_policy: None,
             backup_progress: None,
             excluded_rel_paths: vec!["ExcludedFolder".to_string()],
             excluded_box_ids: Vec::new(),

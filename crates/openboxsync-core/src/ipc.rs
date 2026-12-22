@@ -211,6 +211,10 @@ pub struct RootStatusSummary {
     /// `keep-on-box`, `limit:<N>`, `unlimited`), or `None` for non-backup roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_delete_policy: Option<String>,
+    /// Configured `BackupUploadOnly` oversized-file policy (`skip` or `split` / `split:<bytes>`),
+    /// or `None` for non-backup roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversized_file_policy: Option<String>,
     /// Active incremental backup scan checkpoint progress (if a multi-slice scan is in progress).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_progress: Option<crate::reconciler::BackupCheckpointProgress>,
@@ -2346,6 +2350,10 @@ pub enum IpcRequest {
         root_id: i64,
         policy: BackupDeletePolicy,
     },
+    SetOversizedFilePolicy {
+        root_id: i64,
+        policy: crate::split_backup::OversizedFilePolicy,
+    },
     SetRootScanPriority {
         root_id: i64,
         priority: RootScanPriority,
@@ -2853,6 +2861,22 @@ mod tests {
                 root_id: 1,
                 policy: BackupDeletePolicy::KeepOnBox,
             },
+            IpcRequest::SetOversizedFilePolicy {
+                root_id: 1,
+                policy: crate::split_backup::OversizedFilePolicy::Skip,
+            },
+            IpcRequest::SetOversizedFilePolicy {
+                root_id: 1,
+                policy: crate::split_backup::OversizedFilePolicy::Split {
+                    part_size_bytes: None,
+                },
+            },
+            IpcRequest::SetOversizedFilePolicy {
+                root_id: 1,
+                policy: crate::split_backup::OversizedFilePolicy::Split {
+                    part_size_bytes: Some(2 * 1024 * 1024 * 1024),
+                },
+            },
             IpcRequest::SetRootScanPriority {
                 root_id: 1,
                 priority: RootScanPriority::High,
@@ -2896,6 +2920,7 @@ mod tests {
                 last_full_scan_at: None,
                 scan_priority: crate::db::RootScanPriority::Normal,
                 backup_delete_policy: None,
+                oversized_file_policy: None,
                 backup_progress: None,
                 excluded_rel_paths: vec!["Archive".to_string()],
                 excluded_box_ids: vec!["fld-arch".to_string()],

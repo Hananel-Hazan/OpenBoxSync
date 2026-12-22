@@ -922,6 +922,18 @@ impl DaemonController {
                     },
                 }
             }
+            IpcRequest::SetOversizedFilePolicy { root_id, policy } => {
+                match self.set_oversized_file_policy(root_id, policy).await {
+                    Ok(message) => {
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack { message, status })
+                    }
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
             IpcRequest::SetRootScanPriority { root_id, priority } => {
                 match self.set_root_scan_priority(root_id, priority).await {
                     Ok(message) => {
@@ -1889,6 +1901,12 @@ impl DaemonController {
                     .map_err(|e| ("root_update_failed", e.to_string()))?;
             }
             let path_changed = effective_sync_root_path(&updated_mode) != Path::new(new_eff);
+            if old_mode == SyncMode::BackupUploadOnly && sync_mode != SyncMode::BackupUploadOnly {
+                let _ = self.store.set_root_oversized_file_policy(
+                    updated_mode.id,
+                    openboxsync_core::split_backup::OversizedFilePolicy::Skip,
+                );
+            }
             if old_mode != sync_mode || path_changed {
                 clear_backup_scan_checkpoint(&self.store, updated_mode.id);
             }
@@ -2871,6 +2889,92 @@ impl DaemonController {
             msg.push_str(&format!(" (cleared outdated safety pause: {reason})"));
         }
         Ok(msg)
+    }
+
+    pub(super) async fn set_oversized_file_policy(
+        &self,
+        root_id: i64,
+        policy: openboxsync_core::split_backup::OversizedFilePolicy,
+    ) -> Result<String, (&'static str, String)> {
+        let root = self
+            .store
+            .get_sync_root(root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Sync root #{root_id} not found")))?;
+        if root.sync_mode != SyncMode::BackupUploadOnly {
+            return Err((
+                "unsupported_mode",
+                format!(
+                    "Root #{} '{}' is in {} mode; oversized-file splitting applies strictly to `backup-upload-only` roots.",
+                    root.id,
+                    root.name,
+                    root.sync_mode.as_str()
+                ),
+            ));
+        }
+        if let Some(bytes) = policy.override_part_size_bytes() {
+            if bytes < openboxsync_core::split_backup::MIN_USER_SPLIT_PART_SIZE_BYTES {
+                return Err((
+                    "invalid_argument",
+                    format!(
+                        "Part size must be at least 1 MiB ({} bytes).",
+                        openboxsync_core::split_backup::MIN_USER_SPLIT_PART_SIZE_BYTES
+                    ),
+                ));
+            }
+        }
+        let prev = self
+            .store
+            .get_root_oversized_file_policy(root.id)
+            .unwrap_or_default();
+        self.store
+            .set_root_oversized_file_policy(root.id, policy)
+            .map_err(|e| ("db_error", e.to_string()))?;
+
+        let mut cleared_count = 0usize;
+        if policy.is_split() {
+            let cleared = self
+                .store
+                .delete_rejected_uploads_by_reason(
+                    root.id,
+                    openboxsync_core::db::UploadRejectionReason::FileSizeLimitExceeded,
+                )
+                .map_err(|e| ("db_error", e.to_string()))?;
+            cleared_count = cleared.len();
+            if !cleared.is_empty() {
+                invalidate_backup_checkpoint_for_prefixes(&self.store, root.id, &cleared);
+            }
+            self.reconcile_alert_incidents().await;
+        } else if prev.is_split() {
+            self.reconcile_alert_incidents().await;
+        }
+
+        self.refresh_tray().await;
+        let sizing_note = match policy {
+            openboxsync_core::split_backup::OversizedFilePolicy::Skip => String::new(),
+            openboxsync_core::split_backup::OversizedFilePolicy::Split {
+                part_size_bytes: None,
+            } => " (adaptive part size from Box account upload limit)".to_string(),
+            openboxsync_core::split_backup::OversizedFilePolicy::Split {
+                part_size_bytes: Some(bytes),
+            } => format!(
+                " (custom {} part size, clamped to <= 80% of Box upload cap)",
+                openboxsync_core::transfers::format_human_bytes(bytes)
+            ),
+        };
+        let cleared_note = if cleared_count > 0 {
+            format!(
+                "; cleared {cleared_count} previous file-size-limit skip(s) for re-upload on next scan"
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "Updated backup root #{} '{}' -> oversized-file policy {}{sizing_note}{cleared_note}",
+            root.id,
+            root.name,
+            policy.short_label()
+        ))
     }
 
     pub(super) async fn set_root_scan_priority(
@@ -6144,6 +6248,7 @@ pub(super) fn resolve_sync_root_by_id_or_path(
     ))
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum SubtreeRootOutcome {
     Updated(RootStatusSummary),
     DirtyBlocked {
