@@ -14,6 +14,21 @@ pub struct BoxUserSummary {
     pub name: String,
     pub login: String,
     pub enterprise: Option<BoxEnterpriseSummary>,
+    #[serde(
+        default,
+        deserialize_with = "crate::box_api::deserialize_opt_nonneg_u64"
+    )]
+    pub max_upload_size: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::box_api::deserialize_opt_nonneg_u64"
+    )]
+    pub space_amount: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "crate::box_api::deserialize_opt_nonneg_u64"
+    )]
+    pub space_used: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -75,7 +90,9 @@ pub async fn probe_box_api_with_as_user(
 
     let user: BoxUserSummary = get_json(
         &client,
-        &format!("{base}/2.0/users/me?fields=id,name,login,enterprise"),
+        &format!(
+            "{base}/2.0/users/me?fields=id,name,login,enterprise,max_upload_size,space_amount,space_used"
+        ),
         access_token,
         as_user_id,
     )
@@ -181,8 +198,49 @@ mod tests {
             report.user.enterprise.as_ref().map(|e| e.name.as_str()),
             Some("Example University")
         );
+        assert_eq!(report.user.max_upload_size, None);
+        assert_eq!(report.user.space_amount, None);
+        assert_eq!(report.user.space_used, None);
         assert_eq!(report.root_folder.total_count, 2);
         assert_eq!(report.root_folder.entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_probe_box_api_parses_user_limits_and_unlimited_negative_space() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/users/me"))
+            .and(wiremock::matchers::query_param(
+                "fields",
+                "id,name,login,enterprise,max_upload_size,space_amount,space_used",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "42",
+                "name": "Lab User",
+                "login": "lab@example.edu",
+                "enterprise": null,
+                "max_upload_size": 16_106_127_360_u64,
+                "space_amount": -1_i64,
+                "space_used": 1_048_576_u64
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "0",
+                "name": "All Files",
+                "item_collection": { "total_count": 0, "entries": [] }
+            })))
+            .mount(&server)
+            .await;
+
+        let report = probe_box_api(&server.uri(), "tok").await.unwrap();
+        assert_eq!(report.user.max_upload_size, Some(16_106_127_360));
+        assert_eq!(report.user.space_amount, None);
+        assert_eq!(report.user.space_used, Some(1_048_576));
     }
 
     #[tokio::test]

@@ -2162,8 +2162,7 @@ fn test_sanitize_legacy_html_rejected_uploads_waf_non_retryable_noop_queue_and_n
         "1 file(s) rejected by Box in 'data0'",
         "Examples: [403 Security Filter] vendor/licenseok/main.go",
     )
-    .with_fingerprint("fp-v1")
-    .with_auto_quiet_after_initial(true);
+    .with_fingerprint("fp-v1");
 
     let inc0 = store.upsert_open_alert_incident(&update_same, t0).unwrap();
     assert_eq!(inc0.occurrence_count, 1);
@@ -2192,12 +2191,213 @@ fn test_sanitize_legacy_html_rejected_uploads_waf_non_retryable_noop_queue_and_n
         "2 file(s) rejected by Box in 'data0'",
         "Examples: [403 Security Filter] vendor/licenseok/main.go; [Invalid Box Name] bad/name",
     )
-    .with_fingerprint("fp-v2")
-    .with_auto_quiet_after_initial(true);
+    .with_fingerprint("fp-v2");
     let inc2 = store
         .upsert_open_alert_incident(&update_changed, t2)
         .unwrap();
     assert_eq!(inc2.occurrence_count, 2);
     assert_eq!(inc2.last_seen_at, format_utc(t2));
     assert!(inc2.snoozed_until.is_none());
+}
+
+#[test]
+fn test_alert_no_auto_quiet_legacy_migration_and_reopen_cooldown() {
+    use crate::alerts::{AlertIncidentKind, AlertIncidentUpdate, ALERT_SNOOZE_UNTIL_CHANGED};
+
+    let store = StateStore::open_in_memory().unwrap();
+    let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    // 1. Delivering an alert NEVER auto-snoozes; reminders repeat daily until resolved or acked.
+    let rej_key = AlertIncidentKind::RejectedUploads.root_key(1);
+    let rej_upd = AlertIncidentUpdate::new(
+        rej_key.clone(),
+        AlertIncidentKind::RejectedUploads,
+        None,
+        "2 file(s) rejected by Box in 'data0'",
+        "Examples: [Case Collision] a; b",
+    )
+    .with_fingerprint("fp-rej-1");
+    let opened = store.upsert_open_alert_incident(&rej_upd, t0).unwrap();
+    assert!(!opened.auto_quiet_after_initial);
+    store
+        .mark_alert_incidents_delivered(
+            std::slice::from_ref(&rej_key),
+            t0 + chrono::Duration::hours(24),
+            t0 + chrono::Duration::minutes(2),
+        )
+        .unwrap();
+    let after_deliv = store.list_open_alert_incidents().unwrap();
+    assert_eq!(after_deliv.len(), 1);
+    assert_eq!(after_deliv[0].snoozed_until, None);
+    assert!(!after_deliv[0].auto_quiet_after_initial);
+
+    // 2. Startup migration clears legacy `auto_quiet_after_initial = 1` + `'until_changed'` rows
+    //    while preserving manual user `--until-changed` acks (`auto_quiet_after_initial = 0`) and
+    //    timed snoozes.
+    let manual_key = AlertIncidentKind::RejectedUploads.root_key(2);
+    let timed_key = AlertIncidentKind::RejectedUploads.root_key(3);
+    store
+        .upsert_open_alert_incident(
+            &AlertIncidentUpdate::new(
+                manual_key.clone(),
+                AlertIncidentKind::RejectedUploads,
+                None,
+                "manual ack",
+                "details",
+            ),
+            t0,
+        )
+        .unwrap();
+    store
+        .acknowledge_alert_incident_until_changed(&manual_key, t0)
+        .unwrap();
+    store
+        .upsert_open_alert_incident(
+            &AlertIncidentUpdate::new(
+                timed_key.clone(),
+                AlertIncidentKind::RejectedUploads,
+                None,
+                "timed snooze on legacy row",
+                "details",
+            ),
+            t0,
+        )
+        .unwrap();
+    let timed_until = format_utc(t0 + chrono::Duration::days(7));
+    {
+        let conn = store.lock_conn();
+        conn.execute(
+            "UPDATE alert_incidents
+             SET auto_quiet_after_initial = 1, snoozed_until = ?2
+             WHERE incident_key = ?1;",
+            params![rej_key, ALERT_SNOOZE_UNTIL_CHANGED],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE alert_incidents
+             SET auto_quiet_after_initial = 1, snoozed_until = ?2
+             WHERE incident_key = ?1;",
+            params![timed_key, timed_until],
+        )
+        .unwrap();
+    }
+
+    let t_mig = t0 + chrono::Duration::hours(1);
+    let cleared = store.clear_legacy_auto_quiet_incidents(t_mig).unwrap();
+    assert_eq!(cleared, 2);
+    assert_eq!(store.clear_legacy_auto_quiet_incidents(t_mig).unwrap(), 0);
+
+    let open_after = store.list_open_alert_incidents().unwrap();
+    let migrated = open_after
+        .iter()
+        .find(|i| i.incident_key == rej_key)
+        .unwrap();
+    assert!(!migrated.auto_quiet_after_initial);
+    assert_eq!(migrated.snoozed_until, None);
+    assert_eq!(
+        migrated.next_notify_at.as_deref(),
+        Some(format_utc(t_mig + chrono::Duration::seconds(60)).as_str())
+    );
+    let manual = open_after
+        .iter()
+        .find(|i| i.incident_key == manual_key)
+        .unwrap();
+    assert_eq!(
+        manual.snoozed_until.as_deref(),
+        Some(ALERT_SNOOZE_UNTIL_CHANGED)
+    );
+    let timed = open_after
+        .iter()
+        .find(|i| i.incident_key == timed_key)
+        .unwrap();
+    assert!(!timed.auto_quiet_after_initial);
+    assert_eq!(timed.snoozed_until.as_deref(), Some(timed_until.as_str()));
+
+    // 3. Anti-flapping 24h reopen cooldown: resolving and quickly reopening the same semantic
+    //    incident preserves `first_opened_at`, `initial_notified_at`, and `last_notified_at`,
+    //    increments `occurrence_count`, and holds `next_notify_at` until `last_notified + 24h`.
+    let flap_key = AlertIncidentKind::DaemonError.global_key();
+    let flap_upd = AlertIncidentUpdate::new(
+        flap_key.clone(),
+        AlertIncidentKind::DaemonError,
+        None,
+        "OpenBoxSync encountered an error state",
+        "network reset during upload",
+    )
+    .with_fingerprint("fp-flap-net");
+    let first_open = store.upsert_open_alert_incident(&flap_upd, t0).unwrap();
+    let t_sent = t0 + chrono::Duration::seconds(15);
+    store
+        .mark_alert_incidents_delivered(
+            std::slice::from_ref(&flap_key),
+            t_sent + chrono::Duration::hours(24),
+            t_sent,
+        )
+        .unwrap();
+    assert!(store
+        .resolve_alert_incident(&flap_key, t_sent + chrono::Duration::minutes(5))
+        .unwrap());
+
+    let t_reopen = t_sent + chrono::Duration::minutes(10);
+    let reopened = store
+        .upsert_open_alert_incident(&flap_upd, t_reopen)
+        .unwrap();
+    assert_eq!(reopened.occurrence_count, 2);
+    assert_eq!(reopened.first_opened_at, first_open.first_opened_at);
+    assert_eq!(
+        reopened.initial_notified_at.as_deref(),
+        Some(format_utc(t_sent).as_str())
+    );
+    assert_eq!(
+        reopened.last_notified_at.as_deref(),
+        Some(format_utc(t_sent).as_str())
+    );
+    assert_eq!(
+        reopened.next_notify_at.as_deref(),
+        Some(format_utc(t_sent + chrono::Duration::hours(24)).as_str())
+    );
+    assert!(!reopened.is_due_at(t_reopen + chrono::Duration::hours(1)));
+    assert!(reopened.is_due_at(t_sent + chrono::Duration::hours(24)));
+
+    // Different semantic fingerprint after resolve starts a fresh cycle immediately.
+    assert!(store
+        .resolve_alert_incident(&flap_key, t_reopen + chrono::Duration::minutes(1))
+        .unwrap());
+    let new_err_upd = AlertIncidentUpdate::new(
+        flap_key.clone(),
+        AlertIncidentKind::DaemonError,
+        None,
+        "OpenBoxSync encountered an error state",
+        "disk full on local drive",
+    )
+    .with_fingerprint("fp-flap-disk");
+    let fresh = store
+        .upsert_open_alert_incident(&new_err_upd, t_reopen + chrono::Duration::minutes(2))
+        .unwrap();
+    assert_eq!(fresh.occurrence_count, 1);
+    assert_eq!(fresh.initial_notified_at, None);
+    assert_eq!(fresh.last_notified_at, None);
+    assert!(fresh.is_due_at(t_reopen + chrono::Duration::minutes(3)));
+
+    // Same fingerprint AFTER the 24h cooldown elapses also starts fresh.
+    let t_sent2 = t_reopen + chrono::Duration::minutes(3);
+    store
+        .mark_alert_incidents_delivered(
+            std::slice::from_ref(&flap_key),
+            t_sent2 + chrono::Duration::hours(24),
+            t_sent2,
+        )
+        .unwrap();
+    assert!(store
+        .resolve_alert_incident(&flap_key, t_sent2 + chrono::Duration::hours(1))
+        .unwrap());
+    let t_next_day = t_sent2 + chrono::Duration::hours(25);
+    let fresh_next_day = store
+        .upsert_open_alert_incident(&new_err_upd, t_next_day)
+        .unwrap();
+    assert_eq!(fresh_next_day.occurrence_count, 1);
+    assert_eq!(fresh_next_day.initial_notified_at, None);
+    assert!(fresh_next_day.is_due_at(t_next_day + chrono::Duration::seconds(15)));
 }

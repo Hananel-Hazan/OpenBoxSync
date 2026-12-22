@@ -213,6 +213,16 @@ pub enum BoxApiError {
     },
 
     #[error(
+        "chunk upload part conflict (409): {message}{}",
+        fmt_request_id_suffix(request_id)
+    )]
+    UploadPartConflict {
+        code: Option<String>,
+        message: String,
+        request_id: Option<String>,
+    },
+
+    #[error(
         "file size limit exceeded (HTTP {status}): {message}{}",
         fmt_request_id_suffix(request_id)
     )]
@@ -272,6 +282,7 @@ impl BoxApiError {
             Self::Forbidden { request_id, .. }
             | Self::PreconditionFailed { request_id, .. }
             | Self::Conflict { request_id, .. }
+            | Self::UploadPartConflict { request_id, .. }
             | Self::FileSizeLimitExceeded { request_id, .. }
             | Self::StorageQuotaExceeded { request_id, .. }
             | Self::RateLimited { request_id, .. }
@@ -288,22 +299,31 @@ impl BoxApiError {
     /// Returns `true` when this error is a `409` `item_name_in_use` name collision on Box.
     pub fn is_item_name_in_use(&self) -> bool {
         match self {
-            Self::Conflict { code, .. } => code
-                .as_deref()
-                .is_none_or(|c| c.eq_ignore_ascii_case("item_name_in_use")),
+            Self::Conflict {
+                code, conflicts, ..
+            } => {
+                code.as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("item_name_in_use"))
+                    || !conflicts.is_empty()
+            }
+            Self::UploadPartConflict { .. } => false,
             _ => false,
         }
     }
 
     /// Returns `true` when an upload/mutation was deterministically rejected by Box policy/permissions
     /// and an active chunked upload session should be aborted rather than kept for retry.
+    ///
+    /// Note: [`Self::UploadPartConflict`] is recoverable mid-session via `list_parts` / retry and
+    /// intentionally returns `false`.
     pub fn is_non_retried_transfer_rejection(&self) -> bool {
         match self {
             Self::Forbidden { .. }
             | Self::FileSizeLimitExceeded { .. }
             | Self::StorageQuotaExceeded { .. }
-            | Self::Conflict { .. }
             | Self::PreconditionFailed { .. } => true,
+            Self::Conflict { .. } => self.is_item_name_in_use(),
+            Self::UploadPartConflict { .. } => false,
             Self::Api {
                 status: 400,
                 code: Some(ref code),
@@ -621,6 +641,55 @@ const UPLOAD_WRITE_CONTENTION_ADDITIVE_RATE_STEP_PER_SEC: f64 = 0.20;
 const UPLOAD_WRITE_IDLE_RESET_AFTER: Duration = Duration::from_secs(1800);
 const UPLOAD_WRITE_MIN_RELAX_FLOOR: Duration = Duration::from_millis(50);
 
+/// SQLite `meta` key caching per-account Box upload & storage limits (`GET /2.0/users/me`).
+pub const META_BOX_USER_ACCOUNT_LIMITS_JSON: &str = "box_user_account_limits_json";
+/// Cache TTL (`24 hours`) for persisted [`BoxUserAccountLimits`] before re-fetching from Box.
+pub const BOX_USER_LIMITS_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// Per-user Box account upload and storage limits discovered dynamically from `GET /2.0/users/me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxUserAccountLimits {
+    pub user_id: String,
+    #[serde(default)]
+    pub max_upload_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub space_amount_bytes: Option<u64>,
+    #[serde(default)]
+    pub space_used_bytes: Option<u64>,
+    pub fetched_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBoxUserLimitsResponse {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    id: String,
+    #[serde(default, deserialize_with = "deserialize_opt_nonneg_u64")]
+    max_upload_size: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_nonneg_u64")]
+    space_amount: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_nonneg_u64")]
+    space_used: Option<u64>,
+}
+
+/// Loads previously persisted Box account limits from SQLite `meta`, if present and valid JSON.
+pub fn load_cached_user_account_limits(
+    store: &crate::db::StateStore,
+) -> Option<BoxUserAccountLimits> {
+    let raw = store.get_meta(META_BOX_USER_ACCOUNT_LIMITS_JSON).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Persists discovered Box account limits into SQLite `meta`.
+pub fn save_cached_user_account_limits(
+    store: &crate::db::StateStore,
+    limits: &BoxUserAccountLimits,
+) -> Result<(), crate::db::DbError> {
+    let json = serde_json::to_string(limits).map_err(|e| {
+        crate::db::DbError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    })?;
+    store.set_meta(META_BOX_USER_ACCOUNT_LIMITS_JSON, &json)
+}
+
 /// SQLite `meta` key persisting recent learned Box upload pacing across daemon restarts so
 /// multi-host servers and upgraded daemons warm-start smoothly without cold-start `429` bursts.
 pub const UPLOAD_WRITE_PACING_STATE_META_KEY: &str = "box_api_upload_pacing_state_json";
@@ -890,6 +959,8 @@ pub struct BoxApiClient {
     telemetry: Arc<BoxApiTelemetry>,
     /// Shared optional upload/download bandwidth limiter (`0` = unlimited).
     bandwidth: Arc<BandwidthLimiter>,
+    /// Lock-free cached Box account single-file `max_upload_size` in bytes (`0` = unknown/unset).
+    cached_max_upload_size_bytes: Arc<AtomicU64>,
     /// Client-wide shutdown cancellation signal so active `429`/retry sleeps abort immediately on stop.
     shutdown_cancel: CancelSignal,
 }
@@ -929,6 +1000,7 @@ impl BoxApiClient {
             download_redirect_cache: Arc::new(Mutex::new(HashMap::new())),
             telemetry: Arc::new(BoxApiTelemetry::default()),
             bandwidth: Arc::new(BandwidthLimiter::default()),
+            cached_max_upload_size_bytes: Arc::new(AtomicU64::new(0)),
             shutdown_cancel: CancelSignal::new(),
         })
     }
@@ -962,6 +1034,76 @@ impl BoxApiClient {
     /// Returns a point-in-time snapshot of outgoing request, `429`, and retry counts.
     pub fn telemetry_snapshot(&self) -> BoxApiTelemetrySnapshot {
         self.telemetry.snapshot()
+    }
+
+    /// Returns the cached Box account single-file upload limit in bytes, if known (`> 0`).
+    pub fn cached_max_upload_size_bytes(&self) -> Option<u64> {
+        let v = self.cached_max_upload_size_bytes.load(Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    /// Updates the lock-free cached Box account single-file upload limit (`None` or `0` clears).
+    pub fn set_cached_max_upload_size_bytes(&self, bytes: Option<u64>) {
+        self.cached_max_upload_size_bytes
+            .store(bytes.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Fetches dynamic per-account Box upload & storage limits from `GET /2.0/users/me`
+    /// and updates this client's in-memory `cached_max_upload_size_bytes`.
+    pub async fn get_current_user_limits(&self) -> Result<BoxUserAccountLimits, BoxApiError> {
+        let url = self
+            .api_url("2.0/users/me?fields=id,name,login,max_upload_size,space_amount,space_used");
+        let raw: RawBoxUserLimitsResponse =
+            self.request_json(Method::GET, &url, None, None).await?;
+        let fetched_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let limits = BoxUserAccountLimits {
+            user_id: raw.id,
+            max_upload_size_bytes: raw.max_upload_size.filter(|&v| v > 0),
+            space_amount_bytes: raw.space_amount,
+            space_used_bytes: raw.space_used,
+            fetched_at,
+        };
+        self.set_cached_max_upload_size_bytes(limits.max_upload_size_bytes);
+        Ok(limits)
+    }
+
+    /// Ensures this client's cached Box account limits are populated, reusing SQLite `meta`
+    /// with zero API calls while within [`BOX_USER_LIMITS_CACHE_TTL_SECS`] (24h) and falling
+    /// back to any stale cached value when offline or experiencing transient API errors.
+    pub async fn ensure_user_limits_cached(
+        &self,
+        store: &crate::db::StateStore,
+    ) -> Option<BoxUserAccountLimits> {
+        let cached = load_cached_user_account_limits(store);
+        if let Some(ref lim) = cached {
+            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&lim.fetched_at) {
+                let age_secs = chrono::Utc::now()
+                    .signed_duration_since(parsed.with_timezone(&chrono::Utc))
+                    .num_seconds();
+                if (-300..BOX_USER_LIMITS_CACHE_TTL_SECS).contains(&age_secs) {
+                    self.set_cached_max_upload_size_bytes(lim.max_upload_size_bytes);
+                    return Some(lim.clone());
+                }
+            }
+        }
+        match self.get_current_user_limits().await {
+            Ok(fresh) => {
+                let _ = save_cached_user_account_limits(store, &fresh);
+                Some(fresh)
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "failed to refresh Box user account limits; falling back to cached value if available"
+                );
+                if let Some(stale) = cached {
+                    self.set_cached_max_upload_size_bytes(stale.max_upload_size_bytes);
+                    Some(stale)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     /// Exports learned Box upload-write pacing state when non-zero and recently active, so the
@@ -2221,35 +2363,49 @@ impl BoxApiClient {
         let part_timeout = self.upload_timeout_for_bytes(chunk.len());
 
         let part_bytes = chunk.len() as u64;
-        let wrapper: UploadPartWrapper = self
-            .execute_json_with_policy(
-                RequestRetryPolicy {
-                    allow_416: false,
-                    idempotent: true,
-                    total_timeout: Some(part_timeout),
-                    ambiguous_write_tracker: None,
-                },
-                || {
-                    let mut req = self
-                        .http
-                        .put(upload_part_url)
-                        .header(CONTENT_TYPE, "application/octet-stream")
-                        .header(CONTENT_RANGE, &content_range)
-                        .header("Digest", &digest);
-                    if self.bandwidth.max_upload_bytes_per_sec() > 0 {
-                        req =
-                            req.header(CONTENT_LENGTH, chunk.len() as u64)
-                                .body(paced_upload_body(
-                                    chunk.clone(),
-                                    Arc::clone(&self.bandwidth),
-                                ));
-                    } else {
-                        req = req.body(chunk.clone());
-                    }
-                    Ok(req)
-                },
-            )
-            .await?;
+        let wrapper: UploadPartWrapper =
+            match self
+                .execute_json_with_policy(
+                    RequestRetryPolicy {
+                        allow_416: false,
+                        idempotent: true,
+                        total_timeout: Some(part_timeout),
+                        ambiguous_write_tracker: None,
+                    },
+                    || {
+                        let mut req = self
+                            .http
+                            .put(upload_part_url)
+                            .header(CONTENT_TYPE, "application/octet-stream")
+                            .header(CONTENT_RANGE, &content_range)
+                            .header("Digest", &digest);
+                        if self.bandwidth.max_upload_bytes_per_sec() > 0 {
+                            req = req.header(CONTENT_LENGTH, chunk.len() as u64).body(
+                                paced_upload_body(chunk.clone(), Arc::clone(&self.bandwidth)),
+                            );
+                        } else {
+                            req = req.body(chunk.clone());
+                        }
+                        Ok(req)
+                    },
+                )
+                .await
+            {
+                Ok(w) => w,
+                Err(BoxApiError::Conflict {
+                    code,
+                    message,
+                    request_id,
+                    ..
+                }) => {
+                    return Err(BoxApiError::UploadPartConflict {
+                        code,
+                        message,
+                        request_id,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
         self.telemetry
             .upload_bytes_total
             .fetch_add(part_bytes, Ordering::Relaxed);
@@ -3337,6 +3493,43 @@ where
     }
 
     deserializer.deserialize_any(StringOrU64)
+}
+
+pub(crate) fn deserialize_opt_nonneg_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptNonNegU64;
+
+    impl<'de> de::Visitor<'de> for OptNonNegU64 {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an optional integer (negative treated as unlimited/none)")
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(value).ok())
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    deserializer.deserialize_any(OptNonNegU64)
 }
 
 #[cfg(test)]
@@ -4764,5 +4957,151 @@ mod tests {
         let html_502 = "<html><body><h1>502 Bad Gateway</h1></body></html>";
         let err_502 = map_error_status(StatusCode::BAD_GATEWAY, html_502, None);
         assert!(!err_502.to_string().contains("<html>"));
+    }
+
+    #[tokio::test]
+    async fn test_409_classification_empty_body_vs_item_name_in_use_vs_upload_part_conflict() {
+        // 1. Empty-body 409 has `code: None` and `conflicts: []` -> NOT `is_item_name_in_use()`.
+        let empty_409 = map_error_status_with_request_id(
+            StatusCode::CONFLICT,
+            "",
+            None,
+            Some("req-empty-409".to_string()),
+        );
+        assert!(!empty_409.is_item_name_in_use());
+        assert_eq!(empty_409.request_id(), Some("req-empty-409"));
+
+        // 2. Explicit `item_name_in_use` code -> `is_item_name_in_use()` is true even with empty conflicts.
+        let code_409 = map_error_status(
+            StatusCode::CONFLICT,
+            r#"{"code":"item_name_in_use","message":"Item already exists"}"#,
+            None,
+        );
+        assert!(code_409.is_item_name_in_use());
+
+        // 3. Populated `conflicts` array -> `is_item_name_in_use()` is true even if `code` omitted.
+        let conflicts_409 = map_error_status(
+            StatusCode::CONFLICT,
+            r#"{"message":"Conflict","context_info":{"conflicts":[{"id":"12","type":"file","name":"a.bin"}]}}"#,
+            None,
+        );
+        assert!(conflicts_409.is_item_name_in_use());
+
+        // 4. `upload_session_part` returning HTTP 409 maps to `UploadPartConflict`, NOT `Conflict`
+        //    or a non-retried transfer rejection, while preserving `request_id`.
+        let server = MockServer::start().await;
+        let auth = Arc::new(StaticTestAuth::new("tok", "tok"));
+        let client = test_client(&server, auth);
+        Mock::given(method("PUT"))
+            .and(path("/api/2.0/files/upload_sessions/s-part-409"))
+            .respond_with(
+                ResponseTemplate::new(409)
+                    .insert_header("box-request-id", "req-part-409")
+                    .set_body_string(""),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let part_err = client
+            .upload_session_part(
+                &format!("{}/api/2.0/files/upload_sessions/s-part-409", server.uri()),
+                0,
+                16,
+                "Zm9v",
+                Bytes::from_static(b"0123456789abcdef"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(part_err, BoxApiError::UploadPartConflict { .. }));
+        assert!(!part_err.is_item_name_in_use());
+        assert!(!part_err.is_non_retried_transfer_rejection());
+        assert_eq!(part_err.request_id(), Some("req-part-409"));
+    }
+
+    #[tokio::test]
+    async fn test_user_account_limits_fetch_ttl_cache_and_offline_fallback() {
+        let server = MockServer::start().await;
+        let auth = Arc::new(StaticTestAuth::new("tok", "tok"));
+        let client = test_client(&server, auth);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::db::StateStore::open(&tmp.path().join("limits.sqlite")).unwrap();
+
+        assert_eq!(client.cached_max_upload_size_bytes(), None);
+        assert_eq!(load_cached_user_account_limits(&store), None);
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/users/me"))
+            .and(query_param(
+                "fields",
+                "id,name,login,max_upload_size,space_amount,space_used",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "998877",
+                "name": "Researcher",
+                "login": "r@example.edu",
+                "max_upload_size": 16_106_127_360_u64,
+                "space_amount": -1_i64,
+                "space_used": 2_097_152_u64
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let fetched = client
+            .ensure_user_limits_cached(&store)
+            .await
+            .expect("should fetch limits from Box");
+        assert_eq!(fetched.user_id, "998877");
+        assert_eq!(fetched.max_upload_size_bytes, Some(16_106_127_360));
+        assert_eq!(fetched.space_amount_bytes, None);
+        assert_eq!(fetched.space_used_bytes, Some(2_097_152));
+        assert_eq!(client.cached_max_upload_size_bytes(), Some(16_106_127_360));
+
+        // Fresh client reading from SQLite within 24h TTL must make ZERO HTTP requests.
+        let client2 = test_client(&server, Arc::new(StaticTestAuth::new("tok", "tok")));
+        assert_eq!(client2.cached_max_upload_size_bytes(), None);
+        let cached = client2
+            .ensure_user_limits_cached(&store)
+            .await
+            .expect("should hit SQLite cache without API call");
+        assert_eq!(cached.max_upload_size_bytes, Some(16_106_127_360));
+        assert_eq!(client2.cached_max_upload_size_bytes(), Some(16_106_127_360));
+
+        // Stale cache (> 24h old) when Box is unreachable falls back gracefully to stale limits.
+        let stale = BoxUserAccountLimits {
+            user_id: "998877".to_string(),
+            max_upload_size_bytes: Some(5_368_709_120),
+            space_amount_bytes: Some(107_374_182_400),
+            space_used_bytes: Some(1024),
+            fetched_at: "2020-01-01T00:00:00Z".to_string(),
+        };
+        save_cached_user_account_limits(&store, &stale).unwrap();
+        let offline_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/users/me"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&offline_server)
+            .await;
+        let offline_client = BoxApiClient::new(
+            Arc::new(StaticTestAuth::new("tok", "tok")),
+            BoxApiConfig {
+                api_base_url: offline_server.uri(),
+                upload_base_url: offline_server.uri(),
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(1),
+                request_timeout: Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+        let fallback = offline_client
+            .ensure_user_limits_cached(&store)
+            .await
+            .expect("stale cache fallback when offline");
+        assert_eq!(fallback.max_upload_size_bytes, Some(5_368_709_120));
+        assert_eq!(
+            offline_client.cached_max_upload_size_bytes(),
+            Some(5_368_709_120)
+        );
     }
 }

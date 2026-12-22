@@ -8,11 +8,12 @@ use clap::{Args, Subcommand, ValueEnum};
 use openboxsync_core::alerts::{
     build_alert_email_status_dto, configure_alert_email_in_paths, format_duration_brief,
     is_snooze_until_changed_token, list_alert_incidents_dto, parse_recipient_list,
-    parse_snooze_duration_secs, send_alert_verification_codes_in_paths,
-    send_test_alert_email_in_paths, verify_alert_email_code_in_paths, AlertEmailConfigureRequest,
-    AlertEmailStatusDto, AlertIncidentDto, AlertTransportConfig, HttpEmailConfig,
-    HttpEmailProvider, SendmailConfig, SmtpConfig, SmtpProviderPreset, SmtpSecurityMode,
-    ALERT_SNOOZE_UNTIL_CHANGED, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    parse_snooze_duration_secs, sanitize_single_line_display,
+    send_alert_verification_codes_in_paths, send_test_alert_email_in_paths,
+    verify_alert_email_code_in_paths, AlertEmailConfigureRequest, AlertEmailStatusDto,
+    AlertIncidentDto, AlertTransportConfig, HttpEmailConfig, HttpEmailProvider, SendmailConfig,
+    SmtpConfig, SmtpProviderPreset, SmtpSecurityMode, ALERT_SNOOZE_UNTIL_CHANGED,
+    DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
 };
 use openboxsync_core::auth::probe::probe_box_api_with_as_user;
 use openboxsync_core::auth::resolve_configured_api_urls;
@@ -957,13 +958,19 @@ fn print_alert_incidents(incidents: &[AlertIncidentDto]) {
         );
         println!(
             "      Summary: {} (seen {}x, opened {})",
-            inc.summary, inc.occurrence_count, inc.first_opened_at
+            sanitize_single_line_display(&inc.summary),
+            inc.occurrence_count,
+            inc.first_opened_at
         );
-        if !inc.details.is_empty() {
-            println!("      Details: {}", inc.details);
+        let clean_details = sanitize_single_line_display(&inc.details);
+        if !clean_details.is_empty() {
+            println!("      Details: {clean_details}");
         }
         if let Some(ref err) = inc.last_delivery_error {
-            println!("      Last delivery error: {err}");
+            println!(
+                "      Last delivery error: {}",
+                sanitize_single_line_display(err)
+            );
         }
     }
 }

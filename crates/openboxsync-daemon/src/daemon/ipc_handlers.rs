@@ -291,6 +291,7 @@ impl DaemonController {
             }
             IpcRequest::Resume => match self.resume_sync().await {
                 Ok(msg) => {
+                    self.spawn_background_user_limits_refresh();
                     let status = self.build_status().await;
                     IpcResponse::Ok(IpcPayload::Ack {
                         message: msg,

@@ -4609,7 +4609,9 @@ impl AdoptionExecutor {
                 report.uploads_rejected += 1;
                 Ok(None)
             }
-            Err(ReconcileError::Api(BoxApiError::Conflict { message, .. })) => {
+            Err(ReconcileError::Api(ref err @ BoxApiError::Conflict { ref message, .. }))
+                if err.is_item_name_in_use() =>
+            {
                 let parent_rel = cur_rel
                     .rsplit_once('/')
                     .map(|(p, _)| p.to_string())
@@ -5281,9 +5283,13 @@ async fn execute_adopt_transfer_job(
                     )?;
                     Ok(AdoptTransferResult::UploadRejected)
                 }
-                Err(TransferError::Api(BoxApiError::Conflict {
-                    conflicts, message, ..
-                })) => {
+                Err(TransferError::Api(
+                    ref api_err @ BoxApiError::Conflict {
+                        ref conflicts,
+                        ref message,
+                        ..
+                    },
+                )) if api_err.is_item_name_in_use() => {
                     if let Some(conflict_file) = conflicts
                         .iter()
                         .find(|c| c.item_type == "file" && !c.id.is_empty())
@@ -5521,7 +5527,9 @@ async fn execute_keep_both_transfer(
             )?;
             Ok(false)
         }
-        Err(TransferError::Api(BoxApiError::Conflict { message, .. })) => {
+        Err(TransferError::Api(ref api_err @ BoxApiError::Conflict { ref message, .. }))
+            if api_err.is_item_name_in_use() =>
+        {
             let (sz, mt) = c_snap.map(|s| (s.size, s.mtime_ns)).unwrap_or((0, 0));
             record_upload_rejection(
                 store,

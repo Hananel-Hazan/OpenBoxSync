@@ -725,6 +725,8 @@ pub struct SystemBackupPublicStatus {
     pub open_alert_incidents: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsnoozed_alert_incidents: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_size_bytes: Option<u64>,
     pub last_sync_at: Option<String>,
     pub updated_at: String,
 }
@@ -948,6 +950,7 @@ impl SystemBackupPublicStatus {
                 .map(|a| a.open_incidents_count)
                 .unwrap_or(0),
             unsnoozed_alert_incidents: None,
+            max_upload_size_bytes: status.max_upload_size_bytes,
             last_sync_at: status.last_sync_at.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         }
@@ -1220,6 +1223,7 @@ mod tests {
             transfer_settings: None,
             api_telemetry: None,
             alert_email: None,
+            max_upload_size_bytes: None,
             last_sync_at: None,
             last_error: None,
         };
@@ -1327,6 +1331,7 @@ mod tests {
                 upload_bytes_total: 512 * 1024 * 1024,
             }),
             alert_email: None,
+            max_upload_size_bytes: Some(50 * 1024 * 1024 * 1024),
             last_sync_at: None,
             last_error: Some("/home/alice/super_secret".to_string()),
         };
@@ -1376,6 +1381,10 @@ mod tests {
         assert_eq!(pub_status.api_requests_total, Some(12_345));
         assert_eq!(pub_status.api_rate_limited_total, Some(2));
         assert_eq!(pub_status.api_retries_total, Some(4));
+        assert_eq!(
+            pub_status.max_upload_size_bytes,
+            Some(50 * 1024 * 1024 * 1024)
+        );
 
         let serialized = serde_json::to_string(&pub_status).unwrap();
         assert!(!serialized.contains("alice"));
@@ -1460,6 +1469,7 @@ mod tests {
             alert_email_verified: None,
             open_alert_incidents: 0,
             unsnoozed_alert_incidents: None,
+            max_upload_size_bytes: None,
             last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
             updated_at: "2026-12-13T20:00:00Z".to_string(),
         };

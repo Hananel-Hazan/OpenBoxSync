@@ -1125,6 +1125,13 @@ impl DaemonController {
                 CoordinatedOutcome::BackgroundCompleted => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    if let Some(rid) = op.sync_root_id {
+                        let mut guard = self
+                            .consecutive_root_failures
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&rid);
+                    }
                     {
                         let mut fs = self
                             .fair_backup_scheduler
@@ -1138,6 +1145,16 @@ impl DaemonController {
                 CoordinatedOutcome::BackgroundYieldedAtCheckpoint => {
                     let _ = self.store.rotate_pending_operation_to_tail(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    if let Some(rid) = op.sync_root_id {
+                        {
+                            let mut guard = self
+                                .consecutive_root_failures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.remove(&rid);
+                        }
+                        self.clear_persistent_sync_failure(Some(rid)).await;
+                    }
                     let has_waiting_lower = op.op_kind == "low_freq_scan"
                         && op.priority < OP_PRIORITY_BACKGROUND_MAX
                         && self
@@ -1161,6 +1178,16 @@ impl DaemonController {
                 CoordinatedOutcome::BackgroundYieldedForLowerTier { min_priority } => {
                     let _ = self.store.rotate_pending_operation_to_tail(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    if let Some(rid) = op.sync_root_id {
+                        {
+                            let mut guard = self
+                                .consecutive_root_failures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.remove(&rid);
+                        }
+                        self.clear_persistent_sync_failure(Some(rid)).await;
+                    }
                     {
                         let mut fs = self
                             .fair_backup_scheduler
@@ -1196,15 +1223,54 @@ impl DaemonController {
                 }
                 CoordinatedOutcome::BackgroundTransientError(err_msg) => {
                     let _ = self.ops.finish_active(op.id);
-                    self.record_sync_error(err_msg.clone()).await;
-                    if op.attempts >= 3 {
-                        self.record_persistent_sync_failure(
-                            op.sync_root_id,
-                            &op.label,
-                            op.attempts,
-                            &err_msg,
-                        )
-                        .await;
+                    if let Some(rid) = op.sync_root_id {
+                        // Per-root failure: record `last_error` without flipping global
+                        // `DaemonPhase::Error` (preventing sibling roots from flapping global
+                        // `daemon_error` open/resolved on every scheduled turn).
+                        {
+                            let mut st = self.state.lock().await;
+                            st.last_error = Some(err_msg.clone());
+                            if !st.paused
+                                && st.recovery_issues.is_empty()
+                                && st.phase == DaemonPhase::Syncing
+                            {
+                                st.phase = DaemonPhase::Idle;
+                            }
+                        }
+                        let sanitized_err =
+                            openboxsync_core::alerts::sanitize_single_line_display(&err_msg);
+                        let consecutive = {
+                            let mut guard = self
+                                .consecutive_root_failures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let entry = guard.entry(rid).or_insert((0, None));
+                            entry.0 = entry.0.saturating_add(1);
+                            entry.1 = Some(sanitized_err);
+                            entry.0
+                        };
+                        let effective_attempts = i64::from(consecutive).max(op.attempts);
+                        if consecutive >= 3 || op.attempts >= 3 {
+                            self.record_persistent_sync_failure(
+                                Some(rid),
+                                &op.label,
+                                effective_attempts,
+                                &err_msg,
+                            )
+                            .await;
+                        }
+                        self.refresh_tray().await;
+                    } else {
+                        self.record_sync_error(err_msg.clone()).await;
+                        if op.attempts >= 3 {
+                            self.record_persistent_sync_failure(
+                                None,
+                                &op.label,
+                                op.attempts,
+                                &err_msg,
+                            )
+                            .await;
+                        }
                     }
                     if op.attempts < MAX_BACKGROUND_OP_ATTEMPTS {
                         let nb = OperationCoordinator::compute_retry_not_before(op.attempts);
@@ -1229,7 +1295,49 @@ impl DaemonController {
                 }
                 CoordinatedOutcome::BackgroundTransientErrorWithProgress(err_msg) => {
                     let _ = self.ops.finish_active(op.id);
-                    self.record_sync_error(err_msg.clone()).await;
+                    if let Some(rid) = op.sync_root_id {
+                        let sanitized_err =
+                            openboxsync_core::alerts::sanitize_single_line_display(&err_msg);
+                        // Keep counting when the EXACT same error recurs across partial-progress
+                        // passes (e.g. 1 churn file uploaded before hitting a deterministic crash)
+                        // so persistent failures still escalate after 3+ consecutive occurrences.
+                        let repeated_same_err_count = {
+                            let mut guard = self
+                                .consecutive_root_failures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let entry = guard.entry(rid).or_insert((0, None));
+                            if entry.1.as_deref() == Some(sanitized_err.as_str()) {
+                                entry.0 = entry.0.saturating_add(1);
+                            } else {
+                                entry.0 = 1;
+                                entry.1 = Some(sanitized_err);
+                            }
+                            entry.0
+                        };
+                        {
+                            let mut st = self.state.lock().await;
+                            st.last_error = Some(err_msg.clone());
+                            if !st.paused
+                                && st.recovery_issues.is_empty()
+                                && st.phase == DaemonPhase::Syncing
+                            {
+                                st.phase = DaemonPhase::Idle;
+                            }
+                        }
+                        if repeated_same_err_count >= 3 {
+                            self.record_persistent_sync_failure(
+                                Some(rid),
+                                &op.label,
+                                i64::from(repeated_same_err_count),
+                                &err_msg,
+                            )
+                            .await;
+                        }
+                        self.refresh_tray().await;
+                    } else {
+                        self.record_sync_error(err_msg.clone()).await;
+                    }
                     // Reset consecutive failure count because the scan made real forward progress
                     // before hitting a transient interruption.
                     let nb = OperationCoordinator::compute_retry_not_before(1);

@@ -1309,7 +1309,7 @@ impl SyncEngine {
                             let probe_dir = top_dir.clone();
                             let probe_ignore = base_ignore.clone();
                             let probe_cancel = cancel.cloned();
-                            tokio::task::spawn_blocking(move || {
+                            let probe_res = tokio::task::spawn_blocking(move || {
                                 probe_subtree_exceeds_limit(
                                     &probe_root,
                                     &probe_dir,
@@ -1319,7 +1319,24 @@ impl SyncEngine {
                                 )
                             })
                             .await
-                            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??
+                            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
+                            match probe_res {
+                                Ok(exceeds) => exceeds,
+                                Err(ReconcileError::Io(ref io_err))
+                                    if matches!(
+                                        io_err.kind(),
+                                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                                    ) =>
+                                {
+                                    tracing::info!(
+                                        root = %root.name,
+                                        unit = %top_dir,
+                                        "backup unit vanished during size probe; skipping transient churn"
+                                    );
+                                    false
+                                }
+                                Err(err) => return Err(err),
+                            }
                         }
                     };
 
@@ -1530,7 +1547,7 @@ impl SyncEngine {
         let scan_cancel = cancel.cloned();
         let scan_progress = progress.cloned();
         let scan_root_name = root.name.clone();
-        let scan_out = tokio::task::spawn_blocking(move || {
+        let scan_res = tokio::task::spawn_blocking(move || {
             scan_local_subtree_checked_with_progress(
                 &scan_root_dir,
                 &scan_dir,
@@ -1554,7 +1571,24 @@ impl SyncEngine {
             )
         })
         .await
-        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
+        let scan_out = match scan_res {
+            Ok(out) => out,
+            Err(ReconcileError::Io(ref io_err))
+                if matches!(
+                    io_err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                tracing::info!(
+                    root = %root.name,
+                    dir_rel,
+                    "local subtree vanished during backup scan; treating as empty for this pass"
+                );
+                LocalScanOutput::default()
+            }
+            Err(err) => return Err(err),
+        };
         check_cancelled(cancel)?;
 
         if !scan_out.unreadable_prefixes.is_empty() {
@@ -1836,7 +1870,7 @@ impl SyncEngine {
                         let probe_dir = pfx.clone();
                         let probe_ignore = base_ignore.clone();
                         let probe_cancel = cancel.cloned();
-                        tokio::task::spawn_blocking(move || {
+                        let probe_res = tokio::task::spawn_blocking(move || {
                             probe_subtree_exceeds_limit(
                                 &probe_root,
                                 &probe_dir,
@@ -1846,7 +1880,24 @@ impl SyncEngine {
                             )
                         })
                         .await
-                        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??
+                        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
+                        match probe_res {
+                            Ok(exceeds) => exceeds,
+                            Err(ReconcileError::Io(ref io_err))
+                                if matches!(
+                                    io_err.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                tracing::info!(
+                                    root = %root.name,
+                                    prefix = %pfx,
+                                    "scoped backup directory vanished during size probe; skipping transient churn"
+                                );
+                                false
+                            }
+                            Err(err) => return Err(err),
+                        }
                     };
 
                     let rep = if exceeds_window {
@@ -2166,6 +2217,19 @@ impl SyncEngine {
                     .await
                     {
                         Ok(Ok(res)) => res,
+                        Ok(Err(ReconcileError::Io(ref io_err)))
+                            if matches!(
+                                io_err.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            tracing::info!(
+                                root = %root.name,
+                                dir_rel = %dir_rel,
+                                "streaming backup subtree vanished during probe; skipping transient churn"
+                            );
+                            SubtreeProbeResult::Small(LocalScanOutput::default())
+                        }
                         Ok(Err(err)) => {
                             pipeline
                                 .abort_and_flush_best_effort(self, ckpt_key, cancel)
@@ -2371,6 +2435,19 @@ impl SyncEngine {
             .await
             {
                 Ok(Ok(res)) => res,
+                Ok(Err(ReconcileError::Io(ref io_err)))
+                    if matches!(
+                        io_err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    tracing::info!(
+                        root = %root.name,
+                        dir_rel = %dir_rel,
+                        "streaming backup directory vanished during direct-child scan; skipping transient churn"
+                    );
+                    (Arc::clone(&parent_ignore), LocalScanOutput::default())
+                }
                 Ok(Err(err)) => {
                     pipeline
                         .abort_and_flush_best_effort(self, ckpt_key, cancel)

@@ -1205,6 +1205,8 @@ pub struct DaemonStatus {
     pub api_telemetry: Option<BoxApiTelemetrySnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert_email: Option<AlertEmailSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_size_bytes: Option<u64>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
 }
@@ -2915,6 +2917,7 @@ mod tests {
             transfer_settings: None,
             api_telemetry: None,
             alert_email: None,
+            max_upload_size_bytes: None,
             last_sync_at: None,
             last_error: None,
         };

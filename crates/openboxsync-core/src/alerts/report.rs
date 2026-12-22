@@ -5,7 +5,7 @@ use super::config::{
 use super::incidents::{delivery_retry_backoff_secs, format_duration_brief, AlertIncident};
 use super::ops::AlertOperationError;
 use super::transport::{build_transport, AlertEmailMessage, AlertEmailTransport};
-use super::{local_hostname_label, sanitize_single_line};
+use super::{local_hostname_label, sanitize_single_line, sanitize_single_line_display};
 use crate::db::{format_utc, DbError, RootReportAggregate, StateStore, SyncMode};
 use crate::ipc::load_circuit_breaker_reports;
 use crate::paths::AppPaths;
@@ -391,7 +391,7 @@ pub fn build_backup_status_report<Tz: TimeZone>(
                 key: inc.incident_key.clone(),
                 severity: inc.severity.as_str().to_string(),
                 title: inc.kind.title().to_string(),
-                summary: inc.summary.clone(),
+                summary: sanitize_single_line_display(&inc.summary),
                 open_for: format_duration_brief(open_secs),
                 snoozed: inc.is_snoozed_at(now_utc),
             }
@@ -1059,7 +1059,7 @@ where
                 issue.severity.to_ascii_uppercase(),
                 issue.title,
                 issue.open_for,
-                issue.summary
+                sanitize_single_line_display(&issue.summary)
             ));
         }
     }
@@ -1255,7 +1255,7 @@ where
                 html_escape(&issue.severity.to_ascii_uppercase()),
                 html_escape(&issue.title),
                 html_escape(&issue.open_for),
-                html_escape(&issue.summary),
+                html_escape(&sanitize_single_line_display(&issue.summary)),
             ));
         }
         issues_html.push_str("</ul></div>");

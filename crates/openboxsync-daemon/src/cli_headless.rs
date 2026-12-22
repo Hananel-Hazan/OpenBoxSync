@@ -230,6 +230,12 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
             pub_status.api_retries_total.unwrap_or(0)
         );
     }
+    if let Some(max_bytes) = pub_status.max_upload_size_bytes.filter(|&b| b > 0) {
+        println!(
+            "  Box Upload Cap:   {}",
+            openboxsync_core::transfers::format_human_bytes(max_bytes)
+        );
+    }
     if let Some(uploaded) = pub_status.upload_bytes_total.filter(|&b| b > 0) {
         let rate_suffix = match pub_status.upload_bytes_per_sec.filter(|&bps| bps > 0) {
             Some(bps) => format!(
@@ -4172,6 +4178,7 @@ mod public_status_label_tests {
             circuit_breaker_deletes: Some(60),
             circuit_breaker_limit: Some(50),
             circuit_breaker_paused_roots: vec!["home".to_string()],
+            max_upload_size_bytes: None,
             last_sync_at: None,
             updated_at: "2026-12-17T17:20:00Z".to_string(),
         };

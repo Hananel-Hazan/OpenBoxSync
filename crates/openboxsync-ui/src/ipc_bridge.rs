@@ -3651,6 +3651,7 @@ sleep 60
                                     transfer_settings: None,
                                     api_telemetry: None,
                                     alert_email: None,
+                                    max_upload_size_bytes: None,
                                     last_sync_at: None,
                                     last_error: None,
                                 },

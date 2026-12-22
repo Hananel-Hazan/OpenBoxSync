@@ -384,16 +384,20 @@ impl DaemonController {
             Some(rid) => AlertIncidentKind::SyncFailurePersistent.root_key(rid),
             None => AlertIncidentKind::SyncFailurePersistent.global_key(),
         };
-        let summary = format!("Sync operation '{op_label}' failed {attempts} consecutive time(s)");
-        let details = err_msg.to_string();
+        let clean_label = sanitize_single_line_display(op_label);
+        let clean_err = sanitize_single_line_display(err_msg);
+        let fp = compute_alert_fingerprint(&[key.clone(), clean_err.clone()]);
+        let summary =
+            format!("Sync operation '{clean_label}' failed {attempts} consecutive time(s)");
         let _ = tokio::task::spawn_blocking(move || {
             let update = AlertIncidentUpdate::new(
                 key,
                 AlertIncidentKind::SyncFailurePersistent,
                 sync_root_id,
                 summary,
-                details,
-            );
+                clean_err,
+            )
+            .with_fingerprint(fp);
             let _ = store.upsert_open_alert_incident(&update, Utc::now());
         })
         .await;
@@ -810,7 +814,13 @@ fn reconcile_alert_incidents_sync(
                     .folder_summaries
                     .iter()
                     .take(5)
-                    .map(|f| format!("{} ({} file(s))", f.folder_path, f.file_count))
+                    .map(|f| {
+                        format!(
+                            "{} ({} file(s))",
+                            sanitize_single_line_display(&f.folder_path),
+                            f.file_count
+                        )
+                    })
                     .collect();
                 format!("Affected folders: {}. ", top.join("; "))
             };
@@ -842,7 +852,9 @@ fn reconcile_alert_incidents_sync(
                 Some(report.sync_root_id),
                 format!(
                     "Mass deletion guard paused '{}' ({} missing files > limit {})",
-                    report.root_name, report.detected_file_deletes, effective_limit
+                    sanitize_single_line_display(&report.root_name),
+                    report.detected_file_deletes,
+                    effective_limit
                 ),
                 format!(
                     "{sibling_note}{folder_summary_text}Review with `{admin_cmd} circuit-breaker status` and choose approve, restore, or skip.{backup_hint}"
@@ -868,23 +880,33 @@ fn reconcile_alert_incidents_sync(
     }
     let cb_active = !active_cb_keys.is_empty();
 
-    // 4. DaemonError (only when phase == Error and NOT solely caused by circuit breaker)
+    // 4. DaemonError (only when phase == Error and NOT solely caused by circuit breaker).
+    //    Flapping guard: do NOT resolve an already-open `daemon_error` merely because a sync
+    //    operation started (`phase == Syncing`) while `last_error` is still populated; wait until
+    //    a sync completes cleanly (clearing `last_error`) or the daemon leaves `Syncing`.
     let err_key = AlertIncidentKind::DaemonError.global_key();
     if phase == DaemonPhase::Error && !cb_active {
-        let detail = last_error.map(str::to_string).unwrap_or_else(|| {
-            format!("Sync daemon entered Error state; inspect logs or `{status_cmd}`.")
-        });
+        let detail = last_error
+            .map(sanitize_single_line_display)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                format!("Sync daemon entered Error state; inspect logs or `{status_cmd}`.")
+            });
+        let fp = compute_alert_fingerprint(&["daemon_error".to_string(), detail.clone()]);
         let update = AlertIncidentUpdate::new(
             err_key,
             AlertIncidentKind::DaemonError,
             None,
             "OpenBoxSync encountered an error state",
             detail,
-        );
+        )
+        .with_fingerprint(fp);
         if store.upsert_open_alert_incident(&update, now).is_ok() {
             touched = true;
         }
-    } else if store.resolve_alert_incident(&err_key, now).unwrap_or(false) {
+    } else if (cb_active || phase != DaemonPhase::Syncing || last_error.is_none())
+        && store.resolve_alert_incident(&err_key, now).unwrap_or(false)
+    {
         touched = true;
     }
 
@@ -936,21 +958,29 @@ fn reconcile_alert_incidents_sync(
                     .map(|r| format!("{}:{}", r.reason.as_str(), r.rel_path))
                     .collect();
                 let fingerprint = compute_alert_fingerprint(&fp_parts);
-                let all_permanent_skips = rejs.iter().all(|r| r.is_non_retryable_permanent_skip());
                 let samples: Vec<String> = rejs
                     .iter()
                     .take(5)
-                    .map(|r| format!("[{}] {}", r.display_short_label(), r.rel_path))
+                    .map(|r| {
+                        format!(
+                            "[{}] {}",
+                            r.display_short_label(),
+                            sanitize_single_line_display(&r.rel_path)
+                        )
+                    })
                     .collect();
                 let update = AlertIncidentUpdate::new(
                     key.clone(),
                     AlertIncidentKind::RejectedUploads,
                     Some(root.id),
-                    format!("{} file(s) rejected by Box in '{}'", rejs.len(), root.name),
+                    format!(
+                        "{} file(s) rejected by Box in '{}'",
+                        rejs.len(),
+                        sanitize_single_line_display(&root.name)
+                    ),
                     format!("Examples: {}", samples.join("; ")),
                 )
-                .with_fingerprint(fingerprint)
-                .with_auto_quiet_after_initial(all_permanent_skips);
+                .with_fingerprint(fingerprint);
                 if store.upsert_open_alert_incident(&update, now).is_ok() {
                     touched = true;
                 }
@@ -984,11 +1014,12 @@ fn reconcile_alert_incidents_sync(
                     .iter()
                     .take(5)
                     .map(|d| {
-                        let reason = d
-                            .last_error
-                            .as_deref()
-                            .unwrap_or("upload rejected or conflicted");
-                        format!("{} ({reason})", d.rel_path)
+                        let reason = sanitize_single_line_display(
+                            d.last_error
+                                .as_deref()
+                                .unwrap_or("upload rejected or conflicted"),
+                        );
+                        format!("{} ({reason})", sanitize_single_line_display(&d.rel_path))
                     })
                     .collect();
                 let update = AlertIncidentUpdate::new(
@@ -998,7 +1029,7 @@ fn reconcile_alert_incidents_sync(
                     format!(
                         "{} Online-Only local edit(s) failed to upload in '{}'",
                         failed_dirty.len(),
-                        root.name
+                        sanitize_single_line_display(&root.name)
                     ),
                     format!(
                         "Your local edits are kept safely in staging and will not be evicted until uploaded. Affected: {}",
@@ -1192,6 +1223,162 @@ fn reconcile_backup_sla_overdue_sync(
     }
 
     touched
+}
+
+/// Upper bound on filesystem `symlink_metadata` probes per stale-rejection sweep tick so large
+/// rejection tables never spike disk I/O during idle or active sync ticks.
+pub const STALE_REJECTED_UPLOAD_SWEEP_MAX_STATS_PER_TICK: usize = 200;
+
+/// Round-robin sweep cursor so large rejection lists on an early root never starve later roots
+/// when the per-tick `stat()` cap (`STALE_REJECTED_UPLOAD_SWEEP_MAX_STATS_PER_TICK`) is reached.
+static STALE_REJECTED_SWEEP_CURSOR: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 2-second mtime tolerance matching `exFAT`/`FAT32`/SMB on-disk timestamp granularity so kernel
+/// cache eviction never falsely clears valid rejected-upload rows.
+const STALE_REJECTED_MTIME_TOLERANCE_NS: u64 = 2_000_000_000;
+
+/// Probes persisted `rejected_uploads` entries against local disk and clears stale records whose
+/// local item was deleted, moved away, changed type, or modified (`size` / `mtime_ns` changed).
+///
+/// Safety invariants:
+/// - `O(1)` fast-path (`0` filesystem syscalls) whenever `rejected_uploads` is empty.
+/// - Mandatory mount-marker verification before touching any root's records (unmounted drives or
+///   missing/mismatched `.openboxsync-root` markers skip the entire root without deleting rows).
+/// - Uses a process-wide round-robin cursor across all eligible roots so early roots with
+///   `>= max_stats` rejections never starve sibling roots.
+/// - Never deletes rows on transient I/O errors (`EACCES`, `EIO`, etc.); only confirmed
+///   `NotFound`/`NotADirectory` or verified metadata/type changes remove a row.
+pub fn sweep_stale_rejected_uploads_sync(
+    store: &StateStore,
+    state_root: &Path,
+    max_stats: usize,
+) -> usize {
+    sweep_stale_rejected_uploads_sync_with_cursor(
+        store,
+        state_root,
+        max_stats,
+        &STALE_REJECTED_SWEEP_CURSOR,
+    )
+}
+
+pub fn sweep_stale_rejected_uploads_sync_with_cursor(
+    store: &StateStore,
+    state_root: &Path,
+    max_stats: usize,
+    cursor: &std::sync::atomic::AtomicUsize,
+) -> usize {
+    if max_stats == 0 || store.count_rejected_uploads().unwrap_or(0) == 0 {
+        return 0;
+    }
+    let Ok(roots) = store.list_sync_roots() else {
+        return 0;
+    };
+
+    // Collect eligible `(root_id, root_dir, rejected_row)` items across roots whose mount/marker
+    // passes safety verification (skipping unmounted/invalid roots completely).
+    let mut eligible: Vec<(i64, PathBuf, openboxsync_core::db::RejectedUpload)> = Vec::new();
+    for root in roots {
+        if !root.enabled || root.sync_mode == SyncMode::OnlineOnly {
+            continue;
+        }
+        let Ok(rejs) = store.list_rejected_uploads_for_root(root.id) else {
+            continue;
+        };
+        if rejs.is_empty() {
+            continue;
+        }
+
+        let root_dir = effective_sync_root_path(&root);
+        if !root_dir.is_dir() {
+            continue;
+        }
+        match read_root_marker_for_root(&root, root_dir, Some(state_root)) {
+            Ok(marker) if marker.uuid == root.root_marker_uuid => {}
+            _ => continue,
+        }
+        // Extra mount-safety guard for detached-marker `BackupUploadOnly` roots (where the marker
+        // lives in `state_root` rather than on the mounted drive): if the root directory has no
+        // on-drive `.openboxsync-root` and an `expected_device_id` was recorded, verify the
+        // directory still resides on the expected volume before clearing any `NotFound` rows.
+        if root.sync_mode == SyncMode::BackupUploadOnly && read_root_marker(root_dir).is_err() {
+            if let Some(expected_dev) = root.expected_device_id {
+                let actual_dev = std::fs::metadata(root_dir).ok().and_then(|meta| {
+                    openboxsync_core::platform::file_identity_for_path(root_dir, Some(&meta))
+                        .map(|id| id.dev)
+                });
+                if actual_dev != Some(expected_dev) {
+                    continue;
+                }
+            }
+        }
+
+        let root_dir_buf = root_dir.to_path_buf();
+        for row in rejs {
+            eligible.push((root.id, root_dir_buf.clone(), row));
+        }
+    }
+
+    let total = eligible.len();
+    if total == 0 {
+        return 0;
+    }
+
+    let start = cursor.load(Ordering::Relaxed) % total;
+    let to_visit = total.min(max_stats);
+    let mut cleared = 0usize;
+
+    for offset in 0..to_visit {
+        let (root_id, ref root_dir, ref row) = eligible[(start + offset) % total];
+        let local_path =
+            openboxsync_core::platform::fs_safety::rel_path_to_local_path(root_dir, &row.rel_path);
+        let os_path = openboxsync_core::platform::fs_safety::to_os_fs_path(&local_path);
+        let is_stale = match std::fs::symlink_metadata(&os_path) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                true
+            }
+            Err(_) => false,
+            Ok(meta) => match row.item_type {
+                ItemType::File => {
+                    if !meta.is_file() {
+                        true
+                    } else if row.size > 0 || row.mtime_ns != 0 {
+                        let size_changed = (meta.len() as i64) != row.size;
+                        let mtime_changed = row.mtime_ns != 0
+                            && metadata_mtime_ns(&meta).is_some_and(|m| {
+                                m != 0
+                                    && m.abs_diff(row.mtime_ns) > STALE_REJECTED_MTIME_TOLERANCE_NS
+                            });
+                        size_changed || mtime_changed
+                    } else {
+                        false
+                    }
+                }
+                ItemType::Folder => !meta.is_dir(),
+            },
+        };
+        if is_stale
+            && store
+                .delete_rejected_upload(root_id, &row.rel_path)
+                .unwrap_or(false)
+        {
+            cleared += 1;
+        }
+    }
+
+    let remaining = total.saturating_sub(cleared);
+    if remaining == 0 {
+        cursor.store(0, Ordering::Relaxed);
+    } else {
+        cursor.store((start + to_visit) % remaining, Ordering::Relaxed);
+    }
+
+    cleared
 }
 
 pub(super) fn pick_non_colliding_copy_rel_path(root_dir: &Path, desired_rel_path: &str) -> String {
@@ -1673,7 +1860,7 @@ mod tests {
     }
 
     #[test]
-    fn test_alert_fingerprint_survives_wording_upgrades_and_auto_quiets_permanent_skips() {
+    fn test_alert_fingerprint_survives_wording_upgrades_and_repeats_daily_until_acked() {
         use openboxsync_core::alerts::{
             compose_alert_email_message_with_mode, AlertEmailConfig, AlertTransportConfig,
             HttpEmailConfig, HttpEmailProvider,
@@ -1697,10 +1884,10 @@ mod tests {
             })
             .unwrap();
 
-        // 1. Insert 2 permanent Linux case-collision skips.
+        // 1. Insert 2 permanent Linux case-collision skips (including one with an embedded newline).
         for path in [
             "alice/.config/gnome-xdg-terminals.list",
-            "alice/.config/rstudio/dictionaries",
+            "alice/.config/rstudio/dict\nionaries",
         ] {
             store
                 .upsert_rejected_upload(&NewRejectedUpload {
@@ -1729,12 +1916,17 @@ mod tests {
         );
         let open = store.list_open_alert_incidents().unwrap();
         assert_eq!(open.len(), 1);
-        assert!(open[0].auto_quiet_after_initial);
+        assert!(!open[0].auto_quiet_after_initial);
         assert!(open[0].fingerprint.is_some());
         assert_eq!(open[0].snoozed_until, None);
+        assert!(
+            !open[0].details.contains('\n'),
+            "alert incident details must sanitize embedded newlines: {:?}",
+            open[0].details
+        );
 
         // Verify email formatting alignment (`Details:` not indented with extra spaces) and
-        // permanent-skip footer copy.
+        // always-daily-until-resolved-or-acknowledged footer copy.
         let cfg = AlertEmailConfig {
             enabled: true,
             recipients: vec!["admin@example.com".to_string()],
@@ -1763,9 +1955,11 @@ mod tests {
         assert!(!msg.body_text.contains("\n   Details:"));
         assert!(msg
             .body_text
-            .contains("Permanent naming/security-filter skips will not repeat daily"));
+            .contains("until all open issues are resolved or explicitly acknowledged"));
+        assert!(!msg.body_text.contains("will not repeat daily"));
 
-        // 2. Delivering the initial alert automatically arms `until_changed` suppression!
+        // 2. Delivering the initial alert does NOT auto-quiet; daily reminders continue until
+        //    resolved or explicitly acknowledged by the administrator.
         let key = open[0].incident_key.clone();
         let fp = open[0].fingerprint.clone().unwrap();
         store
@@ -1777,13 +1971,15 @@ mod tests {
             .unwrap();
         let after_send = store.list_open_alert_incidents().unwrap();
         assert_eq!(
-            after_send[0].snoozed_until.as_deref(),
-            Some(ALERT_SNOOZE_UNTIL_CHANGED),
-            "permanent-skip incident must auto-quiet until changed after initial alert succeeds"
+            after_send[0].snoozed_until, None,
+            "permanent-skip incident must NOT auto-quiet after initial alert succeeds"
         );
 
-        // 3. Simulated app upgrade changing prose/wording with the SAME semantic fingerprint
-        //    must NOT wake the quieted incident!
+        // 3. Explicit user `--until-changed` acknowledgement survives wording upgrades with the
+        //    SAME semantic fingerprint.
+        store
+            .acknowledge_alert_incident_until_changed(&key, t0 + chrono::Duration::minutes(5))
+            .unwrap();
         let reworded = AlertIncidentUpdate::new(
             key.clone(),
             AlertIncidentKind::RejectedUploads,
@@ -1791,15 +1987,14 @@ mod tests {
             "2 skipped file(s) on Box in 'home' (new prose)",
             "Different formatting/order wording",
         )
-        .with_fingerprint(fp.clone())
-        .with_auto_quiet_after_initial(true);
+        .with_fingerprint(fp.clone());
         let stayed_quiet = store
             .upsert_open_alert_incident(&reworded, t0 + chrono::Duration::hours(1))
             .unwrap();
         assert_eq!(
             stayed_quiet.snoozed_until.as_deref(),
             Some(ALERT_SNOOZE_UNTIL_CHANGED),
-            "same semantic fingerprint must stay quiet across prose/wording upgrades"
+            "same semantic fingerprint must stay acknowledged across prose/wording upgrades"
         );
 
         // 4. Adding a 3rd rejected file changes the semantic fingerprint -> wakes immediately!
@@ -1833,8 +2028,8 @@ mod tests {
         );
         assert_ne!(woke[0].fingerprint.as_deref(), Some(fp.as_str()));
 
-        // 5. A second reconcile tick during the 120s coalesce window BEFORE the wake-up email is
-        //    delivered must NOT prematurely re-snooze the incident.
+        // 5. A second reconcile tick during the coalesce window BEFORE the wake-up email is
+        //    delivered keeps the incident unsnoozed.
         reconcile_alert_incidents_sync(
             &store,
             DaemonPhase::Idle,
@@ -1851,6 +2046,196 @@ mod tests {
         assert_eq!(
             still_unsnoozed[0].snoozed_until, None,
             "reconciling again during coalesce window must not swallow the wake-up email"
+        );
+    }
+
+    #[test]
+    fn test_sweep_stale_rejected_uploads_marker_safety_and_daemon_error_flapping_guard() {
+        use openboxsync_core::startup::{initialize_sync_root, MountTable};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        let store = StateStore::open(&state_root.join("state.sqlite")).unwrap();
+
+        // Fast-path: 0 rows returns 0 immediately.
+        assert_eq!(
+            sweep_stale_rejected_uploads_sync(&store, &state_root, 200),
+            0
+        );
+
+        let root_ok_dir = tmp.path().join("root_ok");
+        let root_unmounted_dir = tmp.path().join("root_unmounted");
+        std::fs::create_dir_all(&root_ok_dir).unwrap();
+        std::fs::create_dir_all(&root_unmounted_dir).unwrap();
+
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root_ok = initialize_sync_root(
+            &store,
+            &mounts,
+            "box-ok",
+            "ok",
+            SyncMode::ActiveTwoWay,
+            &root_ok_dir,
+            None,
+        )
+        .unwrap();
+        let root_unmounted = initialize_sync_root(
+            &store,
+            &mounts,
+            "box-unmounted",
+            "unmounted",
+            SyncMode::ActiveTwoWay,
+            &root_unmounted_dir,
+            None,
+        )
+        .unwrap();
+        // Remove `.openboxsync-root` on `root_unmounted` to simulate an unmounted drive mountpoint.
+        std::fs::remove_file(root_unmounted_dir.join(ROOT_MARKER_FILENAME)).unwrap();
+
+        // Seed files in `root_ok`:
+        // 1. deleted_file.txt (does not exist on disk -> stale)
+        // 2. modified_file.txt (size changed on disk -> stale)
+        // 3. unchanged_file.txt (exact same size & mtime -> kept)
+        // 4. folder_now_file (was Folder, replaced by File -> stale)
+        let mod_path = root_ok_dir.join("modified_file.txt");
+        let unch_path = root_ok_dir.join("unchanged_file.txt");
+        let f2f_path = root_ok_dir.join("folder_now_file");
+        std::fs::write(&mod_path, b"new longer content").unwrap();
+        std::fs::write(&unch_path, b"same").unwrap();
+        std::fs::write(&f2f_path, b"now a file").unwrap();
+        let unch_meta = std::fs::symlink_metadata(&unch_path).unwrap();
+        let unch_mtime = metadata_mtime_ns(&unch_meta).unwrap_or(0);
+
+        for entry in [
+            NewRejectedUpload {
+                sync_root_id: root_ok.id,
+                rel_path: "deleted_file.txt".to_string(),
+                item_type: ItemType::File,
+                size: 10,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::InvalidName,
+                message: "invalid".to_string(),
+            },
+            NewRejectedUpload {
+                sync_root_id: root_ok.id,
+                rel_path: "modified_file.txt".to_string(),
+                item_type: ItemType::File,
+                size: 3,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::FileSizeLimitExceeded,
+                message: "too big".to_string(),
+            },
+            NewRejectedUpload {
+                sync_root_id: root_ok.id,
+                rel_path: "unchanged_file.txt".to_string(),
+                item_type: ItemType::File,
+                size: unch_meta.len(),
+                mtime_ns: unch_mtime,
+                reason: UploadRejectionReason::CaseCollision,
+                message: "case collision".to_string(),
+            },
+            NewRejectedUpload {
+                sync_root_id: root_ok.id,
+                rel_path: "folder_now_file".to_string(),
+                item_type: ItemType::Folder,
+                size: 0,
+                mtime_ns: 0,
+                reason: UploadRejectionReason::CaseCollision,
+                message: "folder collision".to_string(),
+            },
+            NewRejectedUpload {
+                sync_root_id: root_unmounted.id,
+                rel_path: "missing_on_unmounted.txt".to_string(),
+                item_type: ItemType::File,
+                size: 50,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::CaseCollision,
+                message: "must NOT be cleared when marker is missing".to_string(),
+            },
+        ] {
+            store.upsert_rejected_upload(&entry).unwrap();
+        }
+
+        let cleared = sweep_stale_rejected_uploads_sync(&store, &state_root, 200);
+        assert_eq!(cleared, 3);
+        let ok_remaining = store.list_rejected_uploads_for_root(root_ok.id).unwrap();
+        assert_eq!(ok_remaining.len(), 1);
+        assert_eq!(ok_remaining[0].rel_path, "unchanged_file.txt");
+        let unmounted_remaining = store
+            .list_rejected_uploads_for_root(root_unmounted.id)
+            .unwrap();
+        assert_eq!(
+            unmounted_remaining.len(),
+            1,
+            "missing root marker must protect all rejected_uploads rows on unmounted drive"
+        );
+
+        // DaemonError flapping guard: starting a sync while `last_error` is still set must NOT
+        // resolve an open `daemon_error` incident; completing cleanly (`Idle` or `last_error=None`)
+        // resolves it.
+        let t0 = Utc::now();
+        reconcile_alert_incidents_sync(
+            &store,
+            DaemonPhase::Error,
+            &AuthHealth::Healthy,
+            &[],
+            Some("upstream 503\nservice unavailable"),
+            50,
+            86_400,
+            None,
+            false,
+            t0,
+        );
+        let open_err = store
+            .list_open_alert_incidents()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.kind == AlertIncidentKind::DaemonError)
+            .expect("daemon_error should open");
+        assert!(open_err.fingerprint.is_some());
+        assert!(!open_err.details.contains('\n'));
+
+        reconcile_alert_incidents_sync(
+            &store,
+            DaemonPhase::Syncing,
+            &AuthHealth::Healthy,
+            &[],
+            Some("upstream 503\nservice unavailable"),
+            50,
+            86_400,
+            Some("sync"),
+            false,
+            t0 + chrono::Duration::seconds(5),
+        );
+        assert!(
+            store
+                .list_open_alert_incidents()
+                .unwrap()
+                .iter()
+                .any(|i| i.kind == AlertIncidentKind::DaemonError),
+            "starting a sync while last_error is still set must not flap daemon_error resolved"
+        );
+
+        reconcile_alert_incidents_sync(
+            &store,
+            DaemonPhase::Idle,
+            &AuthHealth::Healthy,
+            &[],
+            None,
+            50,
+            86_400,
+            None,
+            false,
+            t0 + chrono::Duration::seconds(10),
+        );
+        assert!(
+            !store
+                .list_open_alert_incidents()
+                .unwrap()
+                .iter()
+                .any(|i| i.kind == AlertIncidentKind::DaemonError),
+            "returning to Idle cleanly must resolve daemon_error"
         );
     }
 }

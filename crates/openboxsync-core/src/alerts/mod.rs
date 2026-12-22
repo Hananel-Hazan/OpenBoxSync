@@ -78,8 +78,9 @@ pub fn local_hostname_label() -> String {
     "openboxsync-host".to_string()
 }
 
-/// Strips CR/LF/control characters from a header or display fragment and caps its byte length.
-pub fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+/// Collapses CR/LF/TAB and control characters into single ASCII spaces so arbitrary filenames,
+/// error messages, and alert summaries always render cleanly on a single line.
+pub fn sanitize_single_line_display(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -90,7 +91,12 @@ pub fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
             }
         })
         .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Strips CR/LF/control characters from a header or display fragment and caps its byte length.
+pub fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+    let collapsed = sanitize_single_line_display(raw);
     crate::truncate_utf8(&collapsed, max_bytes)
 }
 
@@ -352,5 +358,18 @@ mod tests {
     fn test_mask_email_for_log() {
         assert_eq!(mask_email_for_log("alice@example.edu"), "al***@example.edu");
         assert_eq!(mask_email_for_log("a@b.io"), "a***@b.io");
+    }
+
+    #[test]
+    fn test_sanitize_single_line_display_collapses_newlines_and_control_chars() {
+        assert_eq!(
+            sanitize_single_line_display("line1\nline2\r\n\tline3\x00\x1b[31m  end  "),
+            "line1 line2 line3 [31m end"
+        );
+        assert_eq!(sanitize_single_line_display("  \r\n\t  "), "");
+        assert_eq!(
+            sanitize_single_line_display("dir/bad\nname\rfile.txt"),
+            "dir/bad name file.txt"
+        );
     }
 }

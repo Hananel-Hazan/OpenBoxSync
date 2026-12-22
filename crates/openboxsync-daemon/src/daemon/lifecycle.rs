@@ -394,6 +394,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             alert_email_verified: prev_pub.as_ref().and_then(|p| p.alert_email_verified),
             open_alert_incidents: prev_pub.as_ref().map_or(0, |p| p.open_alert_incidents),
             unsnoozed_alert_incidents: prev_pub.as_ref().and_then(|p| p.unsnoozed_alert_incidents),
+            max_upload_size_bytes: prev_pub.as_ref().and_then(|p| p.max_upload_size_bytes),
             last_sync_at: prev_pub.and_then(|p| p.last_sync_at),
             updated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         };
@@ -481,6 +482,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                 .with_bandwidth_limiter(Arc::clone(&bandwidth_limiter))
                 .with_shutdown_cancel(shutdown_cancel.clone());
             restore_upload_write_pacing_from_store(&store, &client);
+            client.set_cached_max_upload_size_bytes(
+                openboxsync_core::box_api::load_cached_user_account_limits(&store)
+                    .and_then(|l| l.max_upload_size_bytes),
+            );
             let hyd = HydrationCacheManager::open(
                 config.paths.clone(),
                 Arc::clone(&store),
@@ -732,6 +737,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         consecutive_untouched_remote_event_cycles: AtomicU32::new(0),
         share_capabilities: Arc::new(StdMutex::new(sharing::ShareCapabilityCache::default())),
         fair_backup_scheduler: StdMutex::new(scheduler::FairBackupSchedulerState::default()),
+        consecutive_root_failures: StdMutex::new(HashMap::new()),
+        last_user_limits_check_epoch: AtomicI64::new(0),
     });
 
     let mut tasks = Vec::new();
@@ -789,6 +796,9 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
             }
         });
         controller.spawn_background_share_capability_probe();
+        if initial_phase != DaemonPhase::AuthRequired && !initial_paused {
+            controller.spawn_background_user_limits_refresh();
+        }
     } else {
         controller.mount_manager.mark_initial_mounts_ready();
     }
@@ -1151,9 +1161,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     {
         let store_boot = Arc::clone(&controller.store);
         let _ = tokio::task::spawn_blocking(move || {
+            let now = Utc::now();
             let _ = store_boot.resolve_alert_incident(
                 &AlertIncidentKind::DaemonUnreachable.global_key(),
-                Utc::now(),
+                now,
             );
             if let Ok(pruned) = store_boot.prune_ignored_rejected_uploads_all_roots() {
                 if pruned > 0 {
@@ -1168,6 +1179,14 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                     tracing::info!(
                         sanitized,
                         "sanitized legacy raw-HTML 403 WAF message(s) in rejected_uploads on startup"
+                    );
+                }
+            }
+            if let Ok(cleared_quiet) = store_boot.clear_legacy_auto_quiet_incidents(now) {
+                if cleared_quiet > 0 {
+                    tracing::info!(
+                        cleared_quiet,
+                        "cleared legacy auto-quiet flag on open alert incident(s) so daily reminders resume until resolved or acknowledged"
                     );
                 }
             }
@@ -1204,11 +1223,30 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                     _ = interval.tick() => {
                         if last_sla_check.elapsed() >= sla_check_every {
                             last_sla_check = Instant::now();
-                            // When a multi-hour or multi-day backup is actively running, reconcile
-                            // full alert incidents (including mid-scan rejected uploads and large
-                            // conflicts) on the 5-minute SLA cadence so admins are alerted promptly
-                            // instead of waiting days for the full root scan to finish. When idle,
-                            // keep the lightweight SLA check only (`0` extra queries when healthy).
+                            // Bounded mount-marker-safe stale rejection sweep (`O(1)` no-op with 0
+                            // filesystem syscalls when `rejected_uploads` is empty) so deleted or
+                            // fixed files auto-resolve stale alerts without waiting for a full scan.
+                            let store_sweep = Arc::clone(&ctrl_for_alerts.store);
+                            let state_root_sweep = ctrl_for_alerts.paths.root().to_path_buf();
+                            let swept_rejected = tokio::task::spawn_blocking(move || {
+                                super::alerts::sweep_stale_rejected_uploads_sync(
+                                    &store_sweep,
+                                    &state_root_sweep,
+                                    super::alerts::STALE_REJECTED_UPLOAD_SWEEP_MAX_STATS_PER_TICK,
+                                )
+                            })
+                            .await
+                            .unwrap_or(0);
+                            if swept_rejected > 0 {
+                                tracing::info!(
+                                    swept_rejected,
+                                    "cleared stale rejected upload record(s) on periodic sweep"
+                                );
+                            }
+                            // When a multi-hour or multi-day backup is actively running (or when
+                            // stale rejected uploads were just swept), reconcile full alert
+                            // incidents on the 5-minute SLA cadence so admins are alerted/cleared
+                            // promptly instead of waiting days for the full root scan to finish.
                             if ctrl_for_alerts.ops.status_snapshot().0.is_some() {
                                 ctrl_for_alerts.reconcile_alert_incidents().await;
                                 let store_trim = Arc::clone(&ctrl_for_alerts.store);
@@ -1218,9 +1256,15 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
                                     );
                                 })
                                 .await;
+                            } else if swept_rejected > 0 {
+                                ctrl_for_alerts.reconcile_alert_incidents().await;
                             } else {
                                 ctrl_for_alerts.check_backup_sla_overdue().await;
                             }
+                            // Periodically check the 24h Box account limits cache (at most once
+                            // per hour in-memory; `ensure_user_limits_cached` makes 0 API calls
+                            // while fresh) so long-running or initially-offline daemons stay current.
+                            ctrl_for_alerts.maybe_periodic_user_limits_refresh();
                         }
                         ctrl_for_alerts.run_alert_dispatch_tick().await;
                     }
@@ -1265,6 +1309,47 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 }
 
 impl DaemonController {
+    pub(super) fn maybe_periodic_user_limits_refresh(self: &Arc<Self>) {
+        const USER_LIMITS_CHECK_COOLDOWN_SECS: i64 = 3600;
+        let now_epoch = Utc::now().timestamp();
+        let prev = self.last_user_limits_check_epoch.load(Ordering::Relaxed);
+        if now_epoch.saturating_sub(prev) < USER_LIMITS_CHECK_COOLDOWN_SECS {
+            return;
+        }
+        if self
+            .last_user_limits_check_epoch
+            .compare_exchange(prev, now_epoch, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.spawn_background_user_limits_refresh();
+        }
+    }
+
+    pub(super) fn spawn_background_user_limits_refresh(self: &Arc<Self>) {
+        if self.shutdown_cancel.is_cancelled() {
+            return;
+        }
+        let ctrl = Arc::clone(self);
+        tokio::spawn(async move {
+            if ctrl.shutdown_cancel.is_cancelled() {
+                return;
+            }
+            let is_paused = { ctrl.state.lock().await.paused };
+            if is_paused {
+                return;
+            }
+            let Some(engine) = ctrl.current_engine().await else {
+                return;
+            };
+            if let Some(limits) = engine.client.ensure_user_limits_cached(&ctrl.store).await {
+                tracing::debug!(
+                    max_upload_size_bytes = ?limits.max_upload_size_bytes,
+                    "refreshed cached Box account upload limits"
+                );
+            }
+        });
+    }
+
     pub(super) async fn current_engine(&self) -> Option<Arc<SyncEngine>> {
         self.engine.lock().await.clone()
     }
@@ -1899,9 +1984,14 @@ impl DaemonController {
                 st.last_error.clone(),
             )
         };
-        let api_telemetry = {
+        let (api_telemetry, engine_max_upload_size_bytes) = {
             let eng_guard = self.engine.lock().await;
-            eng_guard.as_ref().map(|e| e.client.telemetry_snapshot())
+            (
+                eng_guard.as_ref().map(|e| e.client.telemetry_snapshot()),
+                eng_guard
+                    .as_ref()
+                    .and_then(|e| e.client.cached_max_upload_size_bytes()),
+            )
         };
         let (active_operation, queued_operations, queued_operations_total) =
             self.ops.status_snapshot();
@@ -2010,10 +2100,11 @@ impl DaemonController {
                     if is_move_rejection_activity_entry(&entry) {
                         continue;
                     }
+                    let clean_msg = sanitize_single_line_display(&entry.message);
                     if entry.level == ActivityLevel::Warn
-                        && !warnings.iter().any(|w| w.contains(&entry.message))
+                        && !warnings.iter().any(|w| w.contains(&clean_msg))
                     {
-                        warnings.push(format!("[read-only] {}", entry.message));
+                        warnings.push(format!("[read-only] {clean_msg}"));
                         read_only_added += 1;
                     }
                 }
@@ -2022,8 +2113,8 @@ impl DaemonController {
                 warnings.push(format!(
                     "[{}] {}: {}",
                     r.display_short_label(),
-                    r.rel_path,
-                    r.message
+                    sanitize_single_line_display(&r.rel_path),
+                    sanitize_single_line_display(&r.message)
                 ));
             }
 
@@ -2073,6 +2164,10 @@ impl DaemonController {
                         .to_string(),
                 );
             }
+            let max_upload_size_bytes = engine_max_upload_size_bytes.or_else(|| {
+                openboxsync_core::box_api::load_cached_user_account_limits(&store)
+                    .and_then(|l| l.max_upload_size_bytes)
+            });
             let status = DaemonStatus {
                 pid: std::process::id(),
                 version: Some(current_version),
@@ -2109,6 +2204,7 @@ impl DaemonController {
                 transfer_settings,
                 api_telemetry,
                 alert_email: alert_email_summary,
+                max_upload_size_bytes,
                 last_sync_at: effective_last_sync_at,
                 last_error,
             };
@@ -2187,6 +2283,7 @@ impl DaemonController {
             transfer_settings: None,
             api_telemetry: None,
             alert_email: None,
+            max_upload_size_bytes: None,
             last_sync_at: None,
             last_error: Some("status worker interrupted".to_string()),
         }
@@ -2359,6 +2456,10 @@ impl DaemonController {
             .with_bandwidth_limiter(Arc::clone(&self.bandwidth_limiter))
             .with_shutdown_cancel(self.shutdown_cancel.clone());
         restore_upload_write_pacing_from_store(&self.store, &client);
+        client.set_cached_max_upload_size_bytes(
+            openboxsync_core::box_api::load_cached_user_account_limits(&self.store)
+                .and_then(|l| l.max_upload_size_bytes),
+        );
         let new_hydration = HydrationCacheManager::open(
             self.paths.clone(),
             Arc::clone(&self.store),
@@ -2436,6 +2537,27 @@ impl DaemonController {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     *login_guard = Some(rep.user.login.clone());
+                }
+                let valid_max_upload = rep.user.max_upload_size.filter(|&v| v > 0);
+                if valid_max_upload.is_some()
+                    || rep.user.space_amount.is_some()
+                    || rep.user.space_used.is_some()
+                {
+                    let limits = openboxsync_core::box_api::BoxUserAccountLimits {
+                        user_id: rep.user.id.clone(),
+                        max_upload_size_bytes: valid_max_upload,
+                        space_amount_bytes: rep.user.space_amount,
+                        space_used_bytes: rep.user.space_used,
+                        fetched_at: format_utc(Utc::now()),
+                    };
+                    let _ = openboxsync_core::box_api::save_cached_user_account_limits(
+                        &self.store,
+                        &limits,
+                    );
+                    if let Some(eng) = self.current_engine().await {
+                        eng.client
+                            .set_cached_max_upload_size_bytes(limits.max_upload_size_bytes);
+                    }
                 }
                 (
                     Some(rep.user.name),

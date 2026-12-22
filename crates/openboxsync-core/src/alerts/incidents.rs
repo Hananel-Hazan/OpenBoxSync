@@ -2,7 +2,7 @@ use super::config::AlertEmailConfig;
 use super::transport::{
     build_transport, AlertDeliveryError, AlertEmailMessage, AlertEmailTransport,
 };
-use super::{redact_sensitive_text, sanitize_single_line};
+use super::{redact_sensitive_text, sanitize_single_line, sanitize_single_line_display};
 use crate::db::StateStore;
 use chrono::{DateTime, Duration, Local, NaiveTime, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -218,9 +218,8 @@ pub struct AlertIncident {
     /// app upgrades.
     #[serde(default)]
     pub fingerprint: Option<String>,
-    /// When `true` (used for static permanent naming/WAF skips), OpenBoxSync emails once on first
-    /// occurrence and automatically arms `until_changed` suppression afterwards so identical static
-    /// skips do not send daily repeat emails unless the skipped set actually changes.
+    /// Legacy SQLite/serde field kept strictly for backward compatibility (always `false` on new
+    /// writes; open incidents always repeat daily reminders until resolved or explicitly acked).
     #[serde(default)]
     pub auto_quiet_after_initial: bool,
 }
@@ -327,9 +326,6 @@ pub struct AlertIncidentUpdate {
     pub coalesce_secs_override: Option<u64>,
     /// Optional canonical semantic fingerprint used by `--until-changed` wake detection.
     pub fingerprint: Option<String>,
-    /// When `true`, automatically switches to `until_changed` suppression after the initial alert
-    /// email succeeds (preventing daily reminder spam for static permanent naming/WAF skips).
-    pub auto_quiet_after_initial: bool,
 }
 
 /// Computes a deterministic compact hex fingerprint over a canonical sequence of strings (order-
@@ -364,20 +360,14 @@ impl AlertIncidentUpdate {
             severity: kind.default_severity(),
             sync_root_id,
             summary: redact_sensitive_text(&sanitize_single_line(&summary.into(), 320)),
-            details: redact_sensitive_text(&crate::truncate_utf8(&details.into(), 2048)),
+            details: redact_sensitive_text(&sanitize_single_line(&details.into(), 2048)),
             coalesce_secs_override: None,
             fingerprint: None,
-            auto_quiet_after_initial: false,
         }
     }
 
     pub fn with_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
         self.fingerprint = Some(fingerprint.into());
-        self
-    }
-
-    pub fn with_auto_quiet_after_initial(mut self, enabled: bool) -> Self {
-        self.auto_quiet_after_initial = enabled;
         self
     }
 
@@ -721,6 +711,7 @@ pub fn compose_alert_email_message_with_mode(
                 )
             })
             .unwrap_or_else(|| "recently".to_string());
+        let clean_summary = sanitize_single_line_display(&redact_sensitive_text(&inc.summary));
         body.push_str(&format!(
             "{}. [{}] {}\n\
                 Key:         {}\n\
@@ -732,13 +723,12 @@ pub fn compose_alert_email_message_with_mode(
             inc.incident_key,
             open_for,
             inc.occurrence_count.max(1),
-            redact_sensitive_text(&inc.summary),
+            clean_summary,
         ));
-        if !inc.details.trim().is_empty() {
-            body.push_str(&format!(
-                "Details:     {}\n",
-                redact_sensitive_text(inc.details.trim())
-            ));
+        let clean_details =
+            sanitize_single_line_display(&redact_sensitive_text(inc.details.trim()));
+        if !clean_details.is_empty() {
+            body.push_str(&format!("Details:     {clean_details}\n"));
         }
         body.push('\n');
     }
@@ -772,8 +762,6 @@ pub fn compose_alert_email_message_with_mode(
     let has_rejected = incidents
         .iter()
         .any(|i| i.kind == AlertIncidentKind::RejectedUploads);
-    let all_auto_quiet =
-        !incidents.is_empty() && incidents.iter().all(|i| i.auto_quiet_after_initial);
 
     body.push_str("Recommended next steps:\n");
     body.push_str(&format!("- Inspect live sync health:   {status_cmd}\n"));
@@ -803,14 +791,10 @@ pub fn compose_alert_email_message_with_mode(
             "- Fix or ignore skipped names: Box treats uppercase/lowercase names as identical and rejects backslashes\n",
         );
     }
-    let repeat_note = if all_auto_quiet {
-        "Permanent naming/security-filter skips will not repeat daily; OpenBoxSync will email again only if the skipped file list changes (and summarizes skipped files in your weekly report).".to_string()
-    } else {
-        format!(
-            "OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved.",
-            format_duration_brief(config.reminder_interval_secs as i64)
-        )
-    };
+    let repeat_note = format!(
+        "OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved or explicitly acknowledged (`{admin_cmd} alerts ack <KEY> --until-changed` or `--for 7d`).",
+        format_duration_brief(config.reminder_interval_secs as i64)
+    );
     body.push_str(&format!(
         "- List active alert issues:   {admin_cmd} alerts incidents\n\
          - Snooze a known issue:       {admin_cmd} alerts ack <KEY> --for 7d\n\
@@ -853,7 +837,7 @@ pub fn compose_resolved_email_message(
             idx + 1,
             inc.kind.title(),
             inc.incident_key,
-            redact_sensitive_text(&inc.summary)
+            sanitize_single_line_display(&redact_sensitive_text(&inc.summary))
         ));
     }
     body.push_str(&format!("\n--\n{}\n", crate::UNOFFICIAL_NOTICE));
@@ -1229,5 +1213,60 @@ mod tests {
         assert_eq!(parse_snooze_duration_secs("2w").unwrap(), 14 * 86_400);
         assert!(parse_snooze_duration_secs("0d").is_err());
         assert!(parse_snooze_duration_secs("abc").is_err());
+    }
+
+    #[test]
+    fn test_alert_incident_and_email_sanitize_newlines_and_control_chars() {
+        let now = Utc::now();
+        let cfg = verified_cfg();
+
+        let upd = AlertIncidentUpdate::new(
+            "rejected_uploads:root:1",
+            AlertIncidentKind::RejectedUploads,
+            Some(1),
+            "1 file rejected\nin 'Data'\r\x07",
+            "Examples: bad\nfile\r\tname.txt",
+        );
+        assert!(!upd.summary.contains('\n'));
+        assert!(!upd.summary.contains('\r'));
+        assert!(!upd.details.contains('\n'));
+        assert!(!upd.details.contains('\r'));
+        assert_eq!(upd.details, "Examples: bad file name.txt");
+
+        // Legacy stored incident containing raw newlines still renders on one line per field.
+        let mut legacy = make_incident(
+            "rejected_uploads:root:1",
+            AlertIncidentKind::RejectedUploads,
+            now,
+            -1,
+            false,
+        );
+        legacy.summary = "Line A\nLine B\r\nLine C".to_string();
+        legacy.details = "File: foo\nbar\tbaz".to_string();
+        legacy.auto_quiet_after_initial = true;
+
+        let msg = compose_alert_email_message_with_mode(
+            &cfg,
+            "lab-host",
+            std::slice::from_ref(&legacy),
+            false,
+            None,
+            false,
+            now,
+        );
+        assert!(msg
+            .body_text
+            .contains("Summary:     Line A Line B Line C\n"));
+        assert!(msg.body_text.contains("Details:     File: foo bar baz\n"));
+        assert!(msg
+            .body_text
+            .contains("until all open issues are resolved or explicitly acknowledged"));
+        assert!(!msg.body_text.contains("will not repeat daily"));
+
+        let resolved_msg =
+            compose_resolved_email_message(&cfg, "lab-host", std::slice::from_ref(&legacy), now);
+        assert!(resolved_msg
+            .body_text
+            .contains("Last summary: Line A Line B Line C\n"));
     }
 }

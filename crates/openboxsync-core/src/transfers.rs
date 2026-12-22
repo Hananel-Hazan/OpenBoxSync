@@ -359,6 +359,8 @@ const CHUNK_PROGRESS_INFO_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 const CHUNK_SESSION_PERSIST_PART_INTERVAL: usize = 16;
 const CHUNK_SESSION_PERSIST_TIME_INTERVAL: Duration = Duration::from_secs(12);
 const SINGLE_PASS_CHUNK_LOOKAHEAD: usize = 2;
+const MAX_UPLOAD_PART_CONFLICT_RECOVERIES: u32 = 3;
+const MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT: u32 = 1;
 
 struct StdFileDontNeedGuard(std::fs::File);
 
@@ -499,9 +501,24 @@ fn prepare_upload_source_blocking(
     local_os_path: &Path,
     rel_path: &str,
     chunked_threshold_bytes: u64,
+    max_upload_size_bytes: Option<u64>,
 ) -> Result<PreparedUploadSource, TransferError> {
     let (file, pre_snap) = open_regular_std_file_nofollow(local_os_path)?;
     let total_size = pre_snap.size;
+    if let Some(limit) = max_upload_size_bytes.filter(|&l| l > 0) {
+        if total_size > limit {
+            return Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
+                status: 413,
+                code: Some("file_size_limit_exceeded".to_string()),
+                message: format!(
+                    "File size ({}) exceeds Box account single-file upload limit ({})",
+                    format_human_bytes(total_size),
+                    format_human_bytes(limit)
+                ),
+                request_id: None,
+            }));
+        }
+    }
     if total_size >= chunked_threshold_bytes {
         return Ok(PreparedUploadSource::Large { file, pre_snap });
     }
@@ -918,8 +935,14 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
     let local_os_path = to_os_fs_path(req.local_path);
     let rel_path_owned = req.rel_path.to_string();
     let threshold_bytes = config.chunked_threshold_bytes;
+    let cached_max_upload_size = client.cached_max_upload_size_bytes();
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare_upload_source_blocking(&local_os_path, &rel_path_owned, threshold_bytes)
+        prepare_upload_source_blocking(
+            &local_os_path,
+            &rel_path_owned,
+            threshold_bytes,
+            cached_max_upload_size,
+        )
     })
     .await
     .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
@@ -1084,91 +1107,288 @@ async fn upload_file_chunked_delta(
     store_arc: Option<&Arc<StateStore>>,
     req: &UploadRequest<'_>,
     file_name: &str,
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
     pre_snap: SourceFileSnapshot,
     config: &TransferConfig,
     log_activity_inline: bool,
 ) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
     let total_size = pre_snap.size;
-    let now = Utc::now();
-    let session_started = tokio::time::Instant::now();
-    let (session_id, part_size, endpoints, expires_at, mut resumed_parts, resumed_session) =
-        resolve_or_create_upload_session(client, store, req, file_name, total_size, now).await?;
-    let mut persisted_in_db = resumed_session;
+    let mut initial_file_opt = Some(file);
 
-    let effective_concurrency =
-        effective_part_upload_concurrency(config.part_upload_concurrency, part_size);
-    // Box returns `session_endpoints.plan` even on brand-new file upload sessions where no
-    // prior Box file version exists to delta-reuse. Restrict `/plan` strictly to existing-file
-    // version updates so brand-new large files always stream in a single sequential pass.
-    let plan_url = if config.enable_delta_plan && req.existing_file_id.is_some() {
-        endpoints.plan.clone().or_else(|| {
-            Some(format!(
-                "{}/api/2.0/files/upload_sessions/{session_id}/plan",
-                client.config().upload_base_url.trim_end_matches('/')
-            ))
-        })
-    } else {
-        None
-    };
+    for fresh_attempt in 0..=MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT {
+        let mut file = match initial_file_opt.take() {
+            Some(f) => f,
+            None => {
+                let reopen_path = to_os_fs_path(req.local_path);
+                let rel_owned = req.rel_path.to_string();
+                let (std_file, reopened_snap) = tokio::task::spawn_blocking(move || {
+                    open_regular_std_file_nofollow(&reopen_path)
+                })
+                .await
+                .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+                let unchanged = reopened_snap.size == pre_snap.size
+                    && reopened_snap.mtime_ns == pre_snap.mtime_ns
+                    && (pre_snap.dev.is_none() || reopened_snap.dev == pre_snap.dev)
+                    && (pre_snap.ino.is_none() || reopened_snap.ino == pre_snap.ino);
+                if !unchanged {
+                    return Err(TransferError::LocalFileChangedDuringTransfer {
+                        rel_path: rel_owned,
+                        detail: "local file changed before fresh upload session retry".to_string(),
+                    });
+                }
+                tokio::fs::File::from_std(std_file)
+            }
+        };
 
-    let mut part_map: BTreeMap<u64, UploadedPart> = BTreeMap::new();
-    let mut parts_reused = 0usize;
-    let mut parts_uploaded: usize;
-    let manifest: FileHashManifest;
-    let total_parts: usize;
+        let now = Utc::now();
+        let session_started = tokio::time::Instant::now();
+        let (session_id, part_size, endpoints, expires_at, mut resumed_parts, resumed_session) =
+            resolve_or_create_upload_session(client, store, req, file_name, total_size, now)
+                .await?;
+        let mut persisted_in_db = resumed_session;
 
-    if plan_url.is_none() && resumed_parts.is_empty() && total_size > 0 && part_size > 0 {
-        // Single-pass streaming upload for brand-new large files: reads each chunk sequentially
-        // once from the already-opened FD, updates whole-file SHA-1 incrementally without unused
-        // SHA-512, verifies the source file did not mutate in-place between chunks, and starts
-        // uploading part 0 immediately with bounded in-flight memory (<= 32 MiB).
-        total_parts = total_size.div_ceil(part_size) as usize;
-        parts_uploaded = total_parts;
-        tracing::info!(
-            rel_path = req.rel_path,
-            session_id = %session_id,
-            total_size,
-            part_size,
-            total_parts,
-            parts_reused = 0usize,
-            parts_to_upload = parts_uploaded,
-            concurrency = effective_concurrency,
-            resumed_session,
-            single_pass = true,
-            "starting chunked Box upload session"
-        );
-        manifest = upload_parts_single_pass_streaming(
-            client,
-            store,
-            store_arc,
-            req,
-            file,
-            pre_snap,
-            &session_id,
-            part_size,
-            total_parts,
-            &endpoints,
-            &expires_at,
-            effective_concurrency,
-            session_started,
-            &mut persisted_in_db,
-            &mut part_map,
-        )
-        .await?;
-    } else {
-        manifest = match hash_open_file_parts_streaming_with_options(
-            &mut file,
-            req.rel_path,
-            pre_snap,
-            part_size,
-            config.hash_buffer_bytes,
-            plan_url.is_some(),
-        )
-        .await
+        let effective_concurrency =
+            effective_part_upload_concurrency(config.part_upload_concurrency, part_size);
+        // Box returns `session_endpoints.plan` even on brand-new file upload sessions where no
+        // prior Box file version exists to delta-reuse. Restrict `/plan` strictly to existing-file
+        // version updates so brand-new large files always stream in a single sequential pass.
+        let plan_url = if config.enable_delta_plan && req.existing_file_id.is_some() {
+            endpoints.plan.clone().or_else(|| {
+                Some(format!(
+                    "{}/api/2.0/files/upload_sessions/{session_id}/plan",
+                    client.config().upload_base_url.trim_end_matches('/')
+                ))
+            })
+        } else {
+            None
+        };
+
+        let mut part_map: BTreeMap<u64, UploadedPart> = BTreeMap::new();
+        let mut parts_reused = 0usize;
+        let mut parts_uploaded: usize;
+        let manifest: FileHashManifest;
+        let total_parts: usize;
+
+        if plan_url.is_none() && resumed_parts.is_empty() && total_size > 0 && part_size > 0 {
+            // Single-pass streaming upload for brand-new large files: reads each chunk sequentially
+            // once from the already-opened FD, updates whole-file SHA-1 incrementally without unused
+            // SHA-512, verifies the source file did not mutate in-place between chunks, and starts
+            // uploading part 0 immediately with bounded in-flight memory (<= 32 MiB).
+            total_parts = total_size.div_ceil(part_size) as usize;
+            parts_uploaded = total_parts;
+            tracing::info!(
+                rel_path = req.rel_path,
+                session_id = %session_id,
+                total_size,
+                part_size,
+                total_parts,
+                parts_reused = 0usize,
+                parts_to_upload = parts_uploaded,
+                concurrency = effective_concurrency,
+                resumed_session,
+                single_pass = true,
+                "starting chunked Box upload session"
+            );
+            match upload_parts_single_pass_streaming(
+                client,
+                store,
+                store_arc,
+                req,
+                file,
+                pre_snap,
+                &session_id,
+                part_size,
+                total_parts,
+                &endpoints,
+                &expires_at,
+                effective_concurrency,
+                session_started,
+                &mut persisted_in_db,
+                &mut part_map,
+            )
+            .await?
+            {
+                SinglePassLoopOutcome::Completed(m) => {
+                    manifest = m;
+                }
+                SinglePassLoopOutcome::NeedsFreshSession(conflict_err) => {
+                    if fresh_attempt < MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT {
+                        tracing::warn!(
+                            rel_path = req.rel_path,
+                            session_id = %session_id,
+                            fresh_attempt = fresh_attempt + 1,
+                            max_fresh_retries = MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT,
+                            error = %conflict_err,
+                            "retrying chunked upload with a fresh Box upload session after unrecoverable part HTTP 409"
+                        );
+                        continue;
+                    }
+                    return Err(TransferError::Api(conflict_err));
+                }
+            }
+        } else {
+            manifest = match hash_open_file_parts_streaming_with_options(
+                &mut file,
+                req.rel_path,
+                pre_snap,
+                part_size,
+                config.hash_buffer_bytes,
+                plan_url.is_some(),
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(err) if err.is_skippable_local_source_error() => {
+                    abort_and_cleanup_session(
+                        client,
+                        store,
+                        store_arc,
+                        &endpoints.abort,
+                        &session_id,
+                        persisted_in_db,
+                    )
+                    .await;
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
+            #[cfg(not(target_os = "linux"))]
+            drop(file);
+            total_parts = manifest.parts.len();
+
+            // Seed any parts already uploaded in an interrupted session if their size still matches.
+            let part_index: HashMap<u64, &PartHash> =
+                manifest.parts.iter().map(|p| (p.offset, p)).collect();
+            for part in resumed_parts.drain(..) {
+                if let Some(expected) = part_index.get(&part.offset) {
+                    if uploaded_part_matches_expected(&part, expected.size, &expected.sha1_hex) {
+                        part_map.insert(part.offset, part);
+                        parts_reused += 1;
+                    }
+                }
+            }
+
+            let mut misses_to_upload: Vec<PartHash> = Vec::new();
+            let mut planned = false;
+            if let Some(url) = plan_url {
+                let plan_inputs: Vec<PlanPartInput> = manifest
+                    .parts
+                    .iter()
+                    .map(|p| PlanPartInput {
+                        offset: p.offset,
+                        size: p.size,
+                        sha512: p.sha512_hex.clone(),
+                    })
+                    .collect();
+
+                match client.plan_upload_session(&url, &plan_inputs).await {
+                    Ok(plan_resp) => {
+                        collect_plan_hits_and_misses(
+                            plan_resp,
+                            &part_index,
+                            &mut part_map,
+                            &mut parts_reused,
+                            &mut misses_to_upload,
+                        );
+                        planned = true;
+                    }
+                    Err(BoxApiError::NotFound(_))
+                    | Err(BoxApiError::Api {
+                        status: 405 | 501, ..
+                    }) => {}
+                    Err(err) => return Err(TransferError::Api(err)),
+                }
+            }
+            if !planned {
+                for p in &manifest.parts {
+                    if !part_map.contains_key(&p.offset) {
+                        misses_to_upload.push(p.clone());
+                    }
+                }
+            }
+
+            // Upload only missed parts concurrently using seek+read per chunk, bounded by an in-flight
+            // byte budget so large 32/64 MiB parts finish and checkpoint cleanly without uplink starvation.
+            parts_uploaded = misses_to_upload.len();
+            tracing::info!(
+                rel_path = req.rel_path,
+                session_id = %session_id,
+                total_size,
+                part_size,
+                total_parts,
+                parts_reused,
+                parts_to_upload = parts_uploaded,
+                concurrency = effective_concurrency,
+                resumed_session,
+                single_pass = false,
+                "starting chunked Box upload session"
+            );
+
+            if !misses_to_upload.is_empty() {
+                let res = upload_missing_parts_chunked(
+                    client,
+                    store,
+                    store_arc,
+                    req,
+                    pre_snap,
+                    &session_id,
+                    total_size,
+                    part_size,
+                    total_parts,
+                    &endpoints,
+                    &expires_at,
+                    effective_concurrency,
+                    session_started,
+                    &mut persisted_in_db,
+                    &manifest.parts,
+                    misses_to_upload,
+                    &mut part_map,
+                )
+                .await;
+                #[cfg(target_os = "linux")]
+                {
+                    // All concurrent part readers have finished; evict any kernel readahead or
+                    // previously locked pages across the full inode so multi-part uploads leave 0 B
+                    // pinned in `inactive_file`.
+                    advise_tokio_file_dontneed(&file, 0, 0);
+                    drop(file);
+                }
+                match res? {
+                    MissingPartsLoopOutcome::Completed => {}
+                    MissingPartsLoopOutcome::NeedsFreshSession(conflict_err) => {
+                        if fresh_attempt < MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT {
+                            tracing::warn!(
+                                rel_path = req.rel_path,
+                                session_id = %session_id,
+                                fresh_attempt = fresh_attempt + 1,
+                                max_fresh_retries = MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT,
+                                error = %conflict_err,
+                                "retrying resumed/delta chunked upload with a fresh Box upload session after unrecoverable part HTTP 409"
+                            );
+                            continue;
+                        }
+                        return Err(TransferError::Api(conflict_err));
+                    }
+                }
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    advise_tokio_file_dontneed(&file, 0, 0);
+                    drop(file);
+                }
+            }
+        }
+
+        // Assemble ordered parts, validate byte coverage [0..total_size), and perform one final
+        // pre-commit check against the local path so mutations or truncations occurring while the
+        // final part HTTP PUTs were in flight abort the session instead of committing stale bytes.
+        let ordered_parts: Vec<UploadedPart> = part_map.values().cloned().collect();
+        validate_part_coverage(req.rel_path, total_size, &ordered_parts)?;
+        let local_os_path = to_os_fs_path(req.local_path);
+        if let Err(err) =
+            check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await
         {
-            Ok(m) => m,
-            Err(err) if err.is_skippable_local_source_error() => {
+            if err.is_skippable_local_source_error() {
                 abort_and_cleanup_session(
                     client,
                     store,
@@ -1178,165 +1398,27 @@ async fn upload_file_chunked_delta(
                     persisted_in_db,
                 )
                 .await;
-                return Err(err);
             }
-            Err(err) => return Err(err),
-        };
-        #[cfg(not(target_os = "linux"))]
-        drop(file);
-        total_parts = manifest.parts.len();
-
-        // Seed any parts already uploaded in an interrupted session if their size still matches.
-        let part_index: HashMap<u64, &PartHash> =
-            manifest.parts.iter().map(|p| (p.offset, p)).collect();
-        for part in resumed_parts.drain(..) {
-            if let Some(expected) = part_index.get(&part.offset) {
-                if expected.size == part.size {
-                    let hash_matches = part
-                        .sha1
-                        .as_deref()
-                        .map(|s| s.eq_ignore_ascii_case(&expected.sha1_hex))
-                        .unwrap_or(true);
-                    if hash_matches {
-                        part_map.insert(part.offset, part);
-                        parts_reused += 1;
-                    }
-                }
-            }
+            return Err(err);
         }
 
-        let mut misses_to_upload: Vec<PartHash> = Vec::new();
-        let mut planned = false;
-        if let Some(url) = plan_url {
-            let plan_inputs: Vec<PlanPartInput> = manifest
-                .parts
-                .iter()
-                .map(|p| PlanPartInput {
-                    offset: p.offset,
-                    size: p.size,
-                    sha512: p.sha512_hex.clone(),
-                })
-                .collect();
-
-            match client.plan_upload_session(&url, &plan_inputs).await {
-                Ok(plan_resp) => {
-                    collect_plan_hits_and_misses(
-                        plan_resp,
-                        &part_index,
-                        &mut part_map,
-                        &mut parts_reused,
-                        &mut misses_to_upload,
-                    );
-                    planned = true;
-                }
-                Err(BoxApiError::NotFound(_))
-                | Err(BoxApiError::Api {
-                    status: 405 | 501, ..
-                }) => {}
-                Err(err) => return Err(TransferError::Api(err)),
-            }
-        }
-        if !planned {
-            for p in &manifest.parts {
-                if !part_map.contains_key(&p.offset) {
-                    misses_to_upload.push(p.clone());
-                }
-            }
-        }
-
-        // Upload only missed parts concurrently using seek+read per chunk, bounded by an in-flight
-        // byte budget so large 32/64 MiB parts finish and checkpoint cleanly without uplink starvation.
-        parts_uploaded = misses_to_upload.len();
-        tracing::info!(
-            rel_path = req.rel_path,
-            session_id = %session_id,
-            total_size,
-            part_size,
-            total_parts,
-            parts_reused,
-            parts_to_upload = parts_uploaded,
-            concurrency = effective_concurrency,
-            resumed_session,
-            single_pass = false,
-            "starting chunked Box upload session"
-        );
-
-        if !misses_to_upload.is_empty() {
-            let res = upload_missing_parts_chunked(
-                client,
-                store,
-                store_arc,
-                req,
-                &session_id,
-                total_size,
-                part_size,
-                total_parts,
-                &endpoints,
-                &expires_at,
-                effective_concurrency,
-                session_started,
-                &mut persisted_in_db,
-                misses_to_upload,
-                &mut part_map,
+        let entry = match client
+            .commit_upload_session(
+                &endpoints.commit,
+                &ordered_parts,
+                &manifest.file_sha1_base64,
+                req.if_match_etag,
+                req.content_modified_at,
             )
-            .await;
-            #[cfg(target_os = "linux")]
+            .await
+        {
+            Ok(e) => e,
+            Err(api_err)
+                if matches!(
+                    api_err,
+                    BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
+                ) =>
             {
-                // All concurrent part readers have finished; evict any kernel readahead or
-                // previously locked pages across the full inode so multi-part uploads leave 0 B
-                // pinned in `inactive_file`.
-                advise_tokio_file_dontneed(&file, 0, 0);
-                drop(file);
-            }
-            res?;
-        } else {
-            #[cfg(target_os = "linux")]
-            {
-                advise_tokio_file_dontneed(&file, 0, 0);
-                drop(file);
-            }
-        }
-    }
-
-    // Assemble ordered parts, validate byte coverage [0..total_size), and perform one final
-    // pre-commit check against the local path so mutations or truncations occurring while the
-    // final part HTTP PUTs were in flight abort the session instead of committing stale bytes.
-    let ordered_parts: Vec<UploadedPart> = part_map.values().cloned().collect();
-    validate_part_coverage(req.rel_path, total_size, &ordered_parts)?;
-    let local_os_path = to_os_fs_path(req.local_path);
-    if let Err(err) =
-        check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await
-    {
-        if err.is_skippable_local_source_error() {
-            abort_and_cleanup_session(
-                client,
-                store,
-                store_arc,
-                &endpoints.abort,
-                &session_id,
-                persisted_in_db,
-            )
-            .await;
-        }
-        return Err(err);
-    }
-
-    let entry = match client
-        .commit_upload_session(
-            &endpoints.commit,
-            &ordered_parts,
-            &manifest.file_sha1_base64,
-            req.if_match_etag,
-            req.content_modified_at,
-        )
-        .await
-    {
-        Ok(e) => e,
-        Err(api_err) if api_err.is_non_retried_transfer_rejection() => {
-            if matches!(
-                api_err,
-                BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
-            ) {
                 if let Some(reconciled) = reconcile_committed_session_entry(
                     client,
                     req,
@@ -1347,7 +1429,7 @@ async fn upload_file_chunked_delta(
                 .await
                 {
                     reconciled
-                } else {
+                } else if api_err.is_non_retried_transfer_rejection() {
                     abort_and_cleanup_session(
                         client,
                         store,
@@ -1358,8 +1440,26 @@ async fn upload_file_chunked_delta(
                     )
                     .await;
                     return Err(TransferError::Api(api_err));
+                } else {
+                    if !part_map.is_empty() {
+                        let _ = persist_upload_session_maybe_async(
+                            store,
+                            store_arc,
+                            req,
+                            &session_id,
+                            total_size,
+                            part_size,
+                            &endpoints,
+                            &part_map,
+                            &expires_at,
+                            Utc::now(),
+                        )
+                        .await;
+                    }
+                    return Err(TransferError::Api(api_err));
                 }
-            } else {
+            }
+            Err(api_err) if api_err.is_non_retried_transfer_rejection() => {
                 abort_and_cleanup_session(
                     client,
                     store,
@@ -1371,45 +1471,293 @@ async fn upload_file_chunked_delta(
                 .await;
                 return Err(TransferError::Api(api_err));
             }
-        }
-        Err(BoxApiError::NotFound(msg)) => {
-            if let Some(reconciled) = reconcile_committed_session_entry(
-                client,
-                req,
-                file_name,
-                total_size,
-                &manifest.file_sha1_hex,
-            )
-            .await
-            {
-                reconciled
-            } else {
-                delete_transfer_session_maybe_async(store, store_arc, &session_id, persisted_in_db)
+            Err(BoxApiError::NotFound(msg)) => {
+                if let Some(reconciled) = reconcile_committed_session_entry(
+                    client,
+                    req,
+                    file_name,
+                    total_size,
+                    &manifest.file_sha1_hex,
+                )
+                .await
+                {
+                    reconciled
+                } else {
+                    delete_transfer_session_maybe_async(
+                        store,
+                        store_arc,
+                        &session_id,
+                        persisted_in_db,
+                    )
                     .await;
-                return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                }
             }
-        }
-        Err(api_err)
-            if matches!(
-                api_err,
-                BoxApiError::Http(_)
-                    | BoxApiError::Api {
-                        status: 500..=599,
-                        ..
-                    }
-            ) =>
-        {
-            if let Some(reconciled) = reconcile_committed_session_entry(
-                client,
-                req,
-                file_name,
-                total_size,
-                &manifest.file_sha1_hex,
-            )
-            .await
+            Err(api_err)
+                if matches!(
+                    api_err,
+                    BoxApiError::Http(_)
+                        | BoxApiError::Api {
+                            status: 500..=599,
+                            ..
+                        }
+                ) =>
             {
-                reconciled
-            } else {
+                if let Some(reconciled) = reconcile_committed_session_entry(
+                    client,
+                    req,
+                    file_name,
+                    total_size,
+                    &manifest.file_sha1_hex,
+                )
+                .await
+                {
+                    reconciled
+                } else {
+                    if !part_map.is_empty() {
+                        let _ = persist_upload_session_maybe_async(
+                            store,
+                            store_arc,
+                            req,
+                            &session_id,
+                            total_size,
+                            part_size,
+                            &endpoints,
+                            &part_map,
+                            &expires_at,
+                            Utc::now(),
+                        )
+                        .await;
+                    }
+                    return Err(TransferError::Api(api_err));
+                }
+            }
+            Err(api_err) if is_commit_parts_mismatch_error(&api_err) => {
+                let list_url = effective_list_parts_url(client, &endpoints, &session_id);
+                tracing::warn!(
+                    rel_path = req.rel_path,
+                    session_id = %session_id,
+                    error = %api_err,
+                    "Box rejected upload commit due to mismatched part IDs; refreshing authoritative server parts list and retrying commit"
+                );
+                let server_parts = match client.list_upload_session_parts(&list_url).await {
+                    Ok(p) => p,
+                    Err(BoxApiError::NotFound(msg)) => {
+                        delete_transfer_session_maybe_async(
+                            store,
+                            store_arc,
+                            &session_id,
+                            persisted_in_db,
+                        )
+                        .await;
+                        return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                    }
+                    Err(err) => {
+                        if !part_map.is_empty() {
+                            let _ = persist_upload_session_maybe_async(
+                                store,
+                                store_arc,
+                                req,
+                                &session_id,
+                                total_size,
+                                part_size,
+                                &endpoints,
+                                &part_map,
+                                &expires_at,
+                                Utc::now(),
+                            )
+                            .await;
+                        }
+                        return Err(TransferError::Api(err));
+                    }
+                };
+
+                let part_index: HashMap<u64, &PartHash> =
+                    manifest.parts.iter().map(|p| (p.offset, p)).collect();
+                part_map.clear();
+                for sp in server_parts {
+                    if let Some(expected) = part_index.get(&sp.offset) {
+                        if uploaded_part_matches_expected(&sp, expected.size, &expected.sha1_hex) {
+                            part_map.insert(sp.offset, sp);
+                        }
+                    }
+                }
+                persist_upload_session_maybe_async(
+                    store,
+                    store_arc,
+                    req,
+                    &session_id,
+                    total_size,
+                    part_size,
+                    &endpoints,
+                    &part_map,
+                    &expires_at,
+                    Utc::now(),
+                )
+                .await?;
+                persisted_in_db = true;
+
+                let missing_after_refresh: Vec<PartHash> = manifest
+                    .parts
+                    .iter()
+                    .filter(|p| !part_map.contains_key(&p.offset))
+                    .cloned()
+                    .collect();
+                if !missing_after_refresh.is_empty() {
+                    parts_uploaded += missing_after_refresh.len();
+                    match upload_missing_parts_chunked(
+                        client,
+                        store,
+                        store_arc,
+                        req,
+                        pre_snap,
+                        &session_id,
+                        total_size,
+                        part_size,
+                        total_parts,
+                        &endpoints,
+                        &expires_at,
+                        effective_concurrency,
+                        session_started,
+                        &mut persisted_in_db,
+                        &manifest.parts,
+                        missing_after_refresh,
+                        &mut part_map,
+                    )
+                    .await?
+                    {
+                        MissingPartsLoopOutcome::Completed => {}
+                        MissingPartsLoopOutcome::NeedsFreshSession(conflict_err) => {
+                            if fresh_attempt < MAX_FRESH_SESSION_RETRIES_ON_PART_CONFLICT {
+                                tracing::warn!(
+                                    rel_path = req.rel_path,
+                                    session_id = %session_id,
+                                    fresh_attempt = fresh_attempt + 1,
+                                    error = %conflict_err,
+                                    "retrying chunked upload with a fresh Box session after commit-refresh part HTTP 409"
+                                );
+                                continue;
+                            }
+                            return Err(TransferError::Api(conflict_err));
+                        }
+                    }
+                }
+
+                let refreshed_ordered: Vec<UploadedPart> = part_map.values().cloned().collect();
+                validate_part_coverage(req.rel_path, total_size, &refreshed_ordered)?;
+
+                match client
+                    .commit_upload_session(
+                        &endpoints.commit,
+                        &refreshed_ordered,
+                        &manifest.file_sha1_base64,
+                        req.if_match_etag,
+                        req.content_modified_at,
+                    )
+                    .await
+                {
+                    Ok(e) => e,
+                    Err(err)
+                        if matches!(
+                            err,
+                            BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
+                        ) =>
+                    {
+                        if let Some(reconciled) = reconcile_committed_session_entry(
+                            client,
+                            req,
+                            file_name,
+                            total_size,
+                            &manifest.file_sha1_hex,
+                        )
+                        .await
+                        {
+                            reconciled
+                        } else if err.is_non_retried_transfer_rejection() {
+                            abort_and_cleanup_session(
+                                client,
+                                store,
+                                store_arc,
+                                &endpoints.abort,
+                                &session_id,
+                                persisted_in_db,
+                            )
+                            .await;
+                            return Err(TransferError::Api(err));
+                        } else {
+                            if !part_map.is_empty() {
+                                let _ = persist_upload_session_maybe_async(
+                                    store,
+                                    store_arc,
+                                    req,
+                                    &session_id,
+                                    total_size,
+                                    part_size,
+                                    &endpoints,
+                                    &part_map,
+                                    &expires_at,
+                                    Utc::now(),
+                                )
+                                .await;
+                            }
+                            return Err(TransferError::Api(err));
+                        }
+                    }
+                    Err(err) if err.is_non_retried_transfer_rejection() => {
+                        abort_and_cleanup_session(
+                            client,
+                            store,
+                            store_arc,
+                            &endpoints.abort,
+                            &session_id,
+                            persisted_in_db,
+                        )
+                        .await;
+                        return Err(TransferError::Api(err));
+                    }
+                    Err(BoxApiError::NotFound(msg)) => {
+                        if let Some(reconciled) = reconcile_committed_session_entry(
+                            client,
+                            req,
+                            file_name,
+                            total_size,
+                            &manifest.file_sha1_hex,
+                        )
+                        .await
+                        {
+                            reconciled
+                        } else {
+                            delete_transfer_session_maybe_async(
+                                store,
+                                store_arc,
+                                &session_id,
+                                persisted_in_db,
+                            )
+                            .await;
+                            return Err(TransferError::Api(BoxApiError::NotFound(msg)));
+                        }
+                    }
+                    Err(err) => {
+                        if !part_map.is_empty() {
+                            let _ = persist_upload_session_maybe_async(
+                                store,
+                                store_arc,
+                                req,
+                                &session_id,
+                                total_size,
+                                part_size,
+                                &endpoints,
+                                &part_map,
+                                &expires_at,
+                                Utc::now(),
+                            )
+                            .await;
+                        }
+                        return Err(TransferError::Api(err));
+                    }
+                }
+            }
+            Err(api_err) => {
                 if !part_map.is_empty() {
                     let _ = persist_upload_session_maybe_async(
                         store,
@@ -1427,275 +1775,61 @@ async fn upload_file_chunked_delta(
                 }
                 return Err(TransferError::Api(api_err));
             }
+        };
+
+        delete_transfer_session_maybe_async(store, store_arc, &session_id, persisted_in_db).await;
+        let activity = NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
+            sync_root_id: Some(req.sync_root_id),
+            box_id: Some(entry.id.clone()),
+            rel_path: Some(req.rel_path.to_string()),
+            message: format!(
+                "Uploaded '{}' ({})",
+                req.rel_path,
+                format_human_bytes(total_size)
+            ),
+            details_json: Some(
+                serde_json::json!({
+                    "size": total_size,
+                    "chunked": true,
+                    "version_update": req.existing_file_id.is_some()
+                })
+                .to_string(),
+            ),
+        };
+        if log_activity_inline {
+            let _ = store.log_activity(&activity);
         }
-        Err(api_err)
-            if is_commit_parts_mismatch_error(&api_err) && endpoints.list_parts.is_some() =>
-        {
-            let list_url = endpoints.list_parts.as_deref().unwrap_or_default();
-            tracing::warn!(
-                rel_path = req.rel_path,
-                session_id = %session_id,
-                error = %api_err,
-                "Box rejected upload commit due to mismatched part IDs; refreshing authoritative server parts list and retrying commit"
-            );
-            let server_parts = match client.list_upload_session_parts(list_url).await {
-                Ok(p) => p,
-                Err(BoxApiError::NotFound(msg)) => {
-                    delete_transfer_session_maybe_async(
-                        store,
-                        store_arc,
-                        &session_id,
-                        persisted_in_db,
-                    )
-                    .await;
-                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
-                }
-                Err(err) => {
-                    if !part_map.is_empty() {
-                        let _ = persist_upload_session_maybe_async(
-                            store,
-                            store_arc,
-                            req,
-                            &session_id,
-                            total_size,
-                            part_size,
-                            &endpoints,
-                            &part_map,
-                            &expires_at,
-                            Utc::now(),
-                        )
-                        .await;
-                    }
-                    return Err(TransferError::Api(err));
-                }
-            };
-
-            let part_index: HashMap<u64, &PartHash> =
-                manifest.parts.iter().map(|p| (p.offset, p)).collect();
-            part_map.clear();
-            for sp in server_parts {
-                if let Some(expected) = part_index.get(&sp.offset) {
-                    if expected.size == sp.size {
-                        let hash_matches = sp
-                            .sha1
-                            .as_deref()
-                            .map(|s| s.eq_ignore_ascii_case(&expected.sha1_hex))
-                            .unwrap_or(true);
-                        if hash_matches {
-                            part_map.insert(sp.offset, sp);
-                        }
-                    }
-                }
-            }
-            persist_upload_session_maybe_async(
-                store,
-                store_arc,
-                req,
-                &session_id,
-                total_size,
-                part_size,
-                &endpoints,
-                &part_map,
-                &expires_at,
-                Utc::now(),
-            )
-            .await?;
-            persisted_in_db = true;
-
-            let missing_after_refresh: Vec<PartHash> = manifest
-                .parts
-                .iter()
-                .filter(|p| !part_map.contains_key(&p.offset))
-                .cloned()
-                .collect();
-            if !missing_after_refresh.is_empty() {
-                parts_uploaded += missing_after_refresh.len();
-                upload_missing_parts_chunked(
-                    client,
-                    store,
-                    store_arc,
-                    req,
-                    &session_id,
-                    total_size,
-                    part_size,
-                    total_parts,
-                    &endpoints,
-                    &expires_at,
-                    effective_concurrency,
-                    session_started,
-                    &mut persisted_in_db,
-                    missing_after_refresh,
-                    &mut part_map,
-                )
-                .await?;
-            }
-
-            let refreshed_ordered: Vec<UploadedPart> = part_map.values().cloned().collect();
-            validate_part_coverage(req.rel_path, total_size, &refreshed_ordered)?;
-
-            match client
-                .commit_upload_session(
-                    &endpoints.commit,
-                    &refreshed_ordered,
-                    &manifest.file_sha1_base64,
-                    req.if_match_etag,
-                    req.content_modified_at,
-                )
-                .await
-            {
-                Ok(e) => e,
-                Err(err) if err.is_non_retried_transfer_rejection() => {
-                    if matches!(
-                        err,
-                        BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
-                    ) {
-                        if let Some(reconciled) = reconcile_committed_session_entry(
-                            client,
-                            req,
-                            file_name,
-                            total_size,
-                            &manifest.file_sha1_hex,
-                        )
-                        .await
-                        {
-                            reconciled
-                        } else {
-                            abort_and_cleanup_session(
-                                client,
-                                store,
-                                store_arc,
-                                &endpoints.abort,
-                                &session_id,
-                                persisted_in_db,
-                            )
-                            .await;
-                            return Err(TransferError::Api(err));
-                        }
-                    } else {
-                        abort_and_cleanup_session(
-                            client,
-                            store,
-                            store_arc,
-                            &endpoints.abort,
-                            &session_id,
-                            persisted_in_db,
-                        )
-                        .await;
-                        return Err(TransferError::Api(err));
-                    }
-                }
-                Err(BoxApiError::NotFound(msg)) => {
-                    if let Some(reconciled) = reconcile_committed_session_entry(
-                        client,
-                        req,
-                        file_name,
-                        total_size,
-                        &manifest.file_sha1_hex,
-                    )
-                    .await
-                    {
-                        reconciled
-                    } else {
-                        delete_transfer_session_maybe_async(
-                            store,
-                            store_arc,
-                            &session_id,
-                            persisted_in_db,
-                        )
-                        .await;
-                        return Err(TransferError::Api(BoxApiError::NotFound(msg)));
-                    }
-                }
-                Err(err) => {
-                    if !part_map.is_empty() {
-                        let _ = persist_upload_session_maybe_async(
-                            store,
-                            store_arc,
-                            req,
-                            &session_id,
-                            total_size,
-                            part_size,
-                            &endpoints,
-                            &part_map,
-                            &expires_at,
-                            Utc::now(),
-                        )
-                        .await;
-                    }
-                    return Err(TransferError::Api(err));
-                }
-            }
-        }
-        Err(api_err) => {
-            if !part_map.is_empty() {
-                let _ = persist_upload_session_maybe_async(
-                    store,
-                    store_arc,
-                    req,
-                    &session_id,
-                    total_size,
-                    part_size,
-                    &endpoints,
-                    &part_map,
-                    &expires_at,
-                    Utc::now(),
-                )
-                .await;
-            }
-            return Err(TransferError::Api(api_err));
-        }
-    };
-
-    delete_transfer_session_maybe_async(store, store_arc, &session_id, persisted_in_db).await;
-    let activity = NewActivityEntry {
-        level: ActivityLevel::Info,
-        category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
-        sync_root_id: Some(req.sync_root_id),
-        box_id: Some(entry.id.clone()),
-        rel_path: Some(req.rel_path.to_string()),
-        message: format!(
-            "Uploaded '{}' ({})",
-            req.rel_path,
-            format_human_bytes(total_size)
-        ),
-        details_json: Some(
-            serde_json::json!({
-                "size": total_size,
-                "chunked": true,
-                "version_update": req.existing_file_id.is_some()
-            })
-            .to_string(),
-        ),
-    };
-    if log_activity_inline {
-        let _ = store.log_activity(&activity);
-    }
-    tracing::info!(
-        rel_path = req.rel_path,
-        box_id = %entry.id,
-        total_size,
-        total_parts,
-        parts_reused,
-        parts_uploaded,
-        "completed chunked Box upload"
-    );
-
-    Ok((
-        UploadOutcome {
-            entry,
-            used_chunked: true,
-            resumed_session,
+        tracing::info!(
+            rel_path = req.rel_path,
+            box_id = %entry.id,
+            total_size,
             total_parts,
             parts_reused,
             parts_uploaded,
-            file_sha1_hex: manifest.file_sha1_hex,
-            source_size: pre_snap.size,
-            source_mtime_ns: pre_snap.mtime_ns,
-            source_dev: pre_snap.dev,
-            source_ino: pre_snap.ino,
-        },
-        activity,
-    ))
+            "completed chunked Box upload"
+        );
+
+        return Ok((
+            UploadOutcome {
+                entry,
+                used_chunked: true,
+                resumed_session,
+                total_parts,
+                parts_reused,
+                parts_uploaded,
+                file_sha1_hex: manifest.file_sha1_hex,
+                source_size: pre_snap.size,
+                source_mtime_ns: pre_snap.mtime_ns,
+                source_dev: pre_snap.dev,
+                source_ino: pre_snap.ino,
+            },
+            activity,
+        ));
+    }
+
+    unreachable!("chunked upload fresh-session loop always returns")
 }
 
 async fn reconcile_committed_session_entry(
@@ -1758,6 +1892,236 @@ fn is_commit_parts_mismatch_error(err: &BoxApiError) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+struct InFlightPartMeta {
+    offset: u64,
+    size: u64,
+    sha1_base64: String,
+    sha1_hex: String,
+}
+
+enum PartConflictRecoveryOutcome {
+    Recovered(UploadedPart),
+    NeedsFreshSession(BoxApiError),
+}
+
+enum SinglePassLoopOutcome {
+    Completed(FileHashManifest),
+    NeedsFreshSession(BoxApiError),
+}
+
+enum MissingPartsLoopOutcome {
+    Completed,
+    NeedsFreshSession(BoxApiError),
+}
+
+fn uploaded_part_matches_expected(
+    part: &UploadedPart,
+    expected_size: u64,
+    expected_sha1_hex: &str,
+) -> bool {
+    part.size == expected_size
+        && part
+            .sha1
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case(expected_sha1_hex))
+            .unwrap_or(true)
+}
+
+fn effective_list_parts_url(
+    client: &BoxApiClient,
+    endpoints: &UploadSessionEndpoints,
+    session_id: &str,
+) -> String {
+    let base = client.config().upload_base_url.trim_end_matches('/');
+    if let Some(raw) = endpoints
+        .list_parts
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            return raw.to_string();
+        }
+        if raw.starts_with('/') {
+            return format!("{base}{raw}");
+        }
+    }
+    format!("{base}/api/2.0/files/upload_sessions/{session_id}/parts")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_upload_part_conflict(
+    client: &BoxApiClient,
+    req: &UploadRequest<'_>,
+    pre_snap: SourceFileSnapshot,
+    session_id: &str,
+    total_size: u64,
+    endpoints: &UploadSessionEndpoints,
+    conflict_meta: &InFlightPartMeta,
+    conflict_err: BoxApiError,
+    part_conflict_recoveries: &mut u32,
+    expected_parts: &[PartHash],
+    part_map: &mut BTreeMap<u64, UploadedPart>,
+) -> Result<PartConflictRecoveryOutcome, TransferError> {
+    let local_os_path = to_os_fs_path(req.local_path);
+    // 1. Verify local source file did not mutate before attempting any recovery.
+    check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await?;
+
+    // Fast path: an earlier `list_parts` recovery in this session already adopted this offset.
+    if let Some(existing) = part_map.get(&conflict_meta.offset) {
+        if uploaded_part_matches_expected(existing, conflict_meta.size, &conflict_meta.sha1_hex) {
+            return Ok(PartConflictRecoveryOutcome::Recovered(existing.clone()));
+        }
+    }
+
+    // 2. Cap in-session recoveries before escalating to a bounded fresh-session retry.
+    if *part_conflict_recoveries >= MAX_UPLOAD_PART_CONFLICT_RECOVERIES {
+        return Ok(PartConflictRecoveryOutcome::NeedsFreshSession(conflict_err));
+    }
+    *part_conflict_recoveries += 1;
+    let recovery_attempt = *part_conflict_recoveries;
+
+    tracing::warn!(
+        rel_path = req.rel_path,
+        session_id,
+        offset = conflict_meta.offset,
+        part_len = conflict_meta.size,
+        attempt = recovery_attempt,
+        max_attempts = MAX_UPLOAD_PART_CONFLICT_RECOVERIES,
+        error = %conflict_err,
+        "chunk upload part returned HTTP 409; querying Box session parts list to preserve progress"
+    );
+
+    // 3. Query Box's authoritative parts list and adopt all valid stored parts.
+    let list_url = effective_list_parts_url(client, endpoints, session_id);
+    let remote_parts = match client.list_upload_session_parts(&list_url).await {
+        Ok(parts) => parts,
+        Err(BoxApiError::NotFound(_)) => {
+            tracing::warn!(
+                rel_path = req.rel_path,
+                session_id,
+                "upload session expired or invalidated (404) while recovering from part HTTP 409"
+            );
+            return Ok(PartConflictRecoveryOutcome::NeedsFreshSession(conflict_err));
+        }
+        Err(err) => return Err(TransferError::Api(err)),
+    };
+
+    for sp in remote_parts {
+        if let Ok(idx) = expected_parts.binary_search_by_key(&sp.offset, |p| p.offset) {
+            let exp = &expected_parts[idx];
+            if uploaded_part_matches_expected(&sp, exp.size, &exp.sha1_hex) {
+                part_map.insert(sp.offset, sp);
+            }
+        }
+    }
+
+    if let Some(adopted) = part_map.get(&conflict_meta.offset) {
+        if uploaded_part_matches_expected(adopted, conflict_meta.size, &conflict_meta.sha1_hex) {
+            tracing::info!(
+                rel_path = req.rel_path,
+                session_id,
+                offset = conflict_meta.offset,
+                part_id = %adopted.part_id,
+                parts_adopted_total = part_map.len(),
+                "adopted already-stored chunk part from Box after mid-upload HTTP 409"
+            );
+            return Ok(PartConflictRecoveryOutcome::Recovered(adopted.clone()));
+        }
+    }
+
+    // 4. Conflicting offset is not stored on Box: brief bounded backoff, re-check local file,
+    //    re-read strictly `[offset..offset+len]` (zero extra peak RAM), and retry PUT once.
+    let backoff = Duration::from_millis(250u64.saturating_mul(u64::from(recovery_attempt)));
+    tokio::time::sleep(backoff).await;
+    check_local_path_unchanged_before_commit(&local_os_path, req.rel_path, pre_snap).await?;
+
+    let mem_sem = global_chunk_upload_mem_semaphore();
+    let _maybe_mem_permit = mem_sem
+        .try_acquire_many_owned(chunk_memory_permits_for_bytes(conflict_meta.size))
+        .ok();
+    let chunk = match read_file_range(
+        &local_os_path,
+        conflict_meta.offset,
+        conflict_meta.size as usize,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(TransferError::LocalFileChangedDuringTransfer {
+                rel_path: req.rel_path.to_string(),
+                detail: format!(
+                    "file truncated while re-reading part at offset {} ({} bytes) after HTTP 409",
+                    conflict_meta.offset, conflict_meta.size
+                ),
+            });
+        }
+        Err(io_err) => return Err(TransferError::Io(io_err)),
+    };
+
+    let actual_b64 = BASE64.encode(FastSha1::digest(&chunk).as_ref());
+    if actual_b64 != conflict_meta.sha1_base64 {
+        recycle_chunk_bytes_to_pool(chunk);
+        return Err(TransferError::LocalFileChangedDuringTransfer {
+            rel_path: req.rel_path.to_string(),
+            detail: format!(
+                "part bytes at offset {} changed while recovering from HTTP 409",
+                conflict_meta.offset
+            ),
+        });
+    }
+
+    let recycle_handle = chunk.clone();
+    let retry_res = client
+        .upload_session_part(
+            &endpoints.upload_part,
+            conflict_meta.offset,
+            total_size,
+            &conflict_meta.sha1_base64,
+            chunk,
+        )
+        .await;
+    recycle_chunk_bytes_to_pool(recycle_handle);
+
+    match retry_res {
+        Ok(uploaded) => {
+            tracing::info!(
+                rel_path = req.rel_path,
+                session_id,
+                offset = conflict_meta.offset,
+                part_id = %uploaded.part_id,
+                "re-uploaded chunk part cleanly after mid-upload HTTP 409"
+            );
+            Ok(PartConflictRecoveryOutcome::Recovered(uploaded))
+        }
+        Err(BoxApiError::UploadPartConflict {
+            code,
+            message,
+            request_id,
+        }) => {
+            tracing::warn!(
+                rel_path = req.rel_path,
+                session_id,
+                offset = conflict_meta.offset,
+                "single-part retry after HTTP 409 conflicted again; requesting fresh upload session"
+            );
+            Ok(PartConflictRecoveryOutcome::NeedsFreshSession(
+                BoxApiError::UploadPartConflict {
+                    code,
+                    message,
+                    request_id,
+                },
+            ))
+        }
+        Err(BoxApiError::NotFound(_)) => {
+            Ok(PartConflictRecoveryOutcome::NeedsFreshSession(conflict_err))
+        }
+        Err(err) => Err(TransferError::Api(err)),
+    }
+}
+
 enum StreamChunkMsg {
     Chunk {
         part: PartHash,
@@ -1787,7 +2151,7 @@ async fn upload_parts_single_pass_streaming(
     session_started: tokio::time::Instant,
     persisted_in_db: &mut bool,
     part_map: &mut BTreeMap<u64, UploadedPart>,
-) -> Result<FileHashManifest, TransferError> {
+) -> Result<SinglePassLoopOutcome, TransferError> {
     let total_size = pre_snap.size;
     let std_file = file.into_std().await;
     let rel_path_owned = req.rel_path.to_string();
@@ -1893,6 +2257,7 @@ async fn upload_parts_single_pass_streaming(
     let log_info_milestones = total_size >= CHUNK_PROGRESS_INFO_THRESHOLD_BYTES && total_parts >= 4;
     let mut last_session_persist: Option<tokio::time::Instant> = None;
     let mut parts_since_persist = 0usize;
+    let mut part_conflict_recoveries = 0u32;
     let mut producer_done = false;
     let mut final_file_sha1: Option<(String, String)> = None;
 
@@ -1925,8 +2290,12 @@ async fn upload_parts_single_pass_streaming(
                     bytes,
                     mem_permit,
                 })) => {
-                    let part_offset = part.offset;
-                    let p_sha1_b64 = part.sha1_base64.clone();
+                    let part_meta = InFlightPartMeta {
+                        offset: part.offset,
+                        size: part.size,
+                        sha1_base64: part.sha1_base64.clone(),
+                        sha1_hex: part.sha1_hex.clone(),
+                    };
                     parts.push(part);
                     let upload_url = endpoints.upload_part.clone();
                     in_flight.push(async move {
@@ -1934,16 +2303,16 @@ async fn upload_parts_single_pass_streaming(
                         let res = client
                             .upload_session_part(
                                 &upload_url,
-                                part_offset,
+                                part_meta.offset,
                                 total_size,
-                                &p_sha1_b64,
+                                &part_meta.sha1_base64,
                                 bytes,
                             )
                             .await
                             .map_err(TransferError::Api);
                         recycle_chunk_bytes_to_pool(recycle_handle);
                         drop(mem_permit);
-                        res
+                        (part_meta, res)
                     });
                 }
                 Some(Ok(StreamChunkMsg::Finished {
@@ -1994,9 +2363,66 @@ async fn upload_parts_single_pass_streaming(
             }
         }
 
-        if let Some(res) = completed_opt {
-            let uploaded = match res {
+        if let Some((part_meta, raw_res)) = completed_opt {
+            let resolved_res = match raw_res {
+                Err(TransferError::Api(conflict_err @ BoxApiError::UploadPartConflict { .. })) => {
+                    let prev_part_map_len = part_map.len();
+                    let recovery_res = Box::pin(recover_upload_part_conflict(
+                        client,
+                        req,
+                        pre_snap,
+                        session_id,
+                        total_size,
+                        endpoints,
+                        &part_meta,
+                        conflict_err,
+                        &mut part_conflict_recoveries,
+                        &parts,
+                        part_map,
+                    ))
+                    .await;
+                    parts_since_persist += part_map.len().saturating_sub(prev_part_map_len);
+                    match recovery_res {
+                        Ok(PartConflictRecoveryOutcome::Recovered(u)) => Ok(u),
+                        Ok(PartConflictRecoveryOutcome::NeedsFreshSession(conflict_err)) => {
+                            drop(in_flight);
+                            drop(chunk_rx);
+                            let _ = producer.await;
+                            abort_and_cleanup_session(
+                                client,
+                                store,
+                                store_arc,
+                                &endpoints.abort,
+                                session_id,
+                                *persisted_in_db,
+                            )
+                            .await;
+                            *persisted_in_db = false;
+                            return Ok(SinglePassLoopOutcome::NeedsFreshSession(conflict_err));
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                other => other,
+            };
+
+            let uploaded = match resolved_res {
                 Ok(u) => u,
+                Err(err) if err.is_skippable_local_source_error() => {
+                    drop(in_flight);
+                    drop(chunk_rx);
+                    let _ = producer.await;
+                    abort_and_cleanup_session(
+                        client,
+                        store,
+                        store_arc,
+                        &endpoints.abort,
+                        session_id,
+                        *persisted_in_db,
+                    )
+                    .await;
+                    return Err(err);
+                }
                 Err(TransferError::Api(api_err)) if api_err.is_non_retried_transfer_rejection() => {
                     drop(in_flight);
                     drop(chunk_rx);
@@ -2109,13 +2535,13 @@ async fn upload_parts_single_pass_streaming(
             "chunked upload reader exited before producing whole-file SHA-1",
         ))
     })?;
-    Ok(FileHashManifest {
+    Ok(SinglePassLoopOutcome::Completed(FileHashManifest {
         total_size,
         part_size,
         file_sha1_base64,
         file_sha1_hex,
         parts,
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2124,6 +2550,7 @@ async fn upload_missing_parts_chunked(
     store: &StateStore,
     store_arc: Option<&Arc<StateStore>>,
     req: &UploadRequest<'_>,
+    pre_snap: SourceFileSnapshot,
     session_id: &str,
     total_size: u64,
     part_size: u64,
@@ -2133,9 +2560,10 @@ async fn upload_missing_parts_chunked(
     effective_concurrency: usize,
     session_started: tokio::time::Instant,
     persisted_in_db: &mut bool,
+    expected_parts: &[PartHash],
     misses_to_upload: Vec<PartHash>,
     part_map: &mut BTreeMap<u64, UploadedPart>,
-) -> Result<(), TransferError> {
+) -> Result<MissingPartsLoopOutcome, TransferError> {
     let parts_to_upload = misses_to_upload.len();
     let sem = Arc::new(Semaphore::new(effective_concurrency));
     let mem_sem = global_chunk_upload_mem_semaphore();
@@ -2149,53 +2577,64 @@ async fn upload_missing_parts_chunked(
         let rel_path_owned = req.rel_path.to_string();
 
         futs.push(async move {
-            let _permit = permit_sem
-                .acquire_owned()
-                .await
-                .map_err(|_| TransferError::Io(io::Error::other("semaphore closed")))?;
-            let mem_permit = mem_permit_sem
-                .acquire_many_owned(chunk_memory_permits_for_bytes(part.size))
-                .await
-                .map_err(|_| TransferError::Io(io::Error::other("memory semaphore closed")))?;
-            let chunk = match read_file_range(&local_path, part.offset, part.size as usize).await {
-                Ok(c) => c,
-                Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
+            let part_meta = InFlightPartMeta {
+                offset: part.offset,
+                size: part.size,
+                sha1_base64: part.sha1_base64.clone(),
+                sha1_hex: part.sha1_hex.clone(),
+            };
+            let res: Result<UploadedPart, TransferError> = async {
+                let _permit = permit_sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| TransferError::Io(io::Error::other("semaphore closed")))?;
+                let mem_permit = mem_permit_sem
+                    .acquire_many_owned(chunk_memory_permits_for_bytes(part.size))
+                    .await
+                    .map_err(|_| TransferError::Io(io::Error::other("memory semaphore closed")))?;
+                let chunk =
+                    match read_file_range(&local_path, part.offset, part.size as usize).await {
+                        Ok(c) => c,
+                        Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
+                            return Err(TransferError::LocalFileChangedDuringTransfer {
+                                rel_path: rel_path_owned,
+                                detail: format!(
+                                    "file truncated before reading part at offset {} ({} bytes)",
+                                    part.offset, part.size
+                                ),
+                            });
+                        }
+                        Err(io_err) => return Err(TransferError::Io(io_err)),
+                    };
+                // Verify the part still matches the Pass-1 hash BEFORE uploading so in-place edits
+                // never send mismatched bytes to Box or produce torn multi-part commits.
+                let actual_b64 = BASE64.encode(FastSha1::digest(&chunk).as_ref());
+                if actual_b64 != part.sha1_base64 {
+                    recycle_chunk_bytes_to_pool(chunk);
                     return Err(TransferError::LocalFileChangedDuringTransfer {
                         rel_path: rel_path_owned,
                         detail: format!(
-                            "file truncated before reading part at offset {} ({} bytes)",
-                            part.offset, part.size
+                            "part bytes at offset {} changed between hashing and upload",
+                            part.offset
                         ),
                     });
                 }
-                Err(io_err) => return Err(TransferError::Io(io_err)),
-            };
-            // Verify the part still matches the Pass-1 hash BEFORE uploading so in-place edits
-            // never send mismatched bytes to Box or produce torn multi-part commits.
-            let actual_b64 = BASE64.encode(FastSha1::digest(&chunk).as_ref());
-            if actual_b64 != part.sha1_base64 {
-                return Err(TransferError::LocalFileChangedDuringTransfer {
-                    rel_path: rel_path_owned,
-                    detail: format!(
-                        "part bytes at offset {} changed between hashing and upload",
-                        part.offset
-                    ),
-                });
+                let recycle_handle = chunk.clone();
+                let uploaded_res = client
+                    .upload_session_part(
+                        &upload_url,
+                        part.offset,
+                        total_size,
+                        &part.sha1_base64,
+                        chunk,
+                    )
+                    .await;
+                recycle_chunk_bytes_to_pool(recycle_handle);
+                drop(mem_permit);
+                Ok(uploaded_res?)
             }
-            let recycle_handle = chunk.clone();
-            let uploaded_res = client
-                .upload_session_part(
-                    &upload_url,
-                    part.offset,
-                    total_size,
-                    &part.sha1_base64,
-                    chunk,
-                )
-                .await;
-            recycle_chunk_bytes_to_pool(recycle_handle);
-            drop(mem_permit);
-            let uploaded = uploaded_res?;
-            Ok::<UploadedPart, TransferError>(uploaded)
+            .await;
+            (part_meta, res)
         });
     }
 
@@ -2205,8 +2644,49 @@ async fn upload_missing_parts_chunked(
         total_size >= CHUNK_PROGRESS_INFO_THRESHOLD_BYTES && parts_to_upload >= 4;
     let mut last_session_persist: Option<tokio::time::Instant> = None;
     let mut parts_since_persist = 0usize;
-    while let Some(res) = futs.next().await {
-        let uploaded = match res {
+    let mut part_conflict_recoveries = 0u32;
+    while let Some((part_meta, raw_res)) = futs.next().await {
+        let resolved_res = match raw_res {
+            Err(TransferError::Api(conflict_err @ BoxApiError::UploadPartConflict { .. })) => {
+                let prev_part_map_len = part_map.len();
+                let recovery_res = Box::pin(recover_upload_part_conflict(
+                    client,
+                    req,
+                    pre_snap,
+                    session_id,
+                    total_size,
+                    endpoints,
+                    &part_meta,
+                    conflict_err,
+                    &mut part_conflict_recoveries,
+                    expected_parts,
+                    part_map,
+                ))
+                .await;
+                parts_since_persist += part_map.len().saturating_sub(prev_part_map_len);
+                match recovery_res {
+                    Ok(PartConflictRecoveryOutcome::Recovered(u)) => Ok(u),
+                    Ok(PartConflictRecoveryOutcome::NeedsFreshSession(conflict_err)) => {
+                        drop(futs);
+                        abort_and_cleanup_session(
+                            client,
+                            store,
+                            store_arc,
+                            &endpoints.abort,
+                            session_id,
+                            *persisted_in_db,
+                        )
+                        .await;
+                        *persisted_in_db = false;
+                        return Ok(MissingPartsLoopOutcome::NeedsFreshSession(conflict_err));
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            other => other,
+        };
+
+        let uploaded = match resolved_res {
             Ok(u) => u,
             Err(err) if err.is_skippable_local_source_error() => {
                 drop(futs);
@@ -2243,6 +2723,7 @@ async fn upload_missing_parts_chunked(
                 return Err(TransferError::Api(BoxApiError::NotFound(msg)));
             }
             Err(err) => {
+                drop(futs);
                 if !part_map.is_empty()
                     && (!*persisted_in_db || parts_since_persist > 0)
                     && persist_upload_session_maybe_async(
@@ -2314,7 +2795,7 @@ async fn upload_missing_parts_chunked(
             );
         }
     }
-    Ok(())
+    Ok(MissingPartsLoopOutcome::Completed)
 }
 
 async fn resolve_or_create_upload_session(
@@ -2979,6 +3460,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
         let sync_dir = tmp.path().join("Box");
+        fs::create_dir_all(&sync_dir).unwrap();
         let root = crate::startup::initialize_sync_root(
             &store,
             &crate::startup::MountTable::from_mount_points(["/"]),
@@ -3119,6 +3601,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
         let sync_dir = tmp.path().join("Box");
+        fs::create_dir_all(&sync_dir).unwrap();
         let root = crate::startup::initialize_sync_root(
             &store,
             &crate::startup::MountTable::from_mount_points(["/"]),
@@ -3292,5 +3775,603 @@ mod tests {
 
         // Repeated clear on empty pool is a clean no-op.
         assert_eq!(clear_chunk_buffer_pool(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_upload_fails_fast_against_cached_user_max_upload_size_without_api_calls() {
+        let server = wiremock::MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let sync_dir = tmp.path().join("Box");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let root = crate::startup::initialize_sync_root(
+            &store,
+            &crate::startup::MountTable::from_mount_points(["/"]),
+            "0",
+            "Box",
+            crate::db::SyncMode::ActiveTwoWay,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+
+        let big_file = sync_dir.join("oversize.bin");
+        fs::write(&big_file, vec![0xABu8; 2048]).unwrap();
+
+        // Any HTTP call at all must fail this test — preflight must reject before session creation.
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticTransferAuth),
+            crate::box_api::BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(1),
+                request_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        client.set_cached_max_upload_size_bytes(Some(1024));
+
+        // Verify both direct (< threshold) and chunked (>= threshold) paths fail fast with 413.
+        for threshold in [4096u64, 512u64] {
+            let err = upload_file_smart(
+                &client,
+                &store,
+                &UploadRequest {
+                    sync_root_id: root.id,
+                    rel_path: "oversize.bin",
+                    parent_folder_id: "0",
+                    existing_file_id: None,
+                    if_match_etag: None,
+                    local_path: &big_file,
+                    content_modified_at: None,
+                },
+                &TransferConfig {
+                    chunked_threshold_bytes: threshold,
+                    ..TransferConfig::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TransferError::Api(BoxApiError::FileSizeLimitExceeded {
+                        status: 413,
+                        ref code,
+                        ..
+                    }) if code.as_deref() == Some("file_size_limit_exceeded")
+                ),
+                "expected fast-fail FileSizeLimitExceeded (413), got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chunked_upload_mid_stream_409_recovers_via_list_parts_reread_and_fresh_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let sync_dir = tmp.path().join("Box");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let root = crate::startup::initialize_sync_root(
+            &store,
+            &crate::startup::MountTable::from_mount_points(["/"]),
+            "0",
+            "Box",
+            crate::db::SyncMode::BackupUploadOnly,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+
+        let part_size = 1024usize;
+        let payload: Vec<u8> = (0..(part_size * 3))
+            .map(|i| ((i * 17 + 3) % 251) as u8)
+            .collect();
+        let p0_sha1 = hex::encode(FastSha1::digest(&payload[0..part_size]).as_ref());
+        let p1_sha1 = hex::encode(FastSha1::digest(&payload[part_size..part_size * 2]).as_ref());
+        let p2_sha1 = hex::encode(FastSha1::digest(&payload[part_size * 2..]).as_ref());
+        let full_sha1 = hex::encode(FastSha1::digest(&payload).as_ref());
+
+        let file_path = sync_dir.join("archive.tar");
+        fs::write(&file_path, &payload).unwrap();
+
+        let make_client = |uri: String| {
+            BoxApiClient::new(
+                Arc::new(StaticTransferAuth),
+                crate::box_api::BoxApiConfig {
+                    api_base_url: uri.clone(),
+                    upload_base_url: uri,
+                    max_retries: 0,
+                    base_retry_delay: Duration::from_millis(1),
+                    request_timeout: Duration::from_secs(5),
+                },
+            )
+            .unwrap()
+        };
+        let cfg = TransferConfig {
+            chunked_threshold_bytes: 512,
+            part_upload_concurrency: 1,
+            enable_delta_plan: false,
+            ..TransferConfig::default()
+        };
+
+        // Scenario A: Part 1 returns empty-body HTTP 409, and `list_parts` reveals Box already
+        // persisted Part 1 -> adopts cleanly with zero abort and commits successfully.
+        {
+            let server = wiremock::MockServer::start().await;
+            let uri = server.uri();
+            let sess_url = format!("{uri}/api/2.0/files/upload_sessions/s-adopt");
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/api/2.0/files/upload_sessions"))
+                .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({
+                        "id": "s-adopt",
+                        "part_size": part_size,
+                        "total_parts": 3,
+                        "session_expires_at": "2099-01-01T00:00:00Z",
+                        "session_endpoints": {
+                            "upload_part": sess_url,
+                            "commit": format!("{sess_url}/commit"),
+                            "abort": sess_url,
+                            "list_parts": format!("{sess_url}/parts"),
+                        }
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-adopt",
+                ))
+                .and(wiremock::matchers::header(
+                    "content-range",
+                    format!("bytes 0-{}/{}", part_size - 1, payload.len()).as_str(),
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "part": { "part_id": "P0", "offset": 0, "size": part_size, "sha1": p0_sha1 }
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-adopt",
+                ))
+                .and(wiremock::matchers::header(
+                    "content-range",
+                    format!(
+                        "bytes {}-{}/{}",
+                        part_size,
+                        part_size * 2 - 1,
+                        payload.len()
+                    )
+                    .as_str(),
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(409).set_body_string(""))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-adopt/parts",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "entries": [
+                            { "part_id": "P0", "offset": 0, "size": part_size, "sha1": p0_sha1 },
+                            { "part_id": "P1-SERVER", "offset": part_size, "size": part_size, "sha1": p1_sha1 }
+                        ],
+                        "offset": 0,
+                        "total_count": 2
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-adopt",
+                ))
+                .and(wiremock::matchers::header(
+                    "content-range",
+                    format!(
+                        "bytes {}-{}/{}",
+                        part_size * 2,
+                        payload.len() - 1,
+                        payload.len()
+                    )
+                    .as_str(),
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "part": { "part_id": "P2", "offset": part_size * 2, "size": part_size, "sha1": p2_sha1 }
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-adopt/commit",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({
+                        "entries": [{
+                            "id": "file-adopt-ok",
+                            "type": "file",
+                            "name": "archive.tar",
+                            "size": payload.len(),
+                            "sha1": full_sha1,
+                            "etag": "e1"
+                        }]
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = make_client(uri);
+            let out = upload_file_smart(
+                &client,
+                &store,
+                &UploadRequest {
+                    sync_root_id: root.id,
+                    rel_path: "archive.tar",
+                    parent_folder_id: "0",
+                    existing_file_id: None,
+                    if_match_etag: None,
+                    local_path: &file_path,
+                    content_modified_at: None,
+                },
+                &cfg,
+            )
+            .await
+            .expect("mid-upload 409 must recover cleanly via list_parts adoption");
+            assert_eq!(out.entry.id, "file-adopt-ok");
+        }
+
+        // Scenario B: Part 1 returns HTTP 409, `list_parts` shows Part 1 is NOT stored ->
+        // re-reads only Part 1 from disk and retries PUT once -> commits cleanly!
+        {
+            let server = wiremock::MockServer::start().await;
+            let uri = server.uri();
+            let sess_url = format!("{uri}/api/2.0/files/upload_sessions/s-reread");
+            let p1_hits = Arc::new(AtomicUsize::new(0));
+            let p1_hits_c = Arc::clone(&p1_hits);
+            let p1_sha1_c = p1_sha1.clone();
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/api/2.0/files/upload_sessions"))
+                .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({
+                        "id": "s-reread",
+                        "part_size": part_size,
+                        "total_parts": 3,
+                        "session_expires_at": "2099-01-01T00:00:00Z",
+                        "session_endpoints": {
+                            "upload_part": sess_url,
+                            "commit": format!("{sess_url}/commit"),
+                            "abort": sess_url,
+                            "list_parts": format!("{sess_url}/parts"),
+                        }
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-reread",
+                ))
+                .and(wiremock::matchers::header(
+                    "content-range",
+                    format!("bytes 0-{}/{}", part_size - 1, payload.len()).as_str(),
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "part": { "part_id": "P0", "offset": 0, "size": part_size, "sha1": p0_sha1 }
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-reread",
+                ))
+                .and(wiremock::matchers::header(
+                    "content-range",
+                    format!("bytes {}-{}/{}", part_size, part_size * 2 - 1, payload.len()).as_str(),
+                ))
+                .respond_with(move |_req: &wiremock::Request| {
+                    if p1_hits_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        wiremock::ResponseTemplate::new(409).set_body_string("")
+                    } else {
+                        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "part": { "part_id": "P1-RETRY", "offset": part_size, "size": part_size, "sha1": p1_sha1_c }
+                        }))
+                    }
+                })
+                .expect(2)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-reread/parts",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "entries": [
+                            { "part_id": "P0", "offset": 0, "size": part_size, "sha1": p0_sha1 }
+                        ],
+                        "offset": 0,
+                        "total_count": 1
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-reread",
+                ))
+                .and(wiremock::matchers::header(
+                    "content-range",
+                    format!(
+                        "bytes {}-{}/{}",
+                        part_size * 2,
+                        payload.len() - 1,
+                        payload.len()
+                    )
+                    .as_str(),
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({
+                        "part": { "part_id": "P2", "offset": part_size * 2, "size": part_size, "sha1": p2_sha1 }
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-reread/commit",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({
+                        "entries": [{
+                            "id": "file-reread-ok",
+                            "type": "file",
+                            "name": "archive.tar",
+                            "size": payload.len(),
+                            "sha1": full_sha1,
+                            "etag": "e2"
+                        }]
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = make_client(uri);
+            let out = upload_file_smart(
+                &client,
+                &store,
+                &UploadRequest {
+                    sync_root_id: root.id,
+                    rel_path: "archive.tar",
+                    parent_folder_id: "0",
+                    existing_file_id: None,
+                    if_match_etag: None,
+                    local_path: &file_path,
+                    content_modified_at: None,
+                },
+                &cfg,
+            )
+            .await
+            .expect("mid-upload 409 not in list_parts must re-read and retry cleanly");
+            assert_eq!(out.entry.id, "file-reread-ok");
+            assert_eq!(p1_hits.load(Ordering::SeqCst), 2);
+        }
+
+        // Scenario C: Session 1 returns part 409 and `list_parts` returns 404 (expired session) ->
+        // aborts broken session, opens 1 fresh session, and succeeds cleanly.
+        {
+            let server = wiremock::MockServer::start().await;
+            let uri = server.uri();
+            let sess_creates = Arc::new(AtomicUsize::new(0));
+            let sess_creates_c = Arc::clone(&sess_creates);
+            let uri_c = uri.clone();
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/api/2.0/files/upload_sessions"))
+                .respond_with(move |_req: &wiremock::Request| {
+                    let n = sess_creates_c.fetch_add(1, Ordering::SeqCst);
+                    let sid = if n == 0 { "s-broken" } else { "s-fresh" };
+                    let base = format!("{uri_c}/api/2.0/files/upload_sessions/{sid}");
+                    wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                        "id": sid,
+                        "part_size": part_size,
+                        "total_parts": 3,
+                        "session_expires_at": "2099-01-01T00:00:00Z",
+                        "session_endpoints": {
+                            "upload_part": base,
+                            "commit": format!("{base}/commit"),
+                            "abort": base,
+                            "list_parts": format!("{base}/parts"),
+                        }
+                    }))
+                })
+                .expect(2)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-broken",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(409).set_body_string(""))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-broken/parts",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(404).set_body_string("expired"))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-broken",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
+            for (idx, sha) in [
+                (0usize, p0_sha1.as_str()),
+                (1usize, p1_sha1.as_str()),
+                (2usize, p2_sha1.as_str()),
+            ] {
+                let start = idx * part_size;
+                let end = start + part_size - 1;
+                wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                    .and(wiremock::matchers::path(
+                        "/api/2.0/files/upload_sessions/s-fresh",
+                    ))
+                    .and(wiremock::matchers::header(
+                        "content-range",
+                        format!("bytes {start}-{end}/{}", payload.len()).as_str(),
+                    ))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({
+                            "part": { "part_id": format!("F{idx}"), "offset": start, "size": part_size, "sha1": sha }
+                        }),
+                    ))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path(
+                    "/api/2.0/files/upload_sessions/s-fresh/commit",
+                ))
+                .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
+                    serde_json::json!({
+                        "entries": [{
+                            "id": "file-fresh-ok",
+                            "type": "file",
+                            "name": "archive.tar",
+                            "size": payload.len(),
+                            "sha1": full_sha1,
+                            "etag": "e3"
+                        }]
+                    }),
+                ))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = make_client(uri);
+            let out = upload_file_smart(
+                &client,
+                &store,
+                &UploadRequest {
+                    sync_root_id: root.id,
+                    rel_path: "archive.tar",
+                    parent_folder_id: "0",
+                    existing_file_id: None,
+                    if_match_etag: None,
+                    local_path: &file_path,
+                    content_modified_at: None,
+                },
+                &cfg,
+            )
+            .await
+            .expect("broken session part 409 must fall back once to a fresh upload session");
+            assert_eq!(out.entry.id, "file-fresh-ok");
+            assert_eq!(sess_creates.load(Ordering::SeqCst), 2);
+        }
+
+        // Scenario D: Both initial session and the single fresh-session retry persistently return
+        // HTTP 409 on part upload -> stops cleanly after <= 2 sessions and returns retryable
+        // `BoxApiError::UploadPartConflict` (never `BoxApiError::Conflict`).
+        {
+            let server = wiremock::MockServer::start().await;
+            let uri = server.uri();
+            let sess_creates = Arc::new(AtomicUsize::new(0));
+            let sess_creates_c = Arc::clone(&sess_creates);
+            let uri_c = uri.clone();
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/api/2.0/files/upload_sessions"))
+                .respond_with(move |_req: &wiremock::Request| {
+                    let n = sess_creates_c.fetch_add(1, Ordering::SeqCst);
+                    let sid = format!("s-fail-{n}");
+                    let base = format!("{uri_c}/api/2.0/files/upload_sessions/{sid}");
+                    wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                        "id": sid,
+                        "part_size": part_size,
+                        "total_parts": 3,
+                        "session_expires_at": "2099-01-01T00:00:00Z",
+                        "session_endpoints": {
+                            "upload_part": base,
+                            "commit": format!("{base}/commit"),
+                            "abort": base,
+                            "list_parts": format!("{base}/parts"),
+                        }
+                    }))
+                })
+                .expect(2)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("PUT"))
+                .respond_with(wiremock::ResponseTemplate::new(409).set_body_string(""))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "entries": [], "offset": 0, "total_count": 0 }),
+                ))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .respond_with(wiremock::ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
+
+            let client = make_client(uri);
+            let err = upload_file_smart(
+                &client,
+                &store,
+                &UploadRequest {
+                    sync_root_id: root.id,
+                    rel_path: "archive.tar",
+                    parent_folder_id: "0",
+                    existing_file_id: None,
+                    if_match_etag: None,
+                    local_path: &file_path,
+                    content_modified_at: None,
+                },
+                &cfg,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TransferError::Api(BoxApiError::UploadPartConflict { .. })
+                ),
+                "persistent part 409 must return UploadPartConflict, got {err:?}"
+            );
+            assert_eq!(sess_creates.load(Ordering::SeqCst), 2);
+        }
     }
 }

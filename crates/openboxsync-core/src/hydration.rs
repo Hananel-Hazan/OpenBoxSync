@@ -2664,7 +2664,9 @@ impl HydrationCacheManager {
                     message: warn_msg,
                 })
             }
-            Err(TransferError::Api(BoxApiError::Conflict { message, .. })) => {
+            Err(TransferError::Api(ref api_err @ BoxApiError::Conflict { ref message, .. }))
+                if api_err.is_item_name_in_use() =>
+            {
                 let warn_msg = format!(
                     "Cannot upload '{}': name conflict on Box (HTTP 409: {message}). Local staged edits remain locked against eviction.",
                     dirty.rel_path

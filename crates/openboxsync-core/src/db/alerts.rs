@@ -737,17 +737,36 @@ impl StateStore {
 
     /// Opens a new alert incident (or updates an already-open one, preserving `first_opened_at`,
     /// `initial_notified_at`, `next_notify_at`, `retry_count`, and `snoozed_until`).
-    /// Re-opening a previously resolved incident starts a fresh notification cycle.
+    /// Re-opening a previously resolved incident with the same semantic identity within the default
+    /// 24h reminder cooldown preserves notification pacing instead of emitting duplicate bursts.
     pub fn upsert_open_alert_incident(
         &self,
         update: &AlertIncidentUpdate,
         now: DateTime<Utc>,
     ) -> Result<AlertIncident, DbError> {
+        self.upsert_open_alert_incident_with_reopen_cooldown(
+            update,
+            now,
+            crate::alerts::DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+        )
+    }
+
+    /// Opens or updates an alert incident with an explicit anti-flapping reopen cooldown window
+    /// (`reopen_cooldown_secs`). When a resolved incident with the same semantic fingerprint (or
+    /// summary+details when un-fingerprinted) reopens before `last_notified_at + reopen_cooldown_secs`,
+    /// `first_opened_at`, `initial_notified_at`, and `last_notified_at` are preserved,
+    /// `occurrence_count` increments, and `next_notify_at` is held until the cooldown expires.
+    pub fn upsert_open_alert_incident_with_reopen_cooldown(
+        &self,
+        update: &AlertIncidentUpdate,
+        now: DateTime<Utc>,
+        reopen_cooldown_secs: u64,
+    ) -> Result<AlertIncident, DbError> {
         let _guard = self.may_have_open_alert_incidents.begin_write_guard();
         let conn = self.lock_conn();
         let now_str = format_utc(now);
-        let initial_due_str =
-            format_utc(now + Duration::seconds(update.effective_coalesce_secs() as i64));
+        let coalesce_due = now + Duration::seconds(update.effective_coalesce_secs() as i64);
+        let initial_due_str = format_utc(coalesce_due);
 
         struct ExistingAlertIncidentRow {
             kind: String,
@@ -756,15 +775,15 @@ impl StateStore {
             sync_root_id: Option<i64>,
             summary: String,
             details: String,
+            occurrence_count: i64,
             snoozed_until: Option<String>,
             fingerprint: Option<String>,
-            initial_notified_at: Option<String>,
-            auto_quiet_after_initial: bool,
+            last_notified_at: Option<String>,
         }
 
         let existing: Option<ExistingAlertIncidentRow> = conn
             .query_row(
-                "SELECT kind, status, severity, sync_root_id, summary, details, snoozed_until, fingerprint, initial_notified_at, auto_quiet_after_initial
+                "SELECT kind, status, severity, sync_root_id, summary, details, occurrence_count, snoozed_until, fingerprint, last_notified_at
                  FROM alert_incidents WHERE incident_key = ?1;",
                 params![update.incident_key],
                 |r| {
@@ -775,20 +794,14 @@ impl StateStore {
                         sync_root_id: r.get(3)?,
                         summary: r.get(4)?,
                         details: r.get(5)?,
-                        snoozed_until: r.get(6)?,
-                        fingerprint: r.get(7)?,
-                        initial_notified_at: r.get(8)?,
-                        auto_quiet_after_initial: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                        occurrence_count: r.get(6)?,
+                        snoozed_until: r.get(7)?,
+                        fingerprint: r.get(8)?,
+                        last_notified_at: r.get(9)?,
                     })
                 },
             )
             .optional()?;
-
-        let auto_quiet_int: i64 = if update.auto_quiet_after_initial {
-            1
-        } else {
-            0
-        };
 
         match existing {
             Some(ref prev) if prev.status == "open" => {
@@ -816,27 +829,17 @@ impl StateStore {
                         _ => prev.summary != update.summary || prev.details != update.details,
                     };
                 let wake_until_changed = is_until_changed && semantic_changed;
-                // Only auto-quiet an already-emailed pre-upgrade row (`!prev_auto_quiet` -> `true`)
-                // so a woken-up or manually unacked `auto_quiet_after_initial` incident still
-                // delivers its new email before `mark_alert_incidents_delivered` re-arms quiet mode.
-                let auto_quiet_existing = !wake_until_changed
-                    && !prev.auto_quiet_after_initial
-                    && update.auto_quiet_after_initial
-                    && prev.initial_notified_at.is_some()
-                    && prev.snoozed_until.is_none();
                 let fingerprint_unchanged = match (&prev.fingerprint, &update.fingerprint) {
                     (Some(old_fp), Some(new_fp)) => old_fp == new_fp,
                     (None, None) | (Some(_), None) => true,
                     (None, Some(_)) => false,
                 };
                 let completely_unchanged = !wake_until_changed
-                    && !auto_quiet_existing
                     && prev.kind == update.kind.as_str()
                     && prev.severity == effective_sev.as_str()
                     && prev.sync_root_id == update.sync_root_id
                     && prev.summary == update.summary
                     && prev.details == update.details
-                    && prev.auto_quiet_after_initial == update.auto_quiet_after_initial
                     && fingerprint_unchanged;
                 if wake_until_changed {
                     conn.execute(
@@ -852,7 +855,7 @@ impl StateStore {
                              next_notify_at = ?8,
                              updated_at = ?7,
                              fingerprint = COALESCE(?9, fingerprint),
-                             auto_quiet_after_initial = ?10
+                             auto_quiet_after_initial = 0
                          WHERE incident_key = ?1;",
                         params![
                             update.incident_key,
@@ -864,35 +867,6 @@ impl StateStore {
                             now_str,
                             initial_due_str,
                             update.fingerprint,
-                            auto_quiet_int,
-                        ],
-                    )?;
-                } else if auto_quiet_existing {
-                    conn.execute(
-                        "UPDATE alert_incidents
-                         SET kind = ?2,
-                             severity = ?3,
-                             sync_root_id = ?4,
-                             summary = ?5,
-                             details = ?6,
-                             occurrence_count = occurrence_count + 1,
-                             last_seen_at = ?7,
-                             snoozed_until = ?8,
-                             updated_at = ?7,
-                             fingerprint = COALESCE(?9, fingerprint),
-                             auto_quiet_after_initial = ?10
-                         WHERE incident_key = ?1;",
-                        params![
-                            update.incident_key,
-                            update.kind.as_str(),
-                            effective_sev.as_str(),
-                            update.sync_root_id,
-                            update.summary,
-                            update.details,
-                            now_str,
-                            crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED,
-                            update.fingerprint,
-                            auto_quiet_int,
                         ],
                     )?;
                 } else if !completely_unchanged {
@@ -907,7 +881,7 @@ impl StateStore {
                              last_seen_at = ?7,
                              updated_at = ?7,
                              fingerprint = COALESCE(?8, fingerprint),
-                             auto_quiet_after_initial = ?9
+                             auto_quiet_after_initial = 0
                          WHERE incident_key = ?1;",
                         params![
                             update.incident_key,
@@ -918,49 +892,106 @@ impl StateStore {
                             update.details,
                             now_str,
                             update.fingerprint,
-                            auto_quiet_int,
                         ],
                     )?;
                 }
             }
-            Some(_) => {
-                // Re-opening a previously resolved incident starts fresh.
-                conn.execute(
-                    "UPDATE alert_incidents
-                     SET kind = ?2,
-                         severity = ?3,
-                         status = 'open',
-                         sync_root_id = ?4,
-                         summary = ?5,
-                         details = ?6,
-                         occurrence_count = 1,
-                         first_opened_at = ?7,
-                         last_seen_at = ?7,
-                         initial_notified_at = NULL,
-                         last_notified_at = NULL,
-                         next_notify_at = ?8,
-                         retry_count = 0,
-                         last_delivery_error = NULL,
-                         snoozed_until = NULL,
-                         resolved_at = NULL,
-                         resolved_notified_at = NULL,
-                         updated_at = ?7,
-                         fingerprint = ?9,
-                         auto_quiet_after_initial = ?10
-                     WHERE incident_key = ?1;",
-                    params![
-                        update.incident_key,
-                        update.kind.as_str(),
-                        update.severity.as_str(),
-                        update.sync_root_id,
-                        update.summary,
-                        update.details,
-                        now_str,
-                        initial_due_str,
-                        update.fingerprint,
-                        auto_quiet_int,
-                    ],
-                )?;
+            Some(ref prev) => {
+                let same_semantic =
+                    match (prev.fingerprint.as_deref(), update.fingerprint.as_deref()) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => prev.summary == update.summary && prev.details == update.details,
+                    };
+                let flapping_next_notify = if same_semantic && reopen_cooldown_secs > 0 {
+                    prev.last_notified_at
+                        .as_deref()
+                        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .and_then(|last_notified| {
+                            let cooldown_until =
+                                last_notified + Duration::seconds(reopen_cooldown_secs as i64);
+                            (now < cooldown_until).then(|| cooldown_until.max(coalesce_due))
+                        })
+                } else {
+                    None
+                };
+
+                if let Some(next_notify) = flapping_next_notify {
+                    let next_notify_str = format_utc(next_notify);
+                    // Preserve `resolved_notified_at` across suppressed flapping reopens so a
+                    // subsequent resolve does not emit a spurious `[Resolved] All Clear` email
+                    // when no new error alert was delivered in the meantime; `resolved_notified_at`
+                    // is cleared inside `mark_alert_incidents_delivered` once a fresh email sends.
+                    conn.execute(
+                        "UPDATE alert_incidents
+                         SET kind = ?2,
+                             severity = ?3,
+                             status = 'open',
+                             sync_root_id = ?4,
+                             summary = ?5,
+                             details = ?6,
+                             occurrence_count = ?7,
+                             last_seen_at = ?8,
+                             next_notify_at = ?9,
+                             retry_count = 0,
+                             last_delivery_error = NULL,
+                             snoozed_until = NULL,
+                             resolved_at = NULL,
+                             updated_at = ?8,
+                             fingerprint = COALESCE(?10, fingerprint),
+                             auto_quiet_after_initial = 0
+                         WHERE incident_key = ?1;",
+                        params![
+                            update.incident_key,
+                            update.kind.as_str(),
+                            update.severity.as_str(),
+                            update.sync_root_id,
+                            update.summary,
+                            update.details,
+                            prev.occurrence_count.saturating_add(1),
+                            now_str,
+                            next_notify_str,
+                            update.fingerprint,
+                        ],
+                    )?;
+                } else {
+                    // Re-opening a previously resolved incident starts fresh.
+                    conn.execute(
+                        "UPDATE alert_incidents
+                         SET kind = ?2,
+                             severity = ?3,
+                             status = 'open',
+                             sync_root_id = ?4,
+                             summary = ?5,
+                             details = ?6,
+                             occurrence_count = 1,
+                             first_opened_at = ?7,
+                             last_seen_at = ?7,
+                             initial_notified_at = NULL,
+                             last_notified_at = NULL,
+                             next_notify_at = ?8,
+                             retry_count = 0,
+                             last_delivery_error = NULL,
+                             snoozed_until = NULL,
+                             resolved_at = NULL,
+                             resolved_notified_at = NULL,
+                             updated_at = ?7,
+                             fingerprint = ?9,
+                             auto_quiet_after_initial = 0
+                         WHERE incident_key = ?1;",
+                        params![
+                            update.incident_key,
+                            update.kind.as_str(),
+                            update.severity.as_str(),
+                            update.sync_root_id,
+                            update.summary,
+                            update.details,
+                            now_str,
+                            initial_due_str,
+                            update.fingerprint,
+                        ],
+                    )?;
+                }
             }
             None => {
                 conn.execute(
@@ -975,7 +1006,7 @@ impl StateStore {
                         1, ?7, ?7, NULL,
                         NULL, ?8, 0, NULL,
                         NULL, NULL, NULL, ?7,
-                        ?9, ?10
+                        ?9, 0
                      );",
                     params![
                         update.incident_key,
@@ -987,7 +1018,6 @@ impl StateStore {
                         now_str,
                         initial_due_str,
                         update.fingerprint,
-                        auto_quiet_int,
                     ],
                 )?;
             }
@@ -1260,9 +1290,8 @@ impl StateStore {
     }
 
     /// Advances delivery timestamps and schedules the next consolidated reminder ONLY after
-    /// transport delivery succeeds. For static permanent-skip incidents marked
-    /// `auto_quiet_after_initial = 1`, arms `until_changed` suppression automatically after the
-    /// initial email succeeds so unchanged permanent skips do not send daily repeat emails.
+    /// transport delivery succeeds. Never auto-snoozes incidents — only explicit user
+    /// `alerts ack <KEY> --until-changed` or `--for <duration>` sets `snoozed_until`.
     pub fn mark_alert_incidents_delivered(
         &self,
         incident_keys: &[String],
@@ -1282,27 +1311,52 @@ impl StateStore {
                  SET initial_notified_at = COALESCE(initial_notified_at, ?2),
                      last_notified_at = ?2,
                      next_notify_at = ?3,
-                     snoozed_until = CASE
-                         WHEN auto_quiet_after_initial = 1 AND snoozed_until IS NULL
-                         THEN ?4
-                         ELSE snoozed_until
-                     END,
+                     resolved_notified_at = NULL,
                      retry_count = 0,
                      last_delivery_error = NULL,
                      updated_at = ?2
                  WHERE incident_key = ?1 AND status = 'open';",
             )?;
             for key in incident_keys {
-                stmt.execute(params![
-                    key,
-                    now_str,
-                    next_str,
-                    crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED
-                ])?;
+                stmt.execute(params![key, now_str, next_str])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// One-shot startup migration for open incidents previously auto-quieted (`auto_quiet_after_initial = 1`):
+    /// clears `auto_quiet_after_initial = 0`, and when `snoozed_until = 'until_changed'`, clears
+    /// `snoozed_until` and schedules `next_notify_at = now + 60s` so unacknowledged errors resume
+    /// daily consolidated reminders (while preserving explicit user `--until-changed` acks where
+    /// `auto_quiet_after_initial = 0` and preserving explicit timed snoozes).
+    pub fn clear_legacy_auto_quiet_incidents(&self, now: DateTime<Utc>) -> Result<usize, DbError> {
+        let conn = self.lock_conn();
+        let now_str = format_utc(now);
+        let resume_due_str = format_utc(now + Duration::seconds(60));
+        let changed = conn.execute(
+            "UPDATE alert_incidents
+             SET auto_quiet_after_initial = 0,
+                 snoozed_until = CASE
+                     WHEN snoozed_until = ?1 THEN NULL
+                     ELSE snoozed_until
+                 END,
+                 next_notify_at = CASE
+                     WHEN snoozed_until = ?1 THEN ?2
+                     ELSE next_notify_at
+                 END,
+                 updated_at = ?3
+             WHERE status = 'open' AND auto_quiet_after_initial = 1;",
+            params![
+                crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED,
+                resume_due_str,
+                now_str
+            ],
+        )?;
+        if changed > 0 {
+            refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
+        }
+        Ok(changed)
     }
 
     /// Records a failed alert email delivery attempt without advancing `initial_notified_at` /

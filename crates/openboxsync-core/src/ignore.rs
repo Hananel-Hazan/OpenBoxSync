@@ -12,7 +12,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v12";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v13";
 
 /// Built-in secret-file protection patterns automatically applied whenever a sync or backup root
 /// points to Linux `/etc` (overridable via explicit `!negation` rules in global/root rules or
@@ -357,6 +357,7 @@ impl IgnorePresetId {
                 "**/.claude/ide/",
                 "**/.claude/tasks/",
                 "**/.claude/state/",
+                "**/.claude/remote/run/",
                 "**/.claude/mcp-needs-auth-cache.json",
                 "**/.claude/stats-cache.json",
                 "**/.claude/scheduled_tasks.lock",
@@ -424,6 +425,7 @@ impl IgnorePresetId {
                 "**/.claude/ide/",
                 "**/.claude/tasks/",
                 "**/.claude/state/",
+                "**/.claude/remote/run/",
                 "**/.claude/mcp-needs-auth-cache.json",
                 "**/.claude/stats-cache.json",
                 "**/.claude/scheduled_tasks.lock",
@@ -2631,7 +2633,7 @@ build/
 
     #[test]
     fn test_linux_etc_secret_guard_excludes_secrets_preserves_configs_and_allows_negation() {
-        assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v12");
+        assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v13");
 
         let etc_filter = IgnoreFilter::from_global_and_exclusion_rules_with_etc_secret_guard(
             &GlobalIgnoreConfig::default(),
@@ -2719,6 +2721,50 @@ build/
         #[cfg(not(unix))]
         {
             assert!(!is_linux_system_etc_root(Path::new("C:\\etc")));
+        }
+    }
+
+    #[test]
+    fn test_claude_remote_run_ignored_while_claude_config_and_memory_preserved() {
+        assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v13");
+        for preset in [
+            IgnorePresetId::EnvAndSystemCaches,
+            IgnorePresetId::AiCodingAgents,
+        ] {
+            let filter = IgnoreFilter::from_global_and_exclusion_rules(
+                &GlobalIgnoreConfig {
+                    enabled_presets: vec![preset],
+                    custom_rules: Vec::new(),
+                },
+                &[],
+            );
+            for (path, is_dir) in [
+                (".claude/remote/run", true),
+                (".claude/remote/run/session.sock", false),
+                ("alice/.claude/remote/run", true),
+                ("alice/.claude/remote/run/worker-42/state.json", false),
+            ] {
+                assert!(
+                    filter.should_ignore_local(path, is_dir),
+                    "preset {preset:?} must ignore ephemeral Claude remote runtime path '{path}'"
+                );
+            }
+            for (path, is_dir) in [
+                (".claude/settings.json", false),
+                ("alice/.claude/settings.json", false),
+                ("alice/.claude/CLAUDE.md", false),
+                ("alice/.claude/skills/custom/SKILL.md", false),
+                ("alice/.claude/agents/reviewer.md", false),
+                ("alice/.claude/plans/plan.md", false),
+                ("alice/.claude/plugins/installed_plugins.json", false),
+                (".claude/projects/foo/memory/MEMORY.md", false),
+                ("alice/.claude/projects/foo/memory/MEMORY.md", false),
+            ] {
+                assert!(
+                    !filter.should_ignore_local(path, is_dir),
+                    "preset {preset:?} must preserve Claude config/memory path '{path}'"
+                );
+            }
         }
     }
 }

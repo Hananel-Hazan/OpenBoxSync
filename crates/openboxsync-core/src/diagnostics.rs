@@ -511,6 +511,8 @@ struct ScrubbedDaemonStatus {
     pending_conflicts: usize,
     rejected_uploads_count: usize,
     open_alert_incidents: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_upload_size_bytes: Option<u64>,
     last_sync_at: Option<String>,
     last_error_scrubbed: Option<String>,
     warnings_scrubbed: Vec<String>,
@@ -855,6 +857,7 @@ fn build_scrubbed_daemon_status(
             pending_conflicts: st.pending_conflicts,
             rejected_uploads_count: st.rejected_uploads_count,
             open_alert_incidents,
+            max_upload_size_bytes: st.max_upload_size_bytes,
             last_sync_at: st.last_sync_at.clone(),
             last_error_scrubbed: st
                 .last_error
@@ -896,6 +899,8 @@ fn build_scrubbed_daemon_status(
             .max(0) as usize,
         rejected_uploads_count: store.count_rejected_uploads().unwrap_or(0).max(0) as usize,
         open_alert_incidents: open_alerts,
+        max_upload_size_bytes: crate::box_api::load_cached_user_account_limits(store)
+            .and_then(|l| l.max_upload_size_bytes),
         last_sync_at: store.load_persisted_last_sync_at().ok().flatten(),
         last_error_scrubbed: None,
         warnings_scrubbed: Vec::new(),

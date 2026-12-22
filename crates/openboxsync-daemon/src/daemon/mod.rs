@@ -33,11 +33,11 @@ use openboxsync_core::alerts::{
     configure_alert_email_in_paths, dispatch_due_alert_emails_with_mode,
     dispatch_due_weekly_report, is_alert_email_verified_in_paths, list_alert_incidents_dto,
     load_alert_email_config, load_weekly_report_baseline, load_weekly_report_last_sent_at,
-    local_hostname_label, next_weekly_report_at, send_alert_verification_codes_in_paths,
-    send_backup_status_report_now, send_test_alert_email_in_paths,
-    update_weekly_report_schedule_in_paths, verify_alert_email_code_in_paths, AlertEmailTransport,
-    AlertIncidentDto, AlertIncidentKind, AlertIncidentUpdate, WeeklyReportDispatchOutcome,
-    DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    local_hostname_label, next_weekly_report_at, sanitize_single_line_display,
+    send_alert_verification_codes_in_paths, send_backup_status_report_now,
+    send_test_alert_email_in_paths, update_weekly_report_schedule_in_paths,
+    verify_alert_email_code_in_paths, AlertEmailTransport, AlertIncidentDto, AlertIncidentKind,
+    AlertIncidentUpdate, WeeklyReportDispatchOutcome, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
 };
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
@@ -462,6 +462,14 @@ pub struct DaemonController {
     /// In-memory weighted fairness state across backup priority tiers (`High`/`Normal`/`Low`) so
     /// waiting lower-priority backup roots earn periodic time-slices without starving indefinitely.
     pub(super) fair_backup_scheduler: StdMutex<scheduler::FairBackupSchedulerState>,
+    /// Consecutive failed background operations per sync root (`(count, last_sanitized_error)`):
+    /// survives `complete_pending_operation` when a failing op hits `MAX_BACKGROUND_OP_ATTEMPTS`,
+    /// tracks repeated identical crashes even across partial-progress retries, and clears on clean
+    /// root completion or checkpoint yield.
+    pub(super) consecutive_root_failures: StdMutex<HashMap<i64, (u32, Option<String>)>>,
+    /// Last Unix epoch when periodic Box account limits refresh was checked (`ensure_user_limits_cached`
+    /// itself makes 0 API calls while the 24h SQLite cache is fresh).
+    pub(super) last_user_limits_check_epoch: AtomicI64,
 }
 
 pub struct DaemonHandle {

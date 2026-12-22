@@ -1634,6 +1634,9 @@ fn print_status(status: &DaemonStatus) {
             );
         }
     }
+    if let Some(max_bytes) = status.max_upload_size_bytes.filter(|&b| b > 0) {
+        println!("  Box Upload Cap:   {}", format_human_bytes(max_bytes));
+    }
     if let Some(ref op) = status.active_operation {
         let detail = op
             .detail
@@ -1660,7 +1663,10 @@ fn print_status(status: &DaemonStatus) {
         println!("  Last Sync:        {last}");
     }
     if let Some(ref err) = status.last_error {
-        println!("  Last Error:       {err}");
+        println!(
+            "  Last Error:       {}",
+            openboxsync_core::alerts::sanitize_single_line_display(err)
+        );
     }
     let active_cbs: Vec<&openboxsync_core::ipc::CircuitBreakerReport> =
         if !status.circuit_breakers.is_empty() {
@@ -1689,14 +1695,19 @@ fn print_status(status: &DaemonStatus) {
         for n in &status.move_rejections {
             println!(
                 "    - '{}' -> '{}' ({})",
-                n.from_rel_path, n.to_rel_path, n.box_message
+                openboxsync_core::alerts::sanitize_single_line_display(&n.from_rel_path),
+                openboxsync_core::alerts::sanitize_single_line_display(&n.to_rel_path),
+                openboxsync_core::alerts::sanitize_single_line_display(&n.box_message)
             );
         }
     }
     if !status.warnings.is_empty() {
         println!("  Warnings:");
         for warn in &status.warnings {
-            println!("    - {warn}");
+            println!(
+                "    - {}",
+                openboxsync_core::alerts::sanitize_single_line_display(warn)
+            );
         }
     }
     if !status.recovery_issues.is_empty() {

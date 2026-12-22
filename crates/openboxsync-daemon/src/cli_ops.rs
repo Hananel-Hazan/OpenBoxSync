@@ -6,6 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
+use openboxsync_core::alerts::sanitize_single_line_display;
 use openboxsync_core::db::{
     ActivityHistoryFilter, ActivityHistorySnapshotDto, AppConfigSnapshot, ConfigImportDryRunReport,
     ConfigImportIssueSeverity, ConfigImportRootAction, DirtyStagingState, StateStore,
@@ -420,7 +421,7 @@ pub async fn run_activity_command(
                 if args.root_id.is_some_and(|want| want != r.sync_root_id) {
                     continue;
                 }
-                if r.reason.is_permanent_naming_skip() {
+                if r.is_non_retryable_permanent_skip() {
                     continue;
                 }
                 if store.delete_rejected_upload(r.sync_root_id, &r.rel_path)? {
@@ -513,12 +514,12 @@ pub async fn run_activity_command(
                 let root_tag = item
                     .root_name
                     .as_deref()
-                    .map(|r| format!("[{r}] "))
+                    .map(|r| format!("[{}] ", sanitize_single_line_display(r)))
                     .unwrap_or_default();
                 let path_tag = item
                     .rel_path
                     .as_deref()
-                    .map(|p| format!(" ({p})"))
+                    .map(|p| format!(" ({})", sanitize_single_line_display(p)))
                     .unwrap_or_default();
                 println!(
                     "  {} {:<5} {:<24} {}{}{}",
@@ -526,7 +527,7 @@ pub async fn run_activity_command(
                     item.level.as_str().to_uppercase(),
                     item.category,
                     root_tag,
-                    item.message,
+                    sanitize_single_line_display(&item.message),
                     path_tag
                 );
             }
