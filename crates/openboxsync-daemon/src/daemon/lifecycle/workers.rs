@@ -128,6 +128,22 @@ async fn spawn_alert_dispatcher_worker(
                     );
                 }
             }
+            if let Ok(cleared_waf_roots) =
+                store_boot.clear_legacy_waf_rejections_for_safemap_roots()
+            {
+                for (root_id, rel_paths) in cleared_waf_roots {
+                    openboxsync_core::reconciler::invalidate_backup_checkpoint_for_prefixes(
+                        &store_boot,
+                        root_id,
+                        &rel_paths,
+                    );
+                    tracing::info!(
+                        root_id,
+                        cleared = rel_paths.len(),
+                        "cleared pre-existing unwrapped Box security-filter skip(s) on SafeMap backup root so next scan wraps them in .gz"
+                    );
+                }
+            }
             if let Ok(cleared_quiet) = store_boot.clear_legacy_auto_quiet_incidents(now) {
                 if cleared_quiet > 0 {
                     tracing::info!(

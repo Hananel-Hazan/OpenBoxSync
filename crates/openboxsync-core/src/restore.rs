@@ -1,21 +1,25 @@
 use crate::box_api::{BoxApiClient, BoxApiError, BoxEntry};
 use crate::db::{NewSyncRoot, StateStore, SyncMode};
-use crate::platform::{rel_path_to_local_path, to_os_fs_path};
+use crate::platform::{rel_path_to_local_path, rename_with_lock_retry, to_os_fs_path};
 use crate::reconciler::CancelSignal;
+use crate::safe_namemap::BackupContentEncoding;
 use crate::split_backup::{
     download_and_parse_box_split_manifest, is_split_artifact_filename, is_split_backup_folder_name,
     restore_split_backup_from_box_manifest, split_folder_name_for, SplitBackupError,
     SplitBackupManifest, SPLIT_BACKUP_FOLDER_SUFFIX, SPLIT_BACKUP_MANIFEST_NAME,
 };
 use crate::transfers::{
-    compute_file_sha1, compute_file_sha256_streaming, download_file_resumable, DownloadRequest,
-    TransferError, DEFAULT_HASH_BUFFER_BYTES,
+    compute_file_sha1, compute_file_sha256_streaming, download_file_resumable,
+    parse_rfc3339_to_system_time, DownloadRequest, FastSha1, TransferError,
+    DEFAULT_HASH_BUFFER_BYTES,
 };
+use flate2::read::GzDecoder;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
+use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::io;
+use std::io::{self, BufReader, Read as StdRead, Write as StdWrite};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -90,6 +94,8 @@ pub struct RestoreReport {
     #[serde(default)]
     pub split_backups_restored: usize,
     #[serde(default)]
+    pub wrapped_files_restored: usize,
+    #[serde(default)]
     pub split_backups_skipped_incomplete: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -100,13 +106,25 @@ pub struct RestoreReport {
     pub failures: Vec<RestoreFailure>,
 }
 
+/// Content-encoding metadata decoded from `.openboxsync-namemap.json` for a Box edge security
+/// filter (WAF) wrapped backup file (e.g., standard `gzip`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedContentWrapper {
+    pub encoding: BackupContentEncoding,
+    pub original_size: Option<u64>,
+    pub original_sha256: Option<String>,
+    pub original_sha1: Option<String>,
+}
+
 /// A single active Box child item decoded by a [`BackupFolderNameDecoder`], carrying the logical
-/// local filename to restore under and an optional fallback warning.
+/// local filename to restore under, an optional fallback warning, and optional content-wrapper
+/// metadata for transparent decompression on restore.
 #[derive(Debug, Clone)]
 pub struct DecodedFolderChild {
     pub box_entry: BoxEntry,
     pub logical_name: String,
     pub fallback_warning: Option<String>,
+    pub content_wrapper: Option<DecodedContentWrapper>,
 }
 
 /// Extension point allowing backup-only folder name-mapping decoders to rewrite logical child
@@ -146,6 +164,7 @@ impl BackupFolderNameDecoder for PassthroughFolderNameDecoder {
                     box_entry,
                     logical_name,
                     fallback_warning: None,
+                    content_wrapper: None,
                 }
             })
             .collect();
@@ -160,11 +179,250 @@ enum RestoreFileSource {
         etag: Option<String>,
         content_modified_at: Option<String>,
     },
+    WrappedGzipFile {
+        compressed_size: u64,
+        compressed_sha1: Option<String>,
+        etag: Option<String>,
+        content_modified_at: Option<String>,
+        original_size: Option<u64>,
+        original_sha256: Option<String>,
+        original_sha1: Option<String>,
+    },
     SplitBackup {
         split_folder_id: String,
         manifest: Box<SplitBackupManifest>,
         part_box_ids: HashMap<String, String>,
     },
+}
+
+fn build_restore_file_spec(
+    entry: BoxEntry,
+    rel_path: String,
+    content_wrapper: Option<DecodedContentWrapper>,
+) -> RestoreFileSpec {
+    let mtime = entry.content_modified_at.or(entry.modified_at);
+    let box_size = entry.size.unwrap_or(0);
+    if let Some(wrapper) = content_wrapper {
+        match wrapper.encoding {
+            BackupContentEncoding::Gzip => {
+                return RestoreFileSpec {
+                    box_id: entry.id,
+                    rel_path,
+                    size: wrapper.original_size.unwrap_or(box_size),
+                    source: RestoreFileSource::WrappedGzipFile {
+                        compressed_size: box_size,
+                        compressed_sha1: entry.sha1,
+                        etag: entry.etag,
+                        content_modified_at: mtime,
+                        original_size: wrapper.original_size,
+                        original_sha256: wrapper.original_sha256,
+                        original_sha1: wrapper.original_sha1,
+                    },
+                };
+            }
+        }
+    }
+    RestoreFileSpec {
+        box_id: entry.id,
+        rel_path,
+        size: box_size,
+        source: RestoreFileSource::DirectFile {
+            sha1: entry.sha1,
+            etag: entry.etag,
+            content_modified_at: mtime,
+        },
+    }
+}
+
+struct RestoreTempFileGuard(Option<PathBuf>);
+
+impl RestoreTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0
+            .as_deref()
+            .expect("temp file guard path accessed after disarm")
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.0
+            .take()
+            .expect("temp file guard disarmed more than once")
+    }
+}
+
+impl Drop for RestoreTempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(to_os_fs_path(&p));
+        }
+    }
+}
+
+struct WrappedGzipRestoreParams<'a> {
+    ephemeral_root_id: i64,
+    box_file_id: &'a str,
+    rel_path: &'a str,
+    target_path: &'a Path,
+    compressed_size: u64,
+    compressed_sha1: Option<&'a str>,
+    etag: Option<&'a str>,
+    content_modified_at: Option<&'a str>,
+    original_size: Option<u64>,
+    original_sha256: Option<&'a str>,
+    original_sha1: Option<&'a str>,
+    cancel: Option<CancelSignal>,
+}
+
+async fn restore_wrapped_gzip_file(
+    client: &BoxApiClient,
+    store: &StateStore,
+    params: WrappedGzipRestoreParams<'_>,
+) -> Result<u64, TransferError> {
+    check_restore_cancelled(params.cancel.as_ref())?;
+    let parent = params
+        .target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(to_os_fs_path(parent)).await?;
+
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let gz_tmp_path = parent.join(format!(".openboxsync-restore-{nonce}.gz.tmp"));
+    let out_tmp_path = parent.join(format!(".openboxsync-restore-{nonce}.out.tmp"));
+    let gz_guard = RestoreTempFileGuard::new(gz_tmp_path.clone());
+
+    let req = DownloadRequest {
+        sync_root_id: params.ephemeral_root_id,
+        box_file_id: params.box_file_id,
+        rel_path: params.rel_path,
+        target_path: gz_guard.path(),
+        expected_etag: params.etag,
+        expected_sha1: params.compressed_sha1,
+        expected_size: Some(params.compressed_size),
+        content_modified_at: None,
+    };
+    if let Some(ref sig) = params.cancel {
+        tokio::select! {
+            biased;
+            _ = sig.cancelled() => {
+                return Err(TransferError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "restore cancelled",
+                )));
+            }
+            res = download_file_resumable(client, store, &req) => {
+                res?;
+            }
+        }
+    } else {
+        download_file_resumable(client, store, &req).await?;
+    }
+
+    let target_owned = params.target_path.to_path_buf();
+    let expected_size = params.original_size;
+    let expected_sha256 = params.original_sha256.map(str::to_string);
+    let expected_sha1 = params.original_sha1.map(str::to_string);
+    let mtime_owned = params.content_modified_at.map(str::to_string);
+    let compressed_size = params.compressed_size;
+    let cancel_bg = params.cancel.clone();
+
+    let decompressed_bytes = tokio::task::spawn_blocking(move || -> Result<u64, TransferError> {
+        let _gz_cleanup = gz_guard;
+        let mut out_guard = RestoreTempFileGuard::new(out_tmp_path.clone());
+        let src_file = std::fs::File::open(to_os_fs_path(_gz_cleanup.path()))?;
+        let mut decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, src_file));
+
+        let max_allowed = expected_size.unwrap_or_else(|| {
+            compressed_size
+                .saturating_mul(1024)
+                .max(256 * 1024 * 1024)
+        });
+
+        let mut sha256_ctx = ring_digest::Context::new(&ring_digest::SHA256);
+        let mut sha1_ctx = FastSha1::new();
+        let mut total_written: u64 = 0;
+
+        {
+            let mut dst_file = std::fs::File::create(to_os_fs_path(out_guard.path()))?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if cancel_bg.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                    return Err(TransferError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "restore cancelled",
+                    )));
+                }
+                let n = decoder.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total_written = total_written.saturating_add(n as u64);
+                if total_written > max_allowed {
+                    return Err(TransferError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "gzip backup payload expanded past allowed ceiling ({total_written} > {max_allowed} bytes)"
+                        ),
+                    )));
+                }
+                sha256_ctx.update(&buf[..n]);
+                sha1_ctx.update(&buf[..n]);
+                dst_file.write_all(&buf[..n])?;
+            }
+            dst_file.flush()?;
+            if let Some(ref ts) = mtime_owned {
+                if let Some(sys_time) = parse_rfc3339_to_system_time(ts) {
+                    let _ = dst_file.set_modified(sys_time);
+                }
+            }
+            // Drop `dst_file` before rename so Windows never hits ERROR_SHARING_VIOLATION.
+        }
+
+        if let Some(exp_sz) = expected_size {
+            if total_written != exp_sz {
+                return Err(TransferError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "decompressed backup size mismatch (got {total_written} bytes, expected {exp_sz})"
+                    ),
+                )));
+            }
+        }
+        if let Some(ref exp_s256) = expected_sha256 {
+            let actual = hex::encode(sha256_ctx.finish().as_ref());
+            if !actual.eq_ignore_ascii_case(exp_s256) {
+                return Err(TransferError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "decompressed backup SHA-256 mismatch (got {actual}, expected {exp_s256})"
+                    ),
+                )));
+            }
+        }
+        if let Some(ref exp_s1) = expected_sha1 {
+            let actual = hex::encode(sha1_ctx.finalize().as_ref());
+            if !actual.eq_ignore_ascii_case(exp_s1) {
+                return Err(TransferError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "decompressed backup SHA-1 mismatch (got {actual}, expected {exp_s1})"
+                    ),
+                )));
+            }
+        }
+
+        rename_with_lock_retry(out_guard.path(), &target_owned)?;
+        let _ = out_guard.disarm();
+        Ok(total_written)
+    })
+    .await
+    .map_err(|e| TransferError::Io(io::Error::other(format!("restore gunzip task failed: {e}"))))??;
+
+    Ok(decompressed_bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -646,16 +904,11 @@ pub async fn execute_verified_restore_with_decoder(
                     }
                 }
                 "file" if is_last => {
-                    files.push(RestoreFileSpec {
-                        box_id: entry.id,
-                        rel_path: next_rel,
-                        size: entry.size.unwrap_or(0),
-                        source: RestoreFileSource::DirectFile {
-                            sha1: entry.sha1,
-                            etag: entry.etag,
-                            content_modified_at: entry.content_modified_at.or(entry.modified_at),
-                        },
-                    });
+                    files.push(build_restore_file_spec(
+                        entry,
+                        next_rel,
+                        child.content_wrapper,
+                    ));
                 }
                 _ => {
                     return Err(TransferError::Io(io::Error::new(
@@ -854,16 +1107,11 @@ pub async fn execute_verified_restore_with_decoder(
                     }
                 }
                 "file" => {
-                    files.push(RestoreFileSpec {
-                        box_id: entry.id,
+                    files.push(build_restore_file_spec(
+                        entry,
                         rel_path,
-                        size: entry.size.unwrap_or(0),
-                        source: RestoreFileSource::DirectFile {
-                            sha1: entry.sha1,
-                            etag: entry.etag,
-                            content_modified_at: entry.content_modified_at.or(entry.modified_at),
-                        },
-                    });
+                        child.content_wrapper,
+                    ));
                 }
                 _ => {}
             }
@@ -941,7 +1189,11 @@ pub async fn execute_verified_restore_with_decoder(
         VerifyMissing(String, u64),
         VerifyMismatched(String),
         PlannedDryRun(u64),
-        Downloaded { bytes: u64, is_split: bool },
+        Downloaded {
+            bytes: u64,
+            is_split: bool,
+            is_wrapped: bool,
+        },
         Cancelled,
         Failed(RestoreFailure),
     }
@@ -1000,6 +1252,43 @@ pub async fn execute_verified_restore_with_decoder(
                                     }
                                     None => true,
                                 },
+                                RestoreFileSource::WrappedGzipFile {
+                                    original_size,
+                                    original_sha256,
+                                    original_sha1,
+                                    ..
+                                } => {
+                                    if let Some(exp_sz) = original_size {
+                                        if meta.len() != *exp_sz {
+                                            false
+                                        } else if let Some(exp_s256) = original_sha256.as_deref() {
+                                            compute_file_sha256_streaming(
+                                                &target_path,
+                                                DEFAULT_HASH_BUFFER_BYTES,
+                                            )
+                                            .await
+                                            .map(|(hex_sha256, sz)| {
+                                                sz == *exp_sz
+                                                    && hex_sha256.eq_ignore_ascii_case(exp_s256)
+                                            })
+                                            .unwrap_or(false)
+                                        } else if let Some(exp_s1) = original_sha1.as_deref() {
+                                            compute_file_sha1(
+                                                &target_path,
+                                                DEFAULT_HASH_BUFFER_BYTES,
+                                            )
+                                            .await
+                                            .map(|(hex_sha1, _, _)| {
+                                                hex_sha1.eq_ignore_ascii_case(exp_s1)
+                                            })
+                                            .unwrap_or(false)
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
                                 RestoreFileSource::SplitBackup { manifest, .. } => {
                                     compute_file_sha256_streaming(
                                         &target_path,
@@ -1069,6 +1358,7 @@ pub async fn execute_verified_restore_with_decoder(
                             Ok(dl) => FileRestoreResult::Downloaded {
                                 bytes: dl.size,
                                 is_split: false,
+                                is_wrapped: false,
                             },
                             Err(err) => FileRestoreResult::Failed(RestoreFailure {
                                 rel_path: spec.rel_path,
@@ -1077,6 +1367,48 @@ pub async fn execute_verified_restore_with_decoder(
                             }),
                         }
                     }
+                    RestoreFileSource::WrappedGzipFile {
+                        compressed_size,
+                        compressed_sha1,
+                        etag,
+                        content_modified_at,
+                        original_size,
+                        original_sha256,
+                        original_sha1,
+                    } => match restore_wrapped_gzip_file(
+                        &client_c,
+                        &store_c,
+                        WrappedGzipRestoreParams {
+                            ephemeral_root_id,
+                            box_file_id: &spec.box_id,
+                            rel_path: &spec.rel_path,
+                            target_path: &target_path,
+                            compressed_size,
+                            compressed_sha1: compressed_sha1.as_deref(),
+                            etag: etag.as_deref(),
+                            content_modified_at: content_modified_at.as_deref(),
+                            original_size,
+                            original_sha256: original_sha256.as_deref(),
+                            original_sha1: original_sha1.as_deref(),
+                            cancel: cancel_c.clone(),
+                        },
+                    )
+                    .await
+                    {
+                        Ok(restored_bytes) => FileRestoreResult::Downloaded {
+                            bytes: restored_bytes,
+                            is_split: false,
+                            is_wrapped: true,
+                        },
+                        Err(TransferError::Io(ref e)) if e.kind() == io::ErrorKind::Interrupted => {
+                            FileRestoreResult::Cancelled
+                        }
+                        Err(err) => FileRestoreResult::Failed(RestoreFailure {
+                            rel_path: spec.rel_path,
+                            box_id: spec.box_id,
+                            error: err.to_string(),
+                        }),
+                    },
                     RestoreFileSource::SplitBackup {
                         split_folder_id,
                         manifest,
@@ -1094,6 +1426,7 @@ pub async fn execute_verified_restore_with_decoder(
                         Ok(restored_bytes) => FileRestoreResult::Downloaded {
                             bytes: restored_bytes,
                             is_split: true,
+                            is_wrapped: false,
                         },
                         Err(SplitBackupError::Cancelled) => FileRestoreResult::Cancelled,
                         Err(err) => FileRestoreResult::Failed(RestoreFailure {
@@ -1148,11 +1481,18 @@ pub async fn execute_verified_restore_with_decoder(
                 report.files_to_download += 1;
                 report.bytes_planned = report.bytes_planned.saturating_add(sz);
             }
-            FileRestoreResult::Downloaded { bytes, is_split } => {
+            FileRestoreResult::Downloaded {
+                bytes,
+                is_split,
+                is_wrapped,
+            } => {
                 report.files_to_download += 1;
                 report.files_downloaded += 1;
                 if is_split {
                     report.split_backups_restored += 1;
+                }
+                if is_wrapped {
+                    report.wrapped_files_restored += 1;
                 }
                 report.bytes_planned = report.bytes_planned.saturating_add(bytes);
                 report.bytes_downloaded = report.bytes_downloaded.saturating_add(bytes);
@@ -2116,6 +2456,7 @@ mod tests {
                             box_entry,
                             logical_name,
                             fallback_warning,
+                            content_wrapper: None,
                         }
                     })
                     .collect();
@@ -2269,6 +2610,10 @@ mod tests {
                 item_type: ItemType::Folder,
                 reason: NameMapReason::InvalidName,
                 sha256_tag: sha256_name_tag(stitched_orig),
+                content_encoding: None,
+                original_size: None,
+                original_sha256: None,
+                original_sha1: None,
             },
         );
         nm_entries.insert(
@@ -2278,6 +2623,10 @@ mod tests {
                 item_type: ItemType::File,
                 reason: NameMapReason::InvalidName,
                 sha256_tag: sha256_name_tag(nl_orig),
+                content_encoding: None,
+                original_size: None,
+                original_sha256: None,
+                original_sha1: None,
             },
         );
         nm_entries.insert(
@@ -2287,6 +2636,10 @@ mod tests {
                 item_type: ItemType::File,
                 reason: NameMapReason::CaseCollision,
                 sha256_tag: sha256_name_tag(svd_lower_orig),
+                content_encoding: None,
+                original_size: None,
+                original_sha256: None,
+                original_sha1: None,
             },
         );
         nm_entries.insert(
@@ -2296,6 +2649,10 @@ mod tests {
                 item_type: ItemType::File,
                 reason: NameMapReason::InvalidName,
                 sha256_tag: sha256_name_tag(split_orig),
+                content_encoding: None,
+                original_size: None,
+                original_sha256: None,
+                original_sha1: None,
             },
         );
         let namemap_bytes =
@@ -2584,6 +2941,10 @@ mod tests {
                     item_type: ItemType::File,
                     reason: NameMapReason::InvalidName,
                     sha256_tag: "deadbeef".to_string(),
+                    content_encoding: None,
+                    original_size: None,
+                    original_sha256: None,
+                    original_sha1: None,
                 },
             );
         }
@@ -2744,6 +3105,10 @@ mod tests {
                     item_type: kind,
                     reason,
                     sha256_tag: sha256_name_tag(orig),
+                    content_encoding: None,
+                    original_size: None,
+                    original_sha256: None,
+                    original_sha1: None,
                 },
             );
         }
@@ -2953,6 +3318,10 @@ mod tests {
                 item_type: ItemType::Folder,
                 reason: NameMapReason::InvalidName,
                 sha256_tag: sha256_name_tag("docs"),
+                content_encoding: None,
+                original_size: None,
+                original_sha256: None,
+                original_sha1: None,
             },
         );
         nm_entries.insert(
@@ -2962,6 +3331,10 @@ mod tests {
                 item_type: ItemType::File,
                 reason: NameMapReason::InvalidName,
                 sha256_tag: sha256_name_tag("legit .bin"),
+                content_encoding: None,
+                original_size: None,
+                original_sha256: None,
+                original_sha1: None,
             },
         );
         let namemap_bytes = serde_json::to_vec(&BackupNameMapManifest::new(nm_entries)).unwrap();
@@ -3099,5 +3472,152 @@ mod tests {
         assert!(!target_dir.join("legit .bin").exists());
         assert_eq!(fs::read(target_dir.join(&split_base)).unwrap(), p_split);
         assert!(rep.warnings.iter().any(|w| w.contains("disagrees with")));
+    }
+
+    #[tokio::test]
+    async fn test_restore_wrapped_gzip_verify_tamper_and_windows_fallback_strips_gz() {
+        use crate::db::ItemType;
+        use crate::safe_namemap::{
+            encode_safe_waf_gzip_box_name, sha256_name_tag, wrapped_gzip_fallback_name,
+            BackupContentEncoding, BackupNameMapEntry, BackupNameMapFolderDecoder,
+            BackupNameMapManifest, NameMapReason, BACKUP_NAMEMAP_FILENAME,
+        };
+        use flate2::{Compression, GzBuilder};
+        use std::collections::{BTreeMap, HashSet};
+        use std::io::Write as _;
+
+        let server = MockServer::start().await;
+
+        let ok_plain = b"package main\n// case \".php\": prefix(\"<?php\", \"// \", \"?>\")\n";
+        let mut gz_enc = GzBuilder::new()
+            .mtime(0)
+            .write(Vec::new(), Compression::default());
+        gz_enc.write_all(ok_plain).unwrap();
+        let ok_gz = gz_enc.finish().unwrap();
+
+        let bad_hash_plain = b"tampered-payload";
+        let mut gz_bad = GzBuilder::new()
+            .mtime(0)
+            .write(Vec::new(), Compression::default());
+        gz_bad.write_all(bad_hash_plain).unwrap();
+        let bad_gz = gz_bad.finish().unwrap();
+
+        let win_orig = "bad:name.php";
+        let ok_box = encode_safe_waf_gzip_box_name(win_orig, &HashSet::new());
+        let bad_box = encode_safe_waf_gzip_box_name("tampered.go", &HashSet::new());
+
+        let mut nm = BTreeMap::new();
+        nm.insert(
+            ok_box.clone(),
+            BackupNameMapEntry {
+                original_name: win_orig.to_string(),
+                item_type: ItemType::File,
+                reason: NameMapReason::SecurityFilter,
+                sha256_tag: sha256_name_tag(win_orig),
+                content_encoding: Some(BackupContentEncoding::Gzip),
+                original_size: Some(ok_plain.len() as u64),
+                original_sha256: Some(hex::encode(
+                    ring_digest::digest(&ring_digest::SHA256, ok_plain).as_ref(),
+                )),
+                original_sha1: Some(hex::encode(Sha1::digest(ok_plain))),
+            },
+        );
+        nm.insert(
+            bad_box.clone(),
+            BackupNameMapEntry {
+                original_name: "tampered.go".to_string(),
+                item_type: ItemType::File,
+                reason: NameMapReason::SecurityFilter,
+                sha256_tag: sha256_name_tag("tampered.go"),
+                content_encoding: Some(BackupContentEncoding::Gzip),
+                original_size: Some(bad_hash_plain.len() as u64),
+                original_sha256: Some("0".repeat(64)), // intentionally wrong SHA-256!
+                original_sha1: None,
+            },
+        );
+        let nm_bytes = serde_json::to_vec(&BackupNameMapManifest::new(nm)).unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/root-waf/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 3,
+                "entries": [
+                    { "type": "file", "id": "f-nm", "name": BACKUP_NAMEMAP_FILENAME, "size": nm_bytes.len(), "item_status": "active" },
+                    { "type": "file", "id": "f-ok", "name": ok_box, "size": ok_gz.len(), "sha1": hex::encode(Sha1::digest(&ok_gz)), "item_status": "active" },
+                    { "type": "file", "id": "f-bad", "name": bad_box, "size": bad_gz.len(), "sha1": hex::encode(Sha1::digest(&bad_gz)), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        for (fid, data) in [
+            ("f-nm", nm_bytes.as_slice()),
+            ("f-ok", ok_gz.as_slice()),
+            ("f-bad", bad_gz.as_slice()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/2.0/files/{fid}/content")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(data.to_vec()))
+                .mount(&server)
+                .await;
+        }
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                ..BoxApiConfig::default()
+            },
+        )
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let target_dir = tmp.path().join("win_waf_restore");
+
+        let win_decoder = BackupNameMapFolderDecoder {
+            case_insensitive_fs: true,
+            windows_rules: true,
+        };
+        let rep = execute_verified_restore_with_decoder(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-waf".to_string(),
+                target_dir: target_dir.clone(),
+                prefix: None,
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+            &win_decoder,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rep.wrapped_files_restored, 1);
+        assert_eq!(rep.files_downloaded, 1);
+        assert_eq!(rep.files_failed, 1);
+        assert!(rep.failures[0].error.contains("SHA-256 mismatch"));
+
+        // Windows fallback stripped `.gz` so the decompressed plaintext has no misleading `.gz` suffix!
+        let expected_fallback = wrapped_gzip_fallback_name(&ok_box);
+        assert!(!expected_fallback.ends_with(".gz"));
+        assert_eq!(
+            fs::read(target_dir.join(expected_fallback)).unwrap(),
+            ok_plain
+        );
+        assert!(!target_dir.join("tampered.go").exists());
+
+        // Zero lingering temp files left behind even after the SHA-256 failure.
+        let leftover_temps: Vec<_> = fs::read_dir(&target_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "lingering temp files: {leftover_temps:?}"
+        );
     }
 }

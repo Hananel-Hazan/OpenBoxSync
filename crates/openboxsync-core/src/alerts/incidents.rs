@@ -823,9 +823,9 @@ pub fn compose_alert_email_message_with_mode(
             emitted_specific = true;
         }
         if has_reason("403 Security Filter") {
-            body.push_str(
-                "- Box security filter block (403): Box edge security filter blocked the file (permanent skip); ignore or repackage locally\n",
-            );
+            body.push_str(&format!(
+                "- Box security filter block (403): Box edge security filter blocked the file; ignore/repackage locally, or on backup roots enable `{admin_cmd} roots set-name-policy <ROOT> safe-map` for automatic reversible `.gz` backup wrapping\n"
+            ));
             emitted_specific = true;
         }
         if has_reason("409 Name Conflict") {
@@ -1522,10 +1522,12 @@ mod tests {
         assert!(!body_ro.contains("security filter"));
         assert!(!body_ro.contains("set-name-policy"));
 
-        // 6. 403 Security Filter — MUST NOT print backslash/case-collision hint!
+        // 6. 403 Security Filter — recommends safe-map `.gz` wrapping for backup roots without
+        //    printing misleading backslash/case-collision hints!
         let body_waf = compose_for("Examples: [403 Security Filter] vendor/licenseok/main.go");
         assert!(body_waf.contains("Box edge security filter blocked the file"));
-        assert!(!body_waf.contains("set-name-policy"));
+        assert!(body_waf.contains("roots set-name-policy <ROOT> safe-map"));
+        assert!(body_waf.contains(".gz"));
         assert!(!body_waf.contains("case-colliding"));
         assert!(!body_waf.contains("backslashes"));
 

@@ -2,7 +2,7 @@ use crate::box_api::{BoxApiClient, BoxApiError, BoxEntry};
 use crate::db::{DbError, ItemType, StateStore};
 use crate::platform::{validate_box_item_name, validate_windows_component_name};
 use crate::reconciler::CancelSignal;
-use crate::restore::{BackupFolderNameDecoder, DecodedFolderChild};
+use crate::restore::{BackupFolderNameDecoder, DecodedContentWrapper, DecodedFolderChild};
 use crate::split_backup::is_split_backup_folder_name;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,8 @@ pub const MAX_BACKUP_NAMEMAP_BYTES: usize = 16 * 1024 * 1024;
 const BOX_MAX_FILENAME_CHARS: usize = 255;
 const SAFE_MAX_FILENAME_BYTES: usize = 255;
 const OBS_NAME_MARKER: &str = ".obs-name-";
+const OBS_WAF_MARKER: &str = ".obs-waf-";
+const OBS_WAF_GZIP_EXT: &str = ".gz";
 
 /// Per-root Box-incompatible filename handling policy for `BackupUploadOnly` roots (persisted in
 /// SQLite `meta` under `incompatible_name_policy:<root_id>`).
@@ -42,9 +44,11 @@ pub enum IncompatibleNamePolicy {
     #[default]
     Skip,
     /// Opt-in `BackupUploadOnly` mode: map Box-incompatible names and losing case-only sibling
-    /// collisions deterministically to Box-safe names (`<stem>.obs-name-<8hex>[.<ext>]`) and
-    /// record exact original names in the parent Box folder's `.openboxsync-namemap.json` sidecar
-    /// for 100% SQLite-independent disaster recovery via `openboxsync restore`.
+    /// collisions deterministically to Box-safe names (`<stem>.obs-name-<8hex>[.<ext>]`), and
+    /// transparently wrap Box edge security-filter (`403` HTML WAF) blocked backup files in
+    /// standard gzip (`<name>.obs-waf-<8hex>.gz`), recording exact original names and integrity
+    /// metadata in the parent Box folder's `.openboxsync-namemap.json` sidecar for 100%
+    /// SQLite-independent disaster recovery via `openboxsync restore`.
     SafeMap,
 }
 
@@ -83,12 +87,13 @@ impl IncompatibleNamePolicy {
     }
 }
 
-/// Reason a local backup item was mapped to a Box-safe name.
+/// Reason a local backup item was mapped to a Box-safe name (or content-wrapped).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NameMapReason {
     InvalidName,
     CaseCollision,
+    SecurityFilter,
 }
 
 impl NameMapReason {
@@ -97,6 +102,7 @@ impl NameMapReason {
         match self {
             Self::InvalidName => "invalid_name",
             Self::CaseCollision => "case_collision",
+            Self::SecurityFilter => "security_filter",
         }
     }
 
@@ -110,6 +116,30 @@ impl NameMapReason {
     }
 }
 
+/// Reversible content encoding applied strictly to `BackupUploadOnly` files blocked by Box's edge
+/// upload security filter (WAF HTTP `403` HTML response).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupContentEncoding {
+    Gzip,
+}
+
+impl BackupContentEncoding {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gzip" => Some(Self::Gzip),
+            _ => None,
+        }
+    }
+}
+
 /// One mapped child entry inside a Box folder's `.openboxsync-namemap.json` sidecar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupNameMapEntry {
@@ -117,6 +147,19 @@ pub struct BackupNameMapEntry {
     pub item_type: ItemType,
     pub reason: NameMapReason,
     pub sha256_tag: String,
+    /// Optional reversible content encoding (e.g., `"gzip"`) when a `BackupUploadOnly` file's raw
+    /// payload triggered Box's edge upload security filter. Omitted for normal name-mapped items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_encoding: Option<BackupContentEncoding>,
+    /// Original uncompressed byte length when `content_encoding` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_size: Option<u64>,
+    /// Lowercase hex SHA-256 of the original uncompressed file when `content_encoding` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sha256: Option<String>,
+    /// Lowercase hex SHA-1 of the original uncompressed file when `content_encoding` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sha1: Option<String>,
 }
 
 /// Versioned `.openboxsync-namemap.json` (`schema_version: 1`) sidecar placed **only** inside a
@@ -193,6 +236,27 @@ impl BackupNameMapManifest {
                     entry.sha256_tag
                 )));
             }
+            if entry.content_encoding.is_some() {
+                if entry.item_type != ItemType::File {
+                    return Err(SafeNameMapError::InvalidManifest(format!(
+                        "content_encoding is only valid for files (got folder for '{box_name}')"
+                    )));
+                }
+                if let Some(ref s256) = entry.original_sha256 {
+                    if s256.len() != 64 || !s256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(SafeNameMapError::InvalidManifest(format!(
+                            "invalid original_sha256 '{s256}' for box_name '{box_name}'"
+                        )));
+                    }
+                }
+                if let Some(ref s1) = entry.original_sha1 {
+                    if s1.len() != 40 || !s1.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(SafeNameMapError::InvalidManifest(format!(
+                            "invalid original_sha1 '{s1}' for box_name '{box_name}'"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -249,6 +313,7 @@ fn sanitize_char_for_safe_box_name(c: char) -> char {
     let code = c as u32;
     if code <= 0x1F
         || code == 0x7F
+        || code > 0xFFFF
         || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
     {
         '_'
@@ -266,6 +331,7 @@ fn sanitize_ext(raw_ext: &str) -> Option<String> {
         let code = c as u32;
         code <= 0x20
             || code == 0x7F
+            || code > 0xFFFF
             || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
     }) {
         return None;
@@ -376,6 +442,55 @@ pub fn encode_safe_box_name(
     unreachable!("unbounded collision disambiguation loop always terminates")
 }
 
+/// Deterministically encodes a `BackupUploadOnly` filename whose raw content triggered Box's edge
+/// security filter (WAF `403` HTML) into a Box-valid, BMP-safe, Windows-NTFS-safe `.gz` filename
+/// of the form `<sanitized_name>.obs-waf-<8hex>[-N].gz` so both `openboxsync restore` and manual
+/// `gunzip` users immediately recognize the original file and compression format.
+pub fn encode_safe_waf_gzip_box_name(
+    raw_name: &str,
+    existing_lower_set: &HashSet<String>,
+) -> String {
+    let tag = sha256_name_tag(raw_name);
+    let clean_stem = sanitize_stem(raw_name);
+    for attempt in 1u64.. {
+        let disambig = if attempt == 1 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let suffix = format!("{OBS_WAF_MARKER}{tag}{disambig}{OBS_WAF_GZIP_EXT}");
+        let suffix_chars = suffix.chars().count();
+        let suffix_bytes = suffix.len();
+        let max_stem_chars = BOX_MAX_FILENAME_CHARS.saturating_sub(suffix_chars).max(1);
+        let max_stem_bytes = SAFE_MAX_FILENAME_BYTES.saturating_sub(suffix_bytes).max(1);
+        let truncated = truncate_stem_to_budget(&clean_stem, max_stem_chars, max_stem_bytes);
+        let stem_fit = ensure_not_windows_reserved_stem(&truncated, max_stem_chars, max_stem_bytes);
+        let candidate = format!("{stem_fit}{suffix}");
+        let cand_lower = candidate.to_lowercase();
+        if candidate.chars().count() <= BOX_MAX_FILENAME_CHARS
+            && candidate.len() <= SAFE_MAX_FILENAME_BYTES
+            && !existing_lower_set.contains(&cand_lower)
+            && !is_reserved_namemap_filename(&candidate)
+            && !is_split_backup_folder_name(&candidate)
+            && validate_box_item_name(&candidate).is_ok()
+            && validate_windows_component_name(&candidate).is_ok()
+        {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded collision disambiguation loop always terminates")
+}
+
+/// Returns the fallback filename stem for a gzip-wrapped Box entry (stripping the `.gz` transport
+/// extension when non-empty so decompressed fallback restores do not carry a misleading `.gz`).
+#[inline]
+pub fn wrapped_gzip_fallback_name(box_name: &str) -> &str {
+    box_name
+        .strip_suffix(OBS_WAF_GZIP_EXT)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(box_name)
+}
+
 /// Persisted SQLite `meta` key tracking parent Box folders whose `.openboxsync-namemap.json`
 /// sidecar still needs a crash-recovery flush (`""` / absent when clean -> 0 bytes overhead).
 pub fn pending_namemap_parents_meta_key(sync_root_id: i64) -> String {
@@ -459,7 +574,7 @@ pub enum SidecarSyncOutcome {
 }
 
 /// Builds the expected [`BackupNameMapManifest`] entries for `(sync_root_id, parent_box_id)` from
-/// SQLite `tracked_items` (composing cleanly with `split_backups` when a mapped file is also split).
+/// SQLite `tracked_items` (composing cleanly with `split_backups` and `wrapped_backup_items`).
 pub fn build_expected_namemap_entries(
     store: &StateStore,
     sync_root_id: i64,
@@ -470,29 +585,61 @@ pub fn build_expected_namemap_entries(
         && store
             .has_split_backups_for_root(sync_root_id)
             .unwrap_or(false);
+    let check_wrapped = !mapped_items.is_empty()
+        && store
+            .has_wrapped_backups_for_root(sync_root_id)
+            .unwrap_or(false);
     let mut entries = BTreeMap::new();
     for item in mapped_items {
         let Some(mapped_base) = item.remote_name.as_deref() else {
             continue;
         };
-        let box_child_name = if check_splits && item.item_type == ItemType::File {
-            if let Some(split_rec) = store.get_split_backup_by_folder_id(&item.box_id)? {
-                split_rec.split_folder_name
+        let wrapped_opt = if check_wrapped && item.item_type == ItemType::File {
+            store.get_wrapped_backup_by_box_id(&item.box_id)?
+        } else {
+            None
+        };
+        let box_child_name =
+            if check_splits && item.item_type == ItemType::File && wrapped_opt.is_none() {
+                if let Some(split_rec) = store.get_split_backup_by_folder_id(&item.box_id)? {
+                    split_rec.split_folder_name
+                } else {
+                    mapped_base.to_string()
+                }
             } else {
                 mapped_base.to_string()
-            }
+            };
+        if let Some(wrapped) = wrapped_opt {
+            let encoding = BackupContentEncoding::parse(&wrapped.content_encoding)
+                .unwrap_or(BackupContentEncoding::Gzip);
+            entries.insert(
+                box_child_name,
+                BackupNameMapEntry {
+                    original_name: item.name.clone(),
+                    item_type: item.item_type,
+                    reason: NameMapReason::SecurityFilter,
+                    sha256_tag: sha256_name_tag(&item.name),
+                    content_encoding: Some(encoding),
+                    original_size: Some(wrapped.original_size),
+                    original_sha256: Some(wrapped.original_sha256),
+                    original_sha1: wrapped.original_sha1.or(item.sha1),
+                },
+            );
         } else {
-            mapped_base.to_string()
-        };
-        entries.insert(
-            box_child_name,
-            BackupNameMapEntry {
-                original_name: item.name.clone(),
-                item_type: item.item_type,
-                reason: NameMapReason::classify_local_name(&item.name),
-                sha256_tag: sha256_name_tag(&item.name),
-            },
-        );
+            entries.insert(
+                box_child_name,
+                BackupNameMapEntry {
+                    original_name: item.name.clone(),
+                    item_type: item.item_type,
+                    reason: NameMapReason::classify_local_name(&item.name),
+                    sha256_tag: sha256_name_tag(&item.name),
+                    content_encoding: None,
+                    original_size: None,
+                    original_sha256: None,
+                    original_sha1: None,
+                },
+            );
+        }
     }
     Ok(entries)
 }
@@ -598,12 +745,26 @@ fn merge_active_existing_namemap_entries(
         // Preserve valid mappings for items that are still active on Box (e.g. `KeepOnBox`
         // archival deletes, `.boxignore`d already-backed-up items, or multi-host backups), while
         // still pruning items that were actually deleted or renamed away on Box.
+        let wrapper_valid =
+            match entry.content_encoding {
+                None => true,
+                Some(_) => {
+                    entry.item_type == ItemType::File
+                        && entry.original_sha256.as_deref().is_none_or(|s| {
+                            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        && entry.original_sha1.as_deref().is_none_or(|s| {
+                            s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                }
+            };
         if active_child_names_lower.contains(&box_name.to_lowercase())
             && validate_box_item_name(box_name).is_ok()
             && !is_reserved_namemap_filename(box_name)
             && !is_traversal_unsafe_name(&entry.original_name)
             && entry.sha256_tag.len() == 8
             && entry.sha256_tag.bytes().all(|b| b.is_ascii_hexdigit())
+            && wrapper_valid
         {
             merged.insert(box_name.clone(), entry.clone());
         }
@@ -869,6 +1030,7 @@ impl BackupFolderNameDecoder for BackupNameMapFolderDecoder {
                         box_entry,
                         logical_name,
                         fallback_warning: None,
+                        content_wrapper: None,
                     }
                 })
                 .collect();
@@ -896,6 +1058,7 @@ impl BackupFolderNameDecoder for BackupNameMapFolderDecoder {
                             box_entry,
                             logical_name,
                             fallback_warning: None,
+                            content_wrapper: None,
                         }
                     })
                     .collect();
@@ -953,19 +1116,11 @@ pub fn decode_folder_children_with_manifest(
         std::collections::HashMap::new();
 
     for entry in &active_non_sidecar {
-        let is_mapped = manifest.entries.contains_key(&entry.name)
-            || lower_index.contains_key(&entry.name.to_lowercase());
-        if !is_mapped {
-            claimed_keys.insert(restore_collision_key(&entry.name, case_insensitive_fs));
-            if entry.item_type == "folder" {
-                if let Some(stem) = entry
-                    .name
-                    .strip_suffix(crate::split_backup::SPLIT_BACKUP_FOLDER_SUFFIX)
-                {
-                    claimed_keys.insert(restore_collision_key(stem, case_insensitive_fs));
-                }
-            }
-        } else {
+        let mapped_opt = manifest
+            .entries
+            .get(&entry.name)
+            .or_else(|| lower_index.get(&entry.name.to_lowercase()).copied());
+        if let Some(mapped) = mapped_opt {
             let box_key = restore_collision_key(&entry.name, case_insensitive_fs);
             *reserved_fallback_counts.entry(box_key).or_insert(0) += 1;
             if entry.item_type == "folder" {
@@ -975,6 +1130,22 @@ pub fn decode_folder_children_with_manifest(
                 {
                     let stem_key = restore_collision_key(stem, case_insensitive_fs);
                     *reserved_fallback_counts.entry(stem_key).or_insert(0) += 1;
+                }
+            } else if entry.item_type == "file" && mapped.content_encoding.is_some() {
+                let unwrapped_stem = wrapped_gzip_fallback_name(&entry.name);
+                if unwrapped_stem != entry.name {
+                    let stem_key = restore_collision_key(unwrapped_stem, case_insensitive_fs);
+                    *reserved_fallback_counts.entry(stem_key).or_insert(0) += 1;
+                }
+            }
+        } else {
+            claimed_keys.insert(restore_collision_key(&entry.name, case_insensitive_fs));
+            if entry.item_type == "folder" {
+                if let Some(stem) = entry
+                    .name
+                    .strip_suffix(crate::split_backup::SPLIT_BACKUP_FOLDER_SUFFIX)
+                {
+                    claimed_keys.insert(restore_collision_key(stem, case_insensitive_fs));
                 }
             }
         }
@@ -993,8 +1164,29 @@ pub fn decode_folder_children_with_manifest(
                 box_entry,
                 logical_name,
                 fallback_warning: None,
+                content_wrapper: None,
             });
             continue;
+        };
+
+        let content_wrapper = match mapped.content_encoding {
+            Some(encoding) => {
+                if box_entry.item_type != "file" || mapped.item_type != ItemType::File {
+                    warnings.push(format!(
+                        "ignoring invalid content_encoding on non-file Box entry '{}' in {BACKUP_NAMEMAP_FILENAME}",
+                        box_entry.name
+                    ));
+                    None
+                } else {
+                    Some(DecodedContentWrapper {
+                        encoding,
+                        original_size: mapped.original_size,
+                        original_sha256: mapped.original_sha256.clone(),
+                        original_sha1: mapped.original_sha1.clone(),
+                    })
+                }
+            }
+            None => None,
         };
 
         if is_traversal_unsafe_name(&mapped.original_name) {
@@ -1007,17 +1199,21 @@ pub fn decode_folder_children_with_manifest(
                 box_entry,
                 logical_name: mapped.original_name.clone(),
                 fallback_warning: None,
+                content_wrapper: None,
             });
             continue;
         }
 
         let is_split_folder =
             box_entry.item_type == "folder" && is_split_backup_folder_name(&box_entry.name);
+        let is_wrapped_file = content_wrapper.is_some();
         let fallback_stem = if is_split_folder {
             box_entry
                 .name
                 .strip_suffix(crate::split_backup::SPLIT_BACKUP_FOLDER_SUFFIX)
                 .unwrap_or(&box_entry.name)
+        } else if is_wrapped_file {
+            wrapped_gzip_fallback_name(&box_entry.name)
         } else {
             box_entry.name.as_str()
         };
@@ -1028,7 +1224,10 @@ pub fn decode_folder_children_with_manifest(
         let orig_key = restore_collision_key(&mapped.original_name, case_insensitive_fs);
         let steals_other_fallback = reserved_fallback_counts.get(&orig_key).is_some_and(|&cnt| {
             let own_count = usize::from(orig_key == self_box_key)
-                + usize::from(is_split_folder && orig_key == self_stem_key);
+                + usize::from(
+                    (is_split_folder || (is_wrapped_file && fallback_stem != box_entry.name))
+                        && orig_key == self_stem_key,
+                );
             cnt > own_count
         });
         let collides = claimed_keys.contains(&orig_key) || steals_other_fallback;
@@ -1039,6 +1238,7 @@ pub fn decode_folder_children_with_manifest(
                 box_entry,
                 logical_name: mapped.original_name.clone(),
                 fallback_warning: None,
+                content_wrapper,
             });
         } else if is_split_folder {
             if claimed_keys.contains(&self_stem_key) || claimed_keys.contains(&self_box_key) {
@@ -1050,6 +1250,7 @@ pub fn decode_folder_children_with_manifest(
                     box_entry,
                     logical_name: String::new(),
                     fallback_warning: None,
+                    content_wrapper: None,
                 });
                 continue;
             }
@@ -1073,10 +1274,16 @@ pub fn decode_folder_children_with_manifest(
                 box_entry,
                 logical_name,
                 fallback_warning: Some(warn),
+                content_wrapper: None,
             });
         } else {
-            let fallback = box_entry.name.clone();
-            if claimed_keys.contains(&self_box_key) {
+            let fallback = if is_wrapped_file {
+                fallback_stem.to_string()
+            } else {
+                box_entry.name.clone()
+            };
+            let fallback_key = restore_collision_key(&fallback, case_insensitive_fs);
+            if claimed_keys.contains(&fallback_key) {
                 warnings.push(format!(
                     "rejecting colliding {BACKUP_NAMEMAP_FILENAME} entry for '{}': fallback target '{fallback}' is already claimed",
                     box_entry.name
@@ -1085,10 +1292,11 @@ pub fn decode_folder_children_with_manifest(
                     box_entry,
                     logical_name: String::new(),
                     fallback_warning: None,
+                    content_wrapper: None,
                 });
                 continue;
             }
-            claimed_keys.insert(self_box_key);
+            claimed_keys.insert(fallback_key);
             let reason_phrase = if collides {
                 if case_insensitive_fs {
                     "conflicts case-insensitively with a sibling on this filesystem"
@@ -1106,6 +1314,7 @@ pub fn decode_folder_children_with_manifest(
                 box_entry,
                 logical_name: fallback,
                 fallback_warning: Some(warn),
+                content_wrapper,
             });
         }
     }
@@ -1185,6 +1394,10 @@ mod tests {
             item_type,
             reason: NameMapReason::classify_local_name(original_name),
             sha256_tag: sha256_name_tag(original_name),
+            content_encoding: None,
+            original_size: None,
+            original_sha256: None,
+            original_sha1: None,
         }
     }
 
@@ -1282,6 +1495,36 @@ mod tests {
         assert!(encode_safe_box_name(&long_cases[1], ItemType::File, &empty).ends_with(".txt"));
         assert!(encode_safe_box_name(&long_cases[2], ItemType::File, &empty).ends_with(".tar"));
         assert!(encode_safe_box_name(&long_cases[3], ItemType::File, &empty).ends_with(".png"));
+
+        // 4b. Non-BMP 4-byte emoji stems and extensions + WAF gzip wrapped names.
+        for emoji_raw in [
+            "report_\u{1F9EA}.pdf",
+            "\u{1F9EA}.\u{1F9EA}",
+            "lab_\u{1F525}",
+        ] {
+            let mapped = encode_safe_box_name(emoji_raw, ItemType::File, &empty);
+            assert!(validate_box_item_name(&mapped).is_ok());
+            assert!(validate_windows_component_name(&mapped).is_ok());
+            assert!(!mapped.chars().any(|c| (c as u32) > 0xFFFF));
+
+            let waf_gz = encode_safe_waf_gzip_box_name(emoji_raw, &empty);
+            assert!(waf_gz.ends_with(".gz"));
+            assert!(waf_gz.contains(".obs-waf-"));
+            assert!(validate_box_item_name(&waf_gz).is_ok());
+            assert!(validate_windows_component_name(&waf_gz).is_ok());
+        }
+        let main_go_gz = encode_safe_waf_gzip_box_name("main.go", &empty);
+        assert!(main_go_gz.starts_with("main.go.obs-waf-"));
+        assert!(main_go_gz.ends_with(".gz"));
+        let mut taken = HashSet::new();
+        taken.insert(main_go_gz.to_lowercase());
+        let main_go_gz_2 = encode_safe_waf_gzip_box_name("main.go", &taken);
+        assert!(main_go_gz_2.ends_with("-2.gz"));
+        assert_ne!(main_go_gz, main_go_gz_2);
+        assert_eq!(
+            wrapped_gzip_fallback_name(&main_go_gz),
+            main_go_gz.strip_suffix(".gz").unwrap()
+        );
 
         // 5. Dots, Windows reserved device names, and Windows forbidden chars.
         let special_cases = [
@@ -1453,6 +1696,10 @@ mod tests {
                     item_type: ItemType::File,
                     reason: NameMapReason::InvalidName,
                     sha256_tag: "deadbeef".to_string(),
+                    content_encoding: None,
+                    original_size: None,
+                    original_sha256: None,
+                    original_sha1: None,
                 },
             );
         }

@@ -3,14 +3,15 @@ use super::context::{
 };
 use super::error_policy::{is_equal_or_under_any_prefix_ci, record_upload_rejection};
 use super::namemap_ops::{
-    reserved_namemap_conflict_message, resolve_backup_target_remote_name, BackupRemoteNameLookup,
+    collect_parent_sibling_box_names_lower, reserved_namemap_conflict_message,
+    resolve_backup_target_remote_name, BackupRemoteNameLookup,
 };
 use crate::reconciler::planner::{
     is_equal_or_under_any_prefix, is_strict_descendant_of, normalize_local_rel_path, parent_rel_of,
 };
 use crate::reconciler::scanner::check_windows_incompatible_remote_path;
 use crate::reconciler::*;
-use crate::safe_namemap::is_reserved_namemap_filename;
+use crate::safe_namemap::{encode_safe_box_name, is_reserved_namemap_filename};
 
 pub(crate) fn resolve_parent_box_id(
     rel_path: &str,
@@ -322,7 +323,7 @@ impl SyncEngine {
         }
 
         let anc_parent_rel = parent_rel_of(accum);
-        let anc_remote_name = if ctx.root.sync_mode == SyncMode::BackupUploadOnly
+        let mut anc_remote_name = if ctx.root.sync_mode == SyncMode::BackupUploadOnly
             && (ctx.name_policy.is_safe_map() || validate_box_item_name(segment).is_err())
         {
             match resolve_backup_target_remote_name(
@@ -337,6 +338,7 @@ impl SyncEngine {
                     exclude_box_id: None,
                     existing_local_name: None,
                     existing_remote_name: None,
+                    existing_remote_encoding: None,
                     name_policy: ctx.name_policy,
                 },
             ) {
@@ -463,22 +465,77 @@ impl SyncEngine {
                 ref message,
                 ..
             })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-                let warn_msg = format!(
-                    "Cannot create folder '{accum}': Box rejected the folder name (HTTP 400 {code}: {message}). Rename the local folder to sync."
-                );
-                record_rejected_folder_creation(
-                    &self.store,
-                    ctx,
-                    accum.to_string(),
-                    anc_mtime_ns,
-                    UploadRejectionReason::NameConflict,
-                    "name_conflict",
-                    warn_msg,
-                )?;
-                return Ok(ParentBoxResolution::RejectedParent {
-                    ancestor_prefix: accum.to_string(),
-                    reason: UploadRejectionReason::NameConflict,
-                });
+                if ctx.root.sync_mode == SyncMode::BackupUploadOnly
+                    && ctx.name_policy.is_safe_map()
+                    && anc_remote_name.is_none()
+                {
+                    let siblings = collect_parent_sibling_box_names_lower(
+                        &self.store,
+                        root_id,
+                        ctx.root_dir,
+                        current_parent,
+                        anc_parent_rel,
+                        Some(segment),
+                        None,
+                    );
+                    let safe_seg = encode_safe_box_name(segment, ItemType::Folder, &siblings);
+                    match await_cancellable_api(
+                        ctx.cancel,
+                        create_or_adopt_remote_folder(&self.client, current_parent, &safe_seg),
+                    )
+                    .await
+                    {
+                        Ok(entry) => {
+                            anc_remote_name = Some(safe_seg);
+                            entry
+                        }
+                        Err(ReconcileError::Api(BoxApiError::Api {
+                            status: 400,
+                            code: Some(ref retry_code),
+                            ref message,
+                            ..
+                        })) if matches!(
+                            retry_code.as_str(),
+                            "item_name_too_long" | "item_name_invalid"
+                        ) =>
+                        {
+                            let warn_msg = format!(
+                                "Cannot create folder '{accum}': Box rejected even the safe-mapped folder name (HTTP 400 {retry_code}: {message}). Rename the local folder to sync."
+                            );
+                            record_rejected_folder_creation(
+                                &self.store,
+                                ctx,
+                                accum.to_string(),
+                                anc_mtime_ns,
+                                UploadRejectionReason::InvalidName,
+                                "invalid_name",
+                                warn_msg,
+                            )?;
+                            return Ok(ParentBoxResolution::RejectedParent {
+                                ancestor_prefix: accum.to_string(),
+                                reason: UploadRejectionReason::InvalidName,
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    let warn_msg = format!(
+                        "Cannot create folder '{accum}': Box rejected the folder name (HTTP 400 {code}: {message}). Rename the local folder to sync."
+                    );
+                    record_rejected_folder_creation(
+                        &self.store,
+                        ctx,
+                        accum.to_string(),
+                        anc_mtime_ns,
+                        UploadRejectionReason::InvalidName,
+                        "invalid_name",
+                        warn_msg,
+                    )?;
+                    return Ok(ParentBoxResolution::RejectedParent {
+                        ancestor_prefix: accum.to_string(),
+                        reason: UploadRejectionReason::InvalidName,
+                    });
+                }
             }
             Err(err) => return Err(err),
         };
@@ -1034,18 +1091,109 @@ impl SyncEngine {
                     ref message,
                     ..
                 }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-                    let warn_msg = format!(
-                        "Cannot create folder '{rel_path}': Box rejected the folder name (HTTP 400 {code}: {message}). Rename the local folder to sync."
-                    );
-                    record_rejected_folder_creation(
-                        &self.store,
-                        ctx,
-                        rel_path,
-                        local.mtime_ns,
-                        UploadRejectionReason::NameConflict,
-                        "name_conflict",
-                        warn_msg,
-                    )?;
+                    if ctx.root.sync_mode == SyncMode::BackupUploadOnly
+                        && ctx.name_policy.is_safe_map()
+                        && local.remote_name.is_none()
+                    {
+                        let p_rel = parent_rel_of(&rel_path);
+                        let siblings = collect_parent_sibling_box_names_lower(
+                            &self.store,
+                            ctx.root.id,
+                            ctx.root_dir,
+                            &parent_id,
+                            p_rel,
+                            Some(&local.name),
+                            None,
+                        );
+                        let safe_name =
+                            encode_safe_box_name(&local.name, ItemType::Folder, &siblings);
+                        match await_cancellable_api(
+                            ctx.cancel,
+                            create_or_adopt_remote_folder(&self.client, &parent_id, &safe_name),
+                        )
+                        .await
+                        {
+                            Ok(entry) => {
+                                let mut mapped_local = local;
+                                mapped_local.remote_name = Some(safe_name);
+                                if ctx.existing_rejected_folder_rels.remove(&rel_path) {
+                                    let _ =
+                                        self.store.delete_rejected_upload(ctx.root.id, &rel_path);
+                                }
+                                ctx.folder_id_map.insert(rel_path.clone(), entry.id.clone());
+                                let tracked = tracked_from_box_entry(
+                                    ctx.root.id,
+                                    &entry,
+                                    &rel_path,
+                                    Some(&mapped_local),
+                                    None,
+                                    Some(&parent_id),
+                                );
+                                ctx.dirty_namemap_parents.mark(
+                                    &self.store,
+                                    parent_id.clone(),
+                                    p_rel.to_string(),
+                                );
+                                pending_tracked_batch.push(tracked);
+                                ctx.actions_executed += 1;
+                                if pending_tracked_batch.len() >= FOLDER_CREATE_DB_BATCH_SIZE {
+                                    self.store
+                                        .bulk_upsert_tracked_items(&pending_tracked_batch)?;
+                                    pending_tracked_batch.clear();
+                                }
+                            }
+                            Err(ReconcileError::Cancelled) => {
+                                if !pending_tracked_batch.is_empty() {
+                                    self.store
+                                        .bulk_upsert_tracked_items(&pending_tracked_batch)?;
+                                }
+                                return Err(ReconcileError::Cancelled);
+                            }
+                            Err(ReconcileError::Api(BoxApiError::Api {
+                                status: 400,
+                                code: Some(ref retry_code),
+                                ref message,
+                                ..
+                            })) if matches!(
+                                retry_code.as_str(),
+                                "item_name_too_long" | "item_name_invalid"
+                            ) =>
+                            {
+                                let warn_msg = format!(
+                                    "Cannot create folder '{rel_path}': Box rejected even the safe-mapped folder name (HTTP 400 {retry_code}: {message}). Rename the local folder to sync."
+                                );
+                                record_rejected_folder_creation(
+                                    &self.store,
+                                    ctx,
+                                    rel_path,
+                                    local.mtime_ns,
+                                    UploadRejectionReason::InvalidName,
+                                    "invalid_name",
+                                    warn_msg,
+                                )?;
+                            }
+                            Err(err) => {
+                                if !pending_tracked_batch.is_empty() {
+                                    self.store
+                                        .bulk_upsert_tracked_items(&pending_tracked_batch)?;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        let warn_msg = format!(
+                            "Cannot create folder '{rel_path}': Box rejected the folder name (HTTP 400 {code}: {message}). Rename the local folder to sync."
+                        );
+                        record_rejected_folder_creation(
+                            &self.store,
+                            ctx,
+                            rel_path,
+                            local.mtime_ns,
+                            UploadRejectionReason::InvalidName,
+                            "invalid_name",
+                            warn_msg,
+                        )?;
+                    }
                 }
                 Err(BoxApiError::Cancelled) => {
                     if !pending_tracked_batch.is_empty() {

@@ -91,6 +91,10 @@ pub const BOX_EDGE_WAF_BLOCKED_CODE: &str = "box_edge_waf_blocked";
 /// Canonical sanitized user-facing description for Box edge/WAF HTTP `403` HTML responses.
 pub const BOX_EDGE_WAF_BLOCKED_MESSAGE: &str = "Blocked by Box upload security filter (edge HTTP 403 HTML response; file content or name triggered a firewall rule, not a folder permission error)";
 
+/// Canonical sanitized description when a Box edge/WAF HTTP `403` HTML block persists even after
+/// opt-in `BackupUploadOnly` gzip backup wrapping (prevents infinite wrap-retry loops).
+pub const BOX_EDGE_WAF_BLOCKED_AFTER_WRAP_MESSAGE: &str = "Blocked by Box upload security filter even after gzip backup wrapping (edge HTTP 403 HTML response; permanent skip)";
+
 fn looks_like_html_error_body(body: &str) -> bool {
     let trimmed = body.trim_start();
     let prefix = crate::truncate_utf8(trimmed, 64).to_ascii_lowercase();
@@ -112,6 +116,13 @@ pub fn is_waf_upload_rejection_message(message: &str) -> bool {
     lower.contains("upload security filter")
         || lower.contains(BOX_EDGE_WAF_BLOCKED_CODE)
         || is_legacy_html_error_message(message)
+}
+
+/// Returns `true` when a Box edge/WAF upload block already failed even after opt-in gzip backup
+/// wrapping, so startup/policy sweeps must not clear and re-attempt it endlessly.
+pub fn is_waf_upload_rejection_after_wrap_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    is_waf_upload_rejection_message(message) && lower.contains("after gzip backup wrapping")
 }
 
 fn sanitize_non_json_error_body(status: StatusCode, body: &str) -> (Option<String>, String) {
@@ -5088,8 +5099,18 @@ mod tests {
     fn test_validate_box_item_name_enforces_universal_box_rules() {
         assert!(validate_box_item_name("normal_file.txt").is_ok());
         assert!(validate_box_item_name("a:b?c.txt").is_ok());
+        assert!(validate_box_item_name("bmp_\u{2713}.txt").is_ok());
 
-        for bad in ["", ".", "..", "a/b", "a\\b", "bad\x07.txt", "trailing "] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "bad\x07.txt",
+            "trailing ",
+            "emoji_\u{1F9EA}.txt",
+        ] {
             match validate_box_item_name(bad) {
                 Err(BoxApiError::Api {
                     status: 400,

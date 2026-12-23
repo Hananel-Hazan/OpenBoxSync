@@ -23,6 +23,36 @@ pub(super) struct ParentListingFetchRequest<'a> {
     pub(super) progress: Option<&'a SyncProgressCallback>,
 }
 
+pub(super) fn remote_snapshot_for_verified_tracked_file(
+    store: &StateStore,
+    root_has_wrapped: bool,
+    entry: &BoxEntry,
+    tracked: &TrackedItem,
+) -> Result<RemoteSnapshotEntry, ReconcileError> {
+    if root_has_wrapped
+        && store
+            .get_wrapped_backup_by_box_id(&tracked.box_id)?
+            .is_some()
+    {
+        let mut snap = remote_snapshot_from_entry(
+            entry,
+            &tracked.rel_path,
+            tracked.size.max(0) as u64,
+            tracked.sha1.clone(),
+        );
+        snap.name = tracked.name.clone();
+        snap.size = tracked.size.max(0) as u64;
+        snap.sha1 = tracked.sha1.clone();
+        return Ok(snap);
+    }
+    Ok(remote_snapshot_from_entry(
+        entry,
+        &tracked.rel_path,
+        entry.size.unwrap_or(0),
+        entry.sha1.clone(),
+    ))
+}
+
 impl SyncEngine {
     async fn probe_split_files_step3b(
         &self,
@@ -175,6 +205,7 @@ impl SyncEngine {
         &self,
         singleton_files: Vec<&TrackedItem>,
         remote_by_id: &mut HashMap<String, RemoteSnapshotEntry>,
+        root_has_wrapped: bool,
         allow_full_fallback: bool,
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
@@ -250,15 +281,13 @@ impl SyncEngine {
                                 return Ok(true);
                             }
                         } else {
-                            remote_by_id.insert(
-                                entry.id.clone(),
-                                remote_snapshot_from_entry(
-                                    &entry,
-                                    &tracked.rel_path,
-                                    entry.size.unwrap_or(0),
-                                    entry.sha1.clone(),
-                                ),
-                            );
+                            let snap = remote_snapshot_for_verified_tracked_file(
+                                &self.store,
+                                root_has_wrapped,
+                                &entry,
+                                tracked,
+                            )?;
+                            remote_by_id.insert(entry.id.clone(), snap);
                         }
                     }
                 }
@@ -300,6 +329,11 @@ impl SyncEngine {
             && self
                 .store
                 .has_split_backups_for_root(root.id)
+                .unwrap_or(false);
+        let root_has_wrapped = root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_wrapped_backups_for_root(root.id)
                 .unwrap_or(false);
 
         let present_local_file_rels: HashSet<&str> = if root.sync_mode == SyncMode::BackupUploadOnly
@@ -423,15 +457,13 @@ impl SyncEngine {
                             return Ok(true);
                         }
                     } else {
-                        remote_by_id.insert(
-                            entry.id.clone(),
-                            remote_snapshot_from_entry(
-                                entry,
-                                &tracked.rel_path,
-                                entry.size.unwrap_or(0),
-                                entry.sha1.clone(),
-                            ),
-                        );
+                        let snap = remote_snapshot_for_verified_tracked_file(
+                            &self.store,
+                            root_has_wrapped,
+                            entry,
+                            tracked,
+                        )?;
+                        remote_by_id.insert(entry.id.clone(), snap);
                     }
                 }
                 continue;
@@ -446,6 +478,7 @@ impl SyncEngine {
                 .verify_singleton_files_step3b(
                     singleton_files,
                     remote_by_id,
+                    root_has_wrapped,
                     allow_full_fallback,
                     cancel,
                     progress,

@@ -632,4 +632,16 @@ CREATE TABLE IF NOT EXISTS split_backups (
 );
 
 CREATE INDEX IF NOT EXISTS idx_split_backups_folder_id ON split_backups(split_folder_box_id);
+
+CREATE TABLE IF NOT EXISTS wrapped_backup_items (
+    box_id           TEXT PRIMARY KEY NOT NULL REFERENCES tracked_items(box_id) ON DELETE CASCADE,
+    sync_root_id     INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    content_encoding TEXT NOT NULL CHECK (content_encoding IN ('gzip')),
+    original_size    INTEGER NOT NULL DEFAULT 0,
+    original_sha256  TEXT NOT NULL,
+    original_sha1    TEXT,
+    updated_at       TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wrapped_backup_items_root ON wrapped_backup_items(sync_root_id);
 ";

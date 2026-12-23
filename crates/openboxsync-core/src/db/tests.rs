@@ -2537,3 +2537,153 @@ fn test_collect_sqlite_diagnostic_stats_and_empty_prefix_boxignore_rejected_swee
         .unwrap();
     assert!(!store.may_have_pending_alert_work());
 }
+
+#[test]
+fn test_wrapped_backups_cascade_hint_and_legacy_waf_safemap_sweep() {
+    use crate::box_api::{BOX_EDGE_WAF_BLOCKED_AFTER_WRAP_MESSAGE, BOX_EDGE_WAF_BLOCKED_MESSAGE};
+    use crate::safe_namemap::IncompatibleNamePolicy;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let root_safemap = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "box-sm".to_string(),
+            name: "safemap_root".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: tmp.path().join("safemap_root").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-sm".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    let root_skip = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "box-sk".to_string(),
+            name: "skip_root".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: tmp.path().join("skip_root").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-sk".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    store
+        .set_root_incompatible_name_policy(root_safemap.id, IncompatibleNamePolicy::SafeMap)
+        .unwrap();
+
+    // 1. Wrapped backup table + atomic hint + ON DELETE CASCADE on tracked_items delete.
+    assert!(!store.has_wrapped_backups_for_root(root_safemap.id).unwrap());
+    store
+        .upsert_tracked_item(&TrackedItem {
+            box_id: "box-waf-1".to_string(),
+            sync_root_id: root_safemap.id,
+            parent_box_id: Some("box-sm".to_string()),
+            item_type: ItemType::File,
+            rel_path: "hack/licenseok/main.go".to_string(),
+            name: "main.go".to_string(),
+            size: 4263,
+            sha1: Some("a".repeat(40)),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(12345),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: "2026-12-23T00:00:00Z".to_string(),
+            remote_name: Some("main.go.obs-waf-12345678.gz".to_string()),
+        })
+        .unwrap();
+    store
+        .upsert_wrapped_backup(&UpsertWrappedBackup {
+            box_id: "box-waf-1",
+            sync_root_id: root_safemap.id,
+            content_encoding: "gzip",
+            original_size: 4263,
+            original_sha256: &"b".repeat(64),
+            original_sha1: Some(&"a".repeat(40)),
+        })
+        .unwrap();
+    assert!(store.has_wrapped_backups_for_root(root_safemap.id).unwrap());
+    let rec = store
+        .get_wrapped_backup_by_box_id("box-waf-1")
+        .unwrap()
+        .expect("wrapped backup row must exist");
+    assert_eq!(rec.content_encoding, "gzip");
+    assert_eq!(rec.original_size, 4263);
+
+    // Deleting tracked_items row cascades to wrapped_backup_items and clears atomic hint.
+    assert!(store.delete_tracked_item("box-waf-1").unwrap());
+    assert!(!store.has_wrapped_backups_for_root(root_safemap.id).unwrap());
+    assert!(store
+        .get_wrapped_backup_by_box_id("box-waf-1")
+        .unwrap()
+        .is_none());
+
+    // 2. Startup sweep clears unwrapped WAF rejections on SafeMap roots only, preserving:
+    //    - real read-only 403 rejections
+    //    - already-failed-after-wrap WAF rejections (no retry loops!)
+    //    - WAF rejections on Skip roots
+    for (rid, rel, msg) in [
+        (
+            root_safemap.id,
+            "go/licenseok/main.go",
+            BOX_EDGE_WAF_BLOCKED_MESSAGE,
+        ),
+        (
+            root_safemap.id,
+            "go/still_blocked.bin",
+            BOX_EDGE_WAF_BLOCKED_AFTER_WRAP_MESSAGE,
+        ),
+        (
+            root_safemap.id,
+            "shared/readonly.txt",
+            "Box folder is read-only (access_denied_insufficient_permissions)",
+        ),
+        (
+            root_skip.id,
+            "skip/licenseok/main.go",
+            BOX_EDGE_WAF_BLOCKED_MESSAGE,
+        ),
+    ] {
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: rid,
+                rel_path: rel.to_string(),
+                item_type: ItemType::File,
+                size: 100,
+                mtime_ns: 999,
+                reason: UploadRejectionReason::Forbidden,
+                message: msg.to_string(),
+            })
+            .unwrap();
+    }
+
+    let swept = store
+        .clear_legacy_waf_rejections_for_safemap_roots()
+        .unwrap();
+    assert_eq!(
+        swept,
+        vec![(root_safemap.id, vec!["go/licenseok/main.go".to_string()])]
+    );
+    assert!(store
+        .get_rejected_upload(root_safemap.id, "go/licenseok/main.go")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_rejected_upload(root_safemap.id, "go/still_blocked.bin")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_rejected_upload(root_safemap.id, "shared/readonly.txt")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_rejected_upload(root_skip.id, "skip/licenseok/main.go")
+        .unwrap()
+        .is_some());
+}

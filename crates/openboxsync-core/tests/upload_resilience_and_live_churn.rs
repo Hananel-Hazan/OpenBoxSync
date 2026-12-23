@@ -2580,7 +2580,7 @@ async fn test_remote_moves_cyclic_swap_and_409_400_404_alignment() {
                 .unwrap()
                 .unwrap()
                 .reason,
-            UploadRejectionReason::NameConflict
+            UploadRejectionReason::InvalidName
         );
         assert!(
             store

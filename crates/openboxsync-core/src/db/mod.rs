@@ -5,6 +5,7 @@ pub mod ignore;
 pub mod schema;
 pub mod split_backups;
 pub mod tracked;
+pub mod wrapped_backups;
 
 pub use self::alerts::{
     format_rejection_signature, ActivityEntry, ActivityHistoryFilter, ActivityHistoryItemDto,
@@ -30,6 +31,7 @@ pub use self::split_backups::{
 pub use self::tracked::{
     DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TransferSession,
 };
+pub use self::wrapped_backups::{UpsertWrappedBackup, WrappedBackupRecord};
 
 use self::schema::{
     migrate_v1_sync_roots_if_needed, migrate_v2_lean_indexes_if_needed,
@@ -823,6 +825,7 @@ struct ProbedTableHints {
     open_alert_incidents: bool,
     split_backups: bool,
     mapped_names: bool,
+    wrapped_backups: bool,
     rejected_uploads: bool,
     pinned_items: bool,
 }
@@ -835,6 +838,7 @@ struct SharedTableHints {
     may_have_open_alert_incidents: Arc<AtomicTableNonEmptyHint>,
     may_have_split_backups: Arc<AtomicTableNonEmptyHint>,
     may_have_mapped_names: Arc<AtomicTableNonEmptyHint>,
+    may_have_wrapped_backups: Arc<AtomicTableNonEmptyHint>,
     may_have_rejected_uploads: Arc<AtomicTableNonEmptyHint>,
     may_have_pinned_items: Arc<AtomicTableNonEmptyHint>,
 }
@@ -855,6 +859,7 @@ impl SharedTableHints {
             )),
             may_have_split_backups: Arc::new(AtomicTableNonEmptyHint::new(p.split_backups)),
             may_have_mapped_names: Arc::new(AtomicTableNonEmptyHint::new(p.mapped_names)),
+            may_have_wrapped_backups: Arc::new(AtomicTableNonEmptyHint::new(p.wrapped_backups)),
             may_have_rejected_uploads: Arc::new(AtomicTableNonEmptyHint::new(p.rejected_uploads)),
             may_have_pinned_items: Arc::new(AtomicTableNonEmptyHint::new(p.pinned_items)),
         }
@@ -881,6 +886,9 @@ impl SharedTableHints {
         }
         if p.mapped_names {
             self.may_have_mapped_names.mark_non_empty();
+        }
+        if p.wrapped_backups {
+            self.may_have_wrapped_backups.mark_non_empty();
         }
         if p.rejected_uploads {
             self.may_have_rejected_uploads.mark_non_empty();
@@ -924,6 +932,7 @@ pub struct StateStore {
     pub(super) may_have_open_alert_incidents: Arc<AtomicTableNonEmptyHint>,
     pub(super) may_have_split_backups: Arc<AtomicTableNonEmptyHint>,
     pub(super) may_have_mapped_names: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_wrapped_backups: Arc<AtomicTableNonEmptyHint>,
     pub(super) may_have_rejected_uploads: Arc<AtomicTableNonEmptyHint>,
     pub(super) may_have_pinned_items: Arc<AtomicTableNonEmptyHint>,
 }
@@ -932,6 +941,11 @@ impl StateStore {
     /// Opens (or initializes) the SQLite database inside `paths.db_path()`.
     pub fn open_in_app_paths(paths: &AppPaths) -> Result<Self, DbError> {
         Self::open_in_app_paths_for_mode(paths, false)
+    }
+
+    /// Returns the parent directory of the file-backed SQLite database (`None` for in-memory DBs).
+    pub fn db_dir(&self) -> Option<&Path> {
+        self.db_path.as_deref().and_then(Path::parent)
     }
 
     /// Opens (or initializes) the SQLite database inside `paths.db_path()`, preserving `0755` on
@@ -965,6 +979,7 @@ impl StateStore {
             open_alert_incidents: false,
             split_backups: false,
             mapped_names: false,
+            wrapped_backups: false,
             rejected_uploads: false,
             pinned_items: false,
         }));
@@ -980,6 +995,7 @@ impl StateStore {
             may_have_open_alert_incidents: Arc::clone(&shared.may_have_open_alert_incidents),
             may_have_split_backups: Arc::clone(&shared.may_have_split_backups),
             may_have_mapped_names: Arc::clone(&shared.may_have_mapped_names),
+            may_have_wrapped_backups: Arc::clone(&shared.may_have_wrapped_backups),
             may_have_rejected_uploads: Arc::clone(&shared.may_have_rejected_uploads),
             may_have_pinned_items: Arc::clone(&shared.may_have_pinned_items),
             _shared_hints: shared,
@@ -1080,6 +1096,13 @@ impl StateStore {
                 |r| r.get(0),
             )
             .unwrap_or(true);
+        let has_wrapped_backups: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wrapped_backup_items LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
         let has_rejected_uploads: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM rejected_uploads LIMIT 1);",
@@ -1134,6 +1157,7 @@ impl StateStore {
                 open_alert_incidents: has_pending_alerts,
                 split_backups: has_split_backups,
                 mapped_names: has_mapped_names,
+                wrapped_backups: has_wrapped_backups,
                 rejected_uploads: has_rejected_uploads,
                 pinned_items: has_pinned_items,
             },
@@ -1165,6 +1189,7 @@ impl StateStore {
             may_have_open_alert_incidents: Arc::clone(&shared.may_have_open_alert_incidents),
             may_have_split_backups: Arc::clone(&shared.may_have_split_backups),
             may_have_mapped_names: Arc::clone(&shared.may_have_mapped_names),
+            may_have_wrapped_backups: Arc::clone(&shared.may_have_wrapped_backups),
             may_have_rejected_uploads: Arc::clone(&shared.may_have_rejected_uploads),
             may_have_pinned_items: Arc::clone(&shared.may_have_pinned_items),
             _shared_hints: shared,

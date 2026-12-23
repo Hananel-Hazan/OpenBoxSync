@@ -2667,6 +2667,9 @@ impl StateStore {
         if !any_left {
             self.may_have_mapped_names.clear_if_unchanged(token);
         }
+        if self.may_have_wrapped_backups.may_have() {
+            self.refresh_wrapped_backups_hint_under_writer_lock(conn);
+        }
     }
 }
 

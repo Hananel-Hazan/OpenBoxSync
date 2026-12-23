@@ -543,7 +543,7 @@ fn render_mount_card_backup_policies(
                 egui::SelectableLabel::new(!is_safe_map, "Skip (default)"),
             )
             .on_hover_text(
-                "Skip files and folders whose names Box rejects (trailing spaces, newlines, backslashes, > 255 chars) or mixed-case Linux siblings, and report them in Activity & Errors.",
+                "Skip files and folders whose names Box rejects (trailing spaces, emojis, newlines, backslashes, > 255 chars), mixed-case Linux siblings, or Box security-filter blocks, and report them in Activity & Errors.",
             )
             .clicked()
             && is_safe_map
@@ -556,7 +556,7 @@ fn render_mount_card_backup_policies(
                 egui::SelectableLabel::new(is_safe_map, "Safe-map"),
             )
             .on_hover_text(
-                "Map Box-forbidden filenames (trailing spaces, newlines, backslashes, > 255 chars) and mixed-case Linux siblings to Box-safe names with a per-folder .openboxsync-namemap.json sidecar restored automatically by `openboxsync restore`. Note: Box content-based 403 security filter blocks are not filename issues.",
+                "Map Box-forbidden filenames (trailing spaces, emojis, newlines, backslashes, > 255 chars) and mixed-case Linux siblings to Box-safe names, and automatically gzip-wrap Box edge security-filter (403) blocked files with a per-folder .openboxsync-namemap.json sidecar restored transparently by `openboxsync restore`.",
             )
             .clicked()
             && !is_safe_map

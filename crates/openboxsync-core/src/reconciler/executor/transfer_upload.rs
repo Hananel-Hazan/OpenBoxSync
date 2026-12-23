@@ -14,6 +14,10 @@ use super::transfer_split::{
     execute_upload_version_for_existing_split, run_split_backup_upload_action,
     ExistingSplitVersionParams, SplitReplaceTarget, SplitUploadParams,
 };
+use super::transfer_waf::{
+    is_box_waf_forbidden_error, retry_reactive_invalid_name_new_file,
+    run_waf_gzip_backup_upload_action, WafReplaceTarget, WafUploadParams,
+};
 use crate::reconciler::planner::parent_rel_of;
 use crate::reconciler::*;
 use crate::safe_namemap::is_reserved_namemap_filename;
@@ -57,6 +61,32 @@ pub(super) async fn handle_upload_retry_error(
     } = info;
     match err {
         TransferError::Api(BoxApiError::Forbidden { code, message, .. }) => {
+            if ctx.root_sync_mode == SyncMode::BackupUploadOnly
+                && ctx.name_policy.is_safe_map()
+                && is_box_waf_forbidden_error(code.as_deref(), &message)
+            {
+                let replace_target = match split_replace {
+                    SplitReplaceTarget::OldNormalFile {
+                        old_box_id,
+                        old_etag,
+                    } => WafReplaceTarget::OldNormal {
+                        old_box_id,
+                        old_etag,
+                    },
+                    _ => WafReplaceTarget::New,
+                };
+                return Box::pin(run_waf_gzip_backup_upload_action(
+                    ctx,
+                    WafUploadParams {
+                        parent_id,
+                        local: &local,
+                        local_path,
+                        mtime_rfc,
+                        replace_target,
+                    },
+                ))
+                .await;
+            }
             let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
                 .unwrap_or(local);
             let detail = format_forbidden_upload_reason(
@@ -148,6 +178,15 @@ pub(super) async fn handle_upload_retry_error(
             ref message,
             ..
         }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+            if ctx.root_sync_mode == SyncMode::BackupUploadOnly
+                && ctx.name_policy.is_safe_map()
+                && local.remote_name.is_none()
+            {
+                return Box::pin(retry_reactive_invalid_name_new_file(
+                    ctx, parent_id, &local, local_path, mtime_rfc,
+                ))
+                .await;
+            }
             let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
                 .unwrap_or(local);
             let warn_msg = format!(
@@ -160,8 +199,8 @@ pub(super) async fn handle_upload_retry_error(
                 ItemType::File,
                 snap.size,
                 snap.mtime_ns,
-                UploadRejectionReason::NameConflict,
-                "name_conflict",
+                UploadRejectionReason::InvalidName,
+                "invalid_name",
                 &warn_msg,
             )?;
             Ok(TransferOutcomeKind::UploadRejected)
@@ -584,6 +623,22 @@ pub(super) async fn execute_upload_new_file(
             })
         }
         Err(TransferError::Api(BoxApiError::Forbidden { code, message, .. })) => {
+            if ctx.root_sync_mode == SyncMode::BackupUploadOnly
+                && ctx.name_policy.is_safe_map()
+                && is_box_waf_forbidden_error(code.as_deref(), &message)
+            {
+                return Box::pin(run_waf_gzip_backup_upload_action(
+                    ctx,
+                    WafUploadParams {
+                        parent_id: &parent_id,
+                        local: &local,
+                        local_path: &local_path,
+                        mtime_rfc: mtime_rfc.as_deref(),
+                        replace_target: WafReplaceTarget::New,
+                    },
+                ))
+                .await;
+            }
             let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
                 .unwrap_or(local);
             let detail = format_forbidden_upload_reason(
@@ -696,6 +751,19 @@ pub(super) async fn execute_upload_new_file(
             ref message,
             ..
         })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+            if ctx.root_sync_mode == SyncMode::BackupUploadOnly
+                && ctx.name_policy.is_safe_map()
+                && box_name_override.is_none()
+            {
+                return Box::pin(retry_reactive_invalid_name_new_file(
+                    ctx,
+                    &parent_id,
+                    &local,
+                    &local_path,
+                    mtime_rfc.as_deref(),
+                ))
+                .await;
+            }
             let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
                 .unwrap_or(local);
             let warn_msg = format!(
@@ -708,8 +776,8 @@ pub(super) async fn execute_upload_new_file(
                 ItemType::File,
                 snap.size,
                 snap.mtime_ns,
-                UploadRejectionReason::NameConflict,
-                "name_conflict",
+                UploadRejectionReason::InvalidName,
+                "invalid_name",
                 &warn_msg,
             )?;
             Ok(TransferOutcomeKind::UploadRejected)
@@ -809,17 +877,36 @@ async fn handle_upload_version_not_found_404(
 async fn handle_upload_version_forbidden_403(
     ctx: &TransferActionContext<'_>,
     err_ctx: UploadVersionErrorContext<'_>,
+    old_etag: Option<&str>,
     code: Option<String>,
     message: String,
 ) -> Result<TransferOutcomeKind, ReconcileError> {
     let UploadVersionErrorContext {
         box_id,
+        parent_id,
         rel_path,
         local,
         local_path,
+        mtime_rfc,
         ..
     } = err_ctx;
     if ctx.root_sync_mode == SyncMode::BackupUploadOnly {
+        if ctx.name_policy.is_safe_map() && is_box_waf_forbidden_error(code.as_deref(), &message) {
+            return Box::pin(run_waf_gzip_backup_upload_action(
+                ctx,
+                WafUploadParams {
+                    parent_id: &parent_id,
+                    local: &local,
+                    local_path,
+                    mtime_rfc,
+                    replace_target: WafReplaceTarget::OldNormal {
+                        old_box_id: &box_id,
+                        old_etag,
+                    },
+                },
+            ))
+            .await;
+        }
         let snap = snapshot_single_local_with_inodes(local_path, &rel_path, ctx.trust_inodes)
             .unwrap_or(local);
         let detail =
@@ -1136,6 +1223,34 @@ pub(super) async fn execute_upload_file_version(
         .await;
     }
 
+    // Subcase A2: editing an already gzip-wrapped WAF backup file — always upload a new gzipped
+    // version to the existing `.obs-waf-*.gz` Box file even if `SafeMap` was later toggled off so
+    // raw plaintext is never written under a `.gz` Box filename.
+    if ctx.root_sync_mode == SyncMode::BackupUploadOnly
+        && ctx
+            .store
+            .has_wrapped_backups_for_root(ctx.root_id)
+            .unwrap_or(false)
+        && ctx.store.get_wrapped_backup_by_box_id(&box_id)?.is_some()
+    {
+        let eff_owned = effective_box_name.to_string();
+        return Box::pin(run_waf_gzip_backup_upload_action(
+            ctx,
+            WafUploadParams {
+                parent_id: &parent_id,
+                local: &local,
+                local_path: &local_path,
+                mtime_rfc: mtime_rfc.as_deref(),
+                replace_target: WafReplaceTarget::ExistingWrapped {
+                    box_id: &box_id,
+                    etag: etag.as_deref(),
+                    remote_name: &eff_owned,
+                },
+            },
+        ))
+        .await;
+    }
+
     // Subcase B (proactive): previously normal file grew past Box's cached single-file limit.
     if ctx.root_sync_mode == SyncMode::BackupUploadOnly
         && ctx.oversized_policy.is_split()
@@ -1251,6 +1366,7 @@ pub(super) async fn execute_upload_file_version(
                     mtime_rfc: mtime_rfc.as_deref(),
                     box_name_override: None,
                 },
+                etag.as_deref(),
                 code,
                 message,
             )
@@ -1339,8 +1455,8 @@ pub(super) async fn execute_upload_file_version(
                 ItemType::File,
                 snap.size,
                 snap.mtime_ns,
-                UploadRejectionReason::NameConflict,
-                "name_conflict",
+                UploadRejectionReason::InvalidName,
+                "invalid_name",
                 &warn_msg,
             )?;
             Ok(TransferOutcomeKind::UploadRejected)

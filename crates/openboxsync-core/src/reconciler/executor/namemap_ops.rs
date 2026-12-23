@@ -2,8 +2,9 @@ use super::error_policy::record_upload_rejection;
 use crate::reconciler::*;
 use crate::safe_namemap::{
     build_expected_namemap_entries, clear_pending_namemap_parents, encode_safe_box_name,
-    is_reserved_namemap_filename, load_pending_namemap_parents, record_pending_namemap_parents,
-    sync_box_folder_namemap, IncompatibleNamePolicy, SafeNameMapError, BACKUP_NAMEMAP_FILENAME,
+    encode_safe_waf_gzip_box_name, is_reserved_namemap_filename, load_pending_namemap_parents,
+    record_pending_namemap_parents, sync_box_folder_namemap, BackupContentEncoding,
+    IncompatibleNamePolicy, SafeNameMapError, BACKUP_NAMEMAP_FILENAME,
 };
 
 pub(super) fn reserved_namemap_conflict_message(rel_path: &str) -> String {
@@ -22,15 +23,67 @@ pub(super) struct BackupRemoteNameLookup<'a> {
     pub(super) exclude_box_id: Option<&'a str>,
     pub(super) existing_local_name: Option<&'a str>,
     pub(super) existing_remote_name: Option<&'a str>,
+    pub(super) existing_remote_encoding: Option<&'a str>,
     pub(super) name_policy: IncompatibleNamePolicy,
+}
+
+/// Collects lowercased effective Box sibling names in `(target_parent_box_id, target_parent_rel)`
+/// from both the local directory and tracked SQLite children so reactive `SafeMap` and WAF
+/// gzip-wrapped encodings never collide with any existing Box sibling.
+pub(super) fn collect_parent_sibling_box_names_lower(
+    store: &StateStore,
+    root_id: i64,
+    root_dir: &Path,
+    target_parent_box_id: &str,
+    target_parent_rel: &str,
+    exclude_local_name: Option<&str>,
+    exclude_box_id: Option<&str>,
+) -> HashSet<String> {
+    let mut sibling_box_names_lower: HashSet<String> = HashSet::new();
+    let parent_dir = if target_parent_rel.is_empty() {
+        root_dir.to_path_buf()
+    } else {
+        rel_path_to_local_path(root_dir, target_parent_rel)
+    };
+    if let Ok(rd) = fs::read_dir(to_os_fs_path(&parent_dir)) {
+        for ent in rd.flatten() {
+            let fname_os = ent.file_name();
+            let Some(sib_name) = fname_os.to_str() else {
+                continue;
+            };
+            if exclude_local_name == Some(sib_name) || is_builtin_local_ignored_name(sib_name) {
+                continue;
+            }
+            if let Ok(ft) = ent.file_type() {
+                if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+                    continue;
+                }
+            }
+            if validate_box_item_name(sib_name).is_ok() {
+                sibling_box_names_lower.insert(sib_name.to_lowercase());
+            }
+        }
+    }
+    if let Ok(tracked_siblings) =
+        store.list_direct_tracked_children(root_id, target_parent_box_id, target_parent_rel)
+    {
+        for sib in tracked_siblings {
+            if exclude_box_id.is_some_and(|ex| sib.box_id == ex) {
+                continue;
+            }
+            let eff_box = sib.remote_name.as_deref().unwrap_or(&sib.name);
+            sibling_box_names_lower.insert(eff_box.to_lowercase());
+        }
+    }
+    sibling_box_names_lower
 }
 
 /// Computes the optional Box-safe `remote_name` for creating, healing, or moving/renaming an item
 /// into `(target_parent_box_id, target_parent_rel)` on a `BackupUploadOnly` root.
 ///
 /// Returns `Ok(None)` when `local_name` is Box-valid and non-colliding, `Ok(Some(safe_name))`
-/// when safe mapping is required (or preserves `existing_remote_name` when unchanged), or
-/// `Err(reason)` when `local_name` violates Box naming rules under `IncompatibleNamePolicy::Skip`.
+/// when safe mapping (or gzip-wrapped WAF naming) is required, or `Err(reason)` when `local_name`
+/// violates Box naming rules under `IncompatibleNamePolicy::Skip`.
 pub(super) fn resolve_backup_target_remote_name(
     store: &StateStore,
     lookup: BackupRemoteNameLookup<'_>,
@@ -45,8 +98,39 @@ pub(super) fn resolve_backup_target_remote_name(
         exclude_box_id,
         existing_local_name,
         existing_remote_name,
+        existing_remote_encoding,
         name_policy,
     } = lookup;
+
+    let is_gzip_wrapped = item_type == ItemType::File
+        && existing_remote_encoding
+            .and_then(BackupContentEncoding::parse)
+            .is_some();
+    if is_gzip_wrapped {
+        let sibling_box_names_lower = collect_parent_sibling_box_names_lower(
+            store,
+            root_id,
+            root_dir,
+            target_parent_box_id,
+            target_parent_rel,
+            Some(local_name),
+            exclude_box_id,
+        );
+        if existing_local_name == Some(local_name) {
+            if let Some(prev_rn) = existing_remote_name {
+                if validate_box_item_name(prev_rn).is_ok()
+                    && !is_reserved_namemap_filename(prev_rn)
+                    && !sibling_box_names_lower.contains(&prev_rn.to_lowercase())
+                {
+                    return Ok(Some(prev_rn.to_string()));
+                }
+            }
+        }
+        return Ok(Some(encode_safe_waf_gzip_box_name(
+            local_name,
+            &sibling_box_names_lower,
+        )));
+    }
 
     let invalid_err = validate_box_item_name(local_name).err();
     if let Some(err) = invalid_err {

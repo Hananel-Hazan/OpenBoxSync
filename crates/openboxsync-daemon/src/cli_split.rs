@@ -386,7 +386,9 @@ fn apply_offline_name_policy(
             store.delete_rejected_uploads_by_reason(root.id, UploadRejectionReason::InvalidName)?;
         let cleared_case = store
             .delete_rejected_uploads_by_reason(root.id, UploadRejectionReason::CaseCollision)?;
+        let cleared_waf = store.delete_retryable_waf_rejected_uploads_for_root(root.id)?;
         cleared.extend(cleared_case);
+        cleared.extend(cleared_waf);
         if !cleared.is_empty() {
             invalidate_backup_checkpoint_for_prefixes(store, root.id, &cleared);
         }
@@ -492,7 +494,7 @@ pub async fn run_set_name_policy(
             for (root, cleared) in results {
                 let cleared_note = if cleared > 0 {
                     format!(
-                        " (cleared {cleared} previous filename/case-collision skip(s) for re-upload on next scan)"
+                        " (cleared {cleared} previous filename/case-collision/security-filter skip(s) for re-upload on next scan)"
                     )
                 } else {
                     String::new()

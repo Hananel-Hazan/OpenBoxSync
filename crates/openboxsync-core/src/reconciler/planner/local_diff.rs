@@ -1008,6 +1008,11 @@ impl SyncEngine {
         check_cancelled(cancel)?;
 
         let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
+        let root_has_wrapped = root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_wrapped_backups_for_root(root.id)
+                .unwrap_or(false);
         let mut scoped_baseline: Vec<TrackedItem> = Vec::new();
         let mut scoped_local: Vec<LocalSnapshotEntry> = Vec::new();
         let mut remote_entries: Vec<RemoteSnapshotEntry> = Vec::new();
@@ -1066,12 +1071,14 @@ impl SyncEngine {
                     {
                         Ok(entry) => {
                             if entry.item_status.as_deref().is_none_or(|s| s == "active") {
-                                remote_entries.push(remote_snapshot_from_entry(
-                                    &entry,
-                                    &bi_rel,
-                                    entry.size.unwrap_or(0),
-                                    entry.sha1.clone(),
-                                ));
+                                remote_entries.push(
+                                    super::step3b_verify::remote_snapshot_for_verified_tracked_file(
+                                        &self.store,
+                                        root_has_wrapped,
+                                        &entry,
+                                        &tracked,
+                                    )?,
+                                );
                             }
                         }
                         Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {}
@@ -1090,12 +1097,14 @@ impl SyncEngine {
                     {
                         Ok(entry) => {
                             if entry.item_status.as_deref().is_none_or(|s| s == "active") {
-                                remote_entries.push(remote_snapshot_from_entry(
-                                    &entry,
-                                    &bi_rel,
-                                    entry.size.unwrap_or(0),
-                                    entry.sha1.clone(),
-                                ));
+                                remote_entries.push(
+                                    super::step3b_verify::remote_snapshot_for_verified_tracked_file(
+                                        &self.store,
+                                        root_has_wrapped,
+                                        &entry,
+                                        &tracked,
+                                    )?,
+                                );
                             }
                         }
                         Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {}

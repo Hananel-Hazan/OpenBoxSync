@@ -13,6 +13,7 @@ mod transfer_download;
 mod transfer_ops;
 mod transfer_split;
 mod transfer_upload;
+mod transfer_waf;
 
 pub(crate) use self::context::{
     remote_snapshot_from_entry, tracked_from_box_entry, tracked_from_download,

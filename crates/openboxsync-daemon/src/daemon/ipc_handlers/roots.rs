@@ -1055,7 +1055,12 @@ impl DaemonController {
                     openboxsync_core::db::UploadRejectionReason::CaseCollision,
                 )
                 .map_err(|e| ("db_error", e.to_string()))?;
+            let cleared_waf = self
+                .store
+                .delete_retryable_waf_rejected_uploads_for_root(root.id)
+                .map_err(|e| ("db_error", e.to_string()))?;
             cleared.extend(cleared_case);
+            cleared.extend(cleared_waf);
             cleared_count = cleared.len();
             if !cleared.is_empty() {
                 invalidate_backup_checkpoint_for_prefixes(&self.store, root.id, &cleared);
@@ -1069,7 +1074,7 @@ impl DaemonController {
         self.refresh_tray().await;
         let cleared_note = if cleared_count > 0 {
             format!(
-                "; cleared {cleared_count} previous filename/case-collision skip(s) for re-upload on next scan"
+                "; cleared {cleared_count} previous filename/case-collision/security-filter skip(s) for re-upload on next scan"
             )
         } else {
             String::new()

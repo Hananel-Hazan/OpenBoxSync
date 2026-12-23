@@ -784,6 +784,87 @@ impl StateStore {
         Ok(rel_paths)
     }
 
+    /// Deletes Box edge/WAF `403 Security Filter` rejections for `sync_root_id` that have not yet
+    /// been attempted with opt-in gzip backup wrapping, returning cleared `rel_path` values.
+    /// Never removes genuine read-only folder permission (`403`) rejections or items that still
+    /// failed even after gzip backup wrapping.
+    pub fn delete_retryable_waf_rejected_uploads_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<Vec<String>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock_conn();
+        let cleared = {
+            let tx = conn.transaction()?;
+            let mut to_delete: Vec<(i64, String)> = Vec::new();
+            {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, rel_path, message FROM rejected_uploads
+                     WHERE sync_root_id = ?1 AND reason = 'forbidden';",
+                )?;
+                let mut rows = stmt.query([sync_root_id])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let rel_path: String = row.get(1)?;
+                    let message: String = row.get(2)?;
+                    if crate::box_api::is_waf_upload_rejection_message(&message)
+                        && !crate::box_api::is_waf_upload_rejection_after_wrap_message(&message)
+                    {
+                        to_delete.push((id, rel_path));
+                    }
+                }
+            }
+            if !to_delete.is_empty() {
+                let mut del = tx.prepare_cached("DELETE FROM rejected_uploads WHERE id = ?1;")?;
+                for (id, _) in &to_delete {
+                    del.execute([id])?;
+                }
+            }
+            tx.commit()?;
+            to_delete
+                .into_iter()
+                .map(|(_, rel)| rel)
+                .collect::<Vec<_>>()
+        };
+        if !cleared.is_empty() {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
+        Ok(cleared)
+    }
+
+    /// Startup self-healing sweep: for every `BackupUploadOnly` root that already has `SafeMap`
+    /// enabled, clears pre-existing unwrapped Box edge/WAF `403 Security Filter` rejections so the
+    /// next scan transparently wraps and backs them up in standard `.gz` format.
+    /// Returns `(sync_root_id, cleared_rel_paths)` pairs for selective checkpoint invalidation.
+    /// `O(1)` no-op when `rejected_uploads` is empty.
+    pub fn clear_legacy_waf_rejections_for_safemap_roots(
+        &self,
+    ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(Vec::new());
+        }
+        let roots = self.list_sync_roots()?;
+        let mut out = Vec::new();
+        for root in roots {
+            if root.sync_mode != super::SyncMode::BackupUploadOnly {
+                continue;
+            }
+            if !self
+                .get_root_incompatible_name_policy(root.id)?
+                .is_safe_map()
+            {
+                continue;
+            }
+            let cleared = self.delete_retryable_waf_rejected_uploads_for_root(root.id)?;
+            if !cleared.is_empty() {
+                out.push((root.id, cleared));
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn refresh_rejected_uploads_hint_under_writer_lock(
         &self,
         conn: &rusqlite::Connection,

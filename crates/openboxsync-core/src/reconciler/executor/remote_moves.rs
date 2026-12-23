@@ -8,12 +8,13 @@ use super::error_policy::{
 use super::folder_ops::resolve_parent_box_id;
 use super::local_moves::{remap_folder_id_map_prefix, rename_with_lock_retry_async};
 use super::namemap_ops::{
-    reserved_namemap_conflict_message, resolve_backup_target_remote_name, BackupRemoteNameLookup,
+    collect_parent_sibling_box_names_lower, reserved_namemap_conflict_message,
+    resolve_backup_target_remote_name, BackupRemoteNameLookup,
 };
 use super::transfer_ops::has_local_sibling_ci_async;
 use crate::reconciler::planner::{is_equal_or_under_any_prefix, parent_rel_of};
 use crate::reconciler::*;
-use crate::safe_namemap::is_reserved_namemap_filename;
+use crate::safe_namemap::{encode_safe_box_name, is_reserved_namemap_filename};
 use crate::split_backup::{split_folder_name_for, update_split_backup_manifest_after_rename};
 
 struct SplitMoveParams<'a> {
@@ -241,6 +242,7 @@ impl SyncEngine {
                     exclude_box_id: Some(&box_id),
                     existing_local_name: old_local_name.as_deref(),
                     existing_remote_name: old_remote_name.as_deref(),
+                    existing_remote_encoding: None,
                     name_policy: ctx.name_policy,
                 },
             ) {
@@ -582,6 +584,19 @@ impl SyncEngine {
             if target_remote_name.is_some() {
                 tracked.name = new_name;
                 tracked.remote_name = target_remote_name.clone();
+            }
+            if ctx.root.sync_mode == SyncMode::BackupUploadOnly
+                && self
+                    .store
+                    .has_wrapped_backups_for_root(ctx.root.id)
+                    .unwrap_or(false)
+            {
+                if let Some(wrapped) = self.store.get_wrapped_backup_by_box_id(&tracked.box_id)? {
+                    tracked.size = wrapped.original_size as i64;
+                    tracked.sha1 = wrapped
+                        .original_sha1
+                        .or_else(|| existing_tracked_before_move.and_then(|t| t.sha1.clone()));
+                }
             }
             self.store.upsert_tracked_item(&tracked)?;
             if old_remote_name.is_some() && target_remote_name.is_none() {
@@ -1063,6 +1078,19 @@ impl SyncEngine {
         };
 
         let target_parent_rel = parent_rel_of(&to_rel_path);
+        let existing_wrapped_encoding = if ctx.root.sync_mode == SyncMode::BackupUploadOnly
+            && item_type == ItemType::File
+            && self
+                .store
+                .has_wrapped_backups_for_root(ctx.root.id)
+                .unwrap_or(false)
+        {
+            self.store
+                .get_wrapped_backup_by_box_id(&box_id)?
+                .map(|w| w.content_encoding)
+        } else {
+            None
+        };
         let target_remote_name = if ctx.root.sync_mode == SyncMode::BackupUploadOnly {
             if let Some(ref target_parent_id) = new_parent_opt {
                 match resolve_backup_target_remote_name(
@@ -1077,6 +1105,7 @@ impl SyncEngine {
                         exclude_box_id: Some(&box_id),
                         existing_local_name: old_local_name.as_deref(),
                         existing_remote_name: old_remote_name.as_deref(),
+                        existing_remote_encoding: existing_wrapped_encoding.as_deref(),
                         name_policy: ctx.name_policy,
                     },
                 ) {
@@ -1255,6 +1284,100 @@ impl SyncEngine {
                 ref message,
                 ..
             }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+                if ctx.root.sync_mode == SyncMode::BackupUploadOnly
+                    && ctx.name_policy.is_safe_map()
+                    && target_remote_name.is_none()
+                {
+                    if let Some(new_parent_id) = new_parent_opt.as_deref() {
+                        let siblings = collect_parent_sibling_box_names_lower(
+                            &self.store,
+                            ctx.root.id,
+                            ctx.root_dir,
+                            new_parent_id,
+                            target_parent_rel,
+                            Some(&new_name),
+                            Some(&box_id),
+                        );
+                        let safe_target = encode_safe_box_name(&new_name, item_type, &siblings);
+                        let retry_res = match item_type {
+                            ItemType::File => {
+                                self.client
+                                    .move_or_rename_file(
+                                        &box_id,
+                                        Some(new_parent_id),
+                                        Some(&safe_target),
+                                        etag.as_deref(),
+                                    )
+                                    .await
+                            }
+                            ItemType::Folder => {
+                                self.client
+                                    .move_or_rename_folder(
+                                        &box_id,
+                                        Some(new_parent_id),
+                                        Some(&safe_target),
+                                        etag.as_deref(),
+                                    )
+                                    .await
+                            }
+                        };
+                        match retry_res {
+                            Ok(entry) => {
+                                if let Some(ref mut snap) = local_snap {
+                                    snap.remote_name = Some(safe_target.clone());
+                                }
+                                self.apply_remote_move_success(
+                                    ctx,
+                                    RemoteMoveSuccessParams {
+                                        entry,
+                                        box_id,
+                                        from_rel_path,
+                                        to_rel_path,
+                                        new_name,
+                                        item_type,
+                                        new_parent_id: new_parent_id.to_string(),
+                                        target_remote_name: Some(safe_target),
+                                        old_remote_name,
+                                        old_parent_box_id,
+                                        old_parent_rel,
+                                        local_snap: local_snap.as_ref(),
+                                        existing_tracked_before_move: existing_tracked_before_move
+                                            .as_ref(),
+                                    },
+                                )?;
+                                return Ok(());
+                            }
+                            Err(BoxApiError::Api {
+                                status: 400,
+                                code: Some(ref retry_code),
+                                ref message,
+                                ..
+                            }) if matches!(
+                                retry_code.as_str(),
+                                "item_name_too_long" | "item_name_invalid"
+                            ) =>
+                            {
+                                let warn_msg = format!(
+                                    "Cannot move/rename '{from_rel_path}' -> '{to_rel_path}': Box rejected even the safe-mapped target name (HTTP 400 {retry_code}: {message})."
+                                );
+                                self.record_remote_move_rejection(
+                                    ctx,
+                                    RemoteMoveRejectionInput {
+                                        box_id,
+                                        to_rel_path,
+                                        item_type,
+                                        local_snap: local_snap.as_ref(),
+                                        reason: UploadRejectionReason::InvalidName,
+                                        category: "invalid_name",
+                                        warn_msg,
+                                    },
+                                )?;
+                                return Ok(());
+                            }
+                            Err(err) => return Err(ReconcileError::Api(err)),
+                        }
+                    }
+                }
                 let warn_msg = format!(
                     "Cannot move/rename '{from_rel_path}' -> '{to_rel_path}': Box rejected the target name (HTTP 400 {code}: {message})."
                 );
@@ -1265,8 +1388,8 @@ impl SyncEngine {
                         to_rel_path,
                         item_type,
                         local_snap: local_snap.as_ref(),
-                        reason: UploadRejectionReason::NameConflict,
-                        category: "name_conflict",
+                        reason: UploadRejectionReason::InvalidName,
+                        category: "invalid_name",
                         warn_msg,
                     },
                 )?;

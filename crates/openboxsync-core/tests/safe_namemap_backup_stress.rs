@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use chrono::NaiveDate;
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::box_api::{
-    is_waf_upload_rejection_message, BoxApiClient, BoxApiConfig, BOX_EDGE_WAF_BLOCKED_MESSAGE,
+    is_waf_upload_rejection_after_wrap_message, is_waf_upload_rejection_message, BoxApiClient,
+    BoxApiConfig, BOX_EDGE_WAF_BLOCKED_MESSAGE,
 };
 use openboxsync_core::db::{
     format_utc, ItemType, NewRejectedUpload, StateStore, SyncMode, SyncRoot, SyncState,
@@ -20,9 +21,9 @@ use openboxsync_core::restore::{
     RestoreOptions,
 };
 use openboxsync_core::safe_namemap::{
-    encode_safe_box_name, is_reserved_namemap_filename, sha256_name_tag, BackupNameMapEntry,
-    BackupNameMapFolderDecoder, BackupNameMapManifest, IncompatibleNamePolicy, NameMapReason,
-    BACKUP_NAMEMAP_FILENAME,
+    encode_safe_box_name, encode_safe_waf_gzip_box_name, is_reserved_namemap_filename,
+    sha256_name_tag, BackupContentEncoding, BackupNameMapEntry, BackupNameMapFolderDecoder,
+    BackupNameMapManifest, IncompatibleNamePolicy, NameMapReason, BACKUP_NAMEMAP_FILENAME,
 };
 use openboxsync_core::split_backup::{
     is_split_backup_folder_name, split_folder_name_for, SplitBackupManifest, SplitBackupPartEntry,
@@ -212,6 +213,8 @@ struct SafeNameMapBoxState {
     files: HashMap<String, MockBoxFile>,
     sessions: HashMap<String, MockUploadSession>,
     waf_blocked_names: HashSet<String>,
+    waf_blocked_payload_substrings: Vec<Vec<u8>>,
+    server_invalid_names: HashSet<String>,
     total_requests: usize,
     namemap_api_hits: usize,
     invalid_box_name_api_hits: usize,
@@ -250,6 +253,8 @@ impl SafeNameMapBoxState {
             files: HashMap::new(),
             sessions: HashMap::new(),
             waf_blocked_names: HashSet::new(),
+            waf_blocked_payload_substrings: Vec::new(),
+            server_invalid_names: HashSet::new(),
             total_requests: 0,
             namemap_api_hits: 0,
             invalid_box_name_api_hits: 0,
@@ -438,7 +443,24 @@ impl SafeNameMapBoxState {
             .or_insert(0) += 1;
     }
 
+    fn payload_triggers_waf(&self, bytes: &[u8]) -> bool {
+        self.waf_blocked_payload_substrings.iter().any(|needle| {
+            !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle.as_slice())
+        })
+    }
+
     fn reject_if_invalid_box_name(&mut self, name: &str) -> Option<ResponseTemplate> {
+        if self.server_invalid_names.contains(name) {
+            self.invalid_box_name_api_hits += 1;
+            self.op_log
+                .push(format!("REJECT_400_SERVER_INVALID_NAME:{name:?}"));
+            return Some(ResponseTemplate::new(400).set_body_json(json!({
+                "type": "error",
+                "status": 400,
+                "code": "item_name_invalid",
+                "message": "Simulated Box server-side invalid item name"
+            })));
+        }
         if let Err(reason) = validate_box_item_name(name) {
             self.invalid_box_name_api_hits += 1;
             self.op_log
@@ -827,7 +849,7 @@ impl Respond for SafeNameMapBoxResponder {
             if is_reserved_namemap_filename(&name) {
                 st.namemap_api_hits += 1;
             }
-            if st.waf_blocked_names.contains(&name) {
+            if st.waf_blocked_names.contains(&name) || st.payload_triggers_waf(&bytes) {
                 st.op_log
                     .push(format!("WAF_403_POST_FILE:{name}:parent={parent_id}"));
                 return waf_403_html_response();
@@ -921,7 +943,7 @@ impl Respond for SafeNameMapBoxResponder {
             if is_reserved_namemap_filename(&effective_name) {
                 st.namemap_api_hits += 1;
             }
-            if st.waf_blocked_names.contains(&effective_name) {
+            if st.waf_blocked_names.contains(&effective_name) || st.payload_triggers_waf(&bytes) {
                 st.op_log
                     .push(format!("WAF_403_POST_VERSION:{effective_name}:id={fid}"));
                 return waf_403_html_response();
@@ -2726,6 +2748,10 @@ async fn test_tampered_namemap_traversal_rejection_and_windows_ntfs_fallback() {
             item_type: ItemType::File,
             reason: NameMapReason::CaseCollision,
             sha256_tag: sha256_name_tag(legit_mapped_orig),
+            content_encoding: None,
+            original_size: None,
+            original_sha256: None,
+            original_sha1: None,
         },
     );
     let mut evil_split_folder_id = String::new();
@@ -2741,6 +2767,10 @@ async fn test_tampered_namemap_traversal_rejection_and_windows_ntfs_fallback() {
                     item_type: ItemType::File,
                     reason: NameMapReason::InvalidName,
                     sha256_tag: "deadbeef".to_string(),
+                    content_encoding: None,
+                    original_size: None,
+                    original_sha256: None,
+                    original_sha1: None,
                 },
             );
             if is_split_dir {
@@ -2889,6 +2919,10 @@ async fn test_tampered_namemap_traversal_rejection_and_windows_ntfs_fallback() {
                 item_type: kind,
                 reason,
                 sha256_tag: sha256_name_tag(orig),
+                content_encoding: None,
+                original_size: None,
+                original_sha256: None,
+                original_sha1: None,
             },
         );
     }
@@ -3611,7 +3645,8 @@ async fn test_toggle_skip_safemap_waf_scope_boundary_and_preserve_tracked_items(
         .unwrap()
         .is_none());
 
-    // Even after editing waf_trigger.php so it re-attempts upload under SafeMap, it stays Forbidden (never mapped).
+    // Editing waf_trigger.php under SafeMap triggers reactive gzip backup wrapping (`uploads: 1`)
+    // into `<name>.obs-waf-<8hex>.gz` with metadata persisted in `wrapped_backup_items` and `.openboxsync-namemap.json`!
     fs::write(
         h.sync_dir.join("waf_trigger.php"),
         b"<?php echo 'waf-v2'; ?>",
@@ -3623,22 +3658,37 @@ async fn test_toggle_skip_safemap_waf_scope_boundary_and_preserve_tracked_items(
         .reconcile_local_full_disk_diff(&h.root)
         .await
         .unwrap();
-    assert!(matches!(
-        rep2b,
-        SyncRunReport::Completed {
-            uploads: 0,
-            uploads_rejected: 1,
-            ..
-        }
-    ));
-    assert_eq!(
-        h.store
-            .get_rejected_upload(h.root.id, "waf_trigger.php")
-            .unwrap()
-            .unwrap()
-            .reason,
-        UploadRejectionReason::Forbidden
+    assert!(
+        matches!(
+            rep2b,
+            SyncRunReport::Completed {
+                uploads: 1,
+                uploads_rejected: 0,
+                ..
+            }
+        ),
+        "expected SafeMap to gzip-wrap WAF-blocked file on upload, got {rep2b:?}"
     );
+    assert!(h
+        .store
+        .get_rejected_upload(h.root.id, "waf_trigger.php")
+        .unwrap()
+        .is_none());
+    let waf_tracked = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "waf_trigger.php")
+        .unwrap()
+        .expect("waf_trigger.php must now be tracked as gzip-wrapped");
+    let waf_rn = waf_tracked
+        .remote_name
+        .as_deref()
+        .expect("wrapped WAF file must carry remote_name");
+    assert!(waf_rn.contains(".obs-waf-") && waf_rn.ends_with(".gz"));
+    assert!(h
+        .store
+        .get_wrapped_backup_by_box_id(&waf_tracked.box_id)
+        .unwrap()
+        .is_some());
 
     // Toggle SafeMap -> Skip and add brand-new invalid & case-colliding files.
     h.store
@@ -3709,7 +3759,16 @@ async fn test_toggle_skip_safemap_waf_scope_boundary_and_preserve_tracked_items(
         let root_map = st
             .read_namemap_in_folder("0")
             .expect("root sidecar must stay intact after SafeMap->Skip");
-        assert_eq!(root_map.entries.len(), 2);
+        assert_eq!(root_map.entries.len(), 3);
+        let waf_entry = root_map
+            .entries
+            .get(waf_rn)
+            .expect("wrapped WAF entry must stay in sidecar after SafeMap->Skip");
+        assert_eq!(waf_entry.reason, NameMapReason::SecurityFilter);
+        assert_eq!(
+            waf_entry.content_encoding,
+            Some(BackupContentEncoding::Gzip)
+        );
     }
 
     // Brand-new invalid/colliding files rejected cleanly under Skip.
@@ -4313,6 +4372,10 @@ async fn test_namemap_sidecar_412_race_remerges_update_and_aborts_stale_trash() 
                             item_type: ItemType::File,
                             reason: NameMapReason::InvalidName,
                             sha256_tag: "cccccccc".to_string(),
+                            content_encoding: None,
+                            original_size: None,
+                            original_sha256: None,
+                            original_sha1: None,
                         },
                     );
                     st.sidecar_bytes = serde_json::to_vec_pretty(&m).unwrap();
@@ -4371,6 +4434,10 @@ async fn test_namemap_sidecar_412_race_remerges_update_and_aborts_stale_trash() 
                             item_type: ItemType::File,
                             reason: NameMapReason::InvalidName,
                             sha256_tag: "dddddddd".to_string(),
+                            content_encoding: None,
+                            original_size: None,
+                            original_sha256: None,
+                            original_sha1: None,
                         },
                     );
                     let m = BackupNameMapManifest::new(entries);
@@ -4404,6 +4471,10 @@ async fn test_namemap_sidecar_412_race_remerges_update_and_aborts_stale_trash() 
             item_type: ItemType::File,
             reason: NameMapReason::InvalidName,
             sha256_tag: "aaaaaaaa".to_string(),
+            content_encoding: None,
+            original_size: None,
+            original_sha256: None,
+            original_sha1: None,
         },
     );
     let state = Arc::new(Mutex::new(RaceSidecarState {
@@ -4446,6 +4517,10 @@ async fn test_namemap_sidecar_412_race_remerges_update_and_aborts_stale_trash() 
             item_type: ItemType::File,
             reason: NameMapReason::InvalidName,
             sha256_tag: "bbbbbbbb".to_string(),
+            content_encoding: None,
+            original_size: None,
+            original_sha256: None,
+            original_sha1: None,
         },
     );
 
@@ -4499,4 +4574,578 @@ async fn test_namemap_sidecar_412_race_remerges_update_and_aborts_stale_trash() 
             "trash must NEVER retry DELETE with etag = None"
         );
     }
+}
+
+/// 15 (Cross-Platform). End-to-End Box Edge WAF `403` HTML Gzip Backup Wrapping Lifecycle:
+///    - Simulates real Google Cloud Armor WAF blocking raw `<?php` payloads regardless of filename
+///      while accepting deterministic gzip-compressed `.obs-waf-<8hex>.gz` uploads.
+///    - Verifies:
+///      1. `Skip` mode rejects as `403 Security Filter` (never wraps).
+///      2. `SafeMap` + startup/policy sweep clears unwrapped WAF skip and transparently wraps
+///         `hack/licenseok/main.go` into `main.go.obs-waf-<8hex>.gz` with `.openboxsync-namemap.json`
+///         + `wrapped_backup_items`, followed by a 0-upload steady-state rescan.
+///      3. Existing normal file edited to contain `<?php` promotes cleanly to `.obs-waf-*.gz`
+///         and trashes the old unwrapped Box file.
+///      4. Local edit of an already-wrapped file uploads a new gzipped version directly to the same
+///         Box file ID (even after `SafeMap -> Skip`!) and updates sidecar hashes/size.
+///      5. Local move/rename of a wrapped file preserves `.obs-waf-*.gz` naming, uncompressed
+///         `tracked_items.size`/`sha1`, `wrapped_backup_items`, and updates both sidecars.
+///      6. Full SQLite-free `execute_verified_restore`, `--verify-only` (match & tamper), and
+///         `--prefix` restore exact byte-for-byte plaintext.
+///      7. Anti-loop guard: when even `.gz` triggers WAF `403`, records
+///         `BOX_EDGE_WAF_BLOCKED_AFTER_WRAP_MESSAGE` and startup sweep never retries it.
+///      8. Mirror-delete removes Box `.gz`, cascades `wrapped_backup_items` + atomic hint, and
+///         auto-trashes the empty sidecar.
+#[tokio::test]
+async fn test_waf_gzip_backup_full_lifecycle_edit_promote_move_delete_antiloop_and_restore() {
+    let tmp = TempDir::new().unwrap();
+    let h = setup_namemap_harness(&tmp, Some(5 * GIB), Some(5 * GIB), 20 * MIB).await;
+    h.store
+        .set_root_backup_delete_policy(h.root.id, BackupDeletePolicy::MirrorWithLimit(50))
+        .unwrap();
+
+    // Real Cloud Armor behavior: block ANY upload whose raw body contains `<?php`.
+    {
+        let mut st = h.state.lock().unwrap();
+        st.waf_blocked_payload_substrings.push(b"<?php".to_vec());
+    }
+
+    let hack_dir = h.sync_dir.join("hack").join("licenseok");
+    fs::create_dir_all(&hack_dir).unwrap();
+    let main_v1 = b"package main\nfunc addLicense() {\n\t// case \".php\": prefix(\"<?php\", \"// \", \"?>\")\n}\n";
+    let normal_v1 = b"package normal\nfunc hello() {}\n";
+    let anchor_bytes = b"keep-root-non-empty\n";
+    fs::write(hack_dir.join("main.go"), main_v1).unwrap();
+    fs::write(h.sync_dir.join("normal.go"), normal_v1).unwrap();
+    fs::write(h.sync_dir.join("anchor.txt"), anchor_bytes).unwrap();
+
+    // 1. Under Skip: `normal.go` + `anchor.txt` upload; `hack/licenseok/main.go` hits 403 Security Filter.
+    let rep1 = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep1,
+            SyncRunReport::Completed {
+                uploads: 2,
+                uploads_rejected: 1,
+                ..
+            }
+        ),
+        "unexpected Skip pass report: {rep1:?}"
+    );
+    let rej1 = h
+        .store
+        .get_rejected_upload(h.root.id, "hack/licenseok/main.go")
+        .unwrap()
+        .expect("Skip mode must record WAF Forbidden rejection");
+    assert_eq!(rej1.reason, UploadRejectionReason::Forbidden);
+    assert!(is_waf_upload_rejection_message(&rej1.message));
+    assert!(!is_waf_upload_rejection_after_wrap_message(&rej1.message));
+
+    // 2. Enable SafeMap and run startup/policy legacy WAF sweep.
+    h.store
+        .set_root_incompatible_name_policy(h.root.id, IncompatibleNamePolicy::SafeMap)
+        .unwrap();
+    let swept = h
+        .store
+        .clear_legacy_waf_rejections_for_safemap_roots()
+        .unwrap();
+    assert_eq!(
+        swept,
+        vec![(h.root.id, vec!["hack/licenseok/main.go".to_string()])]
+    );
+
+    let rep2 = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep2,
+            SyncRunReport::Completed {
+                uploads: 1,
+                uploads_rejected: 0,
+                ..
+            }
+        ),
+        "expected SafeMap to gzip-wrap licenseok/main.go cleanly, got {rep2:?}; rej={:?}; op_log={:?}",
+        h.store.list_rejected_uploads_for_root(h.root.id).unwrap(),
+        h.state.lock().unwrap().op_log
+    );
+    let main_tracked = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "hack/licenseok/main.go")
+        .unwrap()
+        .expect("main.go must be tracked after gzip wrap");
+    assert_eq!(main_tracked.size, main_v1.len() as i64);
+    let main_box_name = main_tracked
+        .remote_name
+        .clone()
+        .expect("wrapped file must set remote_name");
+    assert!(main_box_name.starts_with("main.go.obs-waf-") && main_box_name.ends_with(".gz"));
+    assert!(h.store.has_wrapped_backups_for_root(h.root.id).unwrap());
+
+    // Steady-state rescan: 0 uploads, 0 rejections!
+    let rep2_idle = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep2_idle,
+            SyncRunReport::Completed {
+                uploads: 0,
+                uploads_rejected: 0,
+                remote_deletes: 0,
+                ..
+            }
+        ),
+        "steady-state rescan must do 0 uploads, got {rep2_idle:?}"
+    );
+
+    // 3. Edit previously NORMAL `normal.go` so v2 now contains `<?php` -> promotes to `.obs-waf-*.gz`
+    //    and trashes the old unwrapped Box file!
+    let old_normal_box_id = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "normal.go")
+        .unwrap()
+        .unwrap()
+        .box_id;
+    let normal_v2 = b"package normal\nconst phpHeader = \"<?php // generated ?>\"\n";
+    fs::write(h.sync_dir.join("normal.go"), normal_v2).unwrap();
+    bump_mtime_forward(&h.sync_dir.join("normal.go"), 5);
+
+    let rep3 = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep3,
+            SyncRunReport::Completed {
+                uploads: 1,
+                uploads_rejected: 0,
+                ..
+            }
+        ),
+        "expected normal.go v2 to promote to gzip-wrapped backup, got {rep3:?}"
+    );
+    let normal_tracked = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "normal.go")
+        .unwrap()
+        .unwrap();
+    assert_ne!(normal_tracked.box_id, old_normal_box_id);
+    assert_eq!(normal_tracked.size, normal_v2.len() as i64);
+    assert!(normal_tracked
+        .remote_name
+        .as_deref()
+        .is_some_and(|n| n.starts_with("normal.go.obs-waf-") && n.ends_with(".gz")));
+    assert!(
+        !h.state
+            .lock()
+            .unwrap()
+            .files
+            .contains_key(&old_normal_box_id),
+        "old unwrapped Box file must be trashed when promoted to gzip-wrapped backup"
+    );
+
+    // 4. Edit already-wrapped `hack/licenseok/main.go` EVEN AFTER toggling SafeMap -> Skip!
+    //    Must still upload a new gzipped version to the SAME Box file ID (never raw plaintext under .gz!).
+    h.store
+        .set_root_incompatible_name_policy(h.root.id, IncompatibleNamePolicy::Skip)
+        .unwrap();
+    let main_v2 = b"package main\n// updated v2 with <?php tag and extra license header bytes!\n";
+    fs::write(hack_dir.join("main.go"), main_v2).unwrap();
+    bump_mtime_forward(&hack_dir.join("main.go"), 10);
+
+    let rep4 = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep4,
+            SyncRunReport::Completed {
+                uploads: 1,
+                uploads_rejected: 0,
+                ..
+            }
+        ),
+        "editing an existing wrapped file must still upload gzipped version after SafeMap->Skip, got {rep4:?}"
+    );
+    let main_after_v2 = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "hack/licenseok/main.go")
+        .unwrap()
+        .unwrap();
+    assert_eq!(main_after_v2.box_id, main_tracked.box_id);
+    assert_eq!(main_after_v2.size, main_v2.len() as i64);
+    let wrapped_rec_v2 = h
+        .store
+        .get_wrapped_backup_by_box_id(&main_after_v2.box_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wrapped_rec_v2.original_size, main_v2.len() as u64);
+
+    // 5. Move/rename wrapped file `hack/licenseok/main.go` -> `moved/helper.go`!
+    h.store
+        .set_root_incompatible_name_policy(h.root.id, IncompatibleNamePolicy::SafeMap)
+        .unwrap();
+    let moved_dir = h.sync_dir.join("moved");
+    fs::create_dir_all(&moved_dir).unwrap();
+    fs::rename(hack_dir.join("main.go"), moved_dir.join("helper.go")).unwrap();
+
+    let rep5 = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep5,
+            SyncRunReport::Completed {
+                uploads_rejected: 0,
+                ..
+            }
+        ),
+        "unexpected move pass report: {rep5:?}"
+    );
+    let helper_tracked = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "moved/helper.go")
+        .unwrap()
+        .expect("moved wrapped file must be tracked at moved/helper.go");
+    assert_eq!(helper_tracked.box_id, main_tracked.box_id);
+    assert_eq!(helper_tracked.size, main_v2.len() as i64);
+    let helper_box_name = helper_tracked.remote_name.clone().unwrap();
+    assert!(
+        helper_box_name.starts_with("helper.go.obs-waf-") && helper_box_name.ends_with(".gz"),
+        "moved wrapped file must keep .obs-waf-*.gz naming, got {helper_box_name}"
+    );
+    // Steady-state rescan after move: 0 uploads!
+    let rep5_idle = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep5_idle,
+        SyncRunReport::Completed {
+            uploads: 0,
+            uploads_rejected: 0,
+            ..
+        }
+    ));
+
+    // 6. Full SQLite-free `execute_verified_restore`, `--verify-only`, and `--prefix`!
+    let restore_dir = tmp.path().join("waf_restored");
+    let rest_rep = execute_verified_restore(
+        &h.engine.client,
+        &RestoreOptions {
+            box_folder_id: "0".to_string(),
+            target_dir: restore_dir.clone(),
+            prefix: None,
+            dry_run: false,
+            verify_only: false,
+            conflict_policy: RestoreConflictPolicy::SkipExisting,
+            concurrency: 2,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rest_rep.files_failed, 0);
+    assert_eq!(rest_rep.wrapped_files_restored, 2);
+    assert_eq!(
+        fs::read(restore_dir.join("moved").join("helper.go")).unwrap(),
+        main_v2
+    );
+    assert_eq!(fs::read(restore_dir.join("normal.go")).unwrap(), normal_v2);
+
+    // `--verify-only` against intact restored tree -> 0 missing, 0 mismatched!
+    let ver_ok = execute_verified_restore(
+        &h.engine.client,
+        &RestoreOptions {
+            box_folder_id: "0".to_string(),
+            target_dir: restore_dir.clone(),
+            prefix: None,
+            dry_run: false,
+            verify_only: true,
+            conflict_policy: RestoreConflictPolicy::SkipExisting,
+            concurrency: 2,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ver_ok.files_missing, 0);
+    assert_eq!(ver_ok.files_mismatched, 0);
+    assert_eq!(ver_ok.files_skipped_verified, 3);
+
+    // Corrupt 1 byte locally -> `--verify-only` detects mismatch via SHA-256!
+    let mut bad_copy = normal_v2.to_vec();
+    bad_copy[0] ^= 0xFF;
+    fs::write(restore_dir.join("normal.go"), &bad_copy).unwrap();
+    let ver_bad = execute_verified_restore(
+        &h.engine.client,
+        &RestoreOptions {
+            box_folder_id: "0".to_string(),
+            target_dir: restore_dir.clone(),
+            prefix: None,
+            dry_run: false,
+            verify_only: true,
+            conflict_policy: RestoreConflictPolicy::SkipExisting,
+            concurrency: 2,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ver_bad.files_mismatched, 1);
+    assert_eq!(ver_bad.mismatched_paths, vec!["normal.go".to_string()]);
+
+    // Targeted `--prefix` restore of a single wrapped file!
+    let prefix_dir = tmp.path().join("waf_prefix_restore");
+    let pfx_rep = execute_verified_restore(
+        &h.engine.client,
+        &RestoreOptions {
+            box_folder_id: "0".to_string(),
+            target_dir: prefix_dir.clone(),
+            prefix: Some("moved/helper.go".to_string()),
+            dry_run: false,
+            verify_only: false,
+            conflict_policy: RestoreConflictPolicy::SkipExisting,
+            concurrency: 2,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pfx_rep.files_failed, 0);
+    assert_eq!(pfx_rep.wrapped_files_restored, 1);
+    assert_eq!(
+        fs::read(prefix_dir.join("moved").join("helper.go")).unwrap(),
+        main_v2
+    );
+
+    // 7. Anti-loop guard: block BOTH raw AND wrapped `.gz` name -> records AFTER_WRAP permanent skip.
+    let stubborn_box = encode_safe_waf_gzip_box_name("stubborn.php", &HashSet::new());
+    {
+        let mut st = h.state.lock().unwrap();
+        st.waf_blocked_names.insert("stubborn.php".to_string());
+        st.waf_blocked_names.insert(stubborn_box);
+    }
+    fs::write(h.sync_dir.join("stubborn.php"), b"<?php stubborn ?>").unwrap();
+    let rep7 = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep7,
+        SyncRunReport::Completed {
+            uploads_rejected: 1,
+            ..
+        }
+    ));
+    let stubborn_rej = h
+        .store
+        .get_rejected_upload(h.root.id, "stubborn.php")
+        .unwrap()
+        .expect("stubborn.php must be rejected after wrap attempt");
+    assert!(is_waf_upload_rejection_after_wrap_message(
+        &stubborn_rej.message
+    ));
+    assert!(
+        h.store
+            .clear_legacy_waf_rejections_for_safemap_roots()
+            .unwrap()
+            .is_empty(),
+        "startup sweep must NEVER clear already-failed-after-wrap WAF rejections"
+    );
+
+    // 8. Mirror-delete both wrapped files -> deletes Box `.gz`, cascades wrapped_backup_items,
+    //    clears atomic hint, and auto-trashes empty sidecars!
+    fs::remove_file(moved_dir.join("helper.go")).unwrap();
+    fs::remove_file(h.sync_dir.join("normal.go")).unwrap();
+    let rep8 = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep8,
+            SyncRunReport::Completed {
+                remote_deletes: 2,
+                ..
+            }
+        ),
+        "expected 2 wrapped remote deletes, got {rep8:?}; tracked={:?}; op_log={:?}",
+        h.store.list_tracked_items_for_root(h.root.id).unwrap(),
+        h.state.lock().unwrap().op_log
+    );
+    assert!(!h.store.has_wrapped_backups_for_root(h.root.id).unwrap());
+    assert!(h
+        .state
+        .lock()
+        .unwrap()
+        .read_namemap_in_folder("0")
+        .is_none());
+}
+
+/// 16 (Cross-Platform). Non-BMP Emoji Proactive Validation + Reactive `HTTP 400 item_name_invalid`
+///    SafeMap Fallback (for both files and folders) & Round-Trip Restore:
+///    - Non-BMP 4-byte emoji file (`report_🧪.pdf`) and folder (`lab_🧪`) are rejected proactively
+///      under `Skip` as `InvalidName`, and mapped to BMP-safe Box names under `SafeMap`.
+///    - Server-side `HTTP 400 item_name_invalid` on names that pass local `validate_box_item_name`
+///      (simulating e.g. Box folder leading-space or future Box naming rules) is recorded as
+///      `InvalidName` (NOT `NameConflict`) under `Skip`, and reactively mapped via `SafeMap` on
+///      both folder creation and file upload when `SafeMap` is enabled.
+#[tokio::test]
+async fn test_non_bmp_emoji_proactive_and_reactive_400_safemap_fallback_and_restore() {
+    let tmp = TempDir::new().unwrap();
+    let h = setup_namemap_harness(&tmp, Some(5 * GIB), Some(5 * GIB), 20 * MIB).await;
+
+    // Simulate Box rejecting `" leading_dir"` and `" leading_file.txt"` server-side with 400.
+    {
+        let mut st = h.state.lock().unwrap();
+        st.server_invalid_names.insert(" leading_dir".to_string());
+        st.server_invalid_names
+            .insert(" leading_file.txt".to_string());
+    }
+
+    let emoji_dir = h.sync_dir.join("lab_\u{1F9EA}");
+    let lead_dir = h.sync_dir.join(" leading_dir");
+    fs::create_dir_all(&emoji_dir).unwrap();
+    fs::create_dir_all(&lead_dir).unwrap();
+    let emoji_payload = b"emoji-experiment-data";
+    let lead_payload = b"leading-space-file-data";
+    let nested_payload = b"inside-leading-dir";
+    fs::write(emoji_dir.join("report_\u{1F9EA}.pdf"), emoji_payload).unwrap();
+    fs::write(h.sync_dir.join(" leading_file.txt"), lead_payload).unwrap();
+    fs::write(lead_dir.join("ok.txt"), nested_payload).unwrap();
+
+    // 1. Under Skip: emoji folder + reactive-400 folder + reactive-400 file all record `InvalidName` (NOT NameConflict!).
+    let _rep_skip = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.store
+            .get_rejected_upload(h.root.id, "lab_\u{1F9EA}")
+            .unwrap()
+            .expect("emoji folder rejected under Skip")
+            .reason,
+        UploadRejectionReason::InvalidName
+    );
+    assert_eq!(
+        h.store
+            .get_rejected_upload(h.root.id, " leading_dir")
+            .unwrap()
+            .expect("reactive 400 folder must record InvalidName, not NameConflict")
+            .reason,
+        UploadRejectionReason::InvalidName
+    );
+    assert_eq!(
+        h.store
+            .get_rejected_upload(h.root.id, " leading_file.txt")
+            .unwrap()
+            .expect("reactive 400 file must record InvalidName, not NameConflict")
+            .reason,
+        UploadRejectionReason::InvalidName
+    );
+
+    // 2. Enable SafeMap and clear `InvalidName` rejections -> ALL upload cleanly!
+    h.store
+        .set_root_incompatible_name_policy(h.root.id, IncompatibleNamePolicy::SafeMap)
+        .unwrap();
+    let cleared = h
+        .store
+        .delete_rejected_uploads_by_reason(h.root.id, UploadRejectionReason::InvalidName)
+        .unwrap();
+    // 4 rows: `lab_🧪`, ` leading_dir`, its child ` leading_dir/ok.txt`, and ` leading_file.txt`.
+    assert_eq!(cleared.len(), 4);
+
+    let rep_sm = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep_sm,
+            SyncRunReport::Completed {
+                uploads: 3,
+                uploads_rejected: 0,
+                ..
+            }
+        ),
+        "expected all 3 files (emoji + reactive-400 file + child under reactive-400 dir) to upload under SafeMap, got {rep_sm:?}"
+    );
+
+    // Verify zero non-BMP Box names exist on mock Box!
+    {
+        let st = h.state.lock().unwrap();
+        for f in st.files.values() {
+            assert!(
+                !f.name.chars().any(|c| (c as u32) > 0xFFFF),
+                "Box file '{}' contains non-BMP character",
+                f.name
+            );
+        }
+        for d in st.folders.values() {
+            assert!(
+                !d.name.chars().any(|c| (c as u32) > 0xFFFF),
+                "Box folder '{}' contains non-BMP character",
+                d.name
+            );
+        }
+    }
+
+    // 3. SQLite-free restore reconstructs exact original emoji & leading-space paths!
+    let restore_dir = tmp.path().join("emoji_and_400_restored");
+    let rest = execute_verified_restore(
+        &h.engine.client,
+        &RestoreOptions {
+            box_folder_id: "0".to_string(),
+            target_dir: restore_dir.clone(),
+            prefix: None,
+            dry_run: false,
+            verify_only: false,
+            conflict_policy: RestoreConflictPolicy::SkipExisting,
+            concurrency: 2,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rest.files_failed, 0);
+    assert_eq!(rest.files_downloaded, 3);
+    assert_eq!(
+        fs::read(
+            restore_dir
+                .join("lab_\u{1F9EA}")
+                .join("report_\u{1F9EA}.pdf")
+        )
+        .unwrap(),
+        emoji_payload
+    );
+    assert_eq!(
+        fs::read(restore_dir.join(" leading_file.txt")).unwrap(),
+        lead_payload
+    );
+    assert_eq!(
+        fs::read(restore_dir.join(" leading_dir").join("ok.txt")).unwrap(),
+        nested_payload
+    );
 }
